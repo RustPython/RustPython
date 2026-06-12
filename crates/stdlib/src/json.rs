@@ -10,13 +10,13 @@ mod _json {
         },
         convert::ToPyResult,
         function::{ArgIntoBool, IntoFuncArgs},
-        protocol::PyIterReturn,
+        protocol::{PyIterReturn, handle_bytes_to_int_err},
         types::{Callable, Constructor},
     };
     use core::cell::RefCell;
     use core::str::FromStr;
-    use malachite_bigint::BigInt;
     use rustpython_common::{
+        int::bytes_to_int,
         json,
         wtf8::{Wtf8, Wtf8Buf},
     };
@@ -255,7 +255,12 @@ mod _json {
             } else if let Some(ref parse_int) = self.parse_int {
                 parse_int.call((buf,), vm)
             } else {
-                Ok(vm.new_pyobj(BigInt::from_str(buf).unwrap()))
+                let value = bytes_to_int(buf.as_bytes(), 10, vm.state.int_max_str_digits.load())
+                    .map_err(|e| {
+                        let obj = vm.ctx.new_str(buf);
+                        handle_bytes_to_int_err(e, obj.as_object(), vm)
+                    })?;
+                Ok(vm.new_pyobj(value))
             };
             Some((ret, buf.len()))
         }
