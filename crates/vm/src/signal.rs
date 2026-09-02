@@ -48,6 +48,14 @@ bitflagset::atomic_bitflagset!(struct EvalBreaker(AtomicU8) on EvalBreakerBits);
 /// lock-free); consumers clear only their own bit with fetch_and.
 static EVAL_BREAKER: EvalBreaker = EvalBreaker::new();
 
+/// Shutdowns currently in progress. A subinterpreter is finalized while the
+/// interpreter that owns it is finalizing, and the word is shared by every
+/// interpreter in the process, so a single bit could not be cleared safely.
+/// An interpreter that leaves the bit behind slows every one that outlives it
+/// down to the per-instruction slow path.
+#[cfg(feature = "threading")]
+static FINALIZE_REQUESTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 #[expect(
     clippy::declare_interior_mutable_const,
     reason = "workaround for const array repeat limitation (rust issue #79270)"
@@ -275,12 +283,6 @@ mod mt {
         EVAL_BREAKER.remove(EvalBreakerFlag::Stop);
     }
 
-    /// Record that finalization has begun (`Interpreter::finalize`). Set once
-    /// and never cleared.
-    pub(crate) fn set_finalizing_bit() {
-        EVAL_BREAKER.insert(EvalBreakerFlag::Finalizing);
-    }
-
     /// Drop every process-wide eval-breaker bit. Tests that assert a single
     /// thread's `stop_requested` must not trip `eval_breaker_pending` have to
     /// start from a clean word: cargo's Windows runner shares the process
@@ -292,12 +294,28 @@ mod mt {
 }
 
 #[cfg(feature = "threading")]
-pub(crate) use mt::{
-    clear_qsbr_bit, clear_stop_bit, qsbr_bit_set, set_finalizing_bit, set_qsbr_bit, set_stop_bit,
-};
+pub(crate) use mt::{clear_qsbr_bit, clear_stop_bit, qsbr_bit_set, set_qsbr_bit, set_stop_bit};
 
 #[cfg(all(test, feature = "threading"))]
 pub(crate) use mt::clear_eval_breaker_for_test;
+
+/// Open a shutdown span, so the word says a thread may have to stop.
+#[cfg(feature = "threading")]
+pub(crate) fn begin_finalize_request() {
+    if FINALIZE_REQUESTS.fetch_add(1, Ordering::Release) == 0 {
+        EVAL_BREAKER.insert(EvalBreakerFlag::Finalizing);
+    }
+}
+
+/// Close one, clearing the bit once the last one is closed. The threads the
+/// span was opened for belong to an interpreter that no longer exists by the
+/// time this runs.
+#[cfg(feature = "threading")]
+pub(crate) fn end_finalize_request() {
+    if FINALIZE_REQUESTS.fetch_sub(1, Ordering::Release) == 1 {
+        EVAL_BREAKER.remove(EvalBreakerFlag::Finalizing);
+    }
+}
 
 /// Reset all signal trigger state after fork in child process.
 /// Stale triggers from the parent must not fire in the child.
