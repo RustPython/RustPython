@@ -1593,6 +1593,9 @@ impl PyType {
         ctx: &Context,
         defer_mro: bool,
     ) -> Result<PyRef<Self>, String> {
+        if slots.native_layout_id.is_none() {
+            slots.native_layout_id = base.slots.native_layout_id;
+        }
         let mro = if defer_mro {
             // Leave tp_mro unset so a custom metaclass mro() sees __mro__ is None.
             Vec::new()
@@ -4702,7 +4705,8 @@ pub(crate) fn compatible_for_assignment(
         (None, None) => true,
         _ => false,
     };
-    let compatible = storage_compatible
+    let compatible = old_to.slots.native_layout_id == new_to.slots.native_layout_id
+        && storage_compatible
         && (newbase.is(oldbase)
             || (bases_equal
                 && (set_class
