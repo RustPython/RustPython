@@ -3,9 +3,10 @@
 use crate::methodobject::PyMethodDef;
 use crate::slots::{PySlot, PySlotKind, PySlotModule};
 use crate::util::CStrExt;
-use core::ffi::{CStr, c_int, c_void};
-use rustpython_vm::builtins::{PyCapsule, PyTuple};
-use rustpython_vm::{AsObject, PyObject, PyPayload, PyResult, VirtualMachine};
+use core::ffi::{CStr, c_int};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rustpython_vm::builtins::{PyCapsule, PyWeak};
+use rustpython_vm::{AsObject, PyObject, PyPayload, PyRef, PyResult, VirtualMachine};
 
 type ExecSlot = unsafe extern "C" fn(*mut PyObject) -> c_int;
 
@@ -14,6 +15,21 @@ type ExecSlot = unsafe extern "C" fn(*mut PyObject) -> c_int;
 /// module to `sys.modules` (PEP 489). Living in the module dict, they go away with the module.
 const PENDING_EXEC_KEY: &str = "__rustpython_pending_exec__";
 const PENDING_EXEC_NAME: &CStr = c"rustpython.pending_exec";
+
+/// The exec slots of a created module, owned by the capsule stored under [`PENDING_EXEC_KEY`].
+struct PendingExec {
+    module: PyRef<PyWeak>,
+    execs: Vec<ExecSlot>,
+    done: AtomicBool,
+}
+
+unsafe extern "C" fn drop_pending_exec(capsule: *mut PyObject) {
+    // Safety: called by the capsule destructor, with the capsule created in `load_extension_module`.
+    let capsule = unsafe { &*capsule };
+    if let Some(capsule) = capsule.downcast_ref::<PyCapsule>() {
+        drop(unsafe { Box::from_raw(capsule.pointer().cast::<PendingExec>()) });
+    }
+}
 
 /// Make `_imp.create_dynamic` able to load extension modules built for the stable ABI.
 ///
@@ -105,18 +121,21 @@ fn load_extension_module(vm: &VirtualMachine, name: &str, export_fn: usize) -> P
     }
 
     if !execs.is_empty() {
-        let pending = execs
-            .into_iter()
-            .map(|exec| {
-                // Capsules cannot be created from Python, so Python code cannot forge a slot.
-                PyCapsule::new(exec as *mut c_void, Some(PENDING_EXEC_NAME), None)
-                    .into_ref(&vm.ctx)
-                    .into()
-            })
-            .collect();
+        let state = Box::new(PendingExec {
+            module: module.as_object().downgrade(None, vm)?,
+            execs,
+            done: AtomicBool::new(false),
+        });
+        // Capsules cannot be created from Python, and their contents cannot be changed from
+        // Python, so the state stays private to this module.
+        let capsule = PyCapsule::new(
+            Box::into_raw(state).cast(),
+            Some(PENDING_EXEC_NAME),
+            Some(drop_pending_exec),
+        );
         module
             .dict()
-            .set_item(PENDING_EXEC_KEY, vm.ctx.new_tuple(pending).into(), vm)?;
+            .set_item(PENDING_EXEC_KEY, capsule.into_ref(&vm.ctx).into(), vm)?;
     }
     Ok(module.into())
 }
@@ -132,18 +151,23 @@ fn exec_extension_module(vm: &VirtualMachine, module: &PyObject) -> PyResult<()>
     };
     dict.del_item(PENDING_EXEC_KEY, vm)?;
     let module_ptr = module.as_object().as_raw().cast_mut();
-    let pending = pending.downcast_ref::<PyTuple>().ok_or_else(|| {
-        vm.new_system_error("corrupted pending exec slots of an extension module")
-    })?;
-    for slot in pending {
-        let slot = slot
-            .downcast_ref::<PyCapsule>()
-            .filter(|slot| slot.name() == Some(PENDING_EXEC_NAME))
-            .ok_or_else(|| {
-                vm.new_system_error("corrupted pending exec slots of an extension module")
-            })?;
-        // Safety: the capsule was created by `load_extension_module` from an exec slot.
-        let exec: ExecSlot = unsafe { core::mem::transmute(slot.pointer()) };
+    let corrupted = || vm.new_system_error("corrupted pending exec slots of an extension module");
+    let capsule = pending
+        .downcast_ref::<PyCapsule>()
+        .filter(|capsule| capsule.name() == Some(PENDING_EXEC_NAME))
+        .ok_or_else(corrupted)?;
+    // Safety: a capsule with this name is only created by `load_extension_module`, which
+    // stores a leaked `Box<PendingExec>` that lives until `drop_pending_exec`.
+    let state = unsafe { &*capsule.pointer().cast::<PendingExec>() };
+    // The capsule may have been moved to another module, or kept and put back after it ran.
+    let bound = state
+        .module
+        .upgrade()
+        .is_some_and(|bound| bound.is(module.as_object()));
+    if !bound || state.done.swap(true, Ordering::AcqRel) {
+        return Err(corrupted());
+    }
+    for &exec in &state.execs {
         if unsafe { exec(module_ptr) } != 0 {
             return Err(vm.take_raised_exception().unwrap_or_else(|| {
                 vm.new_system_error("exec slot of an extension module failed without an exception")
