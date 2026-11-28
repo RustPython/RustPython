@@ -7,12 +7,11 @@ mod _queue {
     use std::time::Instant;
 
     use crate::vm::{
-        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyException, PyGenericAlias, PyStr, PyType, PyTypeRef},
-        function::OptionalArg,
-        protocol::PyNumberMethods,
+        AsObject, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+        builtins::{PyBaseExceptionRef, PyException, PyGenericAlias, PyType, PyTypeRef},
+        function::{FuncArgs, OptionalArg},
         stdlib::time::pytime,
-        types::{AsNumber, Constructor, Representable},
+        types::Constructor,
     };
 
     type BufInner = VecDeque<PyObjectRef>;
@@ -187,10 +186,10 @@ mod _queue {
         ) -> Option<PyObjectRef> {
             let cap = buf.capacity();
 
-            if buf.len() < (cap / 4) {
+            if cap > INITIAL_RING_BUF_CAPACITY && buf.len() < (cap / 4) {
                 // Items is less than 25% occupied, shrink it by 50%. This allows for
                 // growth without immediately needing to resize the underlying items array
-                buf.shrink_to(cap / 2)
+                buf.shrink_to((cap / 2).max(INITIAL_RING_BUF_CAPACITY));
             }
 
             buf.pop_front()
@@ -228,10 +227,7 @@ mod _queue {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Representable),
-        flags(BASETYPE, HAS_WEAKREF, IMMUTABLETYPE)
-    )]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_WEAKREF, IMMUTABLETYPE))]
     impl PySimpleQueue {
         #[pymethod]
         fn __sizeof__(zelf: &Py<Self>) -> usize {
@@ -345,35 +341,32 @@ mod _queue {
     impl Constructor for PySimpleQueue {
         type Args = ();
 
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let base = Self::class(&vm.ctx);
+            if !args.args.is_empty() || !args.kwargs.is_empty() {
+                let uses_base_init = match (cls.slots().init.load(), base.slots().init.load()) {
+                    (Some(init), Some(base_init)) => core::ptr::fn_addr_eq(init, base_init),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if cls.is(base) || uses_base_init {
+                    let kind = if args.args.is_empty() {
+                        "keyword"
+                    } else {
+                        "positional"
+                    };
+                    return Err(
+                        vm.new_type_error(format!("SimpleQueue() takes no {kind} arguments"))
+                    );
+                }
+            }
+            Self::py_new(&cls, (), vm)?
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self::default())
-        }
-    }
-
-    impl AsNumber for PySimpleQueue {
-        fn as_number() -> &'static PyNumberMethods {
-            static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-                boolean: Some(|number, _vm| {
-                    let zelf = number.obj.downcast_ref::<PySimpleQueue>().unwrap();
-                    Ok(!zelf.buf.lock().is_empty())
-                }),
-                ..PyNumberMethods::NOT_IMPLEMENTED
-            };
-            &AS_NUMBER
-        }
-    }
-
-    impl Representable for PySimpleQueue {
-        fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            Ok(vm.ctx.new_str(format!(
-                "<{} at {:#x}>",
-                Self::class(&vm.ctx).slot_name(),
-                zelf.get_id()
-            )))
-        }
-
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            unreachable!("repr() is overridden directly")
         }
     }
 }
