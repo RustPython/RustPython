@@ -102,8 +102,6 @@ pub enum EofErrorLocation {
     /// From the token to where the tokenizer stopped, as
     /// `RAISE_SYNTAX_ERROR_STARTING_FROM` places it.
     StartingFromToken,
-    /// The synthesized token that cannot terminate a compound single input.
-    SingleInputTerminator,
 }
 
 impl EofToken {
@@ -132,9 +130,7 @@ impl EofToken {
     pub fn offset(&self) -> usize {
         match self.raised_at {
             EofErrorLocation::Tokenizer => self.line.chars().count(),
-            EofErrorLocation::Token
-            | EofErrorLocation::StartingFromToken
-            | EofErrorLocation::SingleInputTerminator => 0,
+            EofErrorLocation::Token | EofErrorLocation::StartingFromToken => 0,
         }
     }
 
@@ -143,7 +139,7 @@ impl EofToken {
     pub fn end_offset(&self) -> isize {
         match self.raised_at {
             EofErrorLocation::Tokenizer => -1,
-            EofErrorLocation::Token | EofErrorLocation::SingleInputTerminator => 0,
+            EofErrorLocation::Token => 0,
             EofErrorLocation::StartingFromToken => self.line.chars().count() as isize,
         }
     }
@@ -455,6 +451,7 @@ fn cpython_parse_diagnostic_override(
         &error.error,
         parser::ParseErrorType::ExpectedExpression
             | parser::ParseErrorType::UnexpectedExpressionToken
+            | parser::ParseErrorType::InvalidInteractiveInput
     ) || matches!(
         &error.error,
         parser::ParseErrorType::OtherError(message) if message == "expected `case` block"
@@ -2204,72 +2201,6 @@ pub fn single_mode_multiple_statements_error(
     ))
 }
 
-/// The interactive grammar consumes a newline after a compound statement.
-/// Ruff's module grammar also synthesizes a newline for the suite at EOF,
-/// so inline suites require a real newline while an indented suite can use
-/// the implicit dedent to finish before the extra interactive newline.
-#[doc(hidden)]
-#[must_use]
-pub fn single_mode_terminator_error(
-    parsed: &parser::Parsed<ast::Mod>,
-    source_file: &SourceFile,
-    dont_imply_dedent: bool,
-) -> Option<CompileError> {
-    let source = source_file.source_text();
-    if source.ends_with(['\n', '\r']) {
-        return None;
-    }
-    let SingleModeStatementBoundary::Compound { end } = single_mode_statement_boundary(parsed)?
-    else {
-        return None;
-    };
-
-    let mut newline = false;
-    let mut dedent = false;
-    for token in parsed
-        .tokens()
-        .iter()
-        .rev()
-        .take_while(|token| token.start() >= end)
-    {
-        match token.kind() {
-            TokenKind::Newline => newline |= !token.range().is_empty(),
-            TokenKind::Dedent => dedent = true,
-            _ => {}
-        }
-    }
-    let after_suite = &source[end.to_usize()..];
-    if if dedent {
-        !dont_imply_dedent && !after_suite.contains(['\n', '\r'])
-    } else {
-        newline
-    } {
-        return None;
-    }
-
-    let eof = source.len();
-    // Keep the direct compiler API's incomplete classification when the
-    // caller explicitly disallows the implied dedent. The VM separately
-    // decides whether to expose IncompleteInputError.
-    let message = if dedent && dont_imply_dedent {
-        "incomplete input"
-    } else {
-        "invalid syntax"
-    };
-    let mut error = CompileError::from_source_error(
-        source_file,
-        CpythonDiagnostic::new(message.to_owned(), eof, eof),
-    );
-    if let CompileError::Parse(error) = &mut error {
-        error.eof_token = Some(Box::new(EofToken::new(
-            source,
-            Mode::Single,
-            EofErrorLocation::SingleInputTerminator,
-        )));
-    }
-    Some(error)
-}
-
 /// Find the last unclosed opening bracket in source code.
 /// Returns the bracket character and its byte offset, or None if all brackets are balanced.
 fn find_unclosed_bracket(source: &str) -> Option<(char, usize)> {
@@ -2415,11 +2346,11 @@ fn _compile_with_syntax_warning_handler<'a>(
     let parser_mode = match mode {
         Mode::Exec => parser::Mode::Module,
         Mode::Eval => parser::Mode::Expression,
-        // ruff does not have an interactive mode, which is fine,
-        // since these are only different in terms of compilation
-        Mode::Single | Mode::BlockExpr => parser::Mode::Module,
+        Mode::Single => parser::Mode::Single,
+        Mode::BlockExpr => parser::Mode::Module,
     };
-    let parser_options = parser::ParseOptions::from(parser_mode);
+    let parser_options =
+        parser::ParseOptions::from(parser_mode).with_dont_imply_dedent(opts.dont_imply_dedent);
     let barry_source = prepare_barry_as_flufl_source(
         source_file.source_text(),
         parser_options.clone(),
@@ -2445,12 +2376,6 @@ fn _compile_with_syntax_warning_handler<'a>(
     )?;
     if matches!(mode, Mode::Single)
         && let Some(error) = single_mode_blank_source_error(&source_file)
-    {
-        return Err(error);
-    }
-    if matches!(mode, Mode::Single)
-        && let Some(error) =
-            single_mode_terminator_error(&parsed, &source_file, opts.dont_imply_dedent)
     {
         return Err(error);
     }
@@ -2824,7 +2749,8 @@ fn compile_symtable_source(
     runtime: Option<&dyn parser::ParseRuntime>,
 ) -> Result<symboltable::SymbolTable, CompileError> {
     let parser_mode = match mode {
-        Mode::Exec | Mode::Single | Mode::BlockExpr => parser::Mode::Module,
+        Mode::Exec | Mode::BlockExpr => parser::Mode::Module,
+        Mode::Single => parser::Mode::Single,
         Mode::Eval => parser::Mode::Expression,
     };
     let parser_options = parser::ParseOptions::from(parser_mode);
@@ -2852,11 +2778,6 @@ fn compile_symtable_source(
             )?;
             if let Some(error) =
                 post_parse_source_error(&source_file, ast.tokens(), &CompileOpts::default())
-            {
-                return Err(error);
-            }
-            if matches!(mode, Mode::Single)
-                && let Some(error) = single_mode_terminator_error(&ast, &source_file, false)
             {
                 return Err(error);
             }
@@ -3327,7 +3248,7 @@ mod tests {
             ..CompileOpts::default()
         };
         let err = compile(code, Mode::Single, "<>", opts.clone()).expect_err("compile succeeded");
-        assert_eq!(err.to_string(), "incomplete input");
+        assert_eq!(err.to_string(), "invalid syntax");
 
         compile("if True:\n    pass\n", Mode::Single, "<>", opts).expect("compile error");
         compile(code, Mode::Single, "<>", CompileOpts::default()).expect("compile error");

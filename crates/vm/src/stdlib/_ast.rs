@@ -1885,7 +1885,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     mut emit_warning: impl FnMut(usize, char) -> Result<(), E>,
 ) -> Result<PyObjectRef, E> {
     let source_file = SourceFileBuilder::new(filename.to_owned(), source.to_owned()).finish();
-    let mut options = parser::ParseOptions::from(mode);
+    let mut options = parser::ParseOptions::from(if interactive {
+        parser::Mode::Single
+    } else {
+        mode
+    })
+    .with_dont_imply_dedent(dont_imply_dedent);
     let target_version = target_version.unwrap_or(ast::PythonVersion::PY315);
     if let Some(error) = feature_version_syntax_error(source, &source_file, target_version) {
         return Err(error.into());
@@ -1967,6 +1972,24 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             );
         }
         let parse_error = errors[0].clone();
+        // Interactive EOF diagnostics must preserve the real last line and
+        // let the common compiler path distinguish token from tokenizer locations.
+        let interactive_eof = interactive
+            && parse_error.location.start().to_usize() >= source.len()
+            && !matches!(parse_error.error, parser::ParseErrorType::Lexical(_));
+        if interactive_eof
+            || matches!(
+                parse_error.error,
+                parser::ParseErrorType::InvalidInteractiveInput
+            )
+        {
+            return Err(CompileError::from_ruff_parse_error(
+                parse_error,
+                &source_file,
+                rustpython_compiler::Mode::Single,
+            )
+            .into());
+        }
         if matches!(
             parse_error.error,
             parser::ParseErrorType::InvalidYieldExpressionUsage
@@ -2000,16 +2023,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     if let Some(error) = barry_source.diagnostic(None, &source_file) {
         return Err(error.into());
     }
-    if interactive
-        && let Some(error) = rustpython_compiler::single_mode_terminator_error(
-            &parsed,
-            &source_file,
-            dont_imply_dedent,
-        )
-    {
-        return Err(error.into());
-    }
-
     // Preserve the depth guard before the recursive AST validation walk.
     rustpython_compiler::too_deeply_nested_error(
         parsed.syntax(),
