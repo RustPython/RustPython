@@ -264,7 +264,13 @@ impl TextSignature {
             .first()
             .map(|p| p.name.as_str())
             .filter(|name| name.starts_with('$'));
-        if receiver != expected && !matches!((receiver, expected), (Some("$cls"), Some("$type"))) {
+        // A Clinic method can be exported as a module function and keep
+        // its spelling of the hidden receiver, as in _overlapped.ConnectPipe.
+        let equivalent = matches!(
+            (receiver, expected),
+            (Some("$cls"), Some("$type")) | (Some("$self"), Some("$module"))
+        );
+        if receiver != expected && !equivalent {
             return Err(Error::new(
                 span,
                 format!("text_signature receiver must match the item kind (expected {expected:?})"),
@@ -355,27 +361,21 @@ mod tests {
 
     #[test]
     fn receivers_are_checked_against_the_item_kind() {
-        for (text, expected) in [
-            ("($self, value, /)", Some("$self")),
-            ("($module, value, /)", Some("$module")),
-            ("($type, value, /)", Some("$type")),
-            ("($cls, value, /)", Some("$type")),
-            ("(value, /)", None),
+        for (text, accepted) in [
+            ("($self, value, /)", &[Some("$self"), Some("$module")][..]),
+            ("($module, value, /)", &[Some("$module")][..]),
+            ("($type, value, /)", &[Some("$type")][..]),
+            ("($cls, value, /)", &[Some("$type")][..]),
+            ("(value, /)", &[None][..]),
         ] {
             let signature = TextSignature::parse(text.into(), Span::call_site()).unwrap();
-            signature
-                .validate_receiver(expected, Span::call_site())
-                .unwrap();
             assert_eq!(signature.params_tokens().len(), 1);
-            for wrong in [Some("$self"), Some("$module"), Some("$type"), None] {
-                if wrong != expected {
-                    assert!(
-                        signature
-                            .validate_receiver(wrong, Span::call_site())
-                            .is_err(),
-                        "{text} {wrong:?}"
-                    );
-                }
+            for kind in [Some("$self"), Some("$module"), Some("$type"), None] {
+                assert_eq!(
+                    signature.validate_receiver(kind, Span::call_site()).is_ok(),
+                    accepted.contains(&kind),
+                    "{text} {kind:?}",
+                );
             }
         }
     }

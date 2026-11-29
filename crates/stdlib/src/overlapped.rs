@@ -1256,10 +1256,11 @@ mod _overlapped {
             .map_err(|_| nul_char_error(vm))
     }
 
-    #[pyfunction]
+    // CPython exports the Clinic method wrapper as a module function.
+    #[pyfunction(text_signature = "($self, addr, /)")]
     fn ConnectPipe(addr: PyStrRef, vm: &VirtualMachine) -> PyResult<isize> {
         let addr = wide_name(&addr, vm)?;
-        host_overlapped::connect_pipe(&addr)
+        vm.allow_threads(|| host_overlapped::connect_pipe(&addr))
             .map_err(|err| set_from_windows_err(err.raw_os_error().unwrap_or(0) as u32, vm))
     }
 

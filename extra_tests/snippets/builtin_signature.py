@@ -75,6 +75,13 @@ assert str(inspect.signature(list.__dir__)) == "(self, /)"
 assert str(inspect.signature([].__dir__)) == "()"
 assert str(inspect.signature(float.fromhex)) == "(string, /)"
 
+if sys.platform == "win32":
+    import _overlapped
+
+    # The Clinic wrapper retains its method marker when exported by the module.
+    assert _overlapped.ConnectPipe.__text_signature__ == "($self, addr, /)"
+    assert str(inspect.signature(_overlapped.ConnectPipe)) == "(addr, /)"
+
 import _socket
 
 if hasattr(_socket.socket, "sendmsg"):
