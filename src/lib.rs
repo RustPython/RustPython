@@ -59,6 +59,11 @@ mod shell;
 #[cfg(feature = "rustpython-pylib")]
 pub use rustpython_pylib as pylib;
 
+// Native-module features can compile the stdlib crate without installing it
+// in the interpreter, as in the OpenSSL-only build checks.
+#[cfg(all(feature = "rustpython-stdlib", not(feature = "stdlib")))]
+use rustpython_stdlib as _;
+
 use rustpython_vm::{
     AsObject, PyObjectRef, PyResult, VirtualMachine, builtins::PyBaseExceptionRef, scope::Scope,
 };

@@ -434,7 +434,8 @@ impl Ucd {
 
     #[must_use]
     pub fn combining(&self, c: CodePoint) -> u8 {
-        c.to_char()
+        let class = c
+            .to_char()
             .and_then(|c| {
                 if self.modern {
                     Some(CanonicalCombiningClass::for_char(c))
@@ -443,8 +444,9 @@ impl Ucd {
                     lookup_table(COMBINING_CLASS, c)
                 }
             })
-            .unwrap_or(CanonicalCombiningClass::NotReordered)
-            .to_icu4c_value()
+            .unwrap_or(CanonicalCombiningClass::NotReordered);
+        // ICU exposes this one-byte property through its common u16 conversion.
+        u16::from(class) as u8
     }
 
     #[must_use]
@@ -539,8 +541,12 @@ impl Ucd {
     /// The numeric value of `c` (`unicodedata.numeric`), if it has one.
     #[must_use]
     pub fn numeric(&self, c: CodePoint) -> Option<f64> {
-        let expected = &NumericType::ALL_VALUES[1..];
-        self.numeric_type_matches(c, expected)
+        let expected = [
+            NumericType::Decimal,
+            NumericType::Digit,
+            NumericType::Numeric,
+        ];
+        self.numeric_type_matches(c, &expected)
             .and_then(|ch| lookup_numeric_value(ch, self.modern))
     }
 

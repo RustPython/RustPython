@@ -274,7 +274,7 @@ num-traits = "0.2"
 num_cpus = "1.17.0"
 num_enum = { version = "0.7", default-features = false }
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }
-openssl = "0.10.80"
+openssl = "0.10.82"
 openssl-sys = "0.9.110"
 optional = "0.5"
 parking_lot = "0.12.3"
@@ -322,7 +322,7 @@ thin-vec = "0.2.14"
 tk-sys = { git = "https://github.com/arihant2math/tkinter.git", tag = "v0.2.0" }
 icu_casemap = "2"
 icu_locale = "2"
-icu_properties = "2"
+icu_properties = "2.3"
 icu_normalizer = "2"
 uuid = "1.23.2"
 unicode_names2 = { version = "4", default-features = false, features = ["no_std"] }

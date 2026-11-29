@@ -1464,6 +1464,8 @@ mod _testinternalcapi {
     }
 }
 
+#[cfg(feature = "codegen")]
+use crate::convert::ToPyObject;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
     builtins::{PyCode, PyDict, PyDictRef, PyFunction, PySet, PyStr, PyStrInterned, PyStrRef},
@@ -1471,7 +1473,6 @@ use crate::{
         CO_FAST_ARG, CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL, CO_FAST_FREE,
         CO_FAST_HIDDEN, Instruction,
     },
-    convert::ToPyObject,
     function::OptionalArg,
 };
 use std::collections::HashSet;
