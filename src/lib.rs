@@ -407,17 +407,18 @@ fn pymain_run_python(vm: &VirtualMachine, run_mode: RunMode) -> PyResult<u32> {
         && (vm.state.config.settings.verbose > 0 || (is_repl && vm.stdin_is_interactive()))
     {
         eprintln!(
-            "Welcome to the magnificent Rust Python {} interpreter \u{1f631} \u{1f596}",
-            env!("CARGO_PKG_VERSION")
-        );
-        eprintln!(
-            "RustPython {}.{}.{}",
+            "RustPython {}.{}.{} (interpreter {}) on {}",
             vm::version::MAJOR,
             vm::version::MINOR,
             vm::version::MICRO,
+            env!("CARGO_PKG_VERSION"),
+            vm::stdlib::sys::PLATFORM.to_string_lossy(),
         );
-
-        eprintln!("Type \"help\", \"copyright\", \"credits\" or \"license\" for more information.");
+        if vm.state.config.settings.import_site {
+            eprintln!(
+                "Type \"help\", \"copyright\", \"credits\" or \"license\" for more information."
+            );
+        }
     }
 
     let set_running_main = vm.state.set_running_main();
