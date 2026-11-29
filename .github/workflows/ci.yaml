@@ -230,7 +230,7 @@ jobs:
     # renames the check and drops it from the required list.
     name: Run rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 50
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-2025]
