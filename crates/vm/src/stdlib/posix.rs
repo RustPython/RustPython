@@ -3,10 +3,14 @@
 pub(crate) use module::module_def;
 
 pub use rustpython_host_env::posix::set_inheritable;
+#[cfg(target_os = "linux")]
+mod xattr;
 
 #[pymodule(name = "posix", with(
     super::os::_os,
     super::posix_unix_like::_posix_unix_like,
+    #[cfg(target_os = "linux")]
+    xattr::_xattr,
     #[cfg(any(
         target_os = "linux",
         target_os = "netbsd",
@@ -18,14 +22,13 @@ pub use rustpython_host_env::posix::set_inheritable;
 pub mod module {
     use crate::{
         AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyBytesRef, PyDictRef, PyInt, PyListRef, PyTuple, PyTupleRef, PyUtf8Str},
+        builtins::{PyBytesRef, PyDictRef, PyListRef, PyTuple, PyTupleRef, PyUtf8Str},
         convert::{IntoPyException, ToPyObject, TryFromObject},
         exceptions::OSErrorBuilder,
-        function::{ArgBytesLike, ArgMapping, Either, OptionalArg, PySsize},
+        function::{ArgBytesLike, ArgCInt, ArgIntoBool, ArgMapping, Either, OptionalArg, PySsize},
         ospath::{OsPath, OsPathOrFd},
         stdlib::os::{
-            _os, AccessArgs, DirFd, FollowSymlinks, SupportFunc, SymlinkArgs, fs_metadata,
-            warn_if_bool_fd,
+            _os, AccessArgs, DirFd, SupportFunc, SymlinkArgs, fs_metadata, warn_if_bool_fd,
         },
     };
     #[cfg(any(
@@ -410,13 +413,13 @@ pub mod module {
             target_os = "horizon",
             target_os = "vita",
         ))]
-        if args.effective_ids {
+        if args.effective_ids.into_bool() {
             return Err(
                 vm.new_not_implemented_error("access: effective_ids unavailable on this platform")
             );
         }
         #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
-        if !args.follow_symlinks.0 {
+        if !args.follow_symlinks.into_bool() {
             return Err(vm.new_not_implemented_error(
                 "access: follow_symlinks unavailable on this platform",
             ));
@@ -445,10 +448,10 @@ pub mod module {
 
         Ok(rustpython_host_env::posix::check_access(
             dir_fd,
-            args.path.as_ref(),
-            args.mode,
-            args.effective_ids,
-            args.follow_symlinks.0,
+            args.path.0.as_ref(),
+            args.mode.into_primitive(),
+            args.effective_ids.into_bool(),
+            args.follow_symlinks.into_bool(),
         ))
     }
 
@@ -516,27 +519,14 @@ pub mod module {
     #[cfg(not(target_os = "redox"))]
     fn chown_inner(
         path: OsPathOrFd<'_>,
-        uid: isize,
-        gid: isize,
+        uid: RawUid,
+        gid: RawGid,
         dir_fd: DirFd<'_, 1>,
-        follow_symlinks: FollowSymlinks,
+        follow_symlinks: bool,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let uid = if uid >= 0 {
-            Some(uid as u32)
-        } else if uid == -1 {
-            None
-        } else {
-            return Err(vm.new_os_error("Specified uid is not valid."));
-        };
-
-        let gid = if gid >= 0 {
-            Some(gid as u32)
-        } else if gid == -1 {
-            None
-        } else {
-            return Err(vm.new_os_error("Specified gid is not valid."));
-        };
+        let uid = (uid.0 != u32::MAX).then_some(uid.0);
+        let gid = (gid.0 != u32::MAX).then_some(gid.0);
 
         match path {
             OsPathOrFd::Path(ref p) => rustpython_host_env::posix::fchownat(
@@ -544,7 +534,7 @@ pub mod module {
                 p.path.as_os_str(),
                 uid,
                 gid,
-                follow_symlinks.0,
+                follow_symlinks,
             ),
             OsPathOrFd::Fd(fd) => rustpython_host_env::posix::fchown(fd.into(), uid, gid),
         }
@@ -557,24 +547,33 @@ pub mod module {
         #[pyarg(any)]
         path: OsPathOrFd<'a>,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
         #[pyarg(flatten)]
         dir_fd: DirFd<'a, 1>,
-        #[pyarg(flatten)]
-        follow_symlinks: FollowSymlinks,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn chown(args: ChownArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
+        let follow_symlinks = args.follow_symlinks.into_bool();
+        if matches!(args.path, OsPathOrFd::Fd(_)) {
+            if args.dir_fd.get_opt().is_some() {
+                return Err(vm.new_value_error("chown: can't specify both dir_fd and fd"));
+            }
+            if !follow_symlinks {
+                return Err(vm.new_value_error("chown: cannot use fd and follow_symlinks together"));
+            }
+        }
         chown_inner(
             args.path,
             args.uid,
             args.gid,
             args.dir_fd,
-            args.follow_symlinks,
+            follow_symlinks,
             vm,
         )
     }
@@ -585,9 +584,9 @@ pub mod module {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -599,7 +598,7 @@ pub mod module {
             uid,
             gid,
             DirFd::default(),
-            FollowSymlinks(false),
+            false,
             vm,
         )
     }
@@ -610,9 +609,9 @@ pub mod module {
         #[pyarg(any)]
         fd: BorrowedFd<'a>,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -624,7 +623,7 @@ pub mod module {
             uid,
             gid,
             DirFd::default(),
-            FollowSymlinks(true),
+            true,
             vm,
         )
     }
@@ -1410,12 +1409,12 @@ pub mod module {
         #[pyarg(any)]
         path: OsPathOrFd<'fd>,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
         #[pyarg(named, default = None)]
         dir_fd: Option<ChmodDirFd>,
         // CPython writes the platform expression; on posix it is always true.
-        #[pyarg(named, default = true, py_default = "(os.name != 'nt')")]
-        follow_symlinks: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1428,15 +1427,22 @@ pub mod module {
             follow_symlinks,
         } = args;
         let dir_fd = dir_fd.map_or(AT_FDCWD, |fd| fd.0);
+        let follow_symlinks = follow_symlinks.into_bool();
         match path {
             OsPathOrFd::Path(path) => {
                 #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
                 if !follow_symlinks && dir_fd == AT_FDCWD {
                     return lchmod(LchmodArgs { path, mode }, vm);
                 }
-                _chmod(path, dir_fd, mode, follow_symlinks, vm)
+                _chmod(
+                    path,
+                    dir_fd,
+                    mode.into_primitive() as u32,
+                    follow_symlinks,
+                    vm,
+                )
             }
-            OsPathOrFd::Fd(fd) => _fchmod(fd.into(), mode, vm),
+            OsPathOrFd::Fd(fd) => _fchmod(fd.into(), mode.into_primitive() as u32, vm),
         }
     }
 
@@ -1446,12 +1452,12 @@ pub mod module {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
         #[pyarg(flatten)]
         dir_fd: DirFd<'static, 0>,
         // CPython writes the platform expression; on posix it is always true.
-        #[pyarg(named, default = true, py_default = "(os.name != 'nt')")]
-        follow_symlinks: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[cfg(target_os = "redox")]
@@ -1464,7 +1470,13 @@ pub mod module {
             follow_symlinks,
         } = args;
         let [] = dir_fd.0;
-        _chmod(path, AT_FDCWD, mode, follow_symlinks, vm)
+        _chmod(
+            path,
+            AT_FDCWD,
+            mode.into_primitive() as u32,
+            follow_symlinks.into_bool(),
+            vm,
+        )
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1473,13 +1485,13 @@ pub mod module {
         #[pyarg(any)]
         fd: BorrowedFd<'a>,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn fchmod(args: FchmodArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        _fchmod(args.fd, args.mode, vm)
+        _fchmod(args.fd, args.mode.into_primitive() as u32, vm)
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
@@ -1488,7 +1500,7 @@ pub mod module {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
@@ -1496,7 +1508,7 @@ pub mod module {
     fn lchmod(args: LchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
         let LchmodArgs { path, mode } = args;
         let c_path = path.clone().into_cstring(vm)?;
-        rustpython_host_env::posix::lchmod(&c_path, mode as libc::mode_t)
+        rustpython_host_env::posix::lchmod(&c_path, mode.into_primitive() as libc::mode_t)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
@@ -2512,17 +2524,18 @@ pub mod module {
 
     impl TryFromObject for PathconfName {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            let i = match obj.downcast::<PyInt>() {
-                Ok(int) => int.try_to_primitive(vm)?,
-                Err(obj) => {
-                    let s = obj.downcast::<PyUtf8Str>().map_err(|_| {
+            let i = match obj.downcast::<PyUtf8Str>() {
+                Ok(s) => s
+                    .as_str()
+                    .parse::<PathconfVar>()
+                    .map_err(|_| vm.new_value_error("unrecognized configuration name"))?
+                    as i32,
+                Err(obj) => obj
+                    .try_index_opt(vm)
+                    .ok_or_else(|| {
                         vm.new_type_error("configuration names must be strings or integers")
-                    })?;
-                    s.as_str()
-                        .parse::<PathconfVar>()
-                        .map_err(|_| vm.new_value_error("unrecognized configuration name"))?
-                        as i32
-                }
+                    })??
+                    .try_to_primitive(vm)?,
             };
             Ok(Self(i))
         }
@@ -2906,23 +2919,23 @@ pub mod module {
 
     impl TryFromObject for SysconfName {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            let i = match obj.downcast::<PyInt>() {
-                Ok(int) => int.try_to_primitive(vm)?,
-                Err(obj) => {
-                    let s = obj.downcast::<PyUtf8Str>().map_err(|_| {
-                        vm.new_type_error("configuration names must be strings or integers")
-                    })?;
-                    {
-                        let name = s.as_str();
-                        name.parse::<SysconfVar>().or_else(|_| {
-                            if name == "SC_PAGESIZE" {
-                                Ok(SysconfVar::SC_PAGESIZE)
-                            } else {
-                                Err(vm.new_value_error("unrecognized configuration name"))
-                            }
-                        })? as i32
-                    }
+            let i = match obj.downcast::<PyUtf8Str>() {
+                Ok(s) => {
+                    let name = s.as_str();
+                    name.parse::<SysconfVar>().or_else(|_| {
+                        if name == "SC_PAGESIZE" {
+                            Ok(SysconfVar::SC_PAGESIZE)
+                        } else {
+                            Err(vm.new_value_error("unrecognized configuration name"))
+                        }
+                    })? as i32
                 }
+                Err(obj) => obj
+                    .try_index_opt(vm)
+                    .ok_or_else(|| {
+                        vm.new_type_error("configuration names must be strings or integers")
+                    })??
+                    .try_to_primitive(vm)?,
             };
             Ok(Self(i))
         }
@@ -3162,10 +3175,8 @@ mod posix_sched {
     use crate::{
         AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine,
         builtins::PyTupleRef,
-        class::PyClassDef,
         convert::{IntoPyException, ToPyObject},
-        function::FuncArgs,
-        types::PyStructSequence,
+        types::{Constructor, PyStructSequence},
     };
 
     #[derive(FromArgs)]
@@ -3183,22 +3194,22 @@ mod posix_sched {
     #[pystruct_sequence(name = "sched_param", module = "posix", data = "SchedParamData")]
     struct PySchedParam;
 
-    #[pyclass(with(PyStructSequence))]
-    impl PySchedParam {
-        #[pyslot]
-        fn slot_new(
-            cls: crate::builtins::PyTypeRef,
-            args: FuncArgs,
-            vm: &VirtualMachine,
-        ) -> PyResult {
-            use crate::PyPayload;
-            let SchedParamArgs { sched_priority } = args.bind_for(vm, Self::NAME)?;
-            let items = vec![sched_priority];
-            crate::builtins::PyTuple::new_unchecked(items.into_boxed_slice())
-                .into_ref_with_type(vm, cls)
-                .map(Into::into)
-        }
+    impl Constructor for PySchedParam {
+        type Args = SchedParamArgs;
 
+        fn py_new(
+            _cls: &crate::Py<crate::builtins::PyType>,
+            SchedParamArgs { sched_priority }: Self::Args,
+            _vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            Ok(Self(crate::builtins::PyTuple::new_unchecked(
+                vec![sched_priority].into_boxed_slice(),
+            )))
+        }
+    }
+
+    #[pyclass(with(PyStructSequence, Constructor))]
+    impl PySchedParam {
         #[pymethod]
         fn __reduce__(
             zelf: crate::PyRef<crate::builtins::PyTuple>,

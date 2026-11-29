@@ -446,7 +446,7 @@ mod _sqlite3 {
     #[derive(FromArgs)]
     struct IterDumpArgs {
         #[pyarg(named, optional)]
-        filter: Option<PyStrRef>,
+        filter: Option<PyObjectRef>,
     }
 
     #[derive(FromArgs)]
@@ -1198,19 +1198,38 @@ mod _sqlite3 {
         }
     }
 
+    #[derive(FromArgs)]
+    struct ConnectionCallArgs {
+        #[pyarg(positional)]
+        sql: PyUtf8StrRef,
+    }
+
+    // CPython checks the connection state before validating call arguments.
+    // Keep that order while deriving the displayed signature from the same
+    // typed arguments used below once the connection has been checked.
+    struct ConnectionForwardArgs(FuncArgs);
+
+    impl FromArgs for ConnectionForwardArgs {
+        const PARAMS: Option<&'static [Param]> = ConnectionCallArgs::PARAMS;
+        const BINDING_PARAMS: Option<&'static [Param]> = FuncArgs::BINDING_PARAMS;
+
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            FuncArgs::from_args(vm, args).map(Self)
+        }
+    }
+
     impl Callable for Connection {
-        type Args = FuncArgs;
+        type Args = ConnectionForwardArgs;
 
         fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
-            with_deferred_drops(|| Self::call_inner(zelf, args, vm))
+            with_deferred_drops(|| Self::call_inner(zelf, args.0, vm))
         }
     }
 
     impl Connection {
         fn call_inner(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             let _ = zelf.db_lock(vm)?;
-
-            let (sql,): (PyUtf8StrRef,) = args.bind(vm)?;
+            let ConnectionCallArgs { sql } = args.bind(vm)?;
 
             if let Some(stmt) = Statement::new(zelf, sql, vm)? {
                 Ok(stmt.into_ref(&vm.ctx).into())
@@ -1372,7 +1391,8 @@ mod _sqlite3 {
 
     #[pyclass(
         with(Constructor, Callable, Initializer, Destructor),
-        flags(BASETYPE, HAS_WEAKREF)
+        flags(BASETYPE, HAS_WEAKREF),
+        instance_text_signature
     )]
     impl Connection {
         fn cached_statement(
@@ -2035,12 +2055,11 @@ mod _sqlite3 {
 
         #[pymethod]
         fn iterdump(zelf: PyRef<Self>, args: IterDumpArgs, vm: &VirtualMachine) -> PyResult {
+            zelf._db_lock(vm)?;
             let from_list = PyTuple::new_ref_typed(vec![vm.ctx.new_str("_iterdump")], &vm.ctx);
             let module = vm.import_from("sqlite3.dump", from_list, 0)?;
             let func = module.get_attr("_iterdump", vm)?;
-            let filter: PyObjectRef = args
-                .filter
-                .map_or_else(|| vm.ctx.none(), |filter| filter.into());
+            let filter = args.filter.unwrap_or_else(|| vm.ctx.none());
             let kwargs = core::iter::once(("filter", filter)).collect::<KwArgs>();
             func.call(FuncArgs::new(vec![zelf.into()], kwargs), vm)
         }
@@ -2252,9 +2271,7 @@ mod _sqlite3 {
                     let _ = unsafe { zelf.isolation_level.swap(value) };
                     Ok(())
                 }
-                PySetterValue::Delete => {
-                    Err(vm.new_attribute_error("'isolation_level' attribute cannot be deleted"))
-                }
+                PySetterValue::Delete => Err(vm.new_attribute_error("cannot delete attribute")),
             }
         }
 
@@ -2269,7 +2286,14 @@ mod _sqlite3 {
             })
         }
         #[pygetset(setter)]
-        fn set_autocommit(zelf: &Py<Self>, val: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_autocommit(
+            zelf: &Py<Self>,
+            val: PySetterValue,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let PySetterValue::Assign(val) = val else {
+                return Err(vm.new_attribute_error("cannot delete autocommit attribute"));
+            };
             with_deferred_drops(|| Self::set_autocommit_inner(zelf, val, vm))
         }
 
@@ -2430,6 +2454,8 @@ mod _sqlite3 {
         arraysize: PyAtomic<u32>,
         #[pytraverse(skip)]
         row_factory: PyAtomicRef<Option<PyObject>>,
+        #[pytraverse(skip)]
+        locked: PyAtomic<bool>,
         inner: PyMutex<Option<CursorInner>>,
     }
 
@@ -2474,6 +2500,7 @@ mod _sqlite3 {
         ) -> Self {
             Self {
                 connection,
+                locked: Radium::new(false),
                 arraysize: Radium::new(1),
                 row_factory: PyAtomicRef::from(row_factory),
                 inner: PyMutex::from(Some(CursorInner {
@@ -2490,10 +2517,37 @@ mod _sqlite3 {
         fn new_uninitialized(connection: PyRef<Connection>, _vm: &VirtualMachine) -> Self {
             Self {
                 connection,
+                locked: Radium::new(false),
                 arraysize: Radium::new(1),
                 row_factory: PyAtomicRef::from(None),
                 inner: PyMutex::from(None),
             }
+        }
+
+        fn check_locked(&self, vm: &VirtualMachine) -> PyResult<()> {
+            if self.locked.load(Ordering::Acquire) {
+                Err(new_programming_error(
+                    vm,
+                    "Recursive use of cursors not allowed.".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn check_recursive_use(&self, vm: &VirtualMachine) -> PyResult<()> {
+            // Active execution owns inner, so detect reentry before locking it.
+            // Like check_cursor in CPython, connection errors precede locked.
+            if self.locked.load(Ordering::Acquire) {
+                self.connection.check_open(vm)?;
+                self.check_locked(vm)?;
+            }
+            Ok(())
+        }
+
+        fn lock_operation(&self) -> impl Drop + '_ {
+            self.locked.store(true, Ordering::Release);
+            scopeguard::guard((), |()| self.locked.store(false, Ordering::Release))
         }
 
         fn check_cursor_state(inner: Option<&CursorInner>, vm: &VirtualMachine) -> PyResult<()> {
@@ -2531,16 +2585,21 @@ mod _sqlite3 {
             args: ExecuteArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<Self>> {
-            with_deferred_drops(|| Self::execute_inner(zelf, args.sql, args.parameters, vm))
+            with_deferred_drops(|| {
+                Self::execute_inner(&zelf, args.sql, args.parameters, vm)?;
+                Ok(zelf)
+            })
         }
 
         fn execute_inner(
-            zelf: PyRef<Self>,
+            zelf: &Py<Self>,
             sql: PyUtf8StrRef,
             parameters: OptionalArg<PyObjectRef>,
             vm: &VirtualMachine,
-        ) -> PyResult<PyRef<Self>> {
+        ) -> PyResult<()> {
+            zelf.check_recursive_use(vm)?;
             let mut inner = zelf.inner(vm)?;
+            let _locked = zelf.lock_operation();
             zelf.connection.check_open(vm)?;
 
             if let Some(stmt) = inner.statement.take() {
@@ -2548,8 +2607,7 @@ mod _sqlite3 {
             }
 
             let Some(stmt) = zelf.connection.cached_statement(sql, vm)? else {
-                drop(inner);
-                return Ok(zelf);
+                return Ok(());
             };
 
             inner.rowcount = if stmt.is_dml { 0 } else { -1 };
@@ -2600,8 +2658,7 @@ mod _sqlite3 {
 
             inner.lastrowid = ret.lastrowid;
 
-            drop(inner);
-            Ok(zelf)
+            Ok(())
         }
 
         #[pymethod]
@@ -2611,16 +2668,21 @@ mod _sqlite3 {
             seq_of_parameters: ArgIterable,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<Self>> {
-            with_deferred_drops(|| Self::executemany_inner(zelf, sql, seq_of_parameters, vm))
+            with_deferred_drops(|| {
+                Self::executemany_inner(&zelf, sql, seq_of_parameters, vm)?;
+                Ok(zelf)
+            })
         }
 
         fn executemany_inner(
-            zelf: PyRef<Self>,
+            zelf: &Py<Self>,
             sql: PyUtf8StrRef,
             seq_of_params: ArgIterable,
             vm: &VirtualMachine,
-        ) -> PyResult<PyRef<Self>> {
+        ) -> PyResult<()> {
+            zelf.check_recursive_use(vm)?;
             let mut inner = zelf.inner(vm)?;
+            let _locked = zelf.lock_operation();
             zelf.connection.check_open(vm)?;
 
             if let Some(stmt) = inner.statement.take() {
@@ -2628,8 +2690,7 @@ mod _sqlite3 {
             }
 
             let Some(stmt) = zelf.connection.cached_statement(sql, vm)? else {
-                drop(inner);
-                return Ok(zelf);
+                return Ok(());
             };
 
             zelf.connection.check_open(vm)?;
@@ -2681,8 +2742,7 @@ mod _sqlite3 {
                 inner.statement = Some(stmt);
             }
 
-            drop(inner);
-            Ok(zelf)
+            Ok(())
         }
 
         #[pymethod]
@@ -2699,6 +2759,7 @@ mod _sqlite3 {
             script: PyUtf8StrRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<Self>> {
+            zelf.check_recursive_use(vm)?;
             zelf.check_cursor_valid(vm)?;
 
             let db = zelf.connection.db_lock(vm)?;
@@ -2782,6 +2843,7 @@ mod _sqlite3 {
         }
 
         fn close_inner(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            zelf.check_locked(vm)?;
             // Check if __init__ was called
             let mut guard = zelf.inner.lock();
 
@@ -2833,8 +2895,31 @@ mod _sqlite3 {
         }
 
         #[pygetset(setter)]
-        fn set_arraysize(zelf: &Py<Self>, val: u32) {
+        fn set_arraysize(
+            zelf: &Py<Self>,
+            val: PySetterValue<u32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let PySetterValue::Assign(val) = val else {
+                let message = {
+                    let class = zelf.class();
+                    let slot_name = class.slot_name();
+                    // CPython's built-in Cursor uses the public module in tp_name.
+                    let name = if class.is(Self::class(&vm.ctx)) {
+                        "sqlite3.Cursor"
+                    } else {
+                        &slot_name
+                    };
+                    let end = name.floor_char_boundary(name.len().min(100));
+                    format!(
+                        "attribute 'arraysize' of '{}' objects cannot be deleted",
+                        &name[..end]
+                    )
+                };
+                return Err(vm.new_attribute_error(message));
+            };
             zelf.arraysize.store(val, Ordering::Relaxed);
+            Ok(())
         }
 
         #[pygetset]
@@ -2843,8 +2928,16 @@ mod _sqlite3 {
         }
 
         #[pygetset(setter)]
-        fn set_row_factory(zelf: &Py<Self>, val: Option<PyObjectRef>) {
+        fn set_row_factory(
+            zelf: &Py<Self>,
+            val: PySetterValue<Option<PyObjectRef>>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let PySetterValue::Assign(val) = val else {
+                return Err(vm.new_attribute_error("cannot delete row_factory attribute"));
+            };
             let _ = unsafe { zelf.row_factory.swap(val) };
+            Ok(())
         }
 
         fn build_row_cast_map(
@@ -2918,7 +3011,8 @@ mod _sqlite3 {
     impl Initializer for Cursor {
         type Args = PyRef<Connection>;
 
-        fn init(zelf: &Py<Self>, _connection: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(zelf: &Py<Self>, _connection: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+            zelf.check_locked(vm)?;
             let mut guard = zelf.inner.lock();
             if guard.is_some() {
                 // Already initialized (e.g., from a call to super().__init__)
@@ -2945,6 +3039,7 @@ mod _sqlite3 {
 
     impl Cursor {
         fn next_inner(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            zelf.check_recursive_use(vm)?;
             let mut inner = zelf.inner(vm)?;
             zelf.connection.check_thread(vm)?;
             if let Err(exc) = zelf.connection._db_lock(vm) {
@@ -2962,7 +3057,8 @@ mod _sqlite3 {
             };
             let db = stmt.database();
             let st = stmt.lock();
-            // fetch_one_row
+            // CPython protects conversion callbacks, but not stepping or row_factory.
+            let locked = zelf.lock_operation();
 
             let num_cols = st.data_count();
 
@@ -3041,6 +3137,7 @@ mod _sqlite3 {
                 row.push(val);
             }
 
+            drop(locked);
             let ret = st.step_checked(vm);
             zelf.connection.check_open(vm)?;
             let ret = ret?;
@@ -3569,9 +3666,16 @@ mod _sqlite3 {
                 let ret = inner.blob.read_single(&mut byte, index);
                 inner.check(ret, vm).map(|_| vm.ctx.new_int(byte).into())
             } else if let Some(slice) = needle.downcast_ref::<PySlice>() {
-                let blob_len = inner.blob.bytes();
                 let slice = slice.to_saturated(vm)?;
-                let (range, step, length) = slice.adjust_indices(blob_len as usize);
+                let (range, step, length) = slice.adjust_indices(inner.blob.bytes() as usize);
+                if length == 0 {
+                    return Ok(vm.ctx.empty_bytes.clone().into());
+                }
+                if step < 0 {
+                    return Err(
+                        vm.new_value_error("Blob doesn't support slices with a negative step")
+                    );
+                }
                 let mut buf = Vec::<u8>::with_capacity(length);
 
                 if step == 1 {
@@ -3641,19 +3745,13 @@ mod _sqlite3 {
                 let Some(value) = value else {
                     return Err(vm.new_type_error("Blob doesn't support slice deletion"));
                 };
-                let value_buf = PyBuffer::try_from_borrowed_object(vm, &value)?;
+                let slice = slice.to_saturated(vm)?;
+                let (range, step, slice_len) = slice.adjust_indices(inner.blob.bytes() as usize);
 
+                let value_buf = PyBuffer::try_from_borrowed_object(vm, &value)?;
                 let buf = value_buf
                     .as_contiguous()
                     .ok_or_else(|| vm.new_buffer_error("underlying buffer is not C-contiguous"))?;
-
-                let blob_len = inner.blob.bytes();
-                let slice = slice.to_saturated(vm)?;
-                let (range, step, slice_len) = slice.adjust_indices(blob_len as usize);
-
-                if step == 0 {
-                    return Err(vm.new_value_error("slice step cannot be zero"));
-                }
 
                 if buf.len() != slice_len {
                     return Err(vm.new_index_error("Blob slice assignment is wrong size"));
@@ -3661,6 +3759,11 @@ mod _sqlite3 {
 
                 if slice_len == 0 {
                     return Ok(());
+                }
+                if step < 0 {
+                    return Err(
+                        vm.new_value_error("Blob doesn't support slices with a negative step")
+                    );
                 }
 
                 if step == 1 {

@@ -147,7 +147,7 @@ fn get_warnings_attr(
             Err(e) => return Err(e),
         }
     } else {
-        let Ok(modules) = vm.sys_module.get_attr(identifier!(vm, modules), vm) else {
+        let Some(modules) = vm.state.modules.get() else {
             return Ok(None);
         };
         match modules.get_item(vm.ctx.intern_str("warnings"), vm) {
@@ -454,6 +454,50 @@ pub fn warn(
     vm: &VirtualMachine,
 ) -> PyResult<()> {
     warn_with_skip(message, category, stack_level, source, None, vm)
+}
+
+/// Emit a resource warning with the original object as its source.
+pub fn warn_resource(
+    message: impl Into<rustpython_common::wtf8::Wtf8Buf>,
+    source: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    warn(
+        vm.ctx.new_str(message.into()).into(),
+        Some(vm.ctx.exceptions.resource_warning.to_owned()),
+        1,
+        Some(source.to_owned()),
+        vm,
+    )
+}
+
+/// Emit a ResourceWarning during finalization. Like the CPython fileio and
+/// scandir finalizers, report Warning failures as unraisable and discard other
+/// errors, which can occur while the warnings machinery is shutting down.
+#[cfg(feature = "host_io")]
+pub(crate) fn warn_unclosed_resource(
+    kind: &str,
+    source: &PyObject,
+    owner: &PyObject,
+    vm: &VirtualMachine,
+) {
+    use rustpython_common::wtf8::Wtf8Buf;
+
+    let result = source.repr(vm).and_then(|repr| {
+        let mut message = Wtf8Buf::from(format!("unclosed {kind} "));
+        message.push_wtf8(repr.as_wtf8());
+        warn_resource(message, source, vm)
+    });
+    if let Err(error) = result
+        && error.fast_isinstance(vm.ctx.exceptions.warning)
+    {
+        let message = owner.repr(vm).ok().map(|repr| {
+            let mut message = Wtf8Buf::from(format!("Exception ignored while finalizing {kind} "));
+            message.push_wtf8(repr.as_wtf8());
+            vm.ctx.new_str(message)
+        });
+        vm.run_unraisable_with_message(error, message, vm.ctx.none());
+    }
 }
 
 /// Warn that `coro` was never awaited.

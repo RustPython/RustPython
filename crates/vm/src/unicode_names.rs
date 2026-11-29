@@ -55,6 +55,133 @@ impl VirtualMachine {
     }
 }
 
+#[cfg(feature = "parser")]
+mod parser {
+    use super::VirtualMachine;
+    use core::{cell::OnceCell, fmt};
+    use ruff_python_ast::AnyStringFlags;
+    use ruff_python_parser::{
+        ParseError, ParseRuntime, UnicodeNameProvider, UnicodeNameProviderUnavailable,
+    };
+    use ruff_text_size::TextRange;
+
+    #[cfg(feature = "rustpython-compiler")]
+    use crate::{Py, PyObject, builtins::PyStr, vm::VmCompileError};
+    #[cfg(feature = "rustpython-compiler")]
+    use core::cell::{Cell, RefCell};
+    #[cfg(feature = "rustpython-compiler")]
+    use ruff_python_parser::ParseErrorType;
+
+    #[cfg(feature = "rustpython-compiler")]
+    struct LiteralEscapeWarnings<'a> {
+        source: &'a str,
+        filename: &'a str,
+        original_filename: Option<&'a Py<PyStr>>,
+        module: Option<&'a PyObject>,
+        implicit_final_newline: bool,
+        emitted: RefCell<alloc::collections::BTreeSet<usize>>,
+        escalated: &'a Cell<Option<VmCompileError>>,
+    }
+
+    pub(crate) struct ParserUnicodeNames<'a> {
+        vm: &'a VirtualMachine,
+        loaded: OnceCell<Result<(), UnicodeNameProviderUnavailable>>,
+        #[cfg(feature = "rustpython-compiler")]
+        escape_warnings: Option<LiteralEscapeWarnings<'a>>,
+    }
+
+    impl<'a> ParserUnicodeNames<'a> {
+        pub(crate) const fn new(vm: &'a VirtualMachine) -> Self {
+            Self {
+                vm,
+                loaded: OnceCell::new(),
+                #[cfg(feature = "rustpython-compiler")]
+                escape_warnings: None,
+            }
+        }
+
+        #[cfg(feature = "rustpython-compiler")]
+        pub(crate) fn with_escape_warnings(
+            mut self,
+            source: &'a str,
+            filename: &'a str,
+            original_filename: Option<&'a Py<PyStr>>,
+            module: Option<&'a PyObject>,
+            implicit_final_newline: bool,
+            escalated: &'a Cell<Option<VmCompileError>>,
+        ) -> Self {
+            self.escape_warnings = Some(LiteralEscapeWarnings {
+                source,
+                filename,
+                original_filename,
+                module,
+                implicit_final_newline,
+                emitted: RefCell::new(alloc::collections::BTreeSet::new()),
+                escalated,
+            });
+            self
+        }
+    }
+
+    impl fmt::Debug for ParserUnicodeNames<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ParserUnicodeNames").finish_non_exhaustive()
+        }
+    }
+
+    impl UnicodeNameProvider for ParserUnicodeNames<'_> {
+        fn prepare(&self) -> Result<(), UnicodeNameProviderUnavailable> {
+            *self.loaded.get_or_init(|| {
+                self.vm
+                    .load_unicode_names()
+                    .map_err(|_| UnicodeNameProviderUnavailable)
+            })
+        }
+
+        fn lookup(&self, name: &[u8]) -> Option<u32> {
+            rustpython_unicode::lookup_character(core::str::from_utf8(name).ok()?).map(u32::from)
+        }
+    }
+
+    impl ParseRuntime for ParserUnicodeNames<'_> {
+        fn literal_decoded(
+            &self,
+            _source: &str,
+            flags: AnyStringFlags,
+            range: TextRange,
+        ) -> Result<(), ParseError> {
+            #[cfg(feature = "rustpython-compiler")]
+            if let Some(ctx) = &self.escape_warnings {
+                return match self.vm.warn_decoded_string_literal(
+                    ctx.source,
+                    flags,
+                    range,
+                    ctx.filename,
+                    ctx.original_filename,
+                    ctx.module,
+                    ctx.implicit_final_newline,
+                    &ctx.emitted,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        ctx.escalated.set(Some(error));
+                        Err(ParseError {
+                            error: ParseErrorType::OtherError(String::new()),
+                            location: range,
+                        })
+                    }
+                };
+            }
+            #[cfg(not(feature = "rustpython-compiler"))]
+            let _ = (flags, range);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "parser")]
+pub(crate) use parser::ParserUnicodeNames;
+
 #[cfg(test)]
 mod tests {
     use super::*;

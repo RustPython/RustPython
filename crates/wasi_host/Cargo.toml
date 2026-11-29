@@ -10,3 +10,6 @@ license.workspace = true
 
 [dependencies]
 cap-std = "4.0.3"
+
+[lints]
+workspace = true
