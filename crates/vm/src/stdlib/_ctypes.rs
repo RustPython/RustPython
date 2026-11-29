@@ -811,7 +811,7 @@ pub(crate) mod _ctypes {
     }
 
     #[cfg(windows)]
-    #[pyfunction]
+    #[pyfunction(text_signature = "($self, /)")]
     fn get_last_error(vm: &VirtualMachine) -> PyResult<i32> {
         vm.audit("ctypes.get_last_error", || ())?;
         Ok(rustpython_host_env::ctypes::get_last_error() as i32)

@@ -82,6 +82,22 @@ if sys.platform == "win32":
     assert _overlapped.ConnectPipe.__text_signature__ == "($self, addr, /)"
     assert str(inspect.signature(_overlapped.ConnectPipe)) == "(addr, /)"
 
+# CPython derives these non-Clinic signatures from METH_NOARGS.
+flag_noargs = ()
+if sys.platform == "darwin":
+    import _scproxy
+
+    flag_noargs = (_scproxy._get_proxy_settings, _scproxy._get_proxies)
+elif sys.platform == "win32":
+    import _ctypes
+    import _uuid
+
+    flag_noargs = (_ctypes.get_last_error, _uuid.UuidCreate)
+
+for function in flag_noargs:
+    assert function.__text_signature__ == "($self, /)"
+    assert str(inspect.signature(function)) == "()"
+
 import _socket
 
 if hasattr(_socket.socket, "sendmsg"):
