@@ -614,19 +614,23 @@ class CmdLineTest(unittest.TestCase):
         self.assertEqual(err, b'')
         self.assertEqual(p.returncode, 42)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
+    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"),
+                                "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stdin(self):
         self._test_no_stdio(['stdin'])
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
+    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"),
+                                "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stdout(self):
         self._test_no_stdio(['stdout'])
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
+    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"),
+                                "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stderr(self):
         self._test_no_stdio(['stderr'])
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
+    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"),
+                                "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_std_streams(self):
         self._test_no_stdio(['stdin', 'stdout', 'stderr'])
 
@@ -1042,7 +1046,6 @@ class CmdLineTest(unittest.TestCase):
         rc, out, err = assert_python_ok('-c', code, PYTHONEXECUTABLE=expected)
         self.assertIn(expected.encode(), out)
 
-    @unittest.expectedFailureIf(support.MS_WINDOWS, "TODO: RUSTPYTHON")
     @unittest.skipUnless(support.MS_WINDOWS, 'Test only applicable on Windows')
     def test_python_legacy_windows_fs_encoding(self):
         code = "import sys; print(sys.getfilesystemencoding())"

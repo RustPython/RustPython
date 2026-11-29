@@ -9,7 +9,7 @@ pub(crate) mod _signal {
     use crate::{
         Py, PyObjectRef, PyResult, VirtualMachine,
         function::ArgIntoBool,
-        signal::{self, SignalHandlers, SignalNum},
+        signal::{self, SignalNum},
     };
     use core::sync::atomic::{self, Ordering};
 
@@ -204,17 +204,17 @@ pub(crate) mod _signal {
                 // SAFETY: Trust `SignalNum::VALID_RANGE`
                 let signum = unsafe { SignalNum::new_unchecked(signum) };
 
-                let signal_handlers = vm.signal_handlers.get_or_init(SignalHandlers::default);
+                signal::INTERRUPT_IGNORED[signum.as_usize()]
+                    .store(is_default || is_ignored, Ordering::Relaxed);
+                let signal_handlers = &vm.state.signal_handlers;
                 let _old_handler =
-                    core::mem::replace(&mut signal_handlers.borrow_mut()[signum], py_handler);
+                    core::mem::replace(&mut signal_handlers.lock()[signum], py_handler);
                 // Replacing a handler can run its destructor, which may install
-                // another handler. Release the table borrow before dropping it.
+                // another handler. Release the table lock before dropping it.
             }
 
-            let default_sigint = vm
-                .signal_handlers
-                .get()
-                .and_then(|handlers| handlers.borrow()[SignalNum::SIGINT].clone())
+            let sigint_handler = vm.state.signal_handlers.lock()[SignalNum::SIGINT].clone();
+            let default_sigint = sigint_handler
                 .is_some_and(|handler| handler_disposition(&handler, vm) == Some(SIG_DFL));
             if default_sigint {
                 let int_handler = module
@@ -225,6 +225,38 @@ pub(crate) mod _signal {
                 // to replace, even when installing Python's default handlers.
                 signal(SignalNum::SIGINT.into(), int_handler, vm)
                     .expect("Failed to set sigint handler");
+            }
+        }
+    }
+
+    /// CPython's _PySignal_Fini: disable native callbacks before user objects
+    /// are collected, but allow simulated interrupts to report missing handlers.
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    pub(crate) fn finalize_signal_handlers(vm: &VirtualMachine) {
+        if !vm.state.is_main_interpreter() {
+            return;
+        }
+        for raw in SignalNum::VALID_RANGE {
+            // SAFETY: The range excludes invalid signal table indices.
+            let signum = unsafe { SignalNum::new_unchecked(raw) };
+            signal::TRIGGERS[signum.as_usize()].store(false, Ordering::Relaxed);
+            let handler = {
+                let mut handlers = vm.state.signal_handlers.lock();
+                signal::INTERRUPT_IGNORED[signum.as_usize()].store(false, Ordering::Relaxed);
+                handlers[signum].take()
+            };
+            if let Some(handler) = handler {
+                if !vm.is_none(&handler) && handler_disposition(&handler, vm).is_none() {
+                    let default = cfg_select! {
+                        target_os = "wasi" => host_signal::Handler::Default,
+                        _ => SIG_DFL,
+                    };
+                    // SAFETY: Only dispositions installed by Python are reset.
+                    let _ = unsafe { host_signal::install_handler(raw, default) };
+                }
+                // A destructor may register another handler. Do not hold the
+                // table lock or overwrite its disposition after dropping it.
+                drop(handler);
             }
         }
     }
@@ -301,15 +333,22 @@ pub(crate) mod _signal {
         unsafe { host_signal::install_handler(signalnum.into(), sig_handler) }
             .map_err(|err| err.into_pyexception(vm))?;
 
-        let signal_handlers = vm.signal_handlers.get_or_init(SignalHandlers::default);
-        let old_handler = signal_handlers.borrow_mut()[signalnum].replace(handler);
+        let signal_handlers = &vm.state.signal_handlers;
+        let old_handler = {
+            let mut handlers = signal_handlers.lock();
+            signal::INTERRUPT_IGNORED[signalnum.as_usize()].store(
+                handler_disposition(&handler, vm).is_some(),
+                Ordering::Relaxed,
+            );
+            handlers[signalnum].replace(handler)
+        };
         Ok(old_handler)
     }
 
     #[pyfunction]
     fn getsignal(signalnum: SignalNum, vm: &VirtualMachine) -> PyObjectRef {
-        let signal_handlers = vm.signal_handlers.get_or_init(SignalHandlers::default);
-        signal_handlers.borrow()[signalnum]
+        let signal_handlers = &vm.state.signal_handlers;
+        signal_handlers.lock()[signalnum]
             .clone()
             .unwrap_or_else(|| vm.ctx.none())
     }

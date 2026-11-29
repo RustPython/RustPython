@@ -50,6 +50,37 @@ if sys.platform == "wasi":
         assert signal.getsignal(uncatchable) is previous
 
 
+# interrupt_main simulates a signal, consulting its disposition rather than
+# confusing a signal number (SIGHUP is 1) with SIG_IGN.
+if hasattr(signal, "SIGHUP") and sys.platform != "wasi":
+    import _thread
+    import os
+
+    received = []
+    old = signal.signal(signal.SIGHUP, lambda signum, frame: received.append(signum))
+    try:
+        _thread.interrupt_main(signal.SIGHUP)
+        assert received == [signal.SIGHUP]
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.set_blocking(write_fd, False)
+    old_fd = signal.set_wakeup_fd(write_fd)
+    old = signal.getsignal(signal.SIGUSR1)
+    try:
+        for disposition in (signal.SIG_IGN, signal.SIG_DFL):
+            signal.signal(signal.SIGUSR1, disposition)
+            _thread.interrupt_main(signal.SIGUSR1)
+            assert_raises(BlockingIOError, os.read, read_fd, 1)
+    finally:
+        signal.signal(signal.SIGUSR1, old)
+        signal.set_wakeup_fd(old_fd)
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 # unix, and not WASI
 if "win" not in sys.platform and sys.platform != "wasi":
     signal.signal(signal.SIGALRM, handler)
@@ -346,3 +377,38 @@ def check_native_stdin_eintr():
 
 
 check_native_stdin_eintr()
+
+
+# A helper thread state on the native main thread must use the interpreter's
+# handlers, both when querying/replacing them and when dispatching a signal.
+def check_interpreter_helper_handlers():
+    import _testinternalcapi
+
+    import _interpreters
+
+    calls = []
+
+    def handler(signum, frame):
+        calls.append(signum)
+
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        assert (
+            _testinternalcapi.exec_interpreter(
+                _interpreters.get_current()[0],
+                "import signal; "
+                "assert callable(signal.getsignal(signal.SIGINT)); "
+                "signal.raise_signal(signal.SIGINT); "
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)",
+                main=False,
+            )
+            == 0
+        )
+        assert calls == [signal.SIGINT]
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+if "_thread" in sys.builtin_module_names:
+    check_interpreter_helper_handlers()

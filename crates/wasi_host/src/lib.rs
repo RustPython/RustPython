@@ -237,7 +237,7 @@ impl Table {
             .enumerate()
             .skip(3)
             .find_map(|(index, slot)| slot.is_none().then_some(index))
-            .unwrap_or(self.entries.len().max(3));
+            .unwrap_or_else(|| self.entries.len().max(3));
         let fd = i32::try_from(index).map_err(|_| MFILE)?;
         if index >= self.entries.len() {
             self.entries.resize_with(index + 1, || None);
@@ -570,7 +570,7 @@ fn guest_path(bytes: &[u8]) -> Result<&Path, u16> {
     if bytes.contains(&0) {
         return Err(INVAL);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| INVAL)?;
+    let text = core::str::from_utf8(bytes).map_err(|_| INVAL)?;
     let path = Path::new(text);
     if path.is_absolute()
         || path
@@ -632,10 +632,8 @@ mod tests {
     use super::*;
     use crate::guest_memory::check_range;
     use crate::guest_memory::*;
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::PathBuf;
 
     struct Fixture(PathBuf);
     impl Fixture {
@@ -970,7 +968,7 @@ mod tests {
             })
             .unwrap();
 
-        struct Memory(std::cell::RefCell<Vec<u8>>);
+        struct Memory(core::cell::RefCell<Vec<u8>>);
         impl GuestMemory for Memory {
             fn size(&self) -> u64 {
                 self.0.borrow().len() as u64
@@ -992,7 +990,7 @@ mod tests {
                 Ok(())
             }
         }
-        let memory = Memory(std::cell::RefCell::new(vec![0; 65536]));
+        let memory = Memory(core::cell::RefCell::new(vec![0; 65536]));
         fn write_iovec(memory: &impl GuestMemory, ptr: u32, buf: u32, len: u32) {
             let mut bytes = [0u8; 8];
             bytes[..4].copy_from_slice(&buf.to_le_bytes());

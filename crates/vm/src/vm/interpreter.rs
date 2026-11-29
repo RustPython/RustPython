@@ -81,7 +81,9 @@ where
     use crate::codecs::CodecsRegistry;
     use crate::common::lock::PyMutex;
     use crate::warn::WarningsState;
-    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
+    #[cfg(feature = "rustpython-compiler")]
+    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use crossbeam_utils::atomic::AtomicCell;
 
     // Before any lock this interpreter's threads can contend on exists.
@@ -92,6 +94,8 @@ where
         // Subinterpreter: clone config and module tables from parent, fresh runtime state.
         let int_max_str_digits = AtomicCell::new(parent.int_max_str_digits.load());
         let mut config = parent.config.clone();
+        // The executable startup snapshot applies only to its initial interpreter.
+        config.settings.closed_stdio = [false; 3];
         config.settings.inspect = parent.inspect.load(Ordering::Relaxed);
         (
             config,
@@ -162,14 +166,19 @@ where
         whence,
         is_main,
         inspect: AtomicBool::new(config.settings.inspect),
+        #[cfg(feature = "rustpython-compiler")]
         interactive_src_count: AtomicUsize::new(0),
         config,
+        modules: Default::default(),
+        builtins_copy: Default::default(),
+        sysdict_copy: Default::default(),
         module_defs: all_module_defs,
         frozen,
         stacksize: AtomicCell::new(0),
         thread_count: AtomicCell::new(0),
         atexit_funcs: PyMutex::default(),
         audit_hooks: PyMutex::default(),
+        signal_handlers: Default::default(),
         codec_registry,
         filesystem_codec_ready: AtomicBool::new(false),
         unicode_names_loaded: AtomicBool::new(false),
@@ -872,6 +881,9 @@ impl VirtualMachine {
         // hook are still available to report a failed stream flush.
         let mut flush_status = vm.flush_std();
 
+        #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
+        crate::stdlib::_signal::_signal::finalize_signal_handlers(vm);
+
         // GC pass - collect cycles before module cleanup
         vm.state.gc.collect_force(2);
 
@@ -897,6 +909,10 @@ impl VirtualMachine {
         crate::object::qsbr::QSBR.process();
 
         vm.clear_async_exception();
+        // Release this thread's ContextVar values before detaching its VM.
+        // A finalizer may use contextvars again, so drop outside the borrow.
+        let contexts = vm.context_stack.take();
+        drop(contexts);
         flush_status
     }
 }

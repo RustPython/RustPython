@@ -413,12 +413,11 @@ mod decl {
             host_faulthandler::disable_fatal_signal(signum);
             puts(fd, "Fatal Python error: ");
             puts(fd, name);
-            puts(fd, "\n\n");
         } else {
             puts(fd, "Fatal Python error from unexpected signum: ");
             dump_decimal(fd, signum as usize);
-            puts(fd, "\n\n");
         }
+        puts(fd, "\n\n");
 
         let all_threads = FATAL_ERROR.all_threads.load(Ordering::Relaxed);
         faulthandler_dump_traceback(fd, all_threads);
@@ -450,12 +449,11 @@ mod decl {
             host_faulthandler::disable_fatal_signal(signum);
             puts(fd, "Fatal Python error: ");
             puts(fd, name);
-            puts(fd, "\n\n");
         } else {
             puts(fd, "Fatal Python error from unexpected signum: ");
             dump_decimal(fd, signum as usize);
-            puts(fd, "\n\n");
         }
+        puts(fd, "\n\n");
 
         let all_threads = FATAL_ERROR.all_threads.load(Ordering::Relaxed);
         faulthandler_dump_traceback(fd, all_threads);
@@ -901,7 +899,10 @@ mod decl {
 
         let user = match host_faulthandler::get_user_signal(signum as usize) {
             Some(u) => u,
-            _ => return,
+            _ => {
+                set_errno(save_errno);
+                return;
+            }
         };
 
         faulthandler_dump_traceback(user.fd, user.all_threads);
@@ -910,6 +911,7 @@ mod decl {
             set_errno(save_errno);
             let _ = host_faulthandler::reraise_user_signal(signum, faulthandler_user_signal);
         }
+        set_errno(save_errno);
     }
 
     #[cfg(unix)]

@@ -11,7 +11,7 @@ mod _winapi {
         common::lock::{PyMutex, PyMutexGuard},
         convert::{ToPyException, ToPyObject},
         exceptions::nul_char_error,
-        function::{ArgBytesLike, ArgMapping, ArgSequence, OptionalArg},
+        function::{ArgBytesLike, ArgIntoBool, ArgMapping, ArgSequence, OptionalArg},
         types::Constructor,
         windows::{WinHandle, WindowsSysResult},
     };
@@ -21,6 +21,35 @@ mod _winapi {
     use rustpython_host_env::overlapped as host_overlapped;
     use rustpython_host_env::winapi as host_winapi;
     use rustpython_host_env::windows::ToWideString;
+
+    // Argument Clinic converts LPCWSTR arguments in positional order. Keep the
+    // conversion here, not in the body after later __index__ calls can run.
+    struct ArgWideString {
+        wide: widestring::WideCString,
+        // Argument Clinic keeps the original argument alive through the call.
+        _owner: PyStrRef,
+    }
+
+    impl TryFromObject for ArgWideString {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let value = PyStrRef::try_from_object(vm, obj)?;
+            let wide = value
+                .as_wtf8()
+                .to_wide_cstring()
+                .map_err(|_| nul_char_error(vm))?;
+            Ok(Self {
+                wide,
+                _owner: value,
+            })
+        }
+    }
+
+    fn audit_wide(value: Option<&widestring::WideCStr>, vm: &VirtualMachine) -> PyObjectRef {
+        value.map_or_else(
+            || vm.ctx.none(),
+            |value| vm.ctx.new_str(Wtf8Buf::from_wide(value.as_slice())).into(),
+        )
+    }
 
     #[pyattr]
     use host_winapi::{
@@ -77,7 +106,7 @@ mod _winapi {
 
     #[derive(FromArgs)]
     struct WaitTimeout {
-        #[pyarg(positional, default = host_winapi::INFINITE_TIMEOUT)]
+        #[pyarg(positional, default = host_winapi::INFINITE_TIMEOUT, py_default = "_winapi.INFINITE")]
         milliseconds: u32,
     }
 
@@ -152,7 +181,7 @@ mod _winapi {
     )]
     #[pyfunction]
     fn CreateFile(
-        file_name: PyStrRef,
+        file_name: ArgWideString,
         desired_access: u32,
         share_mode: u32,
         _security_attributes: PyObjectRef, // Always NULL (0)
@@ -161,12 +190,18 @@ mod _winapi {
         _template_file: PyObjectRef, // Always NULL (0)
         vm: &VirtualMachine,
     ) -> PyResult<WinHandle> {
-        let file_name_wide = file_name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
+        let file_name_wide = &file_name.wide;
+        vm.audit("_winapi.CreateFile", || {
+            (
+                audit_wide(Some(file_name_wide), vm),
+                desired_access,
+                share_mode,
+                creation_disposition,
+                flags_and_attributes,
+            )
+        })?;
         host_winapi::create_file_w(
-            &file_name_wide,
+            file_name_wide,
             desired_access,
             share_mode,
             creation_disposition,
@@ -191,6 +226,7 @@ mod _winapi {
         size: u32,
         vm: &VirtualMachine,
     ) -> PyResult<(WinHandle, WinHandle)> {
+        vm.audit("_winapi.CreatePipe", || ())?;
         host_winapi::create_pipe(size)
             .map(|(read, write)| (WinHandle(read), WinHandle(write)))
             .map_err(|e| e.to_pyexception(vm))
@@ -228,9 +264,17 @@ mod _winapi {
         WinHandle(host_winapi::get_current_process())
     }
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "GetFileType")]
+    struct GetFileTypeArgs {
+        #[pyarg(any)]
+        handle: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn GetFileType(h: WinHandle, vm: &VirtualMachine) -> PyResult<host_winapi::FileType> {
-        host_winapi::get_file_type(h.0).map_err(|e| e.to_pyexception(vm))
+    fn GetFileType(args: GetFileTypeArgs, vm: &VirtualMachine) -> PyResult<host_winapi::FileType> {
+        let value = WinHandle::from_bitfield(&args.handle, vm, "GetFileType", "argument 1")?;
+        host_winapi::get_file_type(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     #[pyfunction]
@@ -246,9 +290,9 @@ mod _winapi {
     #[derive(FromArgs)]
     struct CreateProcessArgs {
         #[pyarg(positional)]
-        application_name: Option<PyStrRef>,
+        application_name: Option<ArgWideString>,
         #[pyarg(positional)]
-        command_line: Option<PyStrRef>,
+        command_line: PyObjectRef,
         #[pyarg(positional)]
         #[allow(dead_code)]
         proc_attrs: PyObjectRef,
@@ -260,9 +304,9 @@ mod _winapi {
         #[pyarg(positional)]
         creation_flags: u32,
         #[pyarg(positional)]
-        env_mapping: Option<ArgMapping>,
+        env_mapping: PyObjectRef,
         #[pyarg(positional)]
-        current_directory: Option<PyStrRef>,
+        current_directory: Option<ArgWideString>,
         #[pyarg(positional)]
         startup_info: PyObjectRef,
     }
@@ -272,6 +316,22 @@ mod _winapi {
         args: CreateProcessArgs,
         vm: &VirtualMachine,
     ) -> PyResult<(WinHandle, WinHandle, u32, u32)> {
+        let app_name = args
+            .application_name
+            .as_ref()
+            .map(|name| name.wide.as_ucstr());
+        let current_dir = args
+            .current_directory
+            .as_ref()
+            .map(|name| name.wide.as_ucstr());
+        vm.audit("_winapi.CreateProcess", || {
+            (
+                audit_wide(app_name, vm),
+                args.command_line.clone(),
+                audit_wide(current_dir, vm),
+            )
+        })?;
+
         // Default failed startup attribute lookups as CPython does. Keep value
         // conversion errors separate from lookup failures.
         macro_rules! si_attr {
@@ -301,9 +361,14 @@ mod _winapi {
             std_error: si_attr!(hStdError, isize),
         };
 
-        let env = args
-            .env_mapping
-            .map(|m| getenvironment(m, vm))
+        let env_mapping = if vm.is_none(&args.env_mapping) {
+            None
+        } else {
+            Some(ArgMapping::try_from_object(vm, args.env_mapping)?)
+        };
+        let env = env_mapping
+            .as_ref()
+            .map(|mapping| getenvironment(mapping, vm))
             .transpose()?;
 
         let handle_list = args
@@ -314,28 +379,33 @@ mod _winapi {
             .transpose()?
             .flatten();
 
-        // Validate no embedded null bytes in command name and command line
-        // before handing the strings off; to_wide_cstring rejects interior NULs.
-        let wcstring = |s: PyStrRef| {
-            s.as_wtf8()
-                .to_wide_cstring()
-                .map_err(|_| nul_char_error(vm))
+        let mut command_line = if vm.is_none(&args.command_line) {
+            None
+        } else {
+            let line = args
+                .command_line
+                .downcast_ref::<crate::builtins::PyStr>()
+                .ok_or_else(|| {
+                    vm.new_type_error(format!(
+                        "CreateProcess() argument 2 must be str or None, not {}",
+                        args.command_line.class().name()
+                    ))
+                })?;
+            Some(
+                line.as_wtf8()
+                    .to_wide_cstring()
+                    .map_err(|_| nul_char_error(vm))?
+                    .into_vec_with_nul(),
+            )
         };
-        let app_name = args.application_name.map(wcstring).transpose()?;
-        let current_dir = args.current_directory.map(wcstring).transpose()?;
-        let mut command_line = args
-            .command_line
-            .map(|s| wcstring(s).map(widestring::WideCString::into_vec_with_nul))
-            .transpose()
-            .map_err(|_| nul_char_error(vm))?;
 
         let procinfo = host_winapi::create_process(
-            app_name.as_deref(),
+            app_name,
             command_line.as_deref_mut(),
             args.inherit_handles,
             args.creation_flags,
             env.as_deref(),
-            current_dir.as_deref(),
+            current_dir,
             startup_info,
             handle_list,
         )
@@ -352,11 +422,12 @@ mod _winapi {
     #[pyfunction]
     fn OpenProcess(
         desired_access: u32,
-        inherit_handle: bool,
+        inherit_handle: i32,
         process_id: u32,
         vm: &VirtualMachine,
     ) -> PyResult<WinHandle> {
-        host_winapi::open_process(desired_access, inherit_handle, process_id)
+        vm.audit("_winapi.OpenProcess", || (process_id, desired_access))?;
+        host_winapi::open_process(desired_access, inherit_handle != 0, process_id)
             .map(WinHandle)
             .map_err(|e| e.to_pyexception(vm))
     }
@@ -376,13 +447,29 @@ mod _winapi {
     }
 
     #[pyfunction]
-    fn CreateJunction(src_path: PyStrRef, dst_path: PyStrRef, vm: &VirtualMachine) -> PyResult<()> {
-        let src_path = std::path::Path::new(src_path.expect_str());
-        let dst_path = std::path::Path::new(dst_path.expect_str());
-        host_winapi::create_junction(src_path, dst_path).map_err(|e| e.to_pyexception(vm))
+    fn CreateJunction(
+        src_path: ArgWideString,
+        dst_path: ArgWideString,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        use std::os::windows::ffi::OsStringExt;
+        let src_wide = &src_path.wide;
+        let dst_wide = &dst_path.wide;
+        if src_wide.as_slice().starts_with(&[92, 63, 63, 92]) {
+            return Err(std::io::Error::from_raw_os_error(87).to_pyexception(vm));
+        }
+        vm.audit("_winapi.CreateJunction", || {
+            (
+                audit_wide(Some(src_wide), vm),
+                audit_wide(Some(dst_wide), vm),
+            )
+        })?;
+        let src = std::path::PathBuf::from(std::ffi::OsString::from_wide(src_wide.as_slice()));
+        let dst = std::path::PathBuf::from(std::ffi::OsString::from_wide(dst_wide.as_slice()));
+        host_winapi::create_junction(&src, &dst).map_err(|e| e.to_pyexception(vm))
     }
 
-    fn getenvironment(env: ArgMapping, vm: &VirtualMachine) -> PyResult<Vec<u16>> {
+    fn getenvironment(env: &ArgMapping, vm: &VirtualMachine) -> PyResult<Vec<u16>> {
         let keys = env.mapping().keys(vm)?;
         let values = env.mapping().values(vm)?;
 
@@ -494,8 +581,12 @@ mod _winapi {
     }
 
     #[pyfunction]
-    fn TerminateProcess(handle: WinHandle, exit_code: u32) -> WindowsSysResult<i32> {
-        WindowsSysResult(host_winapi::terminate_process(handle.0, exit_code))
+    fn TerminateProcess(handle: WinHandle, exit_code: u32, vm: &VirtualMachine) -> PyResult<()> {
+        vm.audit("_winapi.TerminateProcess", || {
+            (handle.0 as isize, exit_code)
+        })?;
+        WindowsSysResult(host_winapi::terminate_process(handle.0, exit_code)).into_pyresult(vm)?;
+        Ok(())
     }
 
     #[derive(FromArgs)]
@@ -560,26 +651,33 @@ mod _winapi {
         #[pyarg(any)]
         desired_access: u32,
         #[pyarg(any)]
-        inherit_handle: bool,
+        inherit_handle: i32,
         #[pyarg(any)]
-        name: PyStrRef,
+        name: ArgWideString,
     }
 
     #[pyfunction]
     fn OpenMutexW(args: OpenMutexWArgs, vm: &VirtualMachine) -> PyResult<WinHandle> {
-        let name = args
-            .name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
-        host_winapi::open_mutex_w(args.desired_access, args.inherit_handle, &name)
+        let name = &args.name.wide;
+        vm.audit("_winapi.OpenMutexW", || {
+            (args.desired_access, audit_wide(Some(name), vm))
+        })?;
+        host_winapi::open_mutex_w(args.desired_access, args.inherit_handle != 0, name)
             .map(WinHandle)
             .map_err(|e| e.to_pyexception(vm))
     }
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "ReleaseMutex")]
+    struct ReleaseMutexArgs {
+        #[pyarg(any)]
+        mutex: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn ReleaseMutex(handle: WinHandle) -> WindowsSysResult<i32> {
-        WindowsSysResult(host_winapi::release_mutex(handle.0))
+    fn ReleaseMutex(args: ReleaseMutexArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.mutex, vm, "ReleaseMutex", "argument 1")?;
+        WindowsSysResult(host_winapi::release_mutex(value.0)).into_pyresult(vm)
     }
 
     #[pyattr]
@@ -643,7 +741,7 @@ mod _winapi {
     #[derive(FromArgs)]
     struct CreateNamedPipeArgs {
         #[pyarg(positional)]
-        name: PyStrRef,
+        name: ArgWideString,
         #[pyarg(positional)]
         open_mode: u32,
         #[pyarg(positional)]
@@ -664,13 +762,12 @@ mod _winapi {
     // CreateNamedPipe - Create a named pipe
     #[pyfunction]
     fn CreateNamedPipe(args: CreateNamedPipeArgs, vm: &VirtualMachine) -> PyResult<WinHandle> {
-        let name = args
-            .name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
+        let name = &args.name.wide;
+        vm.audit("_winapi.CreateNamedPipe", || {
+            (audit_wide(Some(name), vm), args.open_mode, args.pipe_mode)
+        })?;
         host_winapi::create_named_pipe_w(
-            &name,
+            name,
             args.open_mode,
             args.pipe_mode,
             args.max_instances,
@@ -714,9 +811,13 @@ mod _winapi {
     #[pyclass(with(Constructor))]
     impl Py<Overlapped> {
         #[pymethod]
-        fn GetOverlappedResult(&self, wait: bool, vm: &VirtualMachine) -> PyResult<(u32, u32)> {
+        fn GetOverlappedResult(
+            &self,
+            wait: ArgIntoBool,
+            vm: &VirtualMachine,
+        ) -> PyResult<(u32, u32)> {
             let mut inner = self.lock_inner(vm);
-            vm.allow_threads(|| inner.get_result(wait))
+            vm.allow_threads(|| inner.get_result(wait.into_bool()))
                 .map(|result| (result.transferred, result.error))
                 .map_err(|e| e.to_pyexception(vm))
         }
@@ -764,14 +865,14 @@ mod _winapi {
     struct ConnectNamedPipeArgs {
         #[pyarg(any)]
         handle: WinHandle,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     #[pyfunction]
     fn ConnectNamedPipe(args: ConnectNamedPipeArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
-        let use_overlapped = args.overlapped;
+        let use_overlapped = args.overlapped.into_bool();
 
         if use_overlapped {
             let ov = Overlapped::new_with_handle(handle.0, vm)?;
@@ -879,30 +980,37 @@ mod _winapi {
         #[pyarg(any)]
         security_attributes: isize,
         #[pyarg(any)]
-        manual_reset: bool,
+        manual_reset: i32,
         #[pyarg(any)]
-        initial_state: bool,
+        initial_state: i32,
         #[pyarg(any)]
-        name: Option<PyStrRef>,
+        name: Option<ArgWideString>,
     }
 
     #[pyfunction]
     fn CreateEventW(args: CreateEventWArgs, vm: &VirtualMachine) -> PyResult<WinHandle> {
         let _ = args.security_attributes;
-        let name = args
-            .name
-            .map(|n| n.as_wtf8().to_wide_cstring())
-            .transpose()
-            .map_err(|_| nul_char_error(vm))?;
-        host_winapi::create_event_w(args.manual_reset, args.initial_state, name.as_deref())
+        let name = args.name.as_ref().map(|name| name.wide.as_ucstr());
+        vm.audit("_winapi.CreateEventW", || {
+            (args.manual_reset, args.initial_state, audit_wide(name, vm))
+        })?;
+        host_winapi::create_event_w(args.manual_reset != 0, args.initial_state != 0, name)
             .map(WinHandle)
             .map_err(|e| e.to_pyexception(vm))
     }
 
     // SetEvent - Set the specified event object to the signaled state.
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "SetEvent")]
+    struct SetEventArgs {
+        #[pyarg(any)]
+        event: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn SetEvent(event: WinHandle, vm: &VirtualMachine) -> PyResult<()> {
-        host_winapi::set_event(event.0).map_err(|e| e.to_pyexception(vm))
+    fn SetEvent(args: SetEventArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.event, vm, "SetEvent", "argument 1")?;
+        host_winapi::set_event(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     #[derive(FromArgs)]
@@ -911,20 +1019,25 @@ mod _winapi {
         #[pyarg(any)]
         handle: WinHandle,
         #[pyarg(any)]
-        buffer: ArgBytesLike,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        buffer: PyObjectRef,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     // WriteFile - Write data to a file or I/O device.
     #[pyfunction]
     fn WriteFile(args: WriteFileArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
-        let use_overlapped = args.overlapped;
-        let buf = args.buffer.borrow_buf();
-
-        if use_overlapped {
-            let ov = Overlapped::new_with_handle(handle.0, vm)?;
+        let ov = if args.overlapped.into_bool() {
+            Some(Overlapped::new_with_handle(handle.0, vm)?)
+        } else {
+            None
+        };
+        // Clinic truth-tests the overlapped flag before WriteFile obtains a
+        // buffer export. In particular, __bool__ can resize the input.
+        let buffer = ArgBytesLike::try_from_object(vm, args.buffer)?;
+        let buf = buffer.borrow_buf();
+        if let Some(ov) = ov {
             let err = {
                 let mut inner = ov.inner.lock();
                 inner.write(&buf).map_err(|e| e.to_pyexception(vm))?
@@ -953,8 +1066,8 @@ mod _winapi {
         handle: WinHandle,
         #[pyarg(any)]
         size: u32,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     // ReadFile - Read data from a file or I/O device.
@@ -962,7 +1075,7 @@ mod _winapi {
     fn ReadFile(args: ReadFileArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
         let size = args.size;
-        let use_overlapped = args.overlapped;
+        let use_overlapped = args.overlapped.into_bool();
 
         if use_overlapped {
             let ov = Overlapped::new_with_handle(handle.0, vm)?;
@@ -1010,9 +1123,17 @@ mod _winapi {
     }
 
     // ResetEvent - Reset the specified event object to the nonsignaled state.
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "ResetEvent")]
+    struct ResetEventArgs {
+        #[pyarg(any)]
+        event: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn ResetEvent(event: WinHandle, vm: &VirtualMachine) -> PyResult<()> {
-        host_winapi::reset_event(event.0).map_err(|e| e.to_pyexception(vm))
+    fn ResetEvent(args: ResetEventArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.event, vm, "ResetEvent", "argument 1")?;
+        host_winapi::reset_event(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     // CreateMutexW - Create or open a named or unnamed mutex object.
@@ -1022,20 +1143,19 @@ mod _winapi {
         #[pyarg(any)]
         security_attributes: isize,
         #[pyarg(any)]
-        initial_owner: bool,
+        initial_owner: i32,
         #[pyarg(any)]
-        name: Option<PyStrRef>,
+        name: Option<ArgWideString>,
     }
 
     #[pyfunction]
     fn CreateMutexW(args: CreateMutexWArgs, vm: &VirtualMachine) -> PyResult<WinHandle> {
         let _ = args.security_attributes;
-        let name = args
-            .name
-            .map(|n| n.as_wtf8().to_wide_cstring())
-            .transpose()
-            .map_err(|_| nul_char_error(vm))?;
-        host_winapi::create_mutex_w(args.initial_owner, name.as_deref())
+        let name = args.name.as_ref().map(|name| name.wide.as_ucstr());
+        vm.audit("_winapi.CreateMutexW", || {
+            (args.initial_owner, audit_wide(name, vm))
+        })?;
+        host_winapi::create_mutex_w(args.initial_owner != 0, name)
             .map(WinHandle)
             .map_err(|e| e.to_pyexception(vm))
     }
@@ -1047,36 +1167,54 @@ mod _winapi {
         #[pyarg(any)]
         desired_access: u32,
         #[pyarg(any)]
-        inherit_handle: bool,
+        inherit_handle: i32,
         #[pyarg(any)]
-        name: PyStrRef,
+        name: ArgWideString,
     }
 
     #[pyfunction]
     fn OpenEventW(args: OpenEventWArgs, vm: &VirtualMachine) -> PyResult<WinHandle> {
-        let name = args
-            .name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
-        host_winapi::open_event_w(args.desired_access, args.inherit_handle, &name)
+        let name = &args.name.wide;
+        vm.audit("_winapi.OpenEventW", || {
+            (args.desired_access, audit_wide(Some(name), vm))
+        })?;
+        host_winapi::open_event_w(args.desired_access, args.inherit_handle != 0, name)
             .map(WinHandle)
             .map_err(|e| e.to_pyexception(vm))
     }
 
     const MAXIMUM_WAIT_OBJECTS: usize = host_winapi::MAXIMUM_WAIT_OBJECTS as usize;
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "BatchedWaitForMultipleObjects")]
+    struct BatchedWaitArgs {
+        #[pyarg(any)]
+        handle_seq: PyObjectRef,
+        #[pyarg(any)]
+        wait_all: i32,
+        #[pyarg(any, optional, py_default = "_winapi.INFINITE")]
+        milliseconds: OptionalArg<PyObjectRef>,
+    }
+
     #[pyfunction]
     fn BatchedWaitForMultipleObjects(
-        handle_seq: PyObjectRef,
-        wait_all: bool,
-        milliseconds: OptionalArg<u32>,
+        args: BatchedWaitArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let milliseconds = milliseconds.unwrap_or(host_winapi::INFINITE_TIMEOUT);
+        let wait_all = args.wait_all != 0;
+        let milliseconds = if let Some(milliseconds) = args.milliseconds.into_option() {
+            WinHandle::unsigned_long_bitfield(
+                &milliseconds,
+                vm,
+                "BatchedWaitForMultipleObjects",
+                "argument 3",
+            )?
+        } else {
+            host_winapi::INFINITE_TIMEOUT
+        };
 
         // Get handles from sequence
-        let seq = ArgSequence::<isize>::try_from_object(vm, handle_seq)?;
+        let seq = ArgSequence::<isize>::try_from_object(vm, args.handle_seq)?;
         let handles: Vec<host_winapi::Handle> = seq
             .into_vec()
             .into_iter()
@@ -1229,29 +1367,31 @@ mod _winapi {
     #[from_args(legacy, fname = "CopyFile2")]
     struct CopyFile2Args {
         #[pyarg(any)]
-        existing_file_name: PyStrRef,
+        existing_file_name: ArgWideString,
         #[pyarg(any)]
-        new_file_name: PyStrRef,
+        new_file_name: ArgWideString,
         #[pyarg(any)]
-        flags: u32,
-        #[pyarg(any, default)]
+        flags: PyObjectRef,
+        #[pyarg(any, default = None)]
         progress_routine: Option<PyObjectRef>,
     }
 
     #[pyfunction]
     fn CopyFile2(args: CopyFile2Args, vm: &VirtualMachine) -> PyResult<()> {
-        let _ = args.progress_routine;
-        let src_wide = args
-            .existing_file_name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
-        let dst_wide = args
-            .new_file_name
-            .as_wtf8()
-            .to_wide_cstring()
-            .map_err(|_| nul_char_error(vm))?;
-        host_winapi::copy_file2(&src_wide, &dst_wide, args.flags).map_err(|e| e.to_pyexception(vm))
+        // As in CPython, progress_routine is reserved and not invoked.
+        let _progress_routine = args.progress_routine;
+        let flags = WinHandle::unsigned_long_bitfield(&args.flags, vm, "CopyFile2", "argument 3")?;
+        let src_wide = &args.existing_file_name.wide;
+        let dst_wide = &args.new_file_name.wide;
+        vm.audit("_winapi.CopyFile2", || {
+            (
+                audit_wide(Some(src_wide), vm),
+                audit_wide(Some(dst_wide), vm),
+                flags,
+            )
+        })?;
+        vm.allow_threads(|| host_winapi::copy_file2(src_wide, dst_wide, flags))
+            .map_err(|e| e.to_pyexception(vm))
     }
 
     #[derive(FromArgs)]

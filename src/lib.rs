@@ -59,6 +59,11 @@ mod shell;
 #[cfg(feature = "rustpython-pylib")]
 pub use rustpython_pylib as pylib;
 
+// Native-module features can compile the stdlib crate without installing it
+// in the interpreter, as in the OpenSSL-only build checks.
+#[cfg(all(feature = "rustpython-stdlib", not(feature = "stdlib")))]
+use rustpython_stdlib as _;
+
 use rustpython_vm::{
     AsObject, PyObjectRef, PyResult, VirtualMachine, builtins::PyBaseExceptionRef, scope::Scope,
 };
@@ -125,11 +130,29 @@ fn run_impl(mut builder: InterpreterBuilder, configure_locale: bool) -> ExitCode
     };
 
     #[cfg(all(feature = "host_env", any(target_os = "linux", target_os = "macos")))]
-    if configure_locale {
-        // SAFETY: only run_with_locale enables this, under its caller's
-        // single-threaded process-startup contract.
-        unsafe { vm::host_env::locale::initialize_ctype(settings.ignore_environment) };
-    }
+    let settings = {
+        let mut settings = settings;
+        if configure_locale {
+            use vm::host_env::locale;
+
+            // SAFETY: only run_with_locale enables this, under its caller's
+            // single-threaded process-startup contract.
+            unsafe { locale::initialize_ctype(settings.ignore_environment) };
+            // Like CPython's config_get_stdio_errors, inspect LC_CTYPE after
+            // coercion. Do not query the process locale during embedded startup.
+            if cfg!(feature = "stdio")
+                && settings.utf8_mode == 0
+                && settings.stdio_encoding.is_none()
+                && settings.stdio_errors.is_none()
+                && !locale::setlocale(locale::LC_CTYPE, None)
+                    .as_deref()
+                    .is_some_and(locale::ctype_uses_stdio_surrogateescape)
+            {
+                settings.stdio_errors = Some("strict".to_owned());
+            }
+        }
+        settings
+    };
     #[cfg(not(all(feature = "host_env", any(target_os = "linux", target_os = "macos"))))]
     let _ = configure_locale;
 

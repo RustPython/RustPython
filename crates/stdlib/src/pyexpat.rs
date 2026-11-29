@@ -178,7 +178,7 @@ mod _pyexpat {
     use alloc::collections::VecDeque;
     use alloc::rc::Rc;
     use core::cell::RefCell;
-    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use rustpython_common::lock::PyRwLock;
     use std::io::Read;
     use xml::common::Position;
@@ -244,31 +244,7 @@ mod _pyexpat {
 
     impl DeclarationPrefix {
         fn text(&self) -> String {
-            let bytes = &self.bytes;
-            let (little, offset) = if bytes.starts_with(&[0xff, 0xfe]) {
-                (true, 2)
-            } else if bytes.starts_with(&[0xfe, 0xff]) {
-                (false, 2)
-            } else if bytes.starts_with(&[b'<', 0]) {
-                (true, 0)
-            } else if bytes.starts_with(&[0, b'<']) {
-                (false, 0)
-            } else {
-                return String::from_utf8_lossy(
-                    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
-                )
-                .into_owned();
-            };
-            let units = bytes[offset..].as_chunks::<2>().0.iter().map(|&pair| {
-                if little {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                }
-            });
-            char::decode_utf16(units)
-                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect()
+            PreambleLayout::detect(&self.bytes).decode(&self.bytes)
         }
 
         fn record(&mut self, chunk: &[u8]) {
@@ -279,7 +255,7 @@ mod _pyexpat {
                 self.bytes.push(byte);
                 if self.bytes.len() >= 2
                     && self.bytes.len() <= 16
-                    && ![0xef, 0xbb, 0xbf].starts_with(&self.bytes)
+                    && !PreambleLayout::UTF8_BOM.starts_with(&self.bytes)
                 {
                     let text = self.text();
                     if (!"<?xml".starts_with(&text) && !text.starts_with("<?xml"))
@@ -313,7 +289,7 @@ mod _pyexpat {
         }
     }
 
-    // Called only after xml-rs validated the declaration's attribute grammar.
+    // Extract an attribute; validate declaration grammar before callbacks or codec lookup.
     fn declaration_value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         let (_, value) = text.split_once(name)?;
         let value = value.trim_start().strip_prefix('=')?.trim_start();
@@ -382,6 +358,10 @@ mod _pyexpat {
         terminal_error_code: AtomicI32,
         #[pytraverse(skip)]
         namespace_stack: PyRwLock<Vec<(xml::namespace::Namespace, Vec<String>)>>,
+        #[pytraverse(skip)]
+        element_depth: AtomicUsize,
+        #[pytraverse(skip)]
+        document_element_closed: AtomicBool,
         #[pytraverse(skip)]
         reparse_deferral_enabled: AtomicBool,
         #[pytraverse(skip)]
@@ -533,6 +513,11 @@ mod _pyexpat {
     /// the previous whole-buffer implementation made.
     #[derive(Default)]
     struct LineTracker {
+        single_byte: bool,
+        previous_cr: bool,
+        prefix_remaining: usize,
+        prefix_positions: Vec<Vec<usize>>,
+        bom_column: bool,
         total_read: usize,
         line_starts: Vec<usize>,
         /// Unscanned tail of the current line (bytes at or after
@@ -547,6 +532,11 @@ mod _pyexpat {
     impl LineTracker {
         fn new() -> Self {
             Self {
+                single_byte: false,
+                previous_cr: false,
+                prefix_remaining: 0,
+                prefix_positions: Vec::new(),
+                bom_column: false,
                 total_read: 0,
                 line_starts: vec![0],
                 current_line: VecDeque::new(),
@@ -555,7 +545,47 @@ mod _pyexpat {
             }
         }
 
+        fn set_encoding(&mut self, mapping: Option<&SingleByteEncoding>) {
+            if let Some(mapping) = mapping {
+                self.single_byte = true;
+                self.bom_column = mapping.bom_column;
+                self.prefix_remaining = mapping.raw_preamble_len;
+                self.prefix_positions.clone_from(&mapping.prefix_positions);
+                if let Some(last) = self.prefix_positions.last() {
+                    self.total_read = mapping.raw_preamble_len;
+                    self.line_starts = self.prefix_positions.iter().map(|row| row[0]).collect();
+                    // Beyond the header, every decoded character occupies one raw byte.
+                    *self.line_starts.last_mut().unwrap() =
+                        mapping.raw_preamble_len - (last.len() - 1);
+                    self.line_scanned_bytes = last.len() - 1;
+                    self.line_scanned_chars = last.len() - 1;
+                }
+            }
+        }
+
         fn record(&mut self, bytes: &[u8]) {
+            let skip = self.prefix_remaining.min(bytes.len());
+            self.prefix_remaining -= skip;
+            let bytes = &bytes[skip..];
+            if self.single_byte {
+                for &byte in bytes {
+                    self.total_read += 1;
+                    if byte == b'\r' || byte == b'\n' {
+                        if byte == b'\n' && self.previous_cr {
+                            *self.line_starts.last_mut().unwrap() = self.total_read;
+                        } else {
+                            self.line_starts.push(self.total_read);
+                        }
+                        self.current_line.clear();
+                        self.line_scanned_bytes = 0;
+                        self.line_scanned_chars = 0;
+                    } else {
+                        self.current_line.push_back(byte);
+                    }
+                    self.previous_cr = byte == b'\r';
+                }
+                return;
+            }
             // Everything before the last newline in this chunk belongs to
             // lines that are already finished, so only their start offsets
             // are worth keeping; the tail after it is what a later position
@@ -602,13 +632,33 @@ mod _pyexpat {
             (bytes, chars)
         }
 
+        fn column_for(&self, pos: xml::common::TextPosition) -> i64 {
+            pos.column() as i64 + i64::from(self.bom_column && pos.row() == 0)
+        }
+
         fn byte_index_for(&mut self, pos: xml::common::TextPosition) -> i64 {
             let row = pos.row() as usize;
+            if let Some(offset) = self
+                .prefix_positions
+                .get(row)
+                .and_then(|positions| positions.get(pos.column() as usize))
+            {
+                return *offset as i64;
+            }
             let line_start = self
                 .line_starts
                 .get(row)
                 .copied()
                 .unwrap_or(self.total_read);
+            if self.single_byte && row + 1 == self.line_starts.len() {
+                let column = pos.column() as usize;
+                let consumed = column
+                    .saturating_sub(self.line_scanned_bytes)
+                    .min(self.current_line.len());
+                self.current_line.drain(..consumed);
+                self.line_scanned_bytes += consumed;
+                return (line_start + column) as i64;
+            }
             if row + 1 != self.line_starts.len() {
                 // The line's bytes have already been discarded; approximate
                 // assuming one byte per character (see doc comment above).
@@ -843,7 +893,10 @@ mod _pyexpat {
         /// brand new parser thread there has been observed to reliably
         /// crash the process, so `Backend::new` falls back to `Backend::Sync`
         /// in that case too, exactly as if threads were unavailable.
-        fn try_spawn(config: xml::ParserConfig) -> Option<Self> {
+        fn try_spawn(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Option<Self> {
             ensure_atfork_hook_registered();
             if post_fork_child() {
                 return None;
@@ -853,7 +906,7 @@ mod _pyexpat {
             let thread_buf = alloc::sync::Arc::clone(&buf);
             let thread = std::thread::Builder::new()
                 .name("pyexpat-parser".into())
-                .spawn(move || run_parser_thread(config, thread_buf, tx))
+                .spawn(move || run_parser_thread(config, mapping, thread_buf, tx))
                 .ok()?;
             Some(Self {
                 buf: core::mem::ManuallyDrop::new(buf),
@@ -909,16 +962,20 @@ mod _pyexpat {
     #[cfg(not(target_arch = "wasm32"))]
     fn run_parser_thread(
         config: xml::ParserConfig,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
         buf: alloc::sync::Arc<FeedBuffer>,
         tx: std::sync::mpsc::Sender<ParserMsg>,
     ) {
-        let tracker = Rc::new(RefCell::new(LineTracker::new()));
+        let mut positions = LineTracker::new();
+        positions.set_encoding(mapping.as_deref());
+        let tracker = Rc::new(RefCell::new(positions));
         let reader = FeedReader {
             buf,
             tracker: Rc::clone(&tracker),
             events_tx: tx.clone(),
         };
-        let mut parser = config.create_reader(std::io::BufReader::new(reader));
+        let mut parser =
+            config.create_reader(MappedReader::new(std::io::BufReader::new(reader), mapping));
         loop {
             match parser.next() {
                 Ok(XmlEvent::EndDocument) => {
@@ -932,7 +989,7 @@ mod _pyexpat {
                         doctype: Doctype::from_reader(&parser, &event),
                         event,
                         line: pos.row() as i64 + 1,
-                        column: pos.column() as i64,
+                        column: tracker.borrow().column_for(pos),
                         byte_index,
                     });
                     if tx.send(msg).is_err() {
@@ -968,6 +1025,211 @@ mod _pyexpat {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Utf16Order {
+        Little,
+        Big,
+    }
+
+    #[derive(Clone, Copy)]
+    struct PreambleLayout {
+        bom_len: usize,
+        utf16: Option<Utf16Order>,
+    }
+
+    impl PreambleLayout {
+        const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+
+        fn detect(raw: &[u8]) -> Self {
+            let (bom_len, utf16) = match raw {
+                [0xff, 0xfe, ..] => (2, Some(Utf16Order::Little)),
+                [0xfe, 0xff, ..] => (2, Some(Utf16Order::Big)),
+                [b'<', 0, ..] => (0, Some(Utf16Order::Little)),
+                [0, b'<', ..] => (0, Some(Utf16Order::Big)),
+                _ if raw.starts_with(&Self::UTF8_BOM) => (Self::UTF8_BOM.len(), None),
+                _ => (0, None),
+            };
+            Self { bom_len, utf16 }
+        }
+
+        fn decode(self, bytes: &[u8]) -> String {
+            let bytes = &bytes[self.bom_len..];
+            let Some(order) = self.utf16 else {
+                return String::from_utf8_lossy(bytes).into_owned();
+            };
+            let units = bytes.as_chunks::<2>().0.iter().map(|&pair| match order {
+                Utf16Order::Little => u16::from_le_bytes(pair),
+                Utf16Order::Big => u16::from_be_bytes(pair),
+            });
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
+
+        fn byte_index(self, text: &str) -> usize {
+            self.bom_len
+                + if self.utf16.is_some() {
+                    text.encode_utf16().count() * 2
+                } else {
+                    text.len()
+                }
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleByteEncoding {
+        map: [u32; 256],
+        preamble: Vec<u8>,
+        raw_preamble_len: usize,
+        prefix_positions: Vec<Vec<usize>>,
+        bom_column: bool,
+    }
+
+    impl SingleByteEncoding {
+        fn set_preamble(&mut self, raw_len: usize, text: &str, layout: PreambleLayout) {
+            self.raw_preamble_len = raw_len;
+            self.bom_column = layout.bom_len > 0;
+            self.preamble = text.as_bytes().to_vec();
+            let mut offset = layout.bom_len;
+            self.prefix_positions.push(vec![offset]);
+            let mut previous_cr = false;
+            for ch in text.chars() {
+                offset += if layout.utf16.is_some() {
+                    ch.len_utf16() * 2
+                } else {
+                    ch.len_utf8()
+                };
+                if ch == '\n' && previous_cr {
+                    self.prefix_positions.last_mut().unwrap()[0] = offset;
+                } else if ch == '\n' || ch == '\r' {
+                    self.prefix_positions.push(vec![offset]);
+                } else {
+                    self.prefix_positions.last_mut().unwrap().push(offset);
+                }
+                previous_cr = ch == '\r';
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct InvalidEncodingByte {
+        byte: usize,
+        line: usize,
+        column: usize,
+    }
+
+    impl core::fmt::Display for InvalidEncodingByte {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("invalid single-byte XML character")
+        }
+    }
+
+    impl core::error::Error for InvalidEncodingByte {}
+
+    /// Decode only as the XML reader requests input. Invalid bytes raise an I/O
+    /// error immediately, including when a nonfinal input chunk ends at that byte.
+    /// The underlying reader tracks original bytes, not the expanded UTF-8 stream.
+    struct MappedReader<R> {
+        inner: R,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        prefix_remaining: usize,
+        prefix_output: usize,
+        byte_position: usize,
+        line: usize,
+        column: usize,
+        previous_cr: bool,
+        pending: [u8; 4],
+        offset: usize,
+        length: usize,
+    }
+
+    impl<R> MappedReader<R> {
+        fn new(inner: R, mapping: Option<alloc::sync::Arc<SingleByteEncoding>>) -> Self {
+            Self {
+                inner,
+                prefix_remaining: mapping.as_ref().map_or(0, |m| m.raw_preamble_len),
+                prefix_output: 0,
+                byte_position: mapping.as_ref().map_or(0, |m| m.raw_preamble_len),
+                line: mapping
+                    .as_ref()
+                    .map_or(0, |m| m.prefix_positions.len().saturating_sub(1)),
+                column: mapping.as_ref().map_or(0, |m| {
+                    m.prefix_positions.last().map_or(0, |row| row.len() - 1)
+                        + usize::from(m.bom_column && m.prefix_positions.len() == 1)
+                }),
+                previous_cr: false,
+                mapping,
+                pending: [0; 4],
+                offset: 0,
+                length: 0,
+            }
+        }
+    }
+
+    impl<R: Read> Read for MappedReader<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(mapping) = &self.mapping else {
+                return self.inner.read(out);
+            };
+            if out.is_empty() {
+                return Ok(0);
+            }
+            if self.prefix_remaining > 0 {
+                let mut discard = [0; 256];
+                while self.prefix_remaining > 0 {
+                    let count = self.prefix_remaining.min(discard.len());
+                    let n = self.inner.read(&mut discard[..count])?;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    self.prefix_remaining -= n;
+                }
+            }
+            if self.prefix_output < mapping.preamble.len() {
+                let n = out.len().min(mapping.preamble.len() - self.prefix_output);
+                out[..n]
+                    .copy_from_slice(&mapping.preamble[self.prefix_output..self.prefix_output + n]);
+                self.prefix_output += n;
+                return Ok(n);
+            }
+            if self.offset == self.length {
+                let mut byte = [0];
+                if self.inner.read(&mut byte)? == 0 {
+                    return Ok(0);
+                }
+                let point = mapping.map[byte[0] as usize];
+                self.length = match char::from_u32(point)
+                    .filter(|_| matches!(point, 9 | 10 | 13 | 0x20..=0xd7ff | 0xe000..=0xfffd))
+                {
+                    Some(c) => c.encode_utf8(&mut self.pending).len(),
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            InvalidEncodingByte {
+                                byte: self.byte_position,
+                                line: self.line,
+                                column: self.column,
+                            },
+                        ));
+                    }
+                };
+                self.byte_position += 1;
+                if point == 13 || (point == 10 && !self.previous_cr) {
+                    self.line += 1;
+                    self.column = 0;
+                } else if point != 10 {
+                    self.column += 1;
+                }
+                self.previous_cr = point == 13;
+                self.offset = 0;
+            }
+            let n = out.len().min(self.length - self.offset);
+            out[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
     /// Single-threaded fallback backend, used on targets that cannot spawn
     /// an OS thread (e.g. `wasm32`) or if doing so failed at runtime. See
     /// the module doc comment for the accumulate-and-reparse strategy and
@@ -975,6 +1237,7 @@ mod _pyexpat {
     #[derive(Debug)]
     struct SyncParser {
         config: xml::ParserConfig,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
         buffer: Vec<u8>,
         /// Number of events (including the trailing `EndDocument`, once
         /// reached) already dispatched by a previous call, so a re-parse of
@@ -983,9 +1246,13 @@ mod _pyexpat {
     }
 
     impl SyncParser {
-        fn new(config: xml::ParserConfig) -> Self {
+        fn new(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Self {
             Self {
                 config,
+                mapping,
                 buffer: Vec::new(),
                 dispatched_events: 0,
             }
@@ -1007,14 +1274,17 @@ mod _pyexpat {
         /// fall back to the synchronous backend on targets that can't spawn
         /// threads (`wasm32`) or if spawning fails at runtime, so `Parse()`
         /// never panics for lack of threads.
-        fn new(config: xml::ParserConfig) -> Self {
+        fn new(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Self {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if let Some(stream) = ParserStream::try_spawn(config.clone()) {
+                if let Some(stream) = ParserStream::try_spawn(config.clone(), mapping.clone()) {
                     return Self::Threaded(stream);
                 }
             }
-            Self::Sync(SyncParser::new(config))
+            Self::Sync(SyncParser::new(config, mapping))
         }
     }
 
@@ -1048,6 +1318,8 @@ mod _pyexpat {
                 finished: AtomicBool::new(false),
                 terminal_error_code: AtomicI32::new(0),
                 namespace_stack: PyRwLock::new(Vec::new()),
+                element_depth: AtomicUsize::new(0),
+                document_element_closed: AtomicBool::new(false),
                 reparse_deferral_enabled: AtomicBool::new(true),
                 parameter_entity_parsing: AtomicI32::new(XML_PARAM_ENTITY_PARSING_NEVER),
                 use_foreign_dtd: AtomicBool::new(false),
@@ -1235,6 +1507,51 @@ mod _pyexpat {
             );
         }
 
+        fn encoding_map(
+            &self,
+            encoding: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<alloc::sync::Arc<SingleByteEncoding>> {
+            let template: Vec<u8> = (0..=u8::MAX).collect();
+            let decoded = vm.state.codec_registry.decode_text(
+                vm.ctx.new_bytes(template).into(),
+                encoding,
+                Some(vm.ctx.new_utf8_str("replace")),
+                vm,
+            )?;
+            let points: Vec<_> = decoded
+                .as_wtf8()
+                .code_points()
+                .map(|c| c.to_u32())
+                .collect();
+            let Ok(mut map) = <[u32; 256]>::try_from(points) else {
+                return Err(vm.new_value_error("multi-byte encodings are not supported"));
+            };
+            // Expat reserves XML syntax characters, but permits remapping other
+            // ASCII and invalid XML characters (the latter fail only when read).
+            let required = |c: u32| {
+                matches!(c, 9 | 10 | 13 | 0x20..=0x7e)
+                    && !matches!(c, 0x24 | 0x40 | 0x5c | 0x5e | 0x60 | 0x7b | 0x7d | 0x7e)
+            };
+            for (byte, point) in map.iter_mut().enumerate() {
+                if *point == 0xfffd {
+                    *point = u32::MAX;
+                }
+                if (*point != u32::MAX && *point > 0xffff)
+                    || ((required(byte as u32) || required(*point)) && *point != byte as u32)
+                {
+                    return Err(self.handler_error(vm, 18, "unknown encoding")?);
+                }
+            }
+            Ok(alloc::sync::Arc::new(SingleByteEncoding {
+                map,
+                preamble: Vec::new(),
+                raw_preamble_len: 0,
+                prefix_positions: Vec::new(),
+                bom_column: false,
+            }))
+        }
+
         fn create_config(
             &self,
             unicode_input: bool,
@@ -1253,6 +1570,7 @@ mod _pyexpat {
                 .ignore_invalid_encoding_declarations(
                     unicode_input || self.encoding.as_deref().and_then(native_encoding).is_some(),
                 )
+                .allow_multiple_root_elements(false)
                 .cdata_to_characters(false)
                 .coalesce_characters(false)
                 .ignore_comments(false)
@@ -1730,6 +2048,7 @@ mod _pyexpat {
                     attributes,
                     namespace,
                 } => {
+                    self.element_depth.fetch_add(1, Ordering::Relaxed);
                     if !self.external_subset_handled.swap(true, Ordering::Relaxed)
                         && self.parent.is_none()
                         && self.use_foreign_dtd.load(Ordering::Relaxed)
@@ -1805,6 +2124,9 @@ mod _pyexpat {
                     self.invoke_buffered_handler(vm, &self.start_element, (name_str, attrs))
                 }
                 XmlEvent::EndElement { name, .. } => {
+                    if self.element_depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+                        self.document_element_closed.store(true, Ordering::Relaxed);
+                    }
                     let name_str = self.intern_name(vm, self.make_name(&name, vm));
                     self.invoke_buffered_handler(vm, &self.end_element, (name_str,))?;
                     let declarations = self.namespace_stack.write().pop();
@@ -1908,8 +2230,19 @@ mod _pyexpat {
             error: xml::reader::Error,
         ) -> PyResult<crate::vm::builtins::PyBaseExceptionRef> {
             let position = error.position();
-            let line = position.row() as i64 + 1;
-            let column = position.column() as i64;
+            let mapped_error = if let xml::reader::ErrorKind::Io(error) = error.kind() {
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<InvalidEncodingByte>())
+            } else {
+                None
+            };
+            let (line, column) = if let Some(error) = mapped_error {
+                *self.current_byte_index.write() = error.byte as i64;
+                (error.line as i64 + 1, error.column as i64)
+            } else {
+                (position.row() as i64 + 1, position.column() as i64)
+            };
             *self.current_line.write() = line;
             *self.current_column.write() = column;
             let (code, description) = match error.kind() {
@@ -1936,6 +2269,11 @@ mod _pyexpat {
                         }
                         // xml-rs still cannot consume custom single-byte maps.
                         (18, "unknown encoding")
+                    } else if self.document_element_closed.load(Ordering::Relaxed)
+                        && (message.starts_with("Unexpected characters outside the root element:")
+                            || message.as_ref() == "Unexpected token: <")
+                    {
+                        (9, "junk after document element")
                     } else if message.starts_with("Unexpected end of stream:") {
                         (3, "no element found")
                     } else if message.starts_with("Unexpected end of stream") {
@@ -1955,6 +2293,11 @@ mod _pyexpat {
                     } else {
                         (2, "syntax error")
                     }
+                }
+                xml::reader::ErrorKind::Io(error)
+                    if error.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    (4, "not well-formed (invalid token)")
                 }
                 xml::reader::ErrorKind::Utf8(_) => (4, "not well-formed (invalid token)"),
                 _ => (2, "syntax error"),
@@ -2054,7 +2397,7 @@ mod _pyexpat {
         /// buffer via `isfinal`, so it never reaches `EndDocument`
         /// prematurely).
         fn feed_sync(&self, vm: &VirtualMachine, chunk: &[u8], isfinal: bool) -> PyResult<()> {
-            let (config, buffer, skip) = {
+            let (config, mapping, buffer, skip) = {
                 let mut guard = self.backend.write();
                 let Some(Backend::Sync(sync)) = guard.as_mut() else {
                     // feed_inner only calls feed_sync once the backend has
@@ -2064,17 +2407,20 @@ mod _pyexpat {
                 sync.buffer.extend_from_slice(chunk);
                 (
                     sync.config.clone(),
+                    sync.mapping.clone(),
                     sync.buffer.clone(),
                     sync.dispatched_events,
                 )
             };
 
-            let tracker = Rc::new(RefCell::new(LineTracker::new()));
+            let mut positions = LineTracker::new();
+            positions.set_encoding(mapping.as_deref());
+            let tracker = Rc::new(RefCell::new(positions));
             let reader = TrackingReader {
                 inner: buffer.as_slice(),
                 tracker: Rc::clone(&tracker),
             };
-            let mut parser = config.create_reader(reader);
+            let mut parser = config.create_reader(MappedReader::new(reader, mapping));
 
             let mut index = 0usize;
             let result = loop {
@@ -2101,7 +2447,7 @@ mod _pyexpat {
                         let pos = parser.position();
                         let byte_index = tracker.borrow_mut().byte_index_for(pos);
                         *self.current_line.write() = pos.row() as i64 + 1;
-                        *self.current_column.write() = pos.column() as i64;
+                        *self.current_column.write() = tracker.borrow().column_for(pos);
                         *self.current_byte_index.write() = byte_index;
                         if this_index < skip {
                             continue;
@@ -2181,6 +2527,100 @@ mod _pyexpat {
             result
         }
 
+        /// Resolve the encoding before starting xml-rs. Non-native encodings
+        /// need a byte map because xml-rs has no unknown-encoding callback.
+        fn resolve_input_encoding(
+            &self,
+            vm: &VirtualMachine,
+            unicode_input: bool,
+        ) -> PyResult<Option<alloc::sync::Arc<SingleByteEncoding>>> {
+            if unicode_input {
+                return Ok(None);
+            }
+
+            let mut preamble = None;
+            let encoding = if let Some(encoding) = &self.encoding {
+                encoding.clone()
+            } else {
+                let declaration = self.declaration.read();
+                let layout = PreambleLayout::detect(&declaration.bytes);
+                let header = layout.decode(&declaration.bytes);
+                let Some(encoding) = header
+                    .strip_prefix("<?xml")
+                    .and_then(|text| declaration_value(text, "encoding"))
+                else {
+                    return Ok(None);
+                };
+                let name_offset = encoding.as_ptr() as usize - header.as_ptr() as usize;
+                let encoding = encoding.to_owned();
+                preamble = Some((declaration.bytes.len(), header, layout, name_offset));
+                encoding
+            };
+            if native_encoding(&encoding).is_some() {
+                return Ok(None);
+            }
+
+            if let Some((_, header, layout, name_offset)) = &preamble {
+                // A malformed declaration must fail before codec lookup.
+                // This reader validates only the already complete header.
+                if !encoding
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    || !encoding
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                {
+                    self.terminal_error_code.store(30, Ordering::SeqCst);
+                    return Err(self.handler_error(vm, 30, "XML declaration not well-formed")?);
+                }
+                let mut validation = xml::ParserConfig::new()
+                    .override_encoding(Some(xml::Encoding::Utf8))
+                    .ignore_invalid_encoding_declarations(true)
+                    .create_reader(header.as_bytes());
+                let event = match validation.next() {
+                    Ok(event) => event,
+                    Err(error) => return Err(self.parse_error(vm, error)?),
+                };
+                *self.current_byte_index.write() = layout.bom_len as i64;
+                *self.current_line.write() = 1;
+                *self.current_column.write() = i64::from(layout.bom_len > 0);
+                if let Err(error) = self.dispatch(vm, event, None) {
+                    self.terminal_error_code.store(18, Ordering::SeqCst);
+                    return Err(error);
+                }
+                let prefix = &header[..*name_offset];
+                *self.current_byte_index.write() = layout.byte_index(prefix) as i64;
+                let (mut line, mut column, mut previous_cr) =
+                    (1, i64::from(layout.bom_len > 0), false);
+                for character in prefix.chars() {
+                    if character == '\r' || (character == '\n' && !previous_cr) {
+                        line += 1;
+                        column = 0;
+                    } else if character != '\n' {
+                        column += 1;
+                    }
+                    previous_cr = character == '\r';
+                }
+                *self.current_line.write() = line;
+                *self.current_column.write() = column;
+            }
+            match self.encoding_map(&encoding, vm) {
+                Ok(mut map) => {
+                    if let Some((raw_len, header, layout, _)) = preamble {
+                        alloc::sync::Arc::get_mut(&mut map)
+                            .unwrap()
+                            .set_preamble(raw_len, &header, layout);
+                    }
+                    Ok(Some(map))
+                }
+                Err(error) => {
+                    self.terminal_error_code.store(18, Ordering::SeqCst);
+                    Err(error)
+                }
+            }
+        }
+
         fn feed_inner(
             &self,
             vm: &VirtualMachine,
@@ -2218,25 +2658,39 @@ mod _pyexpat {
             let mut input = Cow::Borrowed(chunk);
             if self.backend.read().is_none() {
                 let unicode_input = *self.input_unicode.write().get_or_insert(unicode_input);
-                // xml-rs detects a UTF-16 BOM, but unlike Expat does not
-                // recognize UTF-16 XML without one. Two initial bytes suffice
-                // to distinguish the endian form; retain only a split prefix.
+                // Retain a split declaration until its encoding can be resolved.
+                // For documents without a declaration, the prefix detector stops
+                // after enough bytes to distinguish it (including UTF-16).
                 let mut initial = self.initial_bytes.write();
                 if !initial.is_empty() {
                     initial.extend_from_slice(chunk);
                     input = Cow::Owned(core::mem::take(&mut *initial));
                 }
-                if !unicode_input && self.encoding.is_none() && input.len() < 2 && !isfinal {
+                if !unicode_input
+                    && self.encoding.is_none()
+                    && !self.declaration.read().complete
+                    && !isfinal
+                {
                     initial.extend_from_slice(&input);
                     return Ok(());
                 }
+                // Drop every parser lock before invoking a user-registered codec.
+                drop(initial);
+                let mapping = self.resolve_input_encoding(vm, unicode_input)?;
                 let sniffed = match input.as_ref() {
                     [0, _, ..] => Some(xml::Encoding::Utf16Be),
                     [_, 0, ..] => Some(xml::Encoding::Utf16Le),
                     _ => None,
                 };
-                *self.backend.write() =
-                    Some(Backend::new(self.create_config(unicode_input, sniffed)));
+                let config = self.create_config(unicode_input, sniffed);
+                let config = if mapping.is_some() {
+                    config
+                        .override_encoding(Some(xml::Encoding::Utf8))
+                        .ignore_invalid_encoding_declarations(true)
+                } else {
+                    config
+                };
+                *self.backend.write() = Some(Backend::new(config, mapping));
             }
             let chunk = input.as_ref();
             #[cfg(not(target_arch = "wasm32"))]

@@ -6,6 +6,7 @@
 mod async_exception;
 #[cfg(feature = "rustpython-compiler")]
 mod compile;
+#[cfg(feature = "ast")]
 pub(crate) mod compile_mode;
 #[cfg(feature = "rustpython-compiler")]
 pub use compile::VmCompileError;
@@ -55,9 +56,11 @@ use crate::{
 use alloc::collections::BTreeMap;
 #[cfg(all(not(unix), feature = "threading"))]
 use core::ptr::NonNull;
+#[cfg(feature = "rustpython-compiler")]
+use core::sync::atomic::AtomicUsize;
 use core::{
-    cell::{Cell, OnceCell, RefCell},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
@@ -108,7 +111,6 @@ pub struct VirtualMachine {
     pub(crate) what_event: Cell<Option<crate::stdlib::sys::monitoring::MonitoringEvent>>,
     tracing_depth: Cell<usize>,
     pub recursion_limit: Cell<usize>,
-    pub(crate) signal_handlers: OnceCell<SignalHandlers>,
     pub(crate) signal_rx: Option<signal::UserSignalReceiver>,
     pub repr_guards: RefCell<HashSet<usize>>,
     pub(crate) lazy_imports_resolving: RefCell<HashSet<usize>>,
@@ -877,7 +879,13 @@ pub struct PyGlobalState {
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
+    #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
+    // Core extension reload state belongs to the interpreter, not a thread or
+    // the process-wide native module definitions.
+    pub(crate) modules: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) builtins_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) sysdict_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
     pub module_defs: BTreeMap<&'static str, &'static builtins::PyModuleDef>,
     pub frozen: FrozenModuleRegistry,
     pub stacksize: AtomicCell<usize>,
@@ -888,6 +896,7 @@ pub struct PyGlobalState {
     pub atexit_funcs: PyMutex<Vec<PyRc<(PyObjectRef, FuncArgs)>>>,
     /// `sys.addaudithook` hooks, shared by all threads of this interpreter.
     pub(crate) audit_hooks: PyMutex<Vec<PyObjectRef>>,
+    pub(crate) signal_handlers: SignalHandlers,
     pub codec_registry: CodecsRegistry,
     pub(crate) filesystem_codec_ready: AtomicBool,
     pub(crate) unicode_names_loaded: AtomicBool,
@@ -1350,6 +1359,17 @@ impl VirtualMachine {
         }
     }
 
+    // Native imports keep the interpreter's original registry. Rebinding the
+    // Python-visible sys.modules does not replace this dictionary.
+    pub(crate) fn sys_modules(&self) -> PyObjectRef {
+        self.state
+            .modules
+            .get()
+            .expect("initialized module registry")
+            .clone()
+            .into()
+    }
+
     /// Create a new `VirtualMachine` structure.
     pub(crate) fn new(ctx: PyRc<Context>, state: PyRc<PyGlobalState>) -> Self {
         flame_guard!("new VirtualMachine");
@@ -1372,7 +1392,6 @@ impl VirtualMachine {
         let importlib = ctx.none();
         let profile_func = RefCell::new(ctx.none());
         let trace_func = RefCell::new(ctx.none());
-        let signal_handlers = OnceCell::from(SignalHandlers::default());
 
         let vm = Self {
             builtins,
@@ -1392,7 +1411,6 @@ impl VirtualMachine {
             #[cfg(feature = "threading")]
             thread_factory: None,
             recursion_limit: Cell::new(if cfg!(debug_assertions) { 256 } else { 1000 }),
-            signal_handlers,
             signal_rx: None,
             repr_guards: RefCell::default(),
             lazy_imports_resolving: RefCell::default(),
@@ -1497,7 +1515,7 @@ impl VirtualMachine {
         // __import__("encodings.ascii") returns top-level "encodings", so
         // look up the actual submodule in sys.modules.
         self.import(ascii_module_name, 0)?;
-        let sys_modules = self.sys_module.get_attr(identifier!(self, modules), self)?;
+        let sys_modules = self.sys_modules();
         let ascii_module = sys_modules.get_item(ascii_module_name, self)?;
         let getregentry = ascii_module.get_attr("getregentry", self)?;
         let codec_info = getregentry.call((), self)?;
@@ -1558,7 +1576,9 @@ impl VirtualMachine {
         #[cfg(all(feature = "host_env", feature = "stdio"))]
         let make_stdio = |name: &str, fd: i32, write: bool| -> PyResult<PyObjectRef> {
             #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-            if !rustpython_host_env::fileutils::is_valid_fd(fd) {
+            if self.state.config.settings.closed_stdio[fd as usize]
+                || !rustpython_host_env::fileutils::is_valid_fd(fd)
+            {
                 return Ok(self.ctx.none());
             }
 
@@ -1687,6 +1707,10 @@ impl VirtualMachine {
         drop(prewarmed_memory_errors);
 
         stdlib::builtins::init_module(self, &self.builtins);
+        let _ = self
+            .state
+            .builtins_copy
+            .set(self.builtins.dict().copy().into_ref(&self.ctx));
         // Explicit lazy imports can occur in frozen startup code.
         let lazy_callback = self.builtins.get_attr("__lazy_import__", self);
         let lazy_callback =
@@ -2564,6 +2588,17 @@ impl VirtualMachine {
 
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
+        self.state.lazy_imports.clear_bookkeeping();
+        // Do not keep initialization snapshots alive after interpreter teardown.
+        for dict in [
+            &self.state.builtins_copy,
+            &self.state.sysdict_copy,
+            &self.state.modules,
+        ] {
+            if let Some(dict) = dict.get() {
+                dict.clear();
+            }
+        }
     }
 
     /// Phase 1: Set special sys attributes to None and restore stdio.
@@ -2612,10 +2647,7 @@ impl VirtualMachine {
     fn finalize_remove_modules(&self) -> Vec<(String, PyRef<PyWeak>)> {
         let mut module_weakrefs = Vec::new();
 
-        let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self) else {
-            return module_weakrefs;
-        };
-        let Some(modules_dict) = modules.downcast_ref::<PyDict>() else {
+        let Some(modules_dict) = self.state.modules.get() else {
             return module_weakrefs;
         };
 
@@ -2643,10 +2675,8 @@ impl VirtualMachine {
 
     /// Phase 3: Clear sys.modules dict.
     fn finalize_clear_modules_dict(&self) {
-        if let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self)
-            && let Some(modules_dict) = modules.downcast_ref::<PyDict>()
-        {
-            modules_dict.clear();
+        if let Some(modules) = self.state.modules.get() {
+            modules.clear();
         }
     }
 
@@ -3571,7 +3601,7 @@ impl VirtualMachine {
         let Some(name_str) = module.to_str() else {
             return Ok(None);
         };
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let Ok(found) = sys_modules.get_item(name_str, self) else {
             return Ok(None);
         };
@@ -3734,6 +3764,12 @@ impl VirtualMachine {
     where
         F: FnMut(PyObjectRef) -> PyResult<R>,
     {
+        // A subclass may override __iter__, so only the exact types are read
+        // directly.
+        let cls = obj.class();
+        if !cls.is(self.ctx.types.list_type) && !cls.is(self.ctx.types.tuple_type) {
+            return Ok(self.map_py_iter(obj, hint, f));
+        }
         match_class!(match obj {
             ref l @ PyList => {
                 let mut i: usize = 0;
@@ -3905,7 +3941,10 @@ impl VirtualMachine {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::signal::eval_breaker_pending()
+            self.signal_rx
+                .as_ref()
+                .is_some_and(signal::UserSignalReceiver::is_pending)
+                || crate::signal::eval_breaker_pending()
         }
         #[cfg(target_arch = "wasm32")]
         {

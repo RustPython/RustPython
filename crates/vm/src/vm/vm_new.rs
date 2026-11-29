@@ -2,6 +2,7 @@
 use ruff_python_parser::{LexicalErrorType, ParseErrorType};
 
 use rustpython_common::wtf8::Wtf8Buf;
+#[cfg(any(feature = "parser", feature = "compiler"))]
 use rustpython_compiler_core::SourceLocation;
 
 use core::ops::RangeInclusive;
@@ -9,12 +10,14 @@ use core::ops::RangeInclusive;
 #[cfg(feature = "parser")]
 use rustpython_compiler::is_blank_python_source;
 
+#[cfg(any(feature = "parser", feature = "compiler"))]
+use crate::builtins::PySyntaxError;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         PyAttributeError, PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef,
         PyImportError, PyMemoryError, PyModule, PyNameError, PyOSError, PyStopIteration, PyStrRef,
-        PySyntaxError, PySystemExit, PyType, PyTypeRef,
+        PySystemExit, PyType, PyTypeRef,
         builtin_func::PyNativeFunction,
         code::{IntoCodeObject, PyCode},
         descriptor::PyMethodDescriptor,
@@ -104,11 +107,8 @@ impl VirtualMachine {
         let scope = Scope::with_builtins(None, globals.clone(), self);
         let main_module = self.new_module("__main__", globals.clone(), None);
 
-        self.sys_module.get_attr("modules", self)?.set_item(
-            "__main__",
-            main_module.into(),
-            self,
-        )?;
+        self.sys_modules()
+            .set_item("__main__", main_module.into(), self)?;
         self.set_main_builtin_importer(&globals)?;
 
         Ok(scope)
@@ -116,7 +116,7 @@ impl VirtualMachine {
 
     /// Create `__main__` if it is missing and return it.
     pub fn ensure_main_module(&self) -> PyResult<PyRef<PyModule>> {
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let module = if let Ok(existing) = sys_modules.get_item("__main__", self)
             && let Ok(module) = existing.downcast::<PyModule>()
         {
@@ -133,7 +133,7 @@ impl VirtualMachine {
 
     /// PyImport_AddModuleRef("__main__")
     pub fn add_main_module(&self) -> PyResult<PyRef<PyModule>> {
-        let modules = self.sys_module.get_attr(identifier!(self, modules), self)?;
+        let modules = self.sys_modules();
         if let Ok(module) = modules.get_item(identifier!(self, __main__), self)
             && let Ok(module) = module.downcast::<PyModule>()
         {
@@ -154,7 +154,7 @@ impl VirtualMachine {
         {
             return Ok(());
         }
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let Ok(importlib) = sys_modules.get_item("_frozen_importlib", self) else {
             return Ok(());
         };
@@ -666,8 +666,13 @@ impl VirtualMachine {
             source.and_then(|src| get_statement(src, error.location()))
         };
 
+        let single_input_terminator = eof_token.filter(|eof| {
+            eof.raised_at == rustpython_compiler::EofErrorLocation::SingleInputTerminator
+        });
         let msg = if syntax_error_type.is(self.ctx.exceptions.incomplete_input_error) {
             String::from("incomplete input")
+        } else if single_input_terminator.is_some() {
+            String::from("invalid syntax")
         } else {
             error.to_string()
         };
@@ -755,7 +760,11 @@ impl VirtualMachine {
             .expect("SyntaxError construction from internal args is infallible")
             .upcast();
 
-        let (lineno_raw, offset_raw) = error.python_location();
+        let incomplete_terminator = single_input_terminator.filter(|_| allow_incomplete);
+        let (lineno_raw, offset_raw) = incomplete_terminator.map_or_else(
+            || error.python_location(),
+            |eof| (eof.lineno, eof.line.chars().count()),
+        );
         let lineno = self.ctx.new_int(lineno_raw);
         let offset = self.ctx.new_int(offset_raw);
         set_attrs!(
@@ -789,7 +798,9 @@ impl VirtualMachine {
                         .as_deref()
                         .and_then(|line| line.chars().next())
                         .is_some_and(|ch| ch.is_ascii_whitespace()));
-            let (end_lineno, end_offset) = if let Some(eof_token) = eof_token {
+            let (end_lineno, end_offset) = if let Some(eof) = incomplete_terminator {
+                (eof.lineno, -1)
+            } else if let Some(eof_token) = eof_token {
                 (eof_token.lineno, eof_token.end_offset())
             } else if no_end_offset {
                 (end_lineno, -1)

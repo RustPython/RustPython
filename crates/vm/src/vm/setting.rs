@@ -37,6 +37,9 @@ pub struct PyConfig {
 impl PyConfig {
     #[must_use]
     pub fn new(mut settings: Settings, paths: Paths) -> Self {
+        if cfg!(windows) && settings.legacy_windows_fs_encoding {
+            settings.utf8_mode = 0;
+        }
         if settings.utf8_mode < 0 {
             settings.utf8_mode = 1;
         }
@@ -138,11 +141,17 @@ pub struct Settings {
     /// -u, PYTHONUNBUFFERED=x
     pub buffered_stdio: bool,
 
+    /// Standard descriptors closed at executable startup, before runtime sanitization.
+    /// Embeddings normally leave this unset and inspect current descriptors instead.
+    pub closed_stdio: [bool; 3],
+
     /// PYTHONIOENCODING - stdio encoding
     pub stdio_encoding: Option<String>,
     /// PYTHONIOENCODING - stdio error handler
     pub stdio_errors: Option<String>,
     pub utf8_mode: i8,
+    /// Windows-only legacy filesystem bytes codec (PEP 529).
+    pub legacy_windows_fs_encoding: bool,
     /// --check-hash-based-pycs
     pub check_hash_pycs_mode: CheckHashPycsMode,
 
@@ -240,11 +249,13 @@ impl Default for Settings {
             pycache_prefix: None,
             code_debug_ranges: true,
             buffered_stdio: true,
+            closed_stdio: [false; 3],
             check_hash_pycs_mode: CheckHashPycsMode::Default,
             allow_external_library: cfg!(feature = "importlib"),
             stdio_encoding: None,
             stdio_errors: None,
             utf8_mode: -1,
+            legacy_windows_fs_encoding: false,
             int_max_str_digits: 4300,
             cpu_count: None,
             #[cfg(feature = "flame-it")]

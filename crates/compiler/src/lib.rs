@@ -17,6 +17,42 @@ pub use ruff_python_parser as parser;
 pub use rustpython_codegen as codegen;
 pub use rustpython_compiler_core as core;
 
+#[derive(Debug)]
+struct UnicodeNames;
+
+impl parser::UnicodeNameProvider for UnicodeNames {
+    fn prepare(&self) -> Result<(), parser::UnicodeNameProviderUnavailable> {
+        Ok(())
+    }
+
+    fn lookup(&self, name: &[u8]) -> Option<u32> {
+        rustpython_unicode::lookup_character(::core::str::from_utf8(name).ok()?).map(u32::from)
+    }
+}
+
+impl parser::ParseRuntime for UnicodeNames {}
+
+/// Parse with the same Unicode names as the Unicode escape codec, without
+/// importing modules or executing any other interpreter effects.
+#[doc(hidden)]
+#[must_use]
+pub fn parse_with_unicode_names(
+    source: &str,
+    options: parser::ParseOptions,
+) -> parser::Parsed<ast::Mod> {
+    parse_with_name_runtime(source, options, None)
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn parse_with_name_runtime(
+    source: &str,
+    options: parser::ParseOptions,
+    runtime: Option<&dyn parser::ParseRuntime>,
+) -> parser::Parsed<ast::Mod> {
+    parser::parse_unchecked_with_runtime(source, options, runtime.unwrap_or(&UnicodeNames))
+}
+
 #[derive(Error, Debug)]
 pub enum CompileErrorType {
     #[error(transparent)]
@@ -66,6 +102,8 @@ pub enum EofErrorLocation {
     /// From the token to where the tokenizer stopped, as
     /// `RAISE_SYNTAX_ERROR_STARTING_FROM` places it.
     StartingFromToken,
+    /// The synthesized token that cannot terminate a compound single input.
+    SingleInputTerminator,
 }
 
 impl EofToken {
@@ -94,7 +132,9 @@ impl EofToken {
     pub fn offset(&self) -> usize {
         match self.raised_at {
             EofErrorLocation::Tokenizer => self.line.chars().count(),
-            EofErrorLocation::Token | EofErrorLocation::StartingFromToken => 0,
+            EofErrorLocation::Token
+            | EofErrorLocation::StartingFromToken
+            | EofErrorLocation::SingleInputTerminator => 0,
         }
     }
 
@@ -103,7 +143,7 @@ impl EofToken {
     pub fn end_offset(&self) -> isize {
         match self.raised_at {
             EofErrorLocation::Tokenizer => -1,
-            EofErrorLocation::Token => 0,
+            EofErrorLocation::Token | EofErrorLocation::SingleInputTerminator => 0,
             EofErrorLocation::StartingFromToken => self.line.chars().count() as isize,
         }
     }
@@ -336,7 +376,7 @@ fn cpython_parse_diagnostic_override(
         // EOF as `E_LINECONT` instead.
         if matches!(mode, Mode::Exec) && error.location.start().to_usize() == source_text.len() {
             let source_with_newline = format!("{source_text}\n");
-            let parsed = parser::parse_unchecked(
+            let parsed = parse_with_unicode_names(
                 &source_with_newline,
                 parser::ParseOptions::from(parser::Mode::Module),
             );
@@ -383,14 +423,41 @@ fn cpython_parse_diagnostic_override(
         return None;
     }
 
+    // The PEG grammar declines a bare yield or lambda in a restricted
+    // expression position at the keyword. Ruff recovers by parsing the
+    // complete expression and reports its entire range.
+    let rejected_keyword = match error.error {
+        ParseErrorType::InvalidYieldExpressionUsage => Some("yield"),
+        ParseErrorType::InvalidLambdaExpressionUsage => Some("lambda"),
+        _ => None,
+    };
+    if let Some(keyword) = rejected_keyword
+        && let Some(expression) =
+            source_text.get(error.location.start().to_usize()..error.location.end().to_usize())
+        && expression.starts_with(keyword)
+    {
+        let start = error.location.start();
+        let (location, end_location) =
+            source_locations(source_file, start, start + TextSize::of(keyword));
+        return Some(NormalizedParseDiagnostic::new(
+            ParseErrorType::OtherError("invalid syntax".into()),
+            location,
+            end_location,
+        ));
+    }
+
     // CPython's PEG parser collapses a bare "expected an expression" failure
     // into the generic "invalid syntax" message. rustpython-vm's `vm_new.rs`
     // does this same collapse for its own callers; rustpython-compiler has no
-    // vm dependency, so mirror it here.
+    // vm dependency, so mirror it here. CPython also uses the generic
+    // diagnostic when an indented match suite does not begin with a case.
     if matches!(
         &error.error,
         parser::ParseErrorType::ExpectedExpression
             | parser::ParseErrorType::UnexpectedExpressionToken
+    ) || matches!(
+        &error.error,
+        parser::ParseErrorType::OtherError(message) if message == "expected `case` block"
     ) {
         let (loc, end_loc) = adjusted_error_locations(source_file, error.location);
         return Some(NormalizedParseDiagnostic::new(
@@ -428,7 +495,7 @@ fn fails_at_eof_token(error: &parser::ParseError, source: &str, mode: Mode) -> b
         {
             let source = format!("{source}\n");
             let parsed =
-                parser::parse_unchecked(&source, parser::ParseOptions::from(parser::Mode::Module));
+                parse_with_unicode_names(&source, parser::ParseOptions::from(parser::Mode::Module));
             parsed
                 .errors()
                 .first()
@@ -1245,28 +1312,6 @@ pub fn unsupported_grammar_error(ast: &ast::Mod, source_file: &SourceFile) -> Op
     checker.error
 }
 
-fn single_mode_body_error(body: &[ast::Stmt], source_file: &SourceFile) -> Option<CompileError> {
-    let first = body.first()?;
-    let source_code = source_file.to_source_code();
-    let first_start = source_code.source_location(first.range().start(), PositionEncoding::Utf8);
-    let first_end = source_code.source_location(first.range().end(), PositionEncoding::Utf8);
-
-    if is_compound_stmt(first)
-        && first_start.line == first_end.line
-        && !ends_with_line_break(source_file.source_text())
-    {
-        return Some(CompileError::from_source_error(
-            source_file,
-            CpythonDiagnostic::new(
-                "invalid syntax".to_owned(),
-                first.range().start().to_usize(),
-                first.range().start().to_usize(),
-            ),
-        ));
-    }
-    None
-}
-
 /// Converts the first parse error. A tokenizer error that follows an earlier syntax error is
 /// only found by the pass over the rest of the source, so it never asks for more input.
 /// Classify an initial INDENT after expression parsing has failed.
@@ -1327,18 +1372,205 @@ fn first_parse_error(
     )
     .or_else(|| call_argument_unpacking_diagnostic(&parsed, prepared_source, parser_options))
     .or_else(|| unfinished_dict_comprehension_diagnostic(&parsed, parser_options))
-    .map_or_else(
-        || first.clone(),
-        |diagnostic| parser::ParseError {
-            error: ParseErrorType::OtherError(diagnostic.message),
-            location: diagnostic.range,
-        },
-    );
+    .map(|diagnostic| parser::ParseError {
+        error: ParseErrorType::OtherError(diagnostic.message),
+        location: diagnostic.range,
+    })
+    .or_else(|| normalize_raise_parse_error(&parsed))
+    .or_else(|| normalize_starred_slice_parse_error(&parsed))
+    .unwrap_or_else(|| first.clone());
     let mut error = CompileError::from_ruff_parse_error(normalized, source_file, mode);
     if after_syntax_error && let CompileError::Parse(error) = &mut error {
         error.is_unclosed_string = false;
     }
     Err(error)
+}
+
+/// Recover CPython's invalid_starred_expression diagnostic when a grouped
+/// subscript operand fails and the parser then treats its colon as a slice.
+pub fn normalize_starred_slice_parse_error(
+    parsed: &parser::Parsed<ast::Mod>,
+) -> Option<parser::ParseError> {
+    let [first, star_error, rest @ ..] = parsed.errors() else {
+        return None;
+    };
+    if !matches!(
+        first.error,
+        ParseErrorType::ExpectedToken {
+            expected: TokenKind::Rpar,
+            found: TokenKind::Colon
+        } | ParseErrorType::ExpectedExpression
+    ) || !matches!(
+        star_error.error,
+        ParseErrorType::InvalidStarredExpressionUsage
+    ) || !parsed.unsupported_syntax_errors().is_empty()
+        || rest
+            .iter()
+            .any(|error| matches!(error.error, ParseErrorType::Lexical(_)))
+        || star_error.location.end() > first.location.start()
+    {
+        return None;
+    }
+
+    let tokens = parsed.tokens();
+    let star = tokens.partition_point(|token| token.start() < star_error.location.start());
+    if !tokens.get(star).is_some_and(|token| {
+        token.kind() == TokenKind::Star && token.range() == star_error.location
+    }) {
+        return None;
+    }
+    let significant = |token: &&ast::token::Token| !token.kind().is_trivia();
+    let mut before = tokens[..star].iter().rev().filter(significant);
+    let prior = before.next()?;
+    if !matches!(prior.kind(), TokenKind::Lsqb | TokenKind::Comma) {
+        return None;
+    }
+    // The star must begin the item, not be a failed right-hand operand.
+    // Mismatched delimiters are excluded by the lexical-error check above.
+    if prior.kind() == TokenKind::Comma {
+        let mut depth = 0;
+        loop {
+            match before.next()?.kind() {
+                TokenKind::Rsqb | TokenKind::Rpar | TokenKind::Rbrace => depth += 1,
+                TokenKind::Lsqb if depth == 0 => break,
+                TokenKind::Lsqb | TokenKind::Lpar | TokenKind::Lbrace => {
+                    depth = usize::checked_sub(depth, 1)?;
+                }
+                TokenKind::Newline => return None,
+                _ => {}
+            }
+        }
+    }
+    let primary = before.next()?.kind();
+    if !(matches!(
+        primary,
+        TokenKind::Identifier
+            | TokenKind::Int
+            | TokenKind::Float
+            | TokenKind::Complex
+            | TokenKind::String
+            | TokenKind::Ellipsis
+            | TokenKind::Rpar
+            | TokenKind::Rsqb
+            | TokenKind::Rbrace
+    ) || primary.is_soft_keyword()
+        || primary.is_singleton()
+        || primary.is_interpolated_string_end())
+    {
+        return None;
+    }
+
+    let mut after = tokens[star + 1..].iter().filter(significant);
+    if after.next()?.kind() != TokenKind::Lpar {
+        return None;
+    }
+    let mut depth = 1;
+    let mut previous = TokenKind::Lpar;
+    for token in after {
+        let kind = token.kind();
+        if token.range() == first.location && kind == TokenKind::Colon {
+            if matches!(first.error, ParseErrorType::ExpectedExpression)
+                && previous != TokenKind::Lpar
+            {
+                return None;
+            }
+            return Some(parser::ParseError {
+                error: ParseErrorType::OtherError("Invalid star expression".to_owned()),
+                location: first.location,
+            });
+        }
+        if token.start() >= first.location.start() {
+            return None;
+        }
+        match kind {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            TokenKind::Newline => return None,
+            _ => {}
+        }
+        previous = kind;
+    }
+    None
+}
+
+/// Convert the sole parser error for an unparenthesized raise operand to
+/// CPython's generic syntax error at the comma. Other tuple roles and recovery
+/// involving more than one error retain the parser's original diagnostics.
+pub fn normalize_raise_parse_error(
+    parsed: &parser::Parsed<ast::Mod>,
+) -> Option<parser::ParseError> {
+    use ast::visitor::Visitor;
+
+    let [error] = parsed.errors() else {
+        return None;
+    };
+    if !matches!(error.error, ParseErrorType::UnparenthesizedTupleExpression)
+        || !parsed.unsupported_syntax_errors().is_empty()
+    {
+        return None;
+    }
+    let ast::Mod::Module(module) = parsed.syntax() else {
+        return None;
+    };
+
+    struct Statements<'a> {
+        range: ruff_text_size::TextRange,
+        pending: Vec<&'a ast::Stmt>,
+    }
+
+    impl<'a> Visitor<'a> for Statements<'a> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if stmt.range().contains_range(self.range) {
+                self.pending.push(stmt);
+            }
+        }
+
+        fn visit_expr(&mut self, _: &'a ast::Expr) {}
+
+        fn visit_pattern(&mut self, _: &'a ast::Pattern) {}
+    }
+
+    // The recovered tree has not reached AST depth validation, so only collect
+    // immediate child statements per iteration and never recurse into operands.
+    let mut statements = Statements {
+        range: error.location,
+        pending: Vec::new(),
+    };
+    statements.visit_body(&module.body);
+    while let Some(stmt) = statements.pending.pop() {
+        let ast::Stmt::Raise(raise) = stmt else {
+            ast::visitor::walk_stmt(&mut statements, stmt);
+            continue;
+        };
+        let first_end = [raise.exc.as_deref(), raise.cause.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|expr| match expr {
+                ast::Expr::Tuple(tuple)
+                    if !tuple.parenthesized && tuple.range() == error.location =>
+                {
+                    tuple.elts.first().map(Ranged::end)
+                }
+                _ => None,
+            });
+        if let Some(first_end) = first_end {
+            let comma = parsed
+                .tokens()
+                .iter()
+                .take_while(|token| token.start() < error.location.end())
+                .find(|token| token.start() >= first_end && token.kind() == TokenKind::Comma)?;
+            return Some(parser::ParseError {
+                error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+                location: comma.range(),
+            });
+        }
+    }
+    None
 }
 
 // A recovered call never parsed its comprehension clauses. For a narrowly owned
@@ -1415,7 +1647,7 @@ fn call_argument_unpacking_diagnostic(
         return None;
     }
     let slice = prepared_source.get(usize::from(opening.start())..usize::from(closing.end()))?;
-    let reparsed = parser::parse_unchecked(
+    let reparsed = parse_with_unicode_names(
         slice,
         parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(options.target_version()),
@@ -1972,45 +2204,70 @@ pub fn single_mode_multiple_statements_error(
     ))
 }
 
-fn single_mode_source_error(ast: &ast::Mod, source_file: &SourceFile) -> Option<CompileError> {
-    let ast::Mod::Module(module) = ast else {
+/// The interactive grammar consumes a newline after a compound statement.
+/// Ruff's module grammar also synthesizes a newline for the suite at EOF,
+/// so inline suites require a real newline while an indented suite can use
+/// the implicit dedent to finish before the extra interactive newline.
+#[doc(hidden)]
+#[must_use]
+pub fn single_mode_terminator_error(
+    parsed: &parser::Parsed<ast::Mod>,
+    source_file: &SourceFile,
+    dont_imply_dedent: bool,
+) -> Option<CompileError> {
+    let source = source_file.source_text();
+    if source.ends_with(['\n', '\r']) {
+        return None;
+    }
+    let SingleModeStatementBoundary::Compound { end } = single_mode_statement_boundary(parsed)?
+    else {
         return None;
     };
-    single_mode_body_error(&module.body, source_file)
-}
 
-fn ends_with_line_break(source: &str) -> bool {
-    source.ends_with('\n') || source.ends_with('\r')
-}
-
-fn ends_with_implied_dedent(source: &str) -> bool {
-    let mut lexer = parser::lexer::lex(source, parser::Mode::Module);
-    let mut last_kind = TokenKind::EndOfFile;
-    loop {
-        let kind = lexer.next_token();
-        if kind.is_eof() {
-            break;
+    let mut newline = false;
+    let mut dedent = false;
+    for token in parsed
+        .tokens()
+        .iter()
+        .rev()
+        .take_while(|token| token.start() >= end)
+    {
+        match token.kind() {
+            TokenKind::Newline => newline |= !token.range().is_empty(),
+            TokenKind::Dedent => dedent = true,
+            _ => {}
         }
-        last_kind = kind;
     }
-    matches!(last_kind, TokenKind::Dedent)
-}
-
-/// Detect input that only parses because Ruff's lexer closes indentation at EOF.
-///
-/// `PyCF_DONT_IMPLY_DEDENT` is used by `codeop` and interactive compile
-/// paths to keep an indented block incomplete until a terminating newline is seen.
-#[must_use]
-pub fn dont_imply_dedent_source_error(source_file: &SourceFile) -> Option<CompileError> {
-    let source = source_file.source_text();
-    if ends_with_line_break(source) || !ends_with_implied_dedent(source) {
+    let after_suite = &source[end.to_usize()..];
+    if if dedent {
+        !dont_imply_dedent && !after_suite.contains(['\n', '\r'])
+    } else {
+        newline
+    } {
         return None;
     }
+
     let eof = source.len();
-    Some(CompileError::from_source_error(
+    // Keep the direct compiler API's incomplete classification when the
+    // caller explicitly disallows the implied dedent. The VM separately
+    // decides whether to expose IncompleteInputError.
+    let message = if dedent && dont_imply_dedent {
+        "incomplete input"
+    } else {
+        "invalid syntax"
+    };
+    let mut error = CompileError::from_source_error(
         source_file,
-        CpythonDiagnostic::new("incomplete input".to_owned(), eof, eof),
-    ))
+        CpythonDiagnostic::new(message.to_owned(), eof, eof),
+    );
+    if let CompileError::Parse(error) = &mut error {
+        error.eof_token = Some(Box::new(EofToken::new(
+            source,
+            Mode::Single,
+            EofErrorLocation::SingleInputTerminator,
+        )));
+    }
+    Some(error)
 }
 
 /// Find the last unclosed opening bracket in source code.
@@ -2145,7 +2402,7 @@ fn _compile(
     mode: Mode,
     opts: CompileOpts,
 ) -> Result<CodeObject, CompileError> {
-    _compile_with_syntax_warning_handler(source_file, mode, opts, None)
+    _compile_with_syntax_warning_handler(source_file, mode, opts, None, None)
 }
 
 fn _compile_with_syntax_warning_handler<'a>(
@@ -2153,6 +2410,7 @@ fn _compile_with_syntax_warning_handler<'a>(
     mode: Mode,
     opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut compile::SyntaxWarningHandler<'a>>,
+    runtime: Option<&dyn parser::ParseRuntime>,
 ) -> Result<CodeObject, CompileError> {
     let parser_mode = match mode {
         Mode::Exec => parser::Mode::Module,
@@ -2169,7 +2427,7 @@ fn _compile_with_syntax_warning_handler<'a>(
             .contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     pre_parse_source_error(&source_file)?;
-    let parsed = parser::parse_unchecked(barry_source.source(), parser_options.clone());
+    let parsed = parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
     if matches!(mode, Mode::Single)
         && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
     {
@@ -2190,9 +2448,9 @@ fn _compile_with_syntax_warning_handler<'a>(
     {
         return Err(error);
     }
-    if opts.dont_imply_dedent
-        && matches!(mode, Mode::Single)
-        && let Some(error) = dont_imply_dedent_source_error(&source_file)
+    if matches!(mode, Mode::Single)
+        && let Some(error) =
+            single_mode_terminator_error(&parsed, &source_file, opts.dont_imply_dedent)
     {
         return Err(error);
     }
@@ -2204,21 +2462,14 @@ fn _compile_with_syntax_warning_handler<'a>(
     if let Some(error) = unsupported_grammar_error(&ast, &source_file) {
         return Err(error);
     }
-    let single_mode_error = matches!(mode, Mode::Single)
-        .then(|| single_mode_source_error(&ast, &source_file))
-        .flatten();
-    let code = compile::compile_top_with_syntax_warning_handler(
+    compile::compile_top_with_syntax_warning_handler(
         ast,
         source_file,
         mode,
         opts,
         syntax_warning_handler,
     )
-    .map_err(CompileError::from)?;
-    if let Some(error) = single_mode_error {
-        return Err(error);
-    }
-    Ok(code)
+    .map_err(CompileError::from)
 }
 
 #[doc(hidden)]
@@ -2359,7 +2610,7 @@ pub fn prepare_barry_as_flufl_source(
     inherited: bool,
 ) -> BarrySource<'_> {
     let scanned = (inherited || source.contains("barry_as_FLUFL"))
-        .then(|| parser::parse_unchecked(source, parser_options));
+        .then(|| parse_with_unicode_names(source, parser_options));
     let enabled = scanned.as_ref().is_some_and(|scanned| {
         inherited
             || codegen::preprocess::future_features(scanned.syntax())
@@ -2432,7 +2683,7 @@ pub fn interactive_input(
         options.clone(),
         future_features.contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
-    let parsed = parser::parse_unchecked(prepared.source(), options.clone());
+    let parsed = parse_with_unicode_names(prepared.source(), options.clone());
     if let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed) {
         return Err(error);
     }
@@ -2471,10 +2722,34 @@ pub fn compile_with_syntax_warning_handler<'a>(
     opts: CompileOpts,
     syntax_warning_handler: &'a mut compile::SyntaxWarningHandler<'a>,
 ) -> Result<CodeObject, CompileError> {
-    let source = core::normalize_newlines(source);
+    compile_with_name_provider(
+        source,
+        mode,
+        source_path,
+        opts,
+        syntax_warning_handler,
+        None,
+    )
+}
 
+#[doc(hidden)]
+pub fn compile_with_name_provider<'a>(
+    source: &str,
+    mode: Mode,
+    source_path: &str,
+    opts: CompileOpts,
+    syntax_warning_handler: &'a mut compile::SyntaxWarningHandler<'a>,
+    runtime: Option<&dyn parser::ParseRuntime>,
+) -> Result<CodeObject, CompileError> {
+    let source = core::normalize_newlines(source);
     let source_file = SourceFileBuilder::new(source_path, source).finish();
-    _compile_with_syntax_warning_handler(source_file, mode, opts, Some(syntax_warning_handler))
+    _compile_with_syntax_warning_handler(
+        source_file,
+        mode,
+        opts,
+        Some(syntax_warning_handler),
+        runtime,
+    )
 }
 
 pub fn compile_symtable(
@@ -2482,9 +2757,19 @@ pub fn compile_symtable(
     mode: Mode,
     source_path: &str,
 ) -> Result<symboltable::SymbolTable, CompileError> {
+    compile_symtable_with_name_provider(source, mode, source_path, None)
+}
+
+#[doc(hidden)]
+pub fn compile_symtable_with_name_provider(
+    source: &str,
+    mode: Mode,
+    source_path: &str,
+    runtime: Option<&dyn parser::ParseRuntime>,
+) -> Result<symboltable::SymbolTable, CompileError> {
     let source = core::normalize_newlines(source);
     let source_file = SourceFileBuilder::new(source_path, source).finish();
-    _compile_symtable(source_file, mode)
+    compile_symtable_source(source_file, mode, runtime)
 }
 
 /// Bring a module into the shape the symbol table is built from.
@@ -2530,6 +2815,14 @@ pub fn _compile_symtable(
     source_file: SourceFile,
     mode: Mode,
 ) -> Result<symboltable::SymbolTable, CompileError> {
+    compile_symtable_source(source_file, mode, None)
+}
+
+fn compile_symtable_source(
+    source_file: SourceFile,
+    mode: Mode,
+    runtime: Option<&dyn parser::ParseRuntime>,
+) -> Result<symboltable::SymbolTable, CompileError> {
     let parser_mode = match mode {
         Mode::Exec | Mode::Single | Mode::BlockExpr => parser::Mode::Module,
         Mode::Eval => parser::Mode::Expression,
@@ -2541,7 +2834,7 @@ pub fn _compile_symtable(
         Mode::Exec | Mode::Single | Mode::BlockExpr => {
             pre_parse_source_error(&source_file)?;
             let parsed =
-                ruff_python_parser::parse_unchecked(barry_source.source(), parser_options.clone());
+                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
             if matches!(mode, Mode::Single)
                 && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
             {
@@ -2562,17 +2855,17 @@ pub fn _compile_symtable(
             {
                 return Err(error);
             }
+            if matches!(mode, Mode::Single)
+                && let Some(error) = single_mode_terminator_error(&ast, &source_file, false)
+            {
+                return Err(error);
+            }
             let ast = ast.into_syntax();
             too_deeply_nested_error(&ast, &source_file, CompileOpts::default().recursion_limit)?;
             if let Some(error) = unsupported_grammar_error(&ast, &source_file) {
                 return Err(error);
             }
             let ast = ast.expect_module();
-            if matches!(mode, Mode::Single)
-                && let Some(error) = single_mode_body_error(&ast.body, &source_file)
-            {
-                return Err(error);
-            }
             let mut ast = ast;
             symtable_preprocess_module(&mut ast, &source_file)?;
             symboltable::SymbolTable::scan_program(&ast, source_file.clone())
@@ -2580,7 +2873,7 @@ pub fn _compile_symtable(
         Mode::Eval => {
             pre_parse_source_error(&source_file)?;
             let parsed =
-                ruff_python_parser::parse_unchecked(barry_source.source(), parser_options.clone());
+                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
             if let Some(error) = barry_source.diagnostic(parsed.errors().first(), &source_file) {
                 return Err(error);
             }

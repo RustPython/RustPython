@@ -814,13 +814,11 @@ fn generate_numeric_value(
     if let Some(mut start) = iter.next() {
         let mut end = start;
         for ch in iter {
-            if ch == end + 1 {
-                end = ch;
-            } else {
+            if ch != end + 1 {
                 none_diffs.push((start, end));
                 start = ch;
-                end = ch;
             }
+            end = ch;
         }
         none_diffs.push((start, end));
     }
@@ -1026,15 +1024,14 @@ fn combining_class_3_2() {
         );
         let id: u8 = field.parse().unwrap();
         if id != 0 {
-            let value = format!("CanonicalCombiningClass::from_icu4c_value({id})");
-            values.push((line.start, line.end, value));
+            values.push((line.start, line.end, id));
         }
     }
 
     write_slice_display(
         &mut writer,
         "COMBINING_CLASS",
-        "(u32, u32, CanonicalCombiningClass)",
+        "(u32, u32, u8)",
         &mut values,
     );
 }
