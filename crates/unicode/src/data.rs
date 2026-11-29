@@ -53,7 +53,7 @@ const BIDI_CLASS_DIFF: &[(u32, u32, BidiClass)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
 const BIDI_MIRRORED: &[(u32, u32)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
-const COMBINING_CLASS: &[(u32, u32, CanonicalCombiningClass)] = &[];
+const COMBINING_CLASS: &[(u32, u32, u8)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
 const EAST_ASIAN_WIDTH: &[(u32, u32, EastAsianWidth)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
@@ -434,19 +434,16 @@ impl Ucd {
 
     #[must_use]
     pub fn combining(&self, c: CodePoint) -> u8 {
-        let class = c
-            .to_char()
-            .and_then(|c| {
-                if self.modern {
-                    Some(CanonicalCombiningClass::for_char(c))
-                } else {
-                    cold_path();
-                    lookup_table(COMBINING_CLASS, c)
-                }
-            })
-            .unwrap_or(CanonicalCombiningClass::NotReordered);
-        // ICU exposes this one-byte property through its common u16 conversion.
-        u16::from(class) as u8
+        let Some(c) = c.to_char() else {
+            return 0;
+        };
+        if self.modern {
+            // ICU exposes this one-byte property through its common u16 conversion.
+            u16::from(CanonicalCombiningClass::for_char(c)) as u8
+        } else {
+            cold_path();
+            lookup_table(COMBINING_CLASS, c).unwrap_or(0)
+        }
     }
 
     #[must_use]
@@ -565,9 +562,11 @@ mod tests {
     use rustpython_wtf8::CodePoint;
 
     use super::{
-        CAPI_ALIAS_NAMES, CAPI_SEQUENCE_NAMES, LookupResult, Ucd, character_name, lookup_character,
-        lookup_name, name_for_namereplace,
+        CAPI_ALIAS_NAMES, CAPI_SEQUENCE_NAMES, Ucd, character_name, lookup_character,
+        name_for_namereplace,
     };
+    #[cfg(feature = "ucd_3_2_0")]
+    use super::{LookupResult, lookup_name};
 
     fn cp(ch: char) -> CodePoint {
         CodePoint::from(ch)
