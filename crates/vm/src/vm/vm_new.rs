@@ -2,6 +2,7 @@
 use ruff_python_parser::{LexicalErrorType, ParseErrorType};
 
 use rustpython_common::wtf8::Wtf8Buf;
+#[cfg(any(feature = "parser", feature = "compiler"))]
 use rustpython_compiler_core::SourceLocation;
 
 use core::ops::RangeInclusive;
@@ -9,12 +10,14 @@ use core::ops::RangeInclusive;
 #[cfg(feature = "parser")]
 use rustpython_compiler::is_blank_python_source;
 
+#[cfg(any(feature = "parser", feature = "compiler"))]
+use crate::builtins::PySyntaxError;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         PyAttributeError, PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef,
         PyImportError, PyMemoryError, PyModule, PyNameError, PyOSError, PyStopIteration, PyStrRef,
-        PySyntaxError, PySystemExit, PyType, PyTypeRef,
+        PySystemExit, PyType, PyTypeRef,
         builtin_func::PyNativeFunction,
         code::{IntoCodeObject, PyCode},
         descriptor::PyMethodDescriptor,

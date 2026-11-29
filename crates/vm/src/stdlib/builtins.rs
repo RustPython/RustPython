@@ -18,7 +18,6 @@ mod builtins {
             list::{PyList, PyListRef, SortOptions},
             try_bigint_to_f64,
         },
-        bytecode,
         common::hash::PyHash,
         function::{
             ArgCallable, ArgIndex, ArgIntoBool, ArgMapping, ArgNulFreeStr, ArgSpec,
@@ -29,6 +28,10 @@ mod builtins {
         py_io,
         readline::ReadlineResult,
         types::PyComparisonOp,
+    };
+    #[cfg(feature = "parser")]
+    use crate::{
+        bytecode,
         vm::compile_mode::{CompileStart, CompilerFlags, compile_future_features_from_flags},
     };
     use itertools::Itertools;
@@ -137,6 +140,7 @@ mod builtins {
         _feature_version: i32,
     }
 
+    #[cfg(feature = "parser")]
     fn merge_compile_future_features(
         flags: i32,
         dont_inherit: bool,

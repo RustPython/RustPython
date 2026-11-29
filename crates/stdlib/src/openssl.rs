@@ -405,6 +405,7 @@ mod _ssl {
             .and_then(|obj| obj2py(obj, vm))
     }
 
+    #[cfg(not(all(openssl_vendored, not(target_arch = "wasm32"))))]
     fn path_from_cstr(c: &CStr) -> PathBuf {
         #[cfg(unix)]
         {
@@ -417,6 +418,7 @@ mod _ssl {
         }
     }
 
+    #[cfg(not(all(openssl_vendored, not(target_arch = "wasm32"))))]
     fn openssl_default_cert_paths() -> (PathBuf, PathBuf) {
         (
             path_from_cstr(unsafe { CStr::from_ptr(sys::X509_get_default_cert_file()) }),
