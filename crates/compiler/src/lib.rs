@@ -40,7 +40,7 @@ pub fn parse_with_unicode_names(
     source: &str,
     options: parser::ParseOptions,
 ) -> parser::Parsed<ast::Mod> {
-    parse_with_name_runtime(source, options, None, false)
+    parse_with_name_runtime(source, options, None)
 }
 
 #[doc(hidden)]
@@ -49,40 +49,7 @@ pub fn parse_with_name_runtime(
     source: &str,
     options: parser::ParseOptions,
     runtime: Option<&dyn parser::ParseRuntime>,
-    single: bool,
 ) -> parser::Parsed<ast::Mod> {
-    if single
-        && let Some(runtime) = runtime
-        && source.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
-        && source.contains(r"\N")
-    {
-        let scanned = parse_with_unicode_names(source, options.clone());
-        if let Some(SingleModeStatementBoundary::Simple { end, .. }) =
-            single_mode_statement_boundary(&scanned)
-            && let Some(prefix) = source.get(..end.to_usize())
-            && scanned.tokens().iter().any(|token| {
-                token.start() >= end
-                    && !matches!(
-                        token.kind(),
-                        TokenKind::Newline
-                            | TokenKind::NonLogicalNewline
-                            | TokenKind::Comment
-                            | TokenKind::EndOfFile
-                    )
-            })
-        {
-            // CPython decodes only the first logical statement before
-            // diagnosing extra input. Run its effects against that prefix;
-            // keep the full pure tree for the multiple-statement diagnostic.
-            if prefix.contains(r"\N") {
-                let first = parser::parse_unchecked_with_runtime(prefix, options, runtime);
-                if !first.has_valid_syntax() {
-                    return first;
-                }
-            }
-            return scanned;
-        }
-    }
     parser::parse_unchecked_with_runtime(source, options, runtime.unwrap_or(&UnicodeNames))
 }
 
@@ -2453,12 +2420,7 @@ fn _compile_with_syntax_warning_handler<'a>(
             .contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     pre_parse_source_error(&source_file)?;
-    let parsed = parse_with_name_runtime(
-        barry_source.source(),
-        parser_options.clone(),
-        runtime,
-        matches!(mode, Mode::Single),
-    );
+    let parsed = parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
     if matches!(mode, Mode::Single)
         && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
     {
@@ -2871,12 +2833,8 @@ fn compile_symtable_source(
     let res = match mode {
         Mode::Exec | Mode::Single | Mode::BlockExpr => {
             pre_parse_source_error(&source_file)?;
-            let parsed = parse_with_name_runtime(
-                barry_source.source(),
-                parser_options.clone(),
-                runtime,
-                matches!(mode, Mode::Single),
-            );
+            let parsed =
+                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
             if matches!(mode, Mode::Single)
                 && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
             {
@@ -2914,12 +2872,8 @@ fn compile_symtable_source(
         }
         Mode::Eval => {
             pre_parse_source_error(&source_file)?;
-            let parsed = parse_with_name_runtime(
-                barry_source.source(),
-                parser_options.clone(),
-                runtime,
-                false,
-            );
+            let parsed =
+                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
             if let Some(error) = barry_source.diagnostic(parsed.errors().first(), &source_file) {
                 return Err(error);
             }

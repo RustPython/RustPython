@@ -59,15 +59,35 @@ impl VirtualMachine {
 mod parser {
     use super::VirtualMachine;
     use core::{cell::OnceCell, fmt};
-    use ruff_python_parser::{ParseRuntime, UnicodeNameProvider, UnicodeNameProviderUnavailable};
+    use ruff_python_ast::AnyStringFlags;
+    use ruff_python_parser::{
+        ParseError, ParseRuntime, UnicodeNameProvider, UnicodeNameProviderUnavailable,
+    };
+    use ruff_text_size::TextRange;
 
-    type LiteralWarning<'a> =
-        dyn Fn(ruff_text_size::TextRange) -> Result<(), ruff_python_parser::ParseError> + 'a;
+    #[cfg(feature = "rustpython-compiler")]
+    use crate::{Py, PyObject, builtins::PyStr, vm::VmCompileError};
+    #[cfg(feature = "rustpython-compiler")]
+    use core::cell::{Cell, RefCell};
+    #[cfg(feature = "rustpython-compiler")]
+    use ruff_python_parser::ParseErrorType;
+
+    #[cfg(feature = "rustpython-compiler")]
+    struct LiteralEscapeWarnings<'a> {
+        source: &'a str,
+        filename: &'a str,
+        original_filename: Option<&'a Py<PyStr>>,
+        module: Option<&'a PyObject>,
+        implicit_final_newline: bool,
+        emitted: RefCell<alloc::collections::BTreeSet<usize>>,
+        escalated: &'a Cell<Option<VmCompileError>>,
+    }
 
     pub(crate) struct ParserUnicodeNames<'a> {
         vm: &'a VirtualMachine,
         loaded: OnceCell<Result<(), UnicodeNameProviderUnavailable>>,
-        warn_literal: Option<&'a LiteralWarning<'a>>,
+        #[cfg(feature = "rustpython-compiler")]
+        escape_warnings: Option<LiteralEscapeWarnings<'a>>,
     }
 
     impl<'a> ParserUnicodeNames<'a> {
@@ -75,12 +95,30 @@ mod parser {
             Self {
                 vm,
                 loaded: OnceCell::new(),
-                warn_literal: None,
+                #[cfg(feature = "rustpython-compiler")]
+                escape_warnings: None,
             }
         }
 
-        pub(crate) fn with_literal_warning(mut self, warn: &'a LiteralWarning<'a>) -> Self {
-            self.warn_literal = Some(warn);
+        #[cfg(feature = "rustpython-compiler")]
+        pub(crate) fn with_escape_warnings(
+            mut self,
+            source: &'a str,
+            filename: &'a str,
+            original_filename: Option<&'a Py<PyStr>>,
+            module: Option<&'a PyObject>,
+            implicit_final_newline: bool,
+            escalated: &'a Cell<Option<VmCompileError>>,
+        ) -> Self {
+            self.escape_warnings = Some(LiteralEscapeWarnings {
+                source,
+                filename,
+                original_filename,
+                module,
+                implicit_final_newline,
+                emitted: RefCell::new(alloc::collections::BTreeSet::new()),
+                escalated,
+            });
             self
         }
     }
@@ -109,12 +147,33 @@ mod parser {
         fn literal_decoded(
             &self,
             _source: &str,
-            _flags: ruff_python_ast::AnyStringFlags,
-            range: ruff_text_size::TextRange,
-        ) -> Result<(), ruff_python_parser::ParseError> {
-            if let Some(warn) = self.warn_literal {
-                warn(range)?;
+            flags: AnyStringFlags,
+            range: TextRange,
+        ) -> Result<(), ParseError> {
+            #[cfg(feature = "rustpython-compiler")]
+            if let Some(ctx) = &self.escape_warnings {
+                return match self.vm.warn_decoded_string_literal(
+                    ctx.source,
+                    flags,
+                    range,
+                    ctx.filename,
+                    ctx.original_filename,
+                    ctx.module,
+                    ctx.implicit_final_newline,
+                    &ctx.emitted,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        ctx.escalated.set(Some(error));
+                        Err(ParseError {
+                            error: ParseErrorType::OtherError(String::new()),
+                            location: range,
+                        })
+                    }
+                };
             }
+            #[cfg(not(feature = "rustpython-compiler"))]
+            let _ = (flags, range);
             Ok(())
         }
     }

@@ -1901,7 +1901,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         barry_source.source(),
         options,
         runtime.map(|runtime| runtime as &dyn parser::ParseRuntime),
-        interactive,
     );
     let type_comment_source =
         type_comments.then(|| TypeCommentSource::new(source, parsed.tokens()));
