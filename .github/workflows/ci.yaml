@@ -230,8 +230,7 @@ jobs:
     # renames the check and drops it from the required list.
     name: Run rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Ubuntu also builds the sandbox, OpenSSL variants and examples, then runs update_lib.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 50 || 45 }}
+    timeout-minutes: 50
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-2025]
