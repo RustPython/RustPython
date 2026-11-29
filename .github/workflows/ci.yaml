@@ -356,17 +356,16 @@ jobs:
 
       - name: Build example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
+        # Keep the examples standalone but reuse compatible artifacts in the CI cache.
         run: |
-          cargo build --manifest-path example_projects/barebone/Cargo.toml
-          cargo build --manifest-path example_projects/frozen_stdlib/Cargo.toml
-        env:
-          CARGO_TARGET_DIR: example_projects/target
+          cargo build --target-dir target --manifest-path example_projects/barebone/Cargo.toml
+          cargo build --target-dir target --manifest-path example_projects/frozen_stdlib/Cargo.toml
 
       - name: Run example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
-          example_projects/target/debug/example-barebone
-          example_projects/target/debug/example_frozen_stdlib
+          target/debug/example-barebone
+          target/debug/example_frozen_stdlib
 
       - name: Build rustpython for update_lib tests
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
