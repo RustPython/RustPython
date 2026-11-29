@@ -2231,11 +2231,16 @@ impl FrameObject {
             .code()
             .flags
             .contains(bytecode::CodeFlags::OPTIMIZED);
-        if !is_optimized && !self.has_hidden_local_slots() {
+        // Constructing an optimized frame's proxy need not inspect its live
+        // slots. The proxy still checks thread ownership when used.
+        if is_optimized {
+            return Ok(true);
+        }
+        if !self.has_hidden_local_slots() {
             return Ok(false);
         }
         self.check_locals_access(vm)?;
-        Ok(is_optimized || self.has_active_hidden_locals())
+        Ok(self.has_active_hidden_locals())
     }
 
     /// Reject locals access for a frame that is executing on another thread.
