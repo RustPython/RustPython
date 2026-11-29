@@ -80,11 +80,90 @@ impl VmCompileError {
     ) -> PyBaseExceptionRef {
         match self {
             Self::Compile(err) => {
+                #[cfg(feature = "parser")]
+                if let CompileError::Parse(parse_error) = &err
+                    && let Some(source) = source
+                    && let Some(exception) = vm.format_spec_decode_error(
+                        &parse_error.error,
+                        parse_error.raw_location,
+                        source,
+                    )
+                {
+                    return exception;
+                }
                 vm.new_syntax_error_maybe_incomplete(&err, source, allow_incomplete)
             }
             Self::Warning(err) => err.into_pyexception(vm, source),
             Self::Exception(error) => error,
         }
+    }
+}
+
+#[cfg(feature = "parser")]
+impl VirtualMachine {
+    /// The format-spec grammar propagates decoder exceptions directly; unlike
+    /// the joined string's action it does not wrap them in SyntaxError.
+    pub(crate) fn format_spec_decode_error(
+        &self,
+        error: &ruff_python_parser::ParseErrorType,
+        range: ruff_text_size::TextRange,
+        source: &str,
+    ) -> Option<PyBaseExceptionRef> {
+        use core::fmt::Write as _;
+        use ruff_python_parser::{LexicalErrorType, ParseErrorType};
+
+        let ParseErrorType::Lexical(LexicalErrorType::FormatSpecDecodeError(error)) = error else {
+            return None;
+        };
+        if matches!(**error, LexicalErrorType::UnicodeNameProviderUnavailable) {
+            // The original decode has already tried importing unicodedata.
+            return Some(
+                self.new_exception_msg(
+                    self.ctx.exceptions.unicode_error.to_owned(),
+                    ruff_python_parser::UnicodeNameProviderUnavailable
+                        .to_string()
+                        .into(),
+                ),
+            );
+        }
+        let LexicalErrorType::UnicodeEscapeError { kind, start, end } = **error else {
+            return None;
+        };
+        let source = compiler::core::normalize_newlines(source);
+        let part = source.get(range.start().to_usize()..range.end().to_usize())?;
+        // Parser/string_parser.c, decode_unicode_with_escapes(): the decoder's
+        // exception object owns the expanded ASCII input, not UTF-8 bytes.
+        let mut encoded = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(mut ch) = chars.next() {
+            if ch == '\\' {
+                encoded.push(ch);
+                match chars.next() {
+                    Some(next) => {
+                        if !next.is_ascii() {
+                            encoded.push_str("u005c");
+                        }
+                        ch = next;
+                    }
+                    None => {
+                        encoded.push_str("u005c");
+                        break;
+                    }
+                }
+            }
+            if ch.is_ascii() {
+                encoded.push(ch);
+            } else {
+                write!(&mut encoded, "\\U{:08x}", u32::from(ch)).unwrap();
+            }
+        }
+        Some(self.new_unicode_decode_error(
+            self.ctx.new_str("unicodeescape"),
+            self.ctx.new_bytes(encoded.into_bytes()),
+            start as usize,
+            end as usize + 1,
+            self.ctx.new_str(kind.to_string()),
+        ))
     }
 }
 
@@ -569,6 +648,10 @@ impl VirtualMachine {
                         .contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
                     type_comments,
                     require_relative_import: false,
+                    // FuncType input is parsed as fragments, not one module, so
+                    // the decode hook does not see every literal. Keep the
+                    // collector's parser-origin warnings on this path.
+                    emit_parser_escapes: matches!(start, CompileStart::FuncType),
                 },
             )
             .map_err(|warning| {
@@ -592,6 +675,9 @@ impl VirtualMachine {
             .map_err(VmCompileError::Warning)
         };
         if is_ast_only {
+            let to_exception = |error: VmCompileError| {
+                error.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
+            };
             if start == CompileStart::FuncType {
                 return _ast::parse_func_type(
                     self,
@@ -601,9 +687,7 @@ impl VirtualMachine {
                     target_version,
                     &mut emit_ast_warning,
                 )
-                .map_err(|e| {
-                    e.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
-                });
+                .map_err(to_exception);
             }
             let (parser_mode, interactive) = match start {
                 CompileStart::Single => (ruff_python_parser::Mode::Module, true),
@@ -611,24 +695,33 @@ impl VirtualMachine {
                 CompileStart::Eval => (ruff_python_parser::Mode::Expression, false),
                 CompileStart::FuncType => unreachable!(),
             };
-            let parsed = _ast::parse(
-                self,
-                source,
-                filename,
-                parser_mode,
-                optimize,
-                target_version,
-                type_comments,
-                optimized_ast,
-                interactive,
-                future_features,
-                dont_imply_dedent,
-                None,
-                &mut emit_ast_warning,
-            )
-            .map_err(|e| {
-                e.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
-            })?;
+            let parsed = self
+                .with_literal_escape_runtime(
+                    source,
+                    filename,
+                    None,
+                    module.map(AsObject::as_object),
+                    matches!(start, CompileStart::File),
+                    |runtime| {
+                        _ast::parse(
+                            self,
+                            Some(runtime),
+                            source,
+                            filename,
+                            parser_mode,
+                            optimize,
+                            target_version,
+                            type_comments,
+                            optimized_ast,
+                            interactive,
+                            future_features,
+                            dont_imply_dedent,
+                            None,
+                            &mut emit_ast_warning,
+                        )
+                    },
+                )
+                .map_err(to_exception)?;
             if start == CompileStart::Single {
                 return _ast::wrap_interactive(self, &parsed);
             }
@@ -645,6 +738,7 @@ impl VirtualMachine {
             };
             let validation = _ast::parse(
                 self,
+                None,
                 source,
                 filename,
                 parser_mode,
@@ -681,6 +775,7 @@ impl VirtualMachine {
                                 .contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
                             type_comments: true,
                             require_relative_import: type_comment_error_offset.is_none(),
+                            emit_parser_escapes: true,
                         },
                     )
                     .map_err(|warning| {
@@ -773,12 +868,32 @@ impl VirtualMachine {
                 Some(original_filename),
                 module,
                 start,
-                escape_warnings::AstParserWarningOptions::default(),
+                escape_warnings::AstParserWarningOptions {
+                    emit_parser_escapes: false,
+                    ..Default::default()
+                },
             )
             .map_err(VmCompileError::Warning)?;
+            self.with_literal_escape_runtime(
+                source,
+                filename,
+                Some(original_filename),
+                module.map(AsObject::as_object),
+                matches!(mode, compiler::Mode::Exec),
+                |runtime| {
+                    compiler::compile_symtable_with_name_provider(
+                        source,
+                        mode,
+                        filename,
+                        Some(runtime),
+                    )
+                    .map_err(VmCompileError::Compile)
+                },
+            )
         }
         #[cfg(not(feature = "parser"))]
         let _ = (module, original_filename);
+        #[cfg(not(feature = "parser"))]
         compiler::compile_symtable(source, mode, filename).map_err(VmCompileError::Compile)
     }
 
@@ -887,6 +1002,32 @@ impl VirtualMachine {
         )
     }
 
+    #[cfg(feature = "parser")]
+    fn with_literal_escape_runtime<T>(
+        &self,
+        source: &str,
+        filename: &str,
+        original_filename: Option<&Py<PyStr>>,
+        module: Option<&PyObject>,
+        implicit_final_newline: bool,
+        f: impl FnOnce(&crate::unicode_names::ParserUnicodeNames<'_>) -> Result<T, VmCompileError>,
+    ) -> Result<T, VmCompileError> {
+        let escalated = core::cell::Cell::new(None);
+        let runtime = crate::unicode_names::ParserUnicodeNames::new(self).with_escape_warnings(
+            source,
+            filename,
+            original_filename,
+            module,
+            implicit_final_newline,
+            &escalated,
+        );
+        let result = f(&runtime);
+        match escalated.take() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
     fn compile_after_parser_warnings_object(
         &self,
         source: &str,
@@ -899,13 +1040,21 @@ impl VirtualMachine {
         #[cfg(not(feature = "parser"))]
         let _ = module;
         #[cfg(feature = "parser")]
-        let code = {
-            // A warning the filter escalates to an exception is stashed here so
-            // its precise category survives; codegen only sees an abort marker.
-            let escalated: core::cell::Cell<Option<CompileWarningError>> =
-                core::cell::Cell::new(None);
-            let mut syntax_warning_handler = |location, message| {
-                escape_warnings::warn_syntax_at_location(filename, module, location, message, self)
+        let code = self.with_literal_escape_runtime(
+            source,
+            source_path.as_ref(),
+            Some(filename),
+            module,
+            matches!(mode, compiler::Mode::Exec),
+            |runtime| {
+                // A warning the filter escalates to an exception is stashed here so
+                // its precise category survives; codegen only sees an abort marker.
+                let escalated: core::cell::Cell<Option<CompileWarningError>> =
+                    core::cell::Cell::new(None);
+                let mut syntax_warning_handler = |location, message| {
+                    escape_warnings::warn_syntax_at_location(
+                        filename, module, location, message, self,
+                    )
                     .map_err(|warning| {
                         escalated.set(Some(warning));
                         // Recovered below via `escalated`, so this is never surfaced.
@@ -918,24 +1067,25 @@ impl VirtualMachine {
                             source_path: source_path.to_string(),
                         }
                     })
-            };
-            let result = compiler::compile_with_syntax_warning_handler(
-                source,
-                mode,
-                &source_path,
-                opts,
-                &mut syntax_warning_handler,
-            );
-            match escalated.take() {
-                Some(warning) => return Err(VmCompileError::Warning(warning)),
-                None => result,
-            }
-        };
+                };
+                let result = compiler::compile_with_name_provider(
+                    source,
+                    mode,
+                    source_path.as_ref(),
+                    opts,
+                    &mut syntax_warning_handler,
+                    Some(runtime),
+                );
+                match escalated.take() {
+                    Some(warning) => Err(VmCompileError::Warning(warning)),
+                    None => result.map_err(VmCompileError::Compile),
+                }
+            },
+        )?;
         #[cfg(not(feature = "parser"))]
-        let code = compiler::compile(source, mode, &source_path, opts);
-        let code = code
-            .map(|code| PyCode::new_ref_from_bytecode(self, code))
-            .map_err(VmCompileError::Compile)?;
+        let code =
+            compiler::compile(source, mode, &source_path, opts).map_err(VmCompileError::Compile)?;
+        let code = PyCode::new_ref_from_bytecode(self, code);
         // The parser's UTF-8 diagnostic label is not the Python filename.
         // Preserve the original in all nested runtime code objects.
         if !filename.is_utf8() {
@@ -959,7 +1109,7 @@ mod escape_warnings {
     use super::*;
     use crate::warn;
     use ruff_python_ast::{
-        self as ast,
+        self as ast, AnyStringFlags,
         token::{Token, TokenKind, Tokens},
         visitor::Visitor,
     };
@@ -2801,7 +2951,7 @@ mod escape_warnings {
                 options.clone(),
                 inherited_barry_as_flufl,
             );
-            let parsed = ruff_python_parser::parse_unchecked(barry_source.source(), options);
+            let parsed = compiler::parse_with_unicode_names(barry_source.source(), options);
             let first_error = parsed
                 .errors()
                 .iter()
@@ -2943,11 +3093,25 @@ mod escape_warnings {
         }
     }
 
-    #[derive(Default)]
     pub(super) struct AstParserWarningOptions {
         pub(super) inherited_barry_as_flufl: bool,
         pub(super) type_comments: bool,
         pub(super) require_relative_import: bool,
+        /// When false, parser-origin string-escape warnings are recorded for
+        /// AST callback deduplication but not emitted; the parse runtime emits
+        /// them as each literal is decoded.
+        pub(super) emit_parser_escapes: bool,
+    }
+
+    impl Default for AstParserWarningOptions {
+        fn default() -> Self {
+            Self {
+                inherited_barry_as_flufl: false,
+                type_comments: false,
+                require_relative_import: false,
+                emit_parser_escapes: true,
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2961,10 +3125,12 @@ mod escape_warnings {
             emitted_escapes: &'a [usize],
             tokenizer_recovery: bool,
             original_filename: &'a Py<PyStr>,
+            skip_parser_escapes: bool,
         },
         Ast {
             tokenizer_recovery: bool,
             original_filename: Option<&'a Py<PyStr>>,
+            skip_parser_escapes: bool,
         },
         Interactive(&'a mut super::InteractiveWarnings),
     }
@@ -3024,6 +3190,7 @@ mod escape_warnings {
                     emitted_escapes,
                     tokenizer_recovery: true,
                     original_filename,
+                    skip_parser_escapes: true,
                 },
             )
             .map(|_| ())
@@ -3050,6 +3217,7 @@ mod escape_warnings {
                     emitted_escapes: &[],
                     tokenizer_recovery: false,
                     original_filename,
+                    skip_parser_escapes: false,
                 },
             )
             .map(|_| ())
@@ -3069,9 +3237,9 @@ mod escape_warnings {
                 return Ok(());
             }
             let mut warnings = Vec::new();
-            if let Ok(parsed) =
-                ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
-            {
+            let parsed =
+                compiler::parse_with_unicode_names(source, ruff_python_parser::Mode::Module.into());
+            if parsed.has_valid_syntax() {
                 let mut visitor = EscapeWarningVisitor {
                     source,
                     warnings: &mut warnings,
@@ -3111,6 +3279,7 @@ mod escape_warnings {
                     emitted_escapes,
                     tokenizer_recovery: false,
                     original_filename,
+                    skip_parser_escapes: true,
                 },
             )
             .map(|_| ())
@@ -3167,6 +3336,7 @@ mod escape_warnings {
                             CompileStart::File | CompileStart::Eval | CompileStart::Single
                         ),
                     original_filename,
+                    skip_parser_escapes: !options.emit_parser_escapes,
                 },
             )
         }
@@ -3213,24 +3383,40 @@ mod escape_warnings {
                 single: single_boundary,
                 type_comment_error_offset,
             } = boundaries;
-            let (emitted_escapes, ast_tokenizer_recovery, original_filename, mut interactive) =
-                match emission {
-                    WarningEmission::Standard {
-                        emitted_escapes,
-                        tokenizer_recovery,
-                        original_filename,
-                    } => (
-                        emitted_escapes,
-                        tokenizer_recovery,
-                        Some(original_filename),
-                        None,
-                    ),
-                    WarningEmission::Ast {
-                        tokenizer_recovery,
-                        original_filename,
-                    } => (&[][..], tokenizer_recovery, original_filename, None),
-                    WarningEmission::Interactive(emitted) => (&[][..], false, None, Some(emitted)),
-                };
+            let (
+                emitted_escapes,
+                ast_tokenizer_recovery,
+                original_filename,
+                mut interactive,
+                skip_parser_escapes,
+            ) = match emission {
+                WarningEmission::Standard {
+                    emitted_escapes,
+                    tokenizer_recovery,
+                    original_filename,
+                    skip_parser_escapes,
+                } => (
+                    emitted_escapes,
+                    tokenizer_recovery,
+                    Some(original_filename),
+                    None,
+                    skip_parser_escapes,
+                ),
+                WarningEmission::Ast {
+                    tokenizer_recovery,
+                    original_filename,
+                    skip_parser_escapes,
+                } => (
+                    &[][..],
+                    tokenizer_recovery,
+                    original_filename,
+                    None,
+                    skip_parser_escapes,
+                ),
+                WarningEmission::Interactive(emitted) => {
+                    (&[][..], false, None, Some(emitted), true)
+                }
+            };
             let mut considered_escapes = alloc::collections::BTreeSet::new();
             let mut parser_error: Option<CompileWarningError> = None;
             for warning in warnings {
@@ -3368,6 +3554,9 @@ mod escape_warnings {
                         if !considered_escapes.insert(offset) {
                             continue;
                         }
+                        if skip_parser_escapes && origin == EscapeOrigin::Parser {
+                            continue;
+                        }
                         if emitted_escapes.binary_search(&offset).is_err() {
                             let result = warn_invalid_escape_sequence_at(
                                 source,
@@ -3468,6 +3657,97 @@ mod escape_warnings {
             // AST warning callbacks use binary search on these source offsets,
             // which need not be emitted in source order.
             Ok(considered_escapes.into_iter().collect())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn warn_decoded_string_literal(
+            &self,
+            source: &str,
+            flags: AnyStringFlags,
+            range: TextRange,
+            filename: &str,
+            original_filename: Option<&Py<PyStr>>,
+            module: Option<&PyObject>,
+            implicit_final_newline: bool,
+            emitted: &core::cell::RefCell<alloc::collections::BTreeSet<usize>>,
+        ) -> Result<(), VmCompileError> {
+            if flags.is_raw_string() {
+                return Ok(());
+            }
+            let is_bytes = flags.is_byte_string();
+            let interpolated = flags.is_interpolated_string();
+            let mut warnings = Vec::new();
+            if interpolated {
+                collect_interpolated_literal_warnings(
+                    source,
+                    range.start().to_usize(),
+                    range.end().to_usize(),
+                    None,
+                    &core::cell::OnceCell::new(),
+                    implicit_final_newline,
+                    &mut warnings,
+                );
+            } else {
+                collect_quoted_literal_warning(
+                    source,
+                    range.start().to_usize(),
+                    range.end().to_usize(),
+                    is_bytes,
+                    &mut warnings,
+                );
+                if !is_bytes
+                    && let Some(ParserWarning::Escape(escape, _, _, diagnostic)) =
+                        warnings.last_mut()
+                {
+                    let index = SourceDiagnosticIndex::new(source);
+                    if let Some(line) = index.lines.last()
+                        && escape.offset() >= line.start
+                        && !line.terminated
+                    {
+                        let lineno = index.lines.len();
+                        let column = index.character_count(escape.offset())
+                            - index.character_count(line.start)
+                            + 1;
+                        *diagnostic = Some(EscapeDiagnosticLocation {
+                            emission_offset: escape.offset(),
+                            lineno,
+                            offset: column,
+                            end_offset: column + 2,
+                            text_start: line.start,
+                            text_end: line.end,
+                            append_newline: implicit_final_newline,
+                        });
+                    }
+                }
+            }
+            let Some(ParserWarning::Escape(escape, _, error_column, diagnostic)) =
+                warnings.into_iter().find(|warning| {
+                    matches!(warning, ParserWarning::Escape(_, EscapeOrigin::Parser, ..))
+                })
+            else {
+                return Ok(());
+            };
+            if !emitted.borrow_mut().insert(escape.offset()) {
+                return Ok(());
+            }
+            warn_invalid_escape_sequence_at(
+                source,
+                escape,
+                filename,
+                original_filename,
+                module,
+                diagnostic,
+                self,
+            )
+            .map_err(|mut error| {
+                if let Some(column) = error_column {
+                    error.offset = column;
+                    if let Some(replacement) = &mut error.replacement {
+                        replacement.end_offset = column + 2;
+                    }
+                }
+                VmCompileError::Warning(error)
+            })
         }
     }
 
