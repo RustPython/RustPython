@@ -81,7 +81,7 @@ mod _ssl {
             convert::ToPyException,
             exceptions,
             function::{
-                ArgBytesLike, ArgIndex, ArgIntoBool, ArgIntoFloat, ArgMemoryBuffer,
+                ArgBytesLike, ArgCInt, ArgIndex, ArgIntoBool, ArgIntoFloat, ArgMemoryBuffer,
                 ArgStrOrBytesLike, Either, FsPath, OptionalArg, PyComparisonValue,
             },
             object::{Traverse, TraverseFn},
@@ -1744,10 +1744,10 @@ mod _ssl {
         #[pymethod]
         fn get_ca_certs(
             zelf: &Py<Self>,
-            args: GetCertArgs,
+            args: GetCaCertsArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<PyObjectRef>> {
-            let binary_form = args.binary_form.map_or(false, ArgIntoBool::into_bool);
+            let binary_form = args.binary_form.into_bool();
             let ctx = zelf.ctx();
             let certs = cfg_select! {
                 ossl300 => ctx.cert_store().all_certificates(),
@@ -1851,13 +1851,9 @@ mod _ssl {
         }
 
         #[pymethod]
-        fn load_dh_params(
-            zelf: &Py<Self>,
-            filepath: PyObjectRef,
-            vm: &VirtualMachine,
-        ) -> PyResult<()> {
-            vm.audit("open", || (filepath.clone(), "rb", 0))?;
-            let path = FsPath::try_from_path_like(filepath, true, vm)?.to_path_buf(vm)?;
+        fn load_dh_params(zelf: &Py<Self>, path: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            vm.audit("open", || (path.clone(), "rb", 0))?;
+            let path = FsPath::try_from_path_like(path, true, vm)?.to_path_buf(vm)?;
 
             // Open the file using fopen (cross-platform)
             let fp =
@@ -2439,11 +2435,11 @@ mod _ssl {
         incoming: PyRef<PySslMemoryBio>,
         outgoing: PyRef<PySslMemoryBio>,
         server_side: ArgIntoBool,
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
         server_hostname: Option<PyStrRef>,
-        #[pyarg(named, default)]
+        #[pyarg(named, optional)]
         owner: Option<PyObjectRef>,
-        #[pyarg(named, default)]
+        #[pyarg(named, optional)]
         session: Option<PyObjectRef>,
     }
 
@@ -2451,21 +2447,21 @@ mod _ssl {
     struct WrapSocketArgs {
         sock: PyRef<PySocket>,
         server_side: ArgIntoBool,
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
         server_hostname: Option<PyStrRef>,
-        #[pyarg(named, default)]
+        #[pyarg(named, optional)]
         owner: Option<PyObjectRef>,
-        #[pyarg(named, default)]
+        #[pyarg(named, optional)]
         session: Option<PyObjectRef>,
     }
 
     #[derive(FromArgs)]
     struct LoadVerifyLocationsArgs {
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
         cafile: Option<FsPath>,
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
         capath: Option<FsPath>,
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
         cadata: Option<Either<PyStrRef, ArgBytesLike>>,
     }
 
@@ -2480,8 +2476,26 @@ mod _ssl {
 
     #[derive(FromArgs)]
     struct GetCertArgs {
-        #[pyarg(any, optional)]
-        binary_form: OptionalArg<ArgIntoBool>,
+        #[pyarg(positional, default = ArgIntoBool::FALSE)]
+        der: ArgIntoBool,
+    }
+
+    #[derive(FromArgs)]
+    struct GetCaCertsArgs {
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        binary_form: ArgIntoBool,
+    }
+
+    #[derive(FromArgs)]
+    struct ChannelBindingArgs {
+        #[pyarg(any, default = "tls-unique")]
+        cb_type: PyUtf8StrRef,
+    }
+
+    #[derive(FromArgs)]
+    struct MemoryBioReadArgs {
+        #[pyarg(positional, optional, py_default = "-1")]
+        size: OptionalArg<ArgCInt>,
     }
 
     #[derive(FromArgs)]
@@ -3490,12 +3504,12 @@ mod _ssl {
 
         #[cfg(all(unix, not(target_os = "aix")))]
         #[pymethod]
-        fn write(zelf: &Py<Self>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
+        fn write(zelf: &Py<Self>, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
             zelf.check_eof(vm)?;
             // OpenSSL retains the write across WANT, including after this
             // Python invocation returns. Own the bytes, not an exporter lock.
             let bytes = {
-                let source = data.borrow_buf();
+                let source = b.borrow_buf();
                 let mut owned = Vec::new();
                 owned
                     .try_reserve_exact(source.len())
@@ -3666,7 +3680,7 @@ mod _ssl {
             args: GetCertArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyObjectRef>> {
-            let binary = args.binary_form.map_or(false, ArgIntoBool::into_bool);
+            let binary = args.der.into_bool();
             with_ssl_pointer(&zelf.connection, |ssl_ptr| {
                 let ssl = unsafe { ssl::SslRef::from_ptr(ssl_ptr) };
                 if !ssl.is_init_finished() {
@@ -3975,17 +3989,19 @@ mod _ssl {
         #[pymethod]
         fn get_channel_binding(
             zelf: &Py<Self>,
-            cb_type: OptionalArg<PyStrRef>,
+            args: ChannelBindingArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyBytesRef>> {
             const CB_MAXLEN: usize = 512;
 
-            let cb_type_str = cb_type.as_ref().map_or("tls-unique", |s| s.as_ref());
+            let cb_type_str = args.cb_type.as_str();
+            if cb_type_str.contains('\0') {
+                return Err(exceptions::nul_char_error(vm));
+            }
 
             if cb_type_str != "tls-unique" {
                 return Err(vm.new_value_error(format!(
-                    "Unsupported channel binding type '{}'",
-                    cb_type_str
+                    "'{cb_type_str}' channel binding type not implemented"
                 )));
             }
 
@@ -4190,12 +4206,12 @@ mod _ssl {
 
         #[cfg(not(all(unix, not(target_os = "aix"))))]
         #[pymethod]
-        fn write(zelf: &Py<Self>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
+        fn write(zelf: &Py<Self>, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
             zelf.check_eof(vm)?;
             let mut stream = zelf.connection.write();
             let ssl_ptr = stream.ssl().as_ptr();
             let _vm_guard = HandshakeVmGuard::new(vm, &zelf.connection, ssl_ptr);
-            let data = data.borrow_buf();
+            let data = b.borrow_buf();
             let data = &*data;
 
             // BIO mode: no timeout/select logic
@@ -4874,10 +4890,14 @@ mod _ssl {
         }
 
         #[pymethod]
-        fn read(zelf: &Py<Self>, size: OptionalArg<i32>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        fn read(
+            zelf: &Py<Self>,
+            args: MemoryBioReadArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
             unsafe {
                 let avail = BIO_ctrl_pending(zelf.bio).min(i32::MAX as usize) as i32;
-                let len = size.unwrap_or(-1);
+                let len = args.size.map_or(-1, ArgCInt::into_primitive);
                 let len = if len < 0 || len > avail { avail } else { len };
 
                 // When no data available, return empty bytes (CPython behavior)
@@ -4900,12 +4920,12 @@ mod _ssl {
         }
 
         #[pymethod]
-        fn write(zelf: &Py<Self>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<i32> {
+        fn write(zelf: &Py<Self>, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<i32> {
             if zelf.eof_written.load() {
                 return Err(new_ssl_error(vm, "cannot write() after write_eof()"));
             }
 
-            data.with_ref(|buf| unsafe {
+            b.with_ref(|buf| unsafe {
                 if buf.len() > i32::MAX as usize {
                     return Err(
                         vm.new_overflow_error(format!("string longer than {} bytes", i32::MAX))
