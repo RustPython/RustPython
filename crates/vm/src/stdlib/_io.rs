@@ -7264,13 +7264,6 @@ mod fileio {
         #[pymethod]
         fn seek(&self, pos: PyObjectRef, whence: HowArg, vm: &VirtualMachine) -> PyResult<Offset> {
             let how = whence.whence;
-            #[cfg(native_host_io)]
-            if !(0..=2).contains(&how) {
-                return Err(
-                    crate::native_host_io::native_error(rustpython_wasi_host::INVAL)
-                        .to_pyexception(vm),
-                );
-            }
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
@@ -7289,28 +7282,9 @@ mod fileio {
 
         #[pymethod]
         fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult<Offset> {
-            #[cfg(native_host_io)]
-            let size = len
-                .size
-                .as_ref()
-                .map(|size| get_offset(size, vm))
-                .transpose()?;
-            #[cfg(native_host_io)]
-            if size.is_some_and(|size| size < 0) {
-                return Err(
-                    crate::native_host_io::native_error(rustpython_wasi_host::INVAL)
-                        .to_pyexception(vm),
-                );
-            }
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
-            #[cfg(native_host_io)]
-            let len = match size {
-                Some(size) => size,
-                None => host_io::tell(fd).map_err(|e| e.into_pyexception(vm))?,
-            };
-            #[cfg(not(native_host_io))]
             let len = match len.size {
                 Some(l) => get_offset(&l, vm)?,
                 None => host_io::tell(fd).map_err(|e| e.into_pyexception(vm))?,
@@ -7351,7 +7325,7 @@ mod fileio {
                 {
                     Ok(false)
                 } else {
-                    Ok(host_io::isatty(fd))
+                    Ok(rustpython_host_env::io::isatty(fd))
                 }
             }
         }
