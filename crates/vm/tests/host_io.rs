@@ -371,7 +371,25 @@ class Length:
         return 3
 assert writer.truncate(Length()) == 3
 assert calls == [1]
+calls.clear()
+from errno import EINVAL
+try:
+    writer.seek(Length(), 3)
+except OSError as e:
+    assert e.errno == EINVAL
+else:
+    raise AssertionError('invalid whence accepted')
+assert calls == [1]
 writer.close()
+calls.clear()
+for operation in (writer.seek, writer.truncate):
+    try:
+        operation(Length())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('closed file accepted offset')
+assert calls == []
 obj = _io.FileIO.__new__(_io.FileIO)
 keep = _io.FileIO('/allowed/input', 'rb')
 seen = []

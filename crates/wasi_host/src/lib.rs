@@ -315,7 +315,7 @@ impl Entry {
         })
     }
 
-    pub fn fd_read(&self, bufs: &mut [&mut [u8]]) -> Result<usize, u16> {
+    fn fd_read(&self, bufs: &mut [&mut [u8]]) -> Result<usize, u16> {
         let entry = self;
         entry.require(RIGHTS_FD_READ)?;
         if entry.is_dir() {
@@ -327,7 +327,7 @@ impl Entry {
         transfer_read(file, bufs)
     }
 
-    pub fn fd_write(&self, bufs: &[&[u8]]) -> Result<usize, u16> {
+    fn fd_write(&self, bufs: &[&[u8]]) -> Result<usize, u16> {
         let entry = self;
         entry.require(RIGHTS_FD_WRITE)?;
         if entry.is_dir() {
@@ -339,7 +339,7 @@ impl Entry {
         transfer_write(file, bufs)
     }
 
-    pub fn fd_seek(&self, offset: i64, whence: i32) -> Result<u64, u16> {
+    fn fd_seek(&self, offset: i64, whence: i32) -> Result<u64, u16> {
         if !matches!(whence, WHENCE_SET | WHENCE_CUR | WHENCE_END) {
             return Err(INVAL);
         }
@@ -369,7 +369,7 @@ impl Entry {
         (&*file).seek(pos).map_err(wasi_from_io)
     }
 
-    pub fn fd_sync(&self) -> Result<(), u16> {
+    fn fd_sync(&self) -> Result<(), u16> {
         let entry = self;
         entry.require(RIGHTS_FD_SYNC)?;
         match entry.resource.as_ref() {
@@ -381,7 +381,7 @@ impl Entry {
         }
     }
 
-    pub fn fd_filestat_set_size(&self, size: i64) -> Result<(), u16> {
+    fn fd_filestat_set_size(&self, size: i64) -> Result<(), u16> {
         let size = u64::try_from(size).map_err(|_| INVAL)?;
         let entry = self;
         entry.require(RIGHTS_FD_FILESTAT_SET_SIZE)?;
@@ -394,7 +394,7 @@ impl Entry {
         file.set_len(size).map_err(wasi_from_io)
     }
 
-    pub fn fdstat(&self) -> Result<(u8, u16, u64, u64), u16> {
+    fn fdstat(&self) -> Result<(u8, u16, u64, u64), u16> {
         let entry = self;
         Ok((
             entry.filetype,
@@ -404,7 +404,7 @@ impl Entry {
         ))
     }
 
-    pub fn prestat(&self) -> Result<&[u8], u16> {
+    fn prestat(&self) -> Result<&[u8], u16> {
         let entry = self;
         match entry.resource.as_ref() {
             Resource::Dir {
