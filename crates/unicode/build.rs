@@ -1024,15 +1024,14 @@ fn combining_class_3_2() {
         );
         let id: u8 = field.parse().unwrap();
         if id != 0 {
-            let value = format!("CanonicalCombiningClass::from_icu4c_value({id})");
-            values.push((line.start, line.end, value));
+            values.push((line.start, line.end, id));
         }
     }
 
     write_slice_display(
         &mut writer,
         "COMBINING_CLASS",
-        "(u32, u32, CanonicalCombiningClass)",
+        "(u32, u32, u8)",
         &mut values,
     );
 }

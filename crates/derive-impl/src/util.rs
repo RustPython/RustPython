@@ -1214,9 +1214,10 @@ mod metadata_tests {
     fn signature_receiver_validation_precedes_codegen() {
         let module: Attribute = parse_quote!(#[pyfunction(text_signature = "($self, value, /)")]);
         let meta = FunctionItemMeta::from_attr(parse_quote!(sample), &module).unwrap();
-        assert!(meta.text_signature(Some("$module")).is_err());
+        let signature = meta.text_signature(Some("$module")).unwrap().unwrap();
+        assert_eq!(signature.text, "($self, value, /)");
         assert!(meta.text_signature(None).is_err());
-        assert!(meta.text_signature(Some("$self")).is_ok());
+        assert!(meta.text_signature(Some("$type")).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 mod async_exception;
 #[cfg(feature = "rustpython-compiler")]
 mod compile;
+#[cfg(feature = "ast")]
 pub(crate) mod compile_mode;
 #[cfg(feature = "rustpython-compiler")]
 pub use compile::VmCompileError;
@@ -57,9 +58,11 @@ use alloc::collections::BTreeMap;
 use core::ptr::NonNull;
 #[cfg(feature = "threading")]
 use core::sync::atomic::AtomicU64;
+#[cfg(feature = "rustpython-compiler")]
+use core::sync::atomic::AtomicUsize;
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
@@ -878,6 +881,7 @@ pub struct PyGlobalState {
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
+    #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
     // Core extension reload state belongs to the interpreter, not a thread or
     // the process-wide native module definitions.
@@ -2583,6 +2587,7 @@ impl VirtualMachine {
 
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
+        self.state.lazy_imports.clear_bookkeeping();
         // Do not keep initialization snapshots alive after interpreter teardown.
         for dict in [
             &self.state.builtins_copy,

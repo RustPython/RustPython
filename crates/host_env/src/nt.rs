@@ -268,7 +268,7 @@ pub enum ReadConsoleError {
     BufferTooSmall { available: usize, required: usize },
 }
 
-pub fn access(path: &WideCStr, mode: u8) -> bool {
+pub fn access(path: &WideCStr, mode: libc::c_int) -> bool {
     let attr = unsafe { GetFileAttributesW(path.as_ptr()) };
     attr != INVALID_FILE_ATTRIBUTES
         && (mode & 2 == 0
@@ -581,6 +581,11 @@ impl ScandirEntry {
     pub fn is_symlink(&self) -> bool {
         self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             && self.reserved0 == IO_REPARSE_TAG_SYMLINK
+    }
+
+    pub fn is_junction(&self) -> bool {
+        self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reserved0 == IO_REPARSE_TAG_MOUNT_POINT
     }
 
     pub fn is_file(&self) -> bool {

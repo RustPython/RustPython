@@ -81,7 +81,9 @@ where
     use crate::codecs::CodecsRegistry;
     use crate::common::lock::PyMutex;
     use crate::warn::WarningsState;
-    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+    #[cfg(feature = "rustpython-compiler")]
+    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicBool, AtomicI64};
     use crossbeam_utils::atomic::AtomicCell;
 
     // Before any lock this interpreter's threads can contend on exists.
@@ -164,6 +166,7 @@ where
         whence,
         is_main,
         inspect: AtomicBool::new(config.settings.inspect),
+        #[cfg(feature = "rustpython-compiler")]
         interactive_src_count: AtomicUsize::new(0),
         config,
         modules: Default::default(),
@@ -877,6 +880,9 @@ impl VirtualMachine {
         // hook are still available to report a failed stream flush.
         let mut flush_status = vm.flush_std();
 
+        #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
+        crate::stdlib::_signal::_signal::finalize_signal_handlers(vm);
+
         // GC pass - collect cycles before module cleanup
         vm.state.gc.collect_force(2);
 
@@ -902,6 +908,10 @@ impl VirtualMachine {
         crate::object::qsbr::QSBR.process();
 
         vm.clear_async_exception();
+        // Release this thread's ContextVar values before detaching its VM.
+        // A finalizer may use contextvars again, so drop outside the borrow.
+        let contexts = vm.context_stack.take();
+        drop(contexts);
         flush_status
     }
 }

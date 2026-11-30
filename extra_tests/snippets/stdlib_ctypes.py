@@ -1785,6 +1785,153 @@ class _CtypesTypeIdentityTests(_unittest.TestCase):
         function = Prototype(ctypes.cast(callback, ctypes.c_void_p).value)
         self.assertEqual(function(), 19)
 
+    @_unittest.skipUnless(
+        _sys.implementation.name == "rustpython",
+        "RustPython prevents slice::from_raw_parts NULL pointer panic",
+    )
+    def test_from_address_null_raises_value_error(self):
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_int.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_char.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_void_p.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.POINTER(ctypes.c_int).from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            (ctypes.c_int * 3).from_address(0)
+
+        class S(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_int)]
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            S.from_address(0)
+
+        class U(ctypes.Union):
+            _fields_ = [("x", ctypes.c_int)]
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            U.from_address(0)
+
+        with self.assertRaisesRegex(TypeError, "abstract class"):
+            ctypes.Structure.from_address(0)
+
+        with self.assertRaisesRegex(TypeError, "abstract class"):
+            ctypes.Union.from_address(0)
+
+    @_unittest.skipUnless(
+        _sys.implementation.name == "rustpython",
+        "RustPython rejects array length exceeding isize::MAX",
+    )
+    def test_array_length_exceeding_slice_limit_rejected(self):
+        with self.assertRaises(OverflowError):
+            type(
+                "BigArray",
+                (ctypes.Array,),
+                {"_type_": ctypes.c_char, "_length_": _sys.maxsize + 1},
+            )
+
+    def test_callback_return_conversion_unraisable(self):
+        import warnings
+
+        saved_hook = _sys.unraisablehook
+        unraisable_calls = []
+
+        def check_unraisable(func, exc_type, count):
+            self.assertEqual(len(unraisable_calls), count)
+            hook = unraisable_calls[-1]
+            self.assertIs(hook.exc_type, exc_type)
+            self.assertEqual(
+                hook.err_msg,
+                f"Exception ignored while converting result of ctypes callback function {func!r}",
+            )
+            self.assertIsNone(hook.object)
+
+        try:
+            _sys.unraisablehook = unraisable_calls.append
+
+            def bad_float():
+                return "not a float"
+
+            ctypes.CFUNCTYPE(ctypes.c_float)(bad_float)()
+            check_unraisable(bad_float, TypeError, 1)
+
+            class BadBool:
+                def __bool__(self):
+                    raise ValueError("bad bool")
+
+            def bad_bool_fn():
+                return BadBool()
+
+            ctypes.CFUNCTYPE(ctypes.c_bool)(bad_bool_fn)()
+            check_unraisable(bad_bool_fn, ValueError, 2)
+
+            def ret_none():
+                return None
+
+            res = ctypes.CFUNCTYPE(ctypes.c_void_p)(ret_none)()
+            self.assertEqual(len(unraisable_calls), 2)
+            self.assertIsNone(res)
+
+            def ret_float():
+                return 3.7
+
+            ctypes.CFUNCTYPE(ctypes.c_int)(ret_float)()
+            check_unraisable(ret_float, TypeError, 3)
+
+            def ret_str():
+                return "12"
+
+            ctypes.CFUNCTYPE(ctypes.c_int)(ret_str)()
+            check_unraisable(ret_str, TypeError, 4)
+
+            def ret_char():
+                return b"a"
+
+            char_result = ctypes.CFUNCTYPE(ctypes.c_char)(ret_char)()
+            self.assertEqual(char_result, b"a")
+            self.assertEqual(len(unraisable_calls), 4)
+
+            class IndexOnly:
+                def __index__(self):
+                    return 42
+
+            def ret_index():
+                return IndexOnly()
+
+            ctypes.CFUNCTYPE(ctypes.c_void_p)(ret_index)()
+            check_unraisable(ret_index, TypeError, 5)
+
+            payload = b"abc"
+
+            def ret_bytes():
+                return payload
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                bytes_result = ctypes.CFUNCTYPE(ctypes.c_char_p)(ret_bytes)()
+            self.assertEqual(bytes_result, payload)
+            self.assertEqual(len(unraisable_calls), 5)
+            self.assertEqual(len(caught), 1)
+            self.assertIs(caught[0].category, RuntimeWarning)
+            self.assertEqual(
+                str(caught[0].message), "memory leak in callback function."
+            )
+
+            def ret_bytes_warn_error():
+                return b"abc"
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                ctypes.CFUNCTYPE(ctypes.c_char_p)(ret_bytes_warn_error)()
+            check_unraisable(ret_bytes_warn_error, RuntimeWarning, 6)
+        finally:
+            _sys.unraisablehook = saved_hook
+
 
 for _identity_test_name in _CtypesTypeIdentityTests.__dict__:
     if _identity_test_name.startswith("test_"):
@@ -1792,3 +1939,45 @@ for _identity_test_name in _CtypesTypeIdentityTests.__dict__:
         _identity_method = getattr(_identity_test, _identity_test_name)
         if not getattr(_identity_method, "__unittest_skip__", False):
             _identity_method()
+
+
+if _sys.platform == "win32":
+    # The C int Python interface is signed even though the underlying
+    # Windows error value is held as a DWORD.
+    from testutils import assert_raises
+
+    original = ctypes.get_last_error()
+    events = []
+
+    def record_last_error(event, args):
+        if event in ("ctypes.get_last_error", "ctypes.set_last_error"):
+            events.append((event, args))
+
+    _sys.addaudithook(record_last_error)
+    try:
+        ctypes.set_last_error(0)
+        events.clear()
+        assert ctypes.set_last_error(-1) == 0
+        assert ctypes.get_last_error() == -1
+        assert ctypes.set_last_error(-(1 << 31)) == -1
+        assert ctypes.get_last_error() == -(1 << 31)
+        assert events == [
+            ("ctypes.set_last_error", (-1,)),
+            ("ctypes.get_last_error", ()),
+            ("ctypes.set_last_error", (-(1 << 31),)),
+            ("ctypes.get_last_error", ()),
+        ]
+        events.clear()
+        assert_raises(OverflowError, ctypes.set_last_error, 1 << 31)
+        assert_raises(TypeError, ctypes.set_last_error, "invalid")
+        assert_raises(TypeError, ctypes.set_last_error, 1, 2)
+        assert_raises(TypeError, ctypes.set_last_error, value=1)
+        assert_raises(TypeError, ctypes.get_last_error, 1)
+        assert events == [
+            ("ctypes.set_last_error", (1 << 31,)),
+            ("ctypes.set_last_error", ("invalid",)),
+            ("ctypes.set_last_error", (1, 2)),
+        ]
+        assert ctypes.get_last_error() == -(1 << 31)
+    finally:
+        ctypes.set_last_error(original)

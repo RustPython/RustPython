@@ -10,7 +10,7 @@ pub(crate) mod module {
         builtins::{PyBytes, PyCapsule, PyDictRef, PyListRef, PyStr, PyStrRef, PyTupleRef},
         convert::ToPyException,
         exceptions::{self, OSErrorBuilder},
-        function::{ArgMapping, Either, FsPath, OptionalArg},
+        function::{ArgCInt, ArgIntoBool, ArgMapping, Either, FsPath, OptionalArg},
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, PathConverter},
         stdlib::os::{_os, AccessArgs, DirFd, SupportFunc, SymlinkArgs},
@@ -69,28 +69,32 @@ pub(crate) mod module {
     #[pyfunction]
     pub(super) fn access(args: AccessArgs<'_>, vm: &VirtualMachine) -> PyResult<bool> {
         let [] = args.dir_fd.0;
-        if !args.follow_symlinks.0 {
+        if !args.follow_symlinks.into_bool() {
             return Err(vm.new_not_implemented_error(
                 "access: follow_symlinks unavailable on this platform",
             ));
         }
-        if args.effective_ids {
+        if args.effective_ids.into_bool() {
             return Err(
                 vm.new_not_implemented_error("access: effective_ids unavailable on this platform")
             );
         }
-        let wide = args.path.to_wide_cstring(vm)?;
+        let wide = args.path.0.to_wide_cstring(vm)?;
 
-        Ok(host_nt::access(&wide, args.mode))
+        Ok(host_nt::access(&wide, args.mode.into_primitive()))
+    }
+
+    #[derive(FromArgs)]
+    struct RemoveArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(flatten)]
+        dir_fd: DirFd<'static, 0>,
     }
 
     #[pyfunction]
     #[pyfunction(name = "unlink")]
-    pub(super) fn remove(
-        path: OsPath,
-        dir_fd: DirFd<'static, 0>,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    fn remove(RemoveArgs { path, dir_fd }: RemoveArgs, vm: &VirtualMachine) -> PyResult<()> {
         let [] = dir_fd.0;
         let wide = path.to_wide_cstring(vm)?;
         host_nt::remove(&wide).map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
@@ -110,7 +114,7 @@ pub(crate) mod module {
             args.dst.as_ref(),
             &src,
             &dst,
-            args.target_is_directory.target_is_directory,
+            args.target_is_directory.into_bool(),
         ) {
             return Err(OSErrorBuilder::with_filenames(
                 &err, &args.src, &args.dst, vm,
@@ -157,11 +161,11 @@ pub(crate) mod module {
         #[pyarg(any)]
         path: OsPathOrFd<'a>,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
         #[pyarg(flatten)]
         dir_fd: DirFd<'static, 0>,
-        #[pyarg(named, optional)]
-        follow_symlinks: OptionalArg<bool>,
+        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     const S_IWRITE: u32 = 128;
@@ -176,9 +180,17 @@ pub(crate) mod module {
             .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))
     }
 
+    #[derive(FromArgs)]
+    struct FchmodArgs {
+        #[pyarg(any)]
+        fd: i32,
+        #[pyarg(any)]
+        mode: ArgCInt,
+    }
+
     #[pyfunction]
-    fn fchmod(fd: i32, mode: u32, vm: &VirtualMachine) -> PyResult<()> {
-        fchmod_impl(fd, mode, vm)
+    fn fchmod(args: FchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fchmod_impl(args.fd, args.mode.into_primitive() as u32, vm)
     }
 
     #[pyfunction]
@@ -191,29 +203,29 @@ pub(crate) mod module {
         } = args;
         let [] = dir_fd.0;
 
-        // If path is a file descriptor, use fchmod
-        if let OsPathOrFd::Fd(fd) = path {
-            if follow_symlinks.into_option().is_some() {
-                return Err(
-                    vm.new_value_error("chmod: follow_symlinks is not supported with fd argument")
-                );
+        let mode = mode.into_primitive() as u32;
+        match path {
+            OsPathOrFd::Fd(fd) => fchmod_impl(fd.as_raw(), mode, vm),
+            OsPathOrFd::Path(path) if follow_symlinks.into_bool() => {
+                let wide = path.to_wide_cstring(vm)?;
+                host_nt::chmod_follow(&wide, mode, S_IWRITE)
+                    .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
             }
-            return fchmod_impl(fd.as_raw(), mode, vm);
+            OsPathOrFd::Path(path) => win32_lchmod(&path, mode, vm),
         }
+    }
 
-        let OsPathOrFd::Path(path) = path else {
-            unreachable!()
-        };
+    #[pyfunction]
+    fn lchmod(args: LchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        win32_lchmod(&args.path, args.mode.into_primitive() as u32, vm)
+    }
 
-        let follow_symlinks = follow_symlinks.into_option().unwrap_or(false);
-
-        if follow_symlinks {
-            let wide = path.to_wide_cstring(vm)?;
-            host_nt::chmod_follow(&wide, mode, S_IWRITE)
-                .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
-        } else {
-            win32_lchmod(&path, mode, vm)
-        }
+    #[derive(FromArgs)]
+    struct LchmodArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(any)]
+        mode: ArgCInt,
     }
 
     // Uses FindFirstFileW to get the name as stored on the filesystem.
@@ -534,13 +546,19 @@ pub(crate) mod module {
     }
 
     #[cfg(target_env = "msvc")]
-    #[pyfunction]
-    fn execve(
+    #[derive(FromArgs)]
+    struct ExecveArgs {
+        #[pyarg(any)]
         path: OsPath,
+        #[pyarg(any)]
         argv: Either<PyListRef, PyTupleRef>,
+        #[pyarg(any)]
         env: ArgMapping,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[pyfunction]
+    fn execve(ExecveArgs { path, argv, env }: ExecveArgs, vm: &VirtualMachine) -> PyResult<()> {
         if !vm.state.allow_exec() {
             return Err(
                 vm.new_runtime_error("exec not supported for isolated subinterpreters".to_owned())
@@ -1060,9 +1078,9 @@ pub(crate) mod module {
 
     #[derive(FromArgs)]
     struct Dup2Args {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         fd: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         fd2: i32,
         #[pyarg(any, default = true)]
         inheritable: bool,
@@ -1073,9 +1091,18 @@ pub(crate) mod module {
         host_nt::dup2(args.fd, args.fd2, args.inheritable).map_err(|e| e.to_pyexception(vm))
     }
 
+    #[derive(FromArgs)]
+    struct ReadlinkArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(flatten)]
+        dir_fd: DirFd<'static, 0>,
+    }
+
     // returns the substitute name from reparse data which includes the prefix
     #[pyfunction]
-    fn readlink(path: OsPath, vm: &VirtualMachine) -> PyResult {
+    fn readlink(ReadlinkArgs { path, dir_fd }: ReadlinkArgs, vm: &VirtualMachine) -> PyResult {
+        let [] = dir_fd.0;
         let mode = path.mode();
         let wide = path.to_wide_cstring(vm)?;
         match host_nt::readlink(&wide) {
@@ -1088,7 +1115,12 @@ pub(crate) mod module {
     }
 
     pub(crate) fn support_funcs() -> Vec<SupportFunc> {
-        Vec::new()
+        vec![SupportFunc::new(
+            "chmod",
+            Some(true),
+            Some(false),
+            Some(true),
+        )]
     }
 
     pub(crate) fn module_exec(
@@ -1152,14 +1184,14 @@ pub(crate) mod module {
     struct StartfileArgs {
         #[pyarg(any)]
         filepath: OsPath,
-        #[pyarg(any, default)]
-        operation: Option<PyStrRef>,
-        #[pyarg(any, default)]
-        arguments: Option<PyStrRef>,
-        #[pyarg(any, default)]
+        #[pyarg(any, optional)]
+        operation: OptionalArg<PyStrRef>,
+        #[pyarg(any, optional)]
+        arguments: OptionalArg<PyStrRef>,
+        #[pyarg(any, default = None)]
         cwd: Option<OsPath>,
-        #[pyarg(any, default)]
-        show_cmd: Option<i32>,
+        #[pyarg(any, default = 1)]
+        show_cmd: i32,
     }
 
     #[pyfunction]
@@ -1167,11 +1199,13 @@ pub(crate) mod module {
         let file = args.filepath.to_wide_cstring(vm)?;
         let operation = args
             .operation
+            .into_option()
             .as_ref()
             .map(|s| pystr_to_wide(s, vm))
             .transpose()?;
         let arguments = args
             .arguments
+            .into_option()
             .as_ref()
             .map(|s| pystr_to_wide(s, vm))
             .transpose()?;
@@ -1180,13 +1214,12 @@ pub(crate) mod module {
             .as_ref()
             .map(|p| p.to_wide_cstring(vm))
             .transpose()?;
-        let show_cmd = args.show_cmd.unwrap_or(host_winapi::SW_SHOWNORMAL);
         host_winapi::shell_execute_w(
             &file,
             operation.as_deref(),
             arguments.as_deref(),
             directory.as_deref(),
-            show_cmd,
+            args.show_cmd,
         )
         .map_err(|err| OSErrorBuilder::with_filename(&err, args.filepath, vm))
     }
