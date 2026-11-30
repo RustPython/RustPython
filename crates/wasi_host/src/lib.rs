@@ -6,6 +6,9 @@
 //! native descriptors. `path_open` paths must be valid UTF-8, as WASI
 //! preview1 requires.
 
+extern crate alloc;
+
+use alloc::sync::Arc;
 use cap_std::{
     ambient_authority,
     fs::{Dir, File, OpenOptions},
@@ -164,7 +167,7 @@ enum Resource {
 
 #[derive(Clone)]
 struct Entry {
-    resource: std::sync::Arc<Resource>,
+    resource: Arc<Resource>,
     rights_base: u64,
     rights_inheriting: u64,
     fdflags: u16,
@@ -201,7 +204,7 @@ impl Entry {
         fs_rights_base: u64,
         fs_rights_inheriting: u64,
         fdflags: u16,
-    ) -> Result<Entry, u16> {
+    ) -> Result<Self, u16> {
         if path.len() > MAX_PATH as usize {
             return Err(NAMETOOLONG);
         }
@@ -248,8 +251,8 @@ impl Entry {
 
         if oflags & OFLAGS_DIRECTORY != 0 {
             let opened = dir.open_dir(path).map_err(wasi_from_io)?;
-            return Ok(Entry {
-                resource: std::sync::Arc::new(Resource::Dir {
+            return Ok(Self {
+                resource: Arc::new(Resource::Dir {
                     dir: opened,
                     preopen_name: None,
                 }),
@@ -290,8 +293,8 @@ impl Entry {
         let metadata = file.metadata().map_err(wasi_from_io)?;
         if metadata.is_dir() {
             let dir = Dir::from_std_file(file.into_std());
-            return Ok(Entry {
-                resource: std::sync::Arc::new(Resource::Dir {
+            return Ok(Self {
+                resource: Arc::new(Resource::Dir {
                     dir,
                     preopen_name: None,
                 }),
@@ -306,8 +309,8 @@ impl Entry {
         } else {
             FILETYPE_UNKNOWN
         };
-        Ok(Entry {
-            resource: std::sync::Arc::new(Resource::File(file)),
+        Ok(Self {
+            resource: Arc::new(Resource::File(file)),
             rights_base: granted_base,
             rights_inheriting: granted_inheriting,
             fdflags: fdflags & FDFLAGS_APPEND,
@@ -394,14 +397,13 @@ impl Entry {
         file.set_len(size).map_err(wasi_from_io)
     }
 
-    fn fdstat(&self) -> Result<(u8, u16, u64, u64), u16> {
-        let entry = self;
-        Ok((
-            entry.filetype,
-            entry.fdflags,
-            entry.rights_base,
-            entry.rights_inheriting,
-        ))
+    fn fdstat(&self) -> (u8, u16, u64, u64) {
+        (
+            self.filetype,
+            self.fdflags,
+            self.rights_base,
+            self.rights_inheriting,
+        )
     }
 
     fn prestat(&self) -> Result<&[u8], u16> {
@@ -448,7 +450,7 @@ impl Handle {
         self.0.fd_filestat_set_size(size)
     }
     pub fn fdstat(&self) -> Result<(u8, u16, u64, u64), u16> {
-        self.0.fdstat()
+        Ok(self.0.fdstat())
     }
     pub fn prestat(&self) -> Result<&[u8], u16> {
         self.0.prestat()
@@ -494,7 +496,7 @@ impl Table {
             Stdio::Err => (2, RIGHTS_FD_WRITE),
         };
         self.entries[index] = Some(Entry {
-            resource: std::sync::Arc::new(Resource::File(File::from_std(file))),
+            resource: Arc::new(Resource::File(File::from_std(file))),
             rights_base: rights,
             rights_inheriting: 0,
             fdflags: 0,
@@ -572,7 +574,7 @@ impl Table {
             };
             table
                 .push(Entry {
-                    resource: std::sync::Arc::new(Resource::Dir {
+                    resource: Arc::new(Resource::Dir {
                         dir,
                         preopen_name: Some(preopen.guest),
                     }),
@@ -631,7 +633,7 @@ impl Table {
             .enumerate()
             .skip(3)
             .find_map(|(i, slot)| slot.is_none().then_some(i))
-            .unwrap_or(self.entries.len().max(3));
+            .unwrap_or_else(|| self.entries.len().max(3));
         let Ok(fd) = i32::try_from(index) else {
             return Err((MFILE, handle));
         };
@@ -681,7 +683,7 @@ impl Table {
         self.get(fd)?.fd_filestat_set_size(size)
     }
     pub fn fdstat(&self, fd: i32) -> Result<(u8, u16, u64, u64), u16> {
-        self.get(fd)?.fdstat()
+        Ok(self.get(fd)?.fdstat())
     }
     pub fn prestat(&self, fd: i32) -> Result<&[u8], u16> {
         self.get(fd)?.prestat()
@@ -1159,7 +1161,7 @@ mod tests {
         let mut table = Table::default();
         let fd = table
             .push(Entry {
-                resource: std::sync::Arc::new(Resource::File(file)),
+                resource: Arc::new(Resource::File(file)),
                 rights_base: RIGHTS_FD_READ | RIGHTS_FD_SEEK | RIGHTS_FD_TELL,
                 rights_inheriting: 0,
                 fdflags: 0,
