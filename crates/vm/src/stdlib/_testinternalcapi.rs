@@ -535,7 +535,7 @@ mod _testinternalcapi {
                 continue;
             }
             out.push(cls.clone().into());
-            for weak in cls.subclasses.read().iter() {
+            for weak in cls.subclass_list(vm).read().iter() {
                 if let Some(sub) = weak.upgrade()
                     && let Ok(sub) = sub.downcast::<PyType>()
                 {

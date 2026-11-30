@@ -987,15 +987,8 @@ impl PyType {
     /// Recursively update subclasses' slots
     /// recurse_down_subclasses
     fn update_subclasses<const ADD: bool>(&self, name: &'static PyStrInterned, ctx: &Context) {
-        let subclasses = self.subclasses.read();
-        for weak_ref in subclasses.iter() {
-            let Some(subclass) = weak_ref.upgrade() else {
-                continue;
-            };
-            let Some(subclass) = subclass.downcast_ref::<Self>() else {
-                continue;
-            };
-
+        let children = self.with_subclass_list(Self::collect_subclass_types);
+        for subclass in children {
             // Skip if subclass has its own definition for this attribute
             if subclass.attributes.contains(name) {
                 continue;

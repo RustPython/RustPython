@@ -3325,6 +3325,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         attributes: Default::default(),
         slots: PyType::make_slots(),
         heaptype_ext: None,
+        static_type_index: core::sync::atomic::AtomicU32::new(PyType::alloc_static_type_index()),
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
@@ -3336,6 +3337,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         attributes: Default::default(),
         slots: object::PyBaseObject::make_slots(),
         heaptype_ext: None,
+        static_type_index: core::sync::atomic::AtomicU32::new(PyType::alloc_static_type_index()),
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
@@ -3351,6 +3353,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         attributes: Default::default(),
         slots: tuple::PyTuple::make_slots(),
         heaptype_ext: None,
+        static_type_index: core::sync::atomic::AtomicU32::new(PyType::alloc_static_type_index()),
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
@@ -3384,6 +3387,13 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
 
     PyType::finalize_bootstrap_static(&tuple_type);
 
+    fn register_static(typ: &PyTypeRef) {
+        PyType::register_as_managed_static(typ);
+    }
+    register_static(&type_type);
+    register_static(&object_type);
+    register_static(&tuple_type);
+
     let weakref_bases =
         PyTuple::new_ref_typed_with_type(vec![object_type.clone()], tuple_type.clone());
     unsafe {
@@ -3399,6 +3409,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         attributes: Default::default(),
         slots: PyWeak::make_slots(),
         heaptype_ext: None,
+        static_type_index: core::sync::atomic::AtomicU32::new(PyType::alloc_static_type_index()),
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
@@ -3411,27 +3422,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
     weakref_type.as_object().clear_gc_tracked();
     // weakref's mro is [weakref, object]
     weakref_type.mro.write().insert(0, weakref_type.clone());
-
-    object_type.subclasses.write().push(
-        type_type
-            .as_object()
-            .downgrade_with_weakref_typ_opt(None, weakref_type.clone())
-            .unwrap(),
-    );
-
-    object_type.subclasses.write().push(
-        tuple_type
-            .as_object()
-            .downgrade_with_weakref_typ_opt(None, weakref_type.clone())
-            .unwrap(),
-    );
-
-    object_type.subclasses.write().push(
-        weakref_type
-            .as_object()
-            .downgrade_with_weakref_typ_opt(None, weakref_type.clone())
-            .unwrap(),
-    );
+    register_static(&weakref_type);
 
     BootstrapTypeHierarchy {
         type_type,

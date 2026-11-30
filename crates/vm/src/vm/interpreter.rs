@@ -210,6 +210,7 @@ where
         global_trace_func: PyMutex::default(),
         global_profile_func: PyMutex::default(),
         type_mutex: PyMutex::default(),
+        types: Default::default(),
         common_type_descriptors: crate::builtins::type_::CommonTypeDescriptors::new(&ctx),
         #[cfg(feature = "threading")]
         main_thread_ident,
@@ -254,9 +255,13 @@ where
     // `initialize()` runs Python bytecode directly (e.g. importing `codecs`
     // and `encodings`) before any `enter_vm` scope exists, so attach this
     // thread for the duration so type cache reads see it as ATTACHED.
-    if whence != InterpreterWhence::Unknown {
+    // Weak references to static types created below must also belong to this interpreter.
+    {
         let _vm_guard = thread::VmBootstrapGuard::new(&vm);
-        vm.initialize();
+        crate::builtins::PyType::init_static_types_for_interpreter(&vm);
+        if whence != InterpreterWhence::Unknown {
+            vm.initialize();
+        }
     }
 
     if whence != InterpreterWhence::Unknown && vm.startup_error.is_none() {
@@ -890,6 +895,9 @@ impl VirtualMachine {
         // Module finalization: remove modules from sys.modules, GC collect
         // (while builtins is still available for __del__), then clear module dicts.
         vm.finalize_modules();
+
+        // Analog of `_PyStaticType_FiniBuiltin` / `clear_tp_subclasses`.
+        vm.state.types.clear_subclasses();
 
         // CPython clears low-level cross-interpreter container data from
         // _PyAtExit_Fini(), after Python atexit callbacks and module
@@ -1583,8 +1591,6 @@ mod tests {
         });
     }
 
-    /// Subclassing a shared type records the subclass on an object every
-    /// interpreter reaches, but only the interpreter that created it lists it.
     fn run(vm: &VirtualMachine, scope: &crate::scope::Scope, source: &str) {
         let code = vm
             .compile(source, crate::compiler::Mode::Exec, "<test>")
@@ -1593,6 +1599,9 @@ mod tests {
         vm.run_code_obj(code, scope.clone()).unwrap();
     }
 
+    /// Heap subclasses of a static type appear only in the creating
+    /// interpreter's subclass list. The shared `PyType.subclasses` field of a
+    /// static type stays empty.
     #[test]
     fn subinterpreter_subclasses_are_scoped_to_their_interpreter() {
         use crate::scope::Scope;
@@ -1624,13 +1633,14 @@ mod tests {
         });
 
         main.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &main_scope, "MainOnly"));
             assert!(!lists_subclass(vm, &main_scope, "SubOnly"));
-            // A subclass built before either interpreter existed belongs to the
-            // shared context, so it stays visible to both.
+            // Static-to-static links are recreated for every interpreter.
             assert!(lists_subclass(vm, &main_scope, "bool"));
         });
         sub.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &sub_scope, "SubOnly"));
             assert!(!lists_subclass(vm, &sub_scope, "MainOnly"));
             assert!(lists_subclass(vm, &sub_scope, "bool"));

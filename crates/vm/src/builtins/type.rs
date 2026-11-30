@@ -17,7 +17,7 @@ use crate::{
     class::{PyClassDef, PyClassImpl, StaticType},
     common::{
         borrow::BorrowedValue,
-        lock::{PyRwLock, PyRwLockReadGuard},
+        lock::{PyMutex, PyRwLock, PyRwLockReadGuard},
     },
     function::{
         ArgumentError, FromArgs, FuncArgs, ItemDoc, KwArgs, Param, PyMethodDef, PySetterValue,
@@ -87,6 +87,10 @@ pub struct PyType {
     #[pymember(name = "__flags__", path = "flags")]
     pub slots: PyTypeSlots,
     pub heaptype_ext: Option<Pin<Box<HeapTypeExt>>>,
+    /// 0 = heap type. 1-based index into `StaticTypesState` / the process-wide
+    /// managed-static table. Analog of `_Py_TPFLAGS_STATIC_BUILTIN` plus the
+    /// index stored in `tp_subclasses`.
+    pub static_type_index: AtomicU32,
     /// Type version tag for inline caching. 0 means unassigned/invalidated.
     pub tp_version_tag: AtomicU32,
     /// CPython-compatible permanent cache exclusion state. Currently only zero
@@ -99,6 +103,102 @@ pub struct PyType {
 /// entries but not invalidating correctness (cache misses fall back to the
 /// generic path).
 static NEXT_TYPE_VERSION: AtomicU32 = AtomicU32::new(1);
+
+/// Analog of `managed_static_type_state` for this slice: the interpreter's
+/// subclass list for one static type.
+pub(crate) struct ManagedStaticTypeState {
+    ready: AtomicBool,
+    subclasses: PyRwLock<Vec<PyRef<PyWeak>>>,
+}
+
+impl Default for ManagedStaticTypeState {
+    fn default() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            subclasses: PyRwLock::default(),
+        }
+    }
+}
+
+/// Per-interpreter managed static types, indexed by `PyType.static_type_index - 1`.
+pub(crate) struct StaticTypesState {
+    /// Boxed so `slot`/`get` can return `&` after this mutex is dropped;
+    /// the vec may grow, but boxes are never moved or removed.
+    #[allow(clippy::vec_box)]
+    initialized: PyMutex<Vec<Box<ManagedStaticTypeState>>>,
+}
+
+impl Default for StaticTypesState {
+    fn default() -> Self {
+        Self {
+            initialized: PyMutex::new(Vec::new()),
+        }
+    }
+}
+
+impl StaticTypesState {
+    /// Slot for `index` (1-based). Grows the vec; boxes keep addresses stable.
+    fn slot(&self, index: u32) -> &ManagedStaticTypeState {
+        debug_assert!(index != 0);
+        let i = (index - 1) as usize;
+        let mut guard = self.initialized.lock();
+        if guard.len() <= i {
+            guard.resize_with(i + 1, || Box::new(ManagedStaticTypeState::default()));
+        }
+        let ptr: *const ManagedStaticTypeState = &*guard[i];
+        drop(guard);
+        // SAFETY: boxes are never removed from `initialized`, so the
+        // pointed-to state outlives this borrow of `StaticTypesState`.
+        unsafe { &*ptr }
+    }
+
+    fn get(&self, index: u32) -> Option<&ManagedStaticTypeState> {
+        if index == 0 {
+            return None;
+        }
+        let i = (index - 1) as usize;
+        let guard = self.initialized.lock();
+        let slot = guard.get(i)?;
+        let ptr: *const ManagedStaticTypeState = &**slot;
+        drop(guard);
+        // SAFETY: same as `slot`.
+        Some(unsafe { &*ptr })
+    }
+
+    pub(crate) fn clear_subclasses(&self) {
+        let guard = self.initialized.lock();
+        for slot in guard.iter() {
+            slot.subclasses.write().clear();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ManagedStaticRecord {
+    typ: Option<&'static Py<PyType>>,
+    /// Heap types created with no current interpreter that subclass `typ`.
+    heap_subclasses: Vec<PyRef<PyWeak>>,
+}
+
+struct ManagedStaticRuntime {
+    next_index: AtomicU32,
+    types: PyMutex<Vec<ManagedStaticRecord>>,
+}
+
+fn managed_static_runtime() -> &'static ManagedStaticRuntime {
+    rustpython_common::static_cell! {
+        static RUNTIME: ManagedStaticRuntime;
+    }
+    RUNTIME.get_or_init(|| ManagedStaticRuntime {
+        next_index: AtomicU32::new(1),
+        types: PyMutex::new(Vec::new()),
+    })
+}
+
+fn as_static_type(typ: &Py<PyType>) -> &'static Py<PyType> {
+    // SAFETY: static types are immortal and stored in a StaticCell or TypeZoo.
+    unsafe { &*(typ as *const Py<PyType>) }
+}
 
 // CPython _Py_ATTR_CACHE_UNUSED (Include/cpython/object.h).
 const ATTR_CACHE_UNUSED: u16 = 30_000;
@@ -756,6 +856,122 @@ impl PyType {
         })
     }
 
+    pub(crate) fn alloc_static_type_index() -> u32 {
+        managed_static_runtime()
+            .next_index
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_as_managed_static(typ: &Py<Self>) {
+        let typ = as_static_type(typ);
+        let index = typ.static_type_index.load(Ordering::Relaxed);
+        debug_assert!(index != 0);
+        let i = (index - 1) as usize;
+        let mut table = managed_static_runtime().types.lock();
+        if table.len() <= i {
+            table.resize_with(i + 1, ManagedStaticRecord::default);
+        }
+        if let Some(existing) = table[i].typ {
+            debug_assert!(
+                core::ptr::eq(existing, typ),
+                "managed static type index reused"
+            );
+        }
+        table[i].typ = Some(typ);
+    }
+
+    fn register_heap_subclass_of_static(index: u32, weak: PyRef<PyWeak>) {
+        debug_assert!(index != 0);
+        let i = (index - 1) as usize;
+        let mut table = managed_static_runtime().types.lock();
+        if table.len() <= i {
+            table.resize_with(i + 1, ManagedStaticRecord::default);
+        }
+        table[i].heap_subclasses.push(weak);
+    }
+
+    /// Heap types: `self.subclasses`. Static types: this interpreter's list.
+    pub(crate) fn subclass_list<'a>(
+        &'a self,
+        vm: &'a VirtualMachine,
+    ) -> &'a PyRwLock<Vec<PyRef<PyWeak>>> {
+        let index = self.static_type_index.load(Ordering::Relaxed);
+        if index == 0 {
+            &self.subclasses
+        } else {
+            &vm.state.types.slot(index).subclasses
+        }
+    }
+
+    pub(crate) fn with_subclass_list<R>(
+        &self,
+        f: impl FnOnce(&PyRwLock<Vec<PyRef<PyWeak>>>) -> R,
+    ) -> R {
+        let index = self.static_type_index.load(Ordering::Relaxed);
+        if index == 0 || !crate::vm::thread::current_vm_is_set() {
+            f(&self.subclasses)
+        } else {
+            match crate::vm::thread::try_with_current_vm(|vm| f(self.subclass_list(vm))) {
+                Some(result) => result,
+                // Same-thread: the current-VM check above passed.
+                None => unreachable!("current VM was set"),
+            }
+        }
+    }
+
+    pub(crate) fn collect_subclass_types(list: &PyRwLock<Vec<PyRef<PyWeak>>>) -> Vec<PyTypeRef> {
+        list.read()
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .filter_map(|obj| obj.downcast::<Self>().ok())
+            .collect()
+    }
+
+    pub(crate) fn ensure_static_type_state(typ: &Py<Self>, vm: &VirtualMachine) {
+        let index = typ.static_type_index.load(Ordering::Relaxed);
+        if index == 0 {
+            return;
+        }
+        let slot = vm.state.types.slot(index);
+        if slot.ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(weak) = typ
+            .as_object()
+            .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
+        else {
+            slot.ready.store(false, Ordering::Release);
+            return;
+        };
+        // `ready` is set only here, so this interpreter has not registered
+        // `typ` on its bases yet.
+        for base in typ.bases.read().as_slice() {
+            base.subclass_list(vm).write().push(weak.clone());
+        }
+        let heap_subs = {
+            let table = managed_static_runtime().types.lock();
+            table
+                .get((index - 1) as usize)
+                .map_or_default(|record| record.heap_subclasses.clone())
+        };
+        if !heap_subs.is_empty() {
+            typ.subclass_list(vm).write().extend(heap_subs);
+        }
+    }
+
+    pub(crate) fn init_static_types_for_interpreter(vm: &VirtualMachine) {
+        let types = {
+            let table = managed_static_runtime().types.lock();
+            table
+                .iter()
+                .filter_map(|record| record.typ)
+                .collect::<Vec<_>>()
+        };
+        for typ in types {
+            Self::ensure_static_type_state(typ, vm);
+        }
+    }
+
     /// Assign a fresh version tag. Returns 0 if the version counter has been
     /// exhausted, in which case no new cache entries can be created.
     fn assign_version_tag_inner(&self) -> u32 {
@@ -810,11 +1026,26 @@ impl PyType {
         if old_version == 0 {
             return;
         }
-        let subclasses = self.subclasses.read();
-        for weak_ref in subclasses.iter() {
-            if let Some(sub) = weak_ref.upgrade() {
-                sub.downcast_ref::<Self>().unwrap().modified_inner();
+        let index = self.static_type_index.load(Ordering::Relaxed);
+        let subclasses = if index == 0 {
+            Self::collect_subclass_types(&self.subclasses)
+        } else if !self.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE) {
+            // Walk every interpreter until type namespaces are per-interpreter:
+            // a mutable static type shares its namespace, so a change in one
+            // interpreter can invalidate cached lookups on another
+            // interpreter's heap subclasses.
+            let mut subclasses = Vec::new();
+            for state in crate::vm::runtime::live_interpreter_states() {
+                if let Some(slot) = state.types.get(index) {
+                    subclasses.extend(Self::collect_subclass_types(&slot.subclasses));
+                }
             }
+            subclasses
+        } else {
+            self.with_subclass_list(Self::collect_subclass_types)
+        };
+        for sub in subclasses {
+            sub.modified_inner();
         }
         self.tp_version_tag.store(0, Ordering::SeqCst);
         // Nullify borrowed pointers in cache entries for this version
@@ -840,22 +1071,6 @@ impl PyType {
             return;
         }
         self.modified_inner();
-    }
-
-    /// Whether the interpreter with `interpreter_id` can see this type.
-    ///
-    /// Interpreters share the context, so a subclass of a shared type is
-    /// recorded on an object every interpreter reaches. Only the interpreter
-    /// that created it can name it, so only that one lists it.
-    pub fn is_visible_to_interpreter(&self, interpreter_id: i64) -> bool {
-        match self
-            .heaptype_ext
-            .as_ref()
-            .and_then(|ext| ext.interpreter_id)
-        {
-            Some(owner) => owner == interpreter_id,
-            None => true,
-        }
     }
 
     pub fn new_simple_heap(
@@ -999,12 +1214,8 @@ impl PyType {
             PyTypeFlags::SUBCLASS_FLAGS,
             self.compute_subclass_flags(ctx),
         );
-        for weak_ref in self.subclasses.read().iter() {
-            if let Some(subclass) = weak_ref.upgrade()
-                && let Some(subclass) = subclass.downcast_ref::<Self>()
-            {
-                subclass.update_subclass_flags_recursive(ctx);
-            }
+        for subclass in self.with_subclass_list(Self::collect_subclass_types) {
+            subclass.update_subclass_flags_recursive(ctx);
         }
     }
 
@@ -1031,12 +1242,8 @@ impl PyType {
             .flags
             .replace_masked(PyTypeFlags::COLLECTION, flags);
         self.modified();
-        for weak_ref in self.subclasses.read().iter() {
-            if let Some(subclass) = weak_ref.upgrade()
-                && let Some(subclass) = subclass.downcast_ref::<Self>()
-            {
-                subclass.set_abc_collection_flags_recursive(flags);
-            }
+        for subclass in self.with_subclass_list(Self::collect_subclass_types) {
+            subclass.set_abc_collection_flags_recursive(flags);
         }
     }
 
@@ -1176,6 +1383,7 @@ impl PyType {
                 attributes: TypeNamespace::new(attrs, ctx),
                 slots,
                 heaptype_ext: Some(Pin::new(Box::new(heaptype_ext))),
+                static_type_index: AtomicU32::new(0),
                 tp_version_tag: AtomicU32::new(0),
                 tp_versions_used: AtomicU16::new(0),
             },
@@ -1188,12 +1396,26 @@ impl PyType {
 
             let weakref_type = super::PyWeak::static_type();
             for base in new_type.bases.read().as_slice() {
-                base.subclasses.write().push(
-                    new_type
-                        .as_object()
-                        .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
-                        .unwrap(),
-                );
+                let weak = new_type
+                    .as_object()
+                    .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
+                    .unwrap();
+                if crate::vm::thread::try_with_current_vm(|vm| {
+                    base.subclass_list(vm).write().push(weak.clone());
+                })
+                .is_some()
+                {
+                    continue;
+                }
+                // No interpreter yet: heap-to-heap links stay on the type.
+                // Heap-to-static links go on the process-wide table so each
+                // interpreter attaches them in `ensure_static_type_state`.
+                let index = base.static_type_index.load(Ordering::Relaxed);
+                if index == 0 {
+                    base.subclasses.write().push(weak);
+                } else {
+                    Self::register_heap_subclass_of_static(index, weak);
+                }
             }
         }
 
@@ -1240,6 +1462,7 @@ impl PyType {
                 attributes: attrs.into(),
                 slots,
                 heaptype_ext: None,
+                static_type_index: AtomicU32::new(Self::alloc_static_type_index()),
                 tp_version_tag: AtomicU32::new(0),
                 tp_versions_used: AtomicU16::new(0),
             },
@@ -1266,15 +1489,10 @@ impl PyType {
         Self::set_new(&new_type.slots, new_type.base.deref(), false);
         Self::set_alloc(&new_type.slots, new_type.base.deref());
 
-        let weakref_type = super::PyWeak::static_type();
-        for base in new_type.bases.read().as_slice() {
-            base.subclasses.write().push(
-                new_type
-                    .as_object()
-                    .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
-                    .unwrap(),
-            );
-        }
+        Self::register_as_managed_static(&new_type);
+        crate::vm::thread::try_with_current_vm(|vm| {
+            Self::ensure_static_type_state(&new_type, vm);
+        });
 
         Ok(new_type)
     }
@@ -2518,7 +2736,7 @@ impl Constructor for PyType {
                     .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
                     .unwrap();
                 for base in typ.bases.read().as_slice() {
-                    let mut subclasses = base.subclasses.write();
+                    let mut subclasses = base.subclass_list(vm).write();
                     // A reentrant __bases__ assignment may have registered
                     // this type already. Callback-free weakrefs are cached.
                     if !subclasses.iter().any(|existing| existing.is(&weak)) {
@@ -2884,7 +3102,7 @@ impl Py<PyType> {
         let add_as_subclass = |bases: &[PyTypeRef]| {
             let weakref_type = super::PyWeak::static_type();
             for base in bases {
-                base.subclasses.write().push(
+                base.subclass_list(vm).write().push(
                     zelf.as_object()
                         .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
                         .unwrap(),
@@ -2894,7 +3112,7 @@ impl Py<PyType> {
 
         let remove_as_subclass = |bases: &[PyTypeRef], retired: &mut Vec<PyObjectRef>| {
             for base in bases {
-                let mut subclasses = base.subclasses.write();
+                let mut subclasses = base.subclass_list(vm).write();
                 let mut kept = Vec::with_capacity(subclasses.len());
                 for weak in subclasses.drain(..) {
                     match weak.upgrade() {
@@ -2942,13 +3160,7 @@ impl Py<PyType> {
                 undo.push((cls.to_owned(), old_mro));
                 type_mro_modified(cls, vm);
                 cls.modified_inner();
-                let subclasses: Vec<PyTypeRef> = cls
-                    .subclasses
-                    .read()
-                    .iter()
-                    .filter_map(|subclass| subclass.upgrade())
-                    .filter_map(|subclass| subclass.downcast::<PyType>().ok())
-                    .collect();
+                let subclasses = PyType::collect_subclass_types(cls.subclass_list(vm));
                 for subclass in subclasses {
                     update_mro_recursively(&subclass, undo, vm)?;
                 }
@@ -3310,17 +3522,12 @@ impl Py<PyType> {
 
     #[pymethod]
     fn __subclasses__(&self, vm: &VirtualMachine) -> PyList {
-        let mut subclasses = self.subclasses.write();
+        let mut subclasses = self.subclass_list(vm).write();
         subclasses.retain(|x| x.upgrade().is_some());
-        let interpreter_id = vm.state.interpreter_id;
         PyList::from(
             subclasses
                 .iter()
                 .filter_map(|x| x.upgrade())
-                .filter(|obj| {
-                    obj.downcast_ref::<PyType>()
-                        .is_none_or(|typ| typ.is_visible_to_interpreter(interpreter_id))
-                })
                 .collect::<Vec<_>>(),
         )
     }
