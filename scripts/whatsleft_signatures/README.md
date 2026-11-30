@@ -7,14 +7,11 @@ RustPython executable. This does not add or enable a CI job.
 python -I scripts/whats_left.py --signature --json-output whats-left.json \
     --rustpython target/release/rustpython
 python scripts/check_whatsleft_signatures.py whats-left.json --require-parity
-python -I scripts/check_faulthandler_keywords.py target/release/rustpython
 ```
 
 The JSON preserves the full scan and runtime context. The optional
 `--require-parity` check fails on comparable raw `__text_signature__` or
-`inspect.signature` mismatches. The separate `faulthandler` keyword probe
-runs in child processes without raising signals and covers examples where
-CPython exposes a raw signature that `inspect.signature` cannot parse.
+`inspect.signature` mismatches.
 
 For two module-bound native callables, changing only the first hidden
 receiver between `$self` and `$module` is equivalent. Raw spellings remain
