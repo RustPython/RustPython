@@ -1870,6 +1870,7 @@ fn empty_arguments_object(vm: &VirtualMachine) -> PyObjectRef {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptionRef>>(
     vm: &VirtualMachine,
+    runtime: Option<&crate::unicode_names::ParserUnicodeNames<'_>>,
     source: &str,
     filename: &str,
     mode: parser::Mode,
@@ -1884,7 +1885,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     mut emit_warning: impl FnMut(usize, char) -> Result<(), E>,
 ) -> Result<PyObjectRef, E> {
     let source_file = SourceFileBuilder::new(filename.to_owned(), source.to_owned()).finish();
-    let mut options = parser::ParseOptions::from(mode);
+    let mut options = parser::ParseOptions::from(if interactive {
+        parser::Mode::Single
+    } else {
+        mode
+    })
+    .with_dont_imply_dedent(dont_imply_dedent);
     let target_version = target_version.unwrap_or(ast::PythonVersion::PY315);
     if let Some(error) = feature_version_syntax_error(source, &source_file, target_version) {
         return Err(error.into());
@@ -1896,7 +1902,11 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         explicit_future_features.contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     rustpython_compiler::pre_parse_source_error(&source_file)?;
-    let parsed = parser::parse_unchecked(barry_source.source(), options);
+    let parsed = rustpython_compiler::parse_with_name_runtime(
+        barry_source.source(),
+        options,
+        runtime.map(|runtime| runtime as &dyn parser::ParseRuntime),
+    );
     let type_comment_source =
         type_comments.then(|| TypeCommentSource::new(source, parsed.tokens()));
     let mut type_comment_error = type_comment_source
@@ -1938,9 +1948,64 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         {
             return Err(error.into());
         }
-        let parse_error = errors[0].clone();
-        if let Some(error) = barry_source.diagnostic(Some(&parse_error), &source_file) {
+        if let Some(error) = barry_source.diagnostic(Some(&errors[0]), &source_file) {
             return Err(error.into());
+        }
+        if let Some(error) = rustpython_compiler::normalize_raise_parse_error(&parsed) {
+            let compile_mode = if interactive {
+                rustpython_compiler::Mode::Single
+            } else {
+                rustpython_compiler::Mode::Exec
+            };
+            return Err(
+                CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
+            );
+        }
+        if let Some(error) = rustpython_compiler::normalize_starred_slice_parse_error(&parsed) {
+            let compile_mode = match mode {
+                parser::Mode::Expression => rustpython_compiler::Mode::Eval,
+                _ if interactive => rustpython_compiler::Mode::Single,
+                _ => rustpython_compiler::Mode::Exec,
+            };
+            return Err(
+                CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
+            );
+        }
+        let parse_error = errors[0].clone();
+        // Interactive EOF diagnostics must preserve the real last line and
+        // let the common compiler path distinguish token from tokenizer locations.
+        let interactive_eof = interactive
+            && parse_error.location.start().to_usize() >= source.len()
+            && !matches!(parse_error.error, parser::ParseErrorType::Lexical(_));
+        if interactive_eof
+            || matches!(
+                parse_error.error,
+                parser::ParseErrorType::InvalidInteractiveInput
+            )
+        {
+            return Err(CompileError::from_ruff_parse_error(
+                parse_error,
+                &source_file,
+                rustpython_compiler::Mode::Single,
+            )
+            .into());
+        }
+        if matches!(
+            parse_error.error,
+            parser::ParseErrorType::InvalidYieldExpressionUsage
+                | parser::ParseErrorType::InvalidLambdaExpressionUsage
+        ) {
+            let compile_mode = match mode {
+                parser::Mode::Expression => rustpython_compiler::Mode::Eval,
+                _ if interactive => rustpython_compiler::Mode::Single,
+                _ => rustpython_compiler::Mode::Exec,
+            };
+            return Err(CompileError::from_ruff_parse_error(
+                parse_error,
+                &source_file,
+                compile_mode,
+            )
+            .into());
         }
         let range = text_range_to_source_range(&source_file, parse_error.location);
         return Err(CompileError::from(ParseError {
@@ -1958,13 +2023,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     if let Some(error) = barry_source.diagnostic(None, &source_file) {
         return Err(error.into());
     }
-    if dont_imply_dedent
-        && interactive
-        && let Some(error) = rustpython_compiler::dont_imply_dedent_source_error(&source_file)
-    {
-        return Err(error.into());
-    }
-
     // Preserve the depth guard before the recursive AST validation walk.
     rustpython_compiler::too_deeply_nested_error(
         parsed.syntax(),
@@ -2173,14 +2231,21 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
     let left = source[..split_at].trim();
     let right = source[split_at + 2..].trim();
 
-    let parse_expr = |expr_src: &str| -> Result<ast::Expr, CompileError> {
+    let runtime = crate::unicode_names::ParserUnicodeNames::new(vm);
+    let parse_expr = |expr_src: &str| -> Result<ast::Expr, E> {
         let source_file = SourceFileBuilder::new(filename.to_owned(), expr_src.to_owned()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse(expr_src, options).map_err(|parse_error| {
+        let parsed = parser::parse_unchecked_with_runtime(expr_src, options, &runtime);
+        if let Some(parse_error) = parsed.errors().first() {
+            if let Some(exception) =
+                vm.format_spec_decode_error(&parse_error.error, parse_error.location, expr_src)
+            {
+                return Err(exception.into());
+            }
             let range = text_range_to_source_range(&source_file, parse_error.location);
-            CompileError::from(ParseError {
-                error: parse_error.error,
+            return Err(CompileError::from(ParseError {
+                error: parse_error.error.clone(),
                 raw_location: parse_error.location,
                 location: range.start,
                 end_location: range.end,
@@ -2189,7 +2254,8 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
                 is_unclosed_string: false,
                 eof_token: None,
             })
-        })?;
+            .into());
+        }
         rustpython_compiler::too_deeply_nested_error(
             parsed.syntax(),
             &source_file,
@@ -2218,10 +2284,16 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
         let source_file = SourceFileBuilder::new(filename.to_owned(), call_source.clone()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse(&call_source, options).map_err(|parse_error| {
+        let parsed = parser::parse_unchecked_with_runtime(&call_source, options, &runtime);
+        if let Some(parse_error) = parsed.errors().first() {
+            if let Some(exception) =
+                vm.format_spec_decode_error(&parse_error.error, parse_error.location, &call_source)
+            {
+                return Err(exception.into());
+            }
             let range = text_range_to_source_range(&source_file, parse_error.location);
-            CompileError::from(ParseError {
-                error: parse_error.error,
+            return Err(CompileError::from(ParseError {
+                error: parse_error.error.clone(),
                 raw_location: parse_error.location,
                 location: range.start,
                 end_location: range.end,
@@ -2230,7 +2302,8 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
                 is_unclosed_string: false,
                 eof_token: None,
             })
-        })?;
+            .into());
+        }
         rustpython_compiler::too_deeply_nested_error(
             parsed.syntax(),
             &source_file,

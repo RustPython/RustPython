@@ -16,17 +16,35 @@ pub use crate::file_mode::{
 #[derive(Clone, Copy, Debug)]
 pub struct FileTargetInfo {
     pub blksize: Option<i64>,
+    /// True only for a target known not to be a character device.
+    pub known_non_character_device: bool,
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
 pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInfo> {
-    let status = fileutils::fstat(fd)?;
-    if FileType::from_raw_mode(status.st_mode).is_dir() {
+    let status = match fileutils::fstat(fd) {
+        Ok(status) => status,
+        // CPython continues without cached metadata if fstat fails
+        // for a reason other than an invalid descriptor.
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() != Some(libc::EBADF) => {
+            return Ok(FileTargetInfo {
+                blksize: None,
+                known_non_character_device: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let file_type = FileType::from_raw_mode(status.st_mode);
+    if file_type.is_dir() {
         return Err(io::Error::from(Errno::ISDIR));
     }
     #[allow(clippy::useless_conversion, reason = "needed for 32-bit platforms")]
     let blksize = (status.st_blksize > 1).then(|| i64::from(status.st_blksize));
-    Ok(FileTargetInfo { blksize })
+    Ok(FileTargetInfo {
+        blksize,
+        known_non_character_device: !file_type.is_char_device(),
+    })
 }
 
 #[cfg(windows)]
@@ -36,7 +54,10 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
             crate::nt::ERROR_INVALID_HANDLE_I32,
         ));
     }
-    Ok(FileTargetInfo { blksize: None })
+    Ok(FileTargetInfo {
+        blksize: None,
+        known_non_character_device: false,
+    })
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
