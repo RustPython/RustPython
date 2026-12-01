@@ -2152,3 +2152,52 @@ if _sys.platform == "win32":
         ctypes.byref(written),
     )
     assert ret == 0
+
+
+# 11. Passing a larger Structure/Union subclass preserves the declared base layout
+class _AggregateBase(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_int)]
+
+
+class _AggregateSub(_AggregateBase):
+    _fields_ = [("b", ctypes.c_longlong), ("c", ctypes.c_longlong)]
+
+
+class _UnionBase(ctypes.Union):
+    _fields_ = [("a", ctypes.c_int)]
+
+
+class _UnionSub(_UnionBase):
+    _fields_ = [("b", ctypes.c_longlong * 4)]
+
+
+_agg_sub = _AggregateSub(10, 20, 30)
+assert _AggregateBase.from_param(_agg_sub) is _agg_sub
+_union_sub = _UnionSub()
+_union_sub.a = 7
+assert _UnionBase.from_param(_union_sub) is _union_sub
+
+if _sys.implementation.name == "rustpython":
+    # CPython passes the subclass's ffi_type, which mismatches the base layout on x64.
+    class _AggregateBox:
+        def __init__(self, obj):
+            self._as_parameter_ = obj
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, _AggregateBase, ctypes.c_int)
+    def _agg_cb(base_val, x):
+        return base_val.a * 100 + x
+
+    assert _agg_cb(_agg_sub, 42) == 1042
+    assert _agg_cb(_AggregateBox(_agg_sub), 42) == 1042
+
+    _agg_func = ctypes.CFUNCTYPE(ctypes.c_int)(
+        ctypes.cast(_agg_cb, ctypes.c_void_p).value
+    )
+    _agg_func.argtypes = [_AggregateBase, ctypes.c_int]
+    assert _agg_func(_agg_sub, 42) == 1042
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, _UnionBase, ctypes.c_int)
+    def _union_cb(base_val, x):
+        return base_val.a * 100 + x
+
+    assert _union_cb(_union_sub, 99) == 799
