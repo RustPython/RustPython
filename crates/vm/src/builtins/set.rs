@@ -2061,29 +2061,31 @@ mod reference_tests {
         #[cfg(not(feature = "threading"))]
         static_assertions::assert_not_impl_any!(PyRef<PyAnySet>: Send, Sync);
 
-        let ctx = Context::genesis();
-        let set: PyRef<PyAnySet> = PySet::default().into_ref(ctx).into();
-        let frozen: PyRef<PyAnySet> = PyFrozenSet::default().into_ref(ctx).into();
-        for owner in [set, frozen] {
-            let object = owner.as_object() as *const PyObject;
-            assert_eq!(owner.as_object().strong_count(), 1);
-            let borrowed: &PyAnySet = &owner;
-            assert!(core::ptr::eq(borrowed.as_object(), object));
-            assert!(core::ptr::eq(
-                borrowed.as_inner(),
-                extract_set(owner.as_object()).unwrap()
-            ));
-            let copy = borrowed.to_owned();
-            assert_eq!(owner.as_object().strong_count(), 2);
-            let clone = owner.clone();
-            assert_eq!(owner.as_object().strong_count(), 3);
-            let erased = clone.into_object();
-            assert_eq!(erased.strong_count(), 3);
-            assert!(core::ptr::eq(&*erased, object));
-            drop(copy);
-            drop(owner);
-            assert_eq!(erased.strong_count(), 1);
-        }
+        // Allocate inside a VM so other tests cannot pin these objects in a GC snapshot.
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let set: PyRef<PyAnySet> = PySet::default().into_ref(&vm.ctx).into();
+            let frozen: PyRef<PyAnySet> = PyFrozenSet::default().into_ref(&vm.ctx).into();
+            for owner in [set, frozen] {
+                let object = owner.as_object() as *const PyObject;
+                assert_eq!(owner.as_object().strong_count(), 1);
+                let borrowed: &PyAnySet = &owner;
+                assert!(core::ptr::eq(borrowed.as_object(), object));
+                assert!(core::ptr::eq(
+                    borrowed.as_inner(),
+                    extract_set(owner.as_object()).unwrap()
+                ));
+                let copy = borrowed.to_owned();
+                assert_eq!(owner.as_object().strong_count(), 2);
+                let clone = owner.clone();
+                assert_eq!(owner.as_object().strong_count(), 3);
+                let erased = clone.into_object();
+                assert_eq!(erased.strong_count(), 3);
+                assert!(core::ptr::eq(&*erased, object));
+                drop(copy);
+                drop(owner);
+                assert_eq!(erased.strong_count(), 1);
+            }
+        });
     }
 
     #[test]

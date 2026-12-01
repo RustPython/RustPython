@@ -1201,8 +1201,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn nice(increment: i32, vm: &VirtualMachine) -> PyResult<i32> {
-        rustpython_host_env::posix::nice(increment).map_err(|err| err.into_pyexception(vm))
+    fn nice(increment: ArgCInt, vm: &VirtualMachine) -> PyResult<i32> {
+        rustpython_host_env::posix::nice(increment.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1232,23 +1233,29 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn get_inheritable(fd: BorrowedFd<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_inheritable(fd).map_err(|err| err.into_pyexception(vm))
+    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_inheritable_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool, vm: &VirtualMachine) -> PyResult<()> {
-        super::set_inheritable(fd, inheritable).map_err(|err| err.into_pyexception(vm))
+    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::set_inheritable_raw(
+            fd.into_primitive(),
+            inheritable.into_primitive() != 0,
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn get_blocking(fd: BorrowedFd<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_blocking(fd).map_err(|err| err.into_pyexception(vm))
+    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_blocking_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn set_blocking(fd: BorrowedFd<'_>, blocking: bool, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::fcntl::set_blocking(fd, blocking)
+    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::fcntl::set_blocking_raw(fd.into_primitive(), blocking.into_bool())
             .map_err(|err| err.into_pyexception(vm))
     }
 
@@ -1830,8 +1837,8 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn umask(mask: libc::mode_t) -> libc::mode_t {
-        rustpython_host_env::posix::umask(mask)
+    fn umask(mask: ArgCInt) -> libc::mode_t {
+        rustpython_host_env::posix::umask(mask.into_primitive() as libc::mode_t)
     }
 
     #[pyfunction]
@@ -2202,47 +2209,47 @@ pub mod module {
     #[derive(FromArgs)]
     struct StatusArg {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[pyfunction(name = "WCOREDUMP")]
-    fn wcoredump(status: i32) -> bool {
-        rustpython_host_env::posix::wcoredump(status)
+    fn wcoredump(status: ArgCInt) -> bool {
+        rustpython_host_env::posix::wcoredump(status.into_primitive())
     }
 
     #[pyfunction(name = "WIFCONTINUED")]
     fn wifcontinued(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifcontinued(status.status)
+        rustpython_host_env::posix::wifcontinued(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSTOPPED")]
     fn wifstopped(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifstopped(status.status)
+        rustpython_host_env::posix::wifstopped(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSIGNALED")]
     fn wifsignaled(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifsignaled(status.status)
+        rustpython_host_env::posix::wifsignaled(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFEXITED")]
     fn wifexited(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifexited(status.status)
+        rustpython_host_env::posix::wifexited(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WEXITSTATUS")]
     fn wexitstatus(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wexitstatus(status.status)
+        rustpython_host_env::posix::wexitstatus(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WSTOPSIG")]
     fn wstopsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wstopsig(status.status)
+        rustpython_host_env::posix::wstopsig(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WTERMSIG")]
     fn wtermsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wtermsig(status.status)
+        rustpython_host_env::posix::wtermsig(status.status.into_primitive())
     }
 
     #[cfg(target_os = "linux")]

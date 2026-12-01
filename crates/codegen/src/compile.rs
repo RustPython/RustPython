@@ -12134,7 +12134,7 @@ impl<'warnings> Compiler<'warnings> {
         right: &ConstantData,
     ) -> Option<ConstantData> {
         let left = match left {
-            ConstantData::Integer { value } => value.to_f64()?,
+            ConstantData::Integer { value } => literal_float::bigint_to_finite_float(value)?,
             ConstantData::Float { value } => *value,
             _ => return None,
         };
@@ -14797,6 +14797,20 @@ match x:
         }
 
         compile_top(ast, source_file, Mode::Exec, CompileOpts::default()).unwrap();
+    }
+
+    #[test]
+    fn match_literal_rejects_an_overflowing_real_component() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        for n in [&halfway, &-&halfway] {
+            assert_eq!(
+                compile_exec_error_message(&format!("match x:\n    case {n} + 1j: pass\n")),
+                "patterns may only match literals and attribute lookups"
+            );
+        }
+        compile_exec(&format!("match x:\n    case {just_below} + 1j: pass\n"));
     }
 
     #[test]
