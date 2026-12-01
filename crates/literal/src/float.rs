@@ -7,6 +7,20 @@ use malachite_bigint::{BigInt, Sign};
 use malachite_q::Rational;
 use num_traits::Zero;
 
+/// Convert an integer to a finite float, or return None when it overflows.
+#[inline(always)]
+#[must_use]
+pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
+    use num_traits::{One, ToPrimitive};
+
+    // malachite-bigint's ToPrimitive returns None when the input exceeds
+    // the largest finite magnitude, even when nearest rounding is finite.
+    let value = int
+        .to_f64()
+        .unwrap_or_else(|| true_div(int, &BigInt::one()));
+    value.is_finite().then_some(value)
+}
+
 /// Round the exact quotient of two integers to a Python float.
 ///
 /// The denominator must be nonzero.
@@ -472,6 +486,17 @@ pub fn divmod(v1: f64, v2: f64) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_to_float_checks_the_halfway_overflow_boundary() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        assert_eq!(bigint_to_finite_float(&just_below), Some(f64::MAX));
+        assert_eq!(bigint_to_finite_float(&-&just_below), Some(-f64::MAX));
+        assert_eq!(bigint_to_finite_float(&halfway), None);
+        assert_eq!(bigint_to_finite_float(&-&halfway), None);
+    }
+
     use super::*;
 
     #[test]
