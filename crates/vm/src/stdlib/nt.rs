@@ -416,14 +416,12 @@ pub(crate) mod module {
 
     #[pyfunction]
     fn get_terminal_size(
-        fd: OptionalArg<i32>,
+        fd: OptionalArg<ArgCInt>,
         vm: &VirtualMachine,
     ) -> PyResult<_os::TerminalSizeData> {
-        let fd = fd.unwrap_or(1); // default to stdout
-        let borrowed = unsafe { crt_fd::Borrowed::borrow_raw(fd) };
-        let handle = crt_fd::as_handle(borrowed).map_err(|e| e.to_pyexception(vm))?;
-        let (columns, lines) = host_nt::get_terminal_size_handle(handle.as_raw_handle() as _)
-            .map_err(|_| vm.new_last_os_error())?;
+        let fd = fd.map(ArgCInt::into_primitive).unwrap_or(1); // default to stdout
+        let (columns, lines) =
+            host_nt::get_terminal_size_fd(fd).map_err(|e| e.to_pyexception(vm))?;
         Ok(_os::TerminalSizeData { columns, lines })
     }
 

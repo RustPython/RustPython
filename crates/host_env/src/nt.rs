@@ -1916,6 +1916,14 @@ pub fn path_skip_root(path: &widestring::WideCStr) -> Option<usize> {
     }
 }
 
+pub fn get_terminal_size_fd(fd: libc::c_int) -> io::Result<(usize, usize)> {
+    let handle = handle_from_fd(fd);
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(crate::os::errno_io_error());
+    }
+    get_terminal_size_handle(handle)
+}
+
 pub fn get_terminal_size_handle(h: HANDLE) -> io::Result<(usize, usize)> {
     let mut csbi = core::mem::MaybeUninit::uninit();
     let ret = unsafe { Console::GetConsoleScreenBufferInfo(h, csbi.as_mut_ptr()) };

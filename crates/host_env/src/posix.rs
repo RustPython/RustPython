@@ -1382,15 +1382,22 @@ pub fn setsid() -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcgetpgrp(fd: BorrowedFd<'_>) -> std::io::Result<libc::pid_t> {
-    nix::unistd::tcgetpgrp(fd)
-        .map(nix::unistd::Pid::as_raw)
-        .map_err(std::io::Error::from)
+pub fn tcgetpgrp(fd: libc::c_int) -> std::io::Result<libc::pid_t> {
+    let pgid = unsafe { libc::tcgetpgrp(fd) };
+    if pgid < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(pgid)
+    }
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcsetpgrp(fd: BorrowedFd<'_>, pgid: libc::pid_t) -> std::io::Result<()> {
-    nix::unistd::tcsetpgrp(fd, nix::unistd::Pid::from_raw(pgid)).map_err(std::io::Error::from)
+pub fn tcsetpgrp(fd: libc::c_int, pgid: libc::pid_t) -> std::io::Result<()> {
+    if unsafe { libc::tcsetpgrp(fd, pgid) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "redox"))]
