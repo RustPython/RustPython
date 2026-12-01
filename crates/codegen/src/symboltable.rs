@@ -1139,7 +1139,6 @@ enum ExpressionContext {
     Store,
     Delete,
     Iter,
-    IterDefinitionExp,
 }
 
 impl SymbolTableBuilder {
@@ -2372,10 +2371,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Generator expression - is_generator = true
                     self.scan_comprehension(
                         &"genexpr".into(),
@@ -2385,7 +2380,6 @@ impl SymbolTableBuilder {
                         *range,
                         true,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::ListComp(ExprListComp {
                     elt,
@@ -2393,10 +2387,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // List comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
                         &"<listcomp>".into(),
@@ -2406,7 +2396,6 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::SetComp(ExprSetComp {
                     elt,
@@ -2414,10 +2403,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Set comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
                         &"<setcomp>".into(),
@@ -2427,7 +2412,6 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::DictComp(ExprDictComp {
                     key,
@@ -2436,10 +2420,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Dict comprehension - is_generator = false (can be inlined)
                     let (element, value) = match key.as_deref() {
                         Some(key) => (key, Some(value.as_ref())),
@@ -2453,19 +2433,11 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::Call(ExprCall {
                     func, arguments, ..
                 }) => {
-                    match context {
-                        ExpressionContext::IterDefinitionExp => {
-                            self.scan_expression(func, ExpressionContext::IterDefinitionExp)?;
-                        }
-                        _ => {
-                            self.scan_expression(func, ExpressionContext::Load)?;
-                        }
-                    }
+                    self.scan_expression(func, ExpressionContext::Load)?;
 
                     self.scan_expressions(&arguments.args, ExpressionContext::Load)?;
                     for keyword in &arguments.keywords {
@@ -2490,7 +2462,7 @@ impl SymbolTableBuilder {
                             ExpressionContext::Delete => {
                                 self.register_name(id, SymbolUsage::Assigned, *range)?;
                             }
-                            ExpressionContext::Load | ExpressionContext::IterDefinitionExp => {
+                            ExpressionContext::Load => {
                                 self.register_name(id, SymbolUsage::Used, *range)?;
                             }
                             ExpressionContext::Store => {
@@ -2513,18 +2485,14 @@ impl SymbolTableBuilder {
                 Expr::Lambda(ExprLambda {
                     body, parameters, ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
                     if let Some(parameters) = parameters {
-                        if was_in_iter_def_exp {
-                            self.scan_parameter_defaults(parameters)?;
-                        }
                         self.enter_scope_with_parameters(
                             &"lambda".into(),
                             parameters,
                             self.line_index_start(expression.range()),
                             None, // lambdas have no return annotation
                             CompilerScope::Lambda,
-                            was_in_iter_def_exp,
+                            false,
                             false,
                         )?;
                     } else {
@@ -2535,7 +2503,6 @@ impl SymbolTableBuilder {
                         );
                     }
                     self.scan_expression(body, ExpressionContext::Load)?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                     self.leave_scope();
                 }
                 Expr::FString(fstring) => {
@@ -2608,7 +2575,7 @@ impl SymbolTableBuilder {
                 }) => {
                     // named expressions are not allowed in the definition of
                     // comprehension iterator definitions (including nested comprehensions)
-                    if context == ExpressionContext::IterDefinitionExp || self.in_iter_def_exp {
+                    if self.in_iter_def_exp {
                         return Err(self.error_ranged(
                             "assignment expression cannot be used in a comprehension iterable expression"
                                 .to_string(),
@@ -2616,34 +2583,34 @@ impl SymbolTableBuilder {
                         ));
                     }
 
-                    let named_target = if let Expr::Name(ExprName {
-                        id,
-                        range: target_range,
-                        ..
-                    }) = &**target
+                    if self.tables.last().unwrap().typ == CompilerScope::Comprehension
+                        && let Expr::Name(ExprName {
+                            id,
+                            range: target_range,
+                            ..
+                        }) = &**target
                     {
-                        self.check_name(id, ExpressionContext::Store, *target_range)?;
-                        let table = self.tables.last().unwrap();
-                        if table.typ == CompilerScope::Comprehension {
-                            self.extend_namedexpr_scope(id, *target_range)?;
-                        }
-                        Some((id, *target_range))
-                    } else {
-                        None
-                    };
-
-                    self.scan_expression(value, ExpressionContext::Load)?;
-
-                    if let Some((id, target_range)) = named_target {
-                        self.register_name(id, SymbolUsage::Assigned, target_range)?;
-                    } else {
-                        self.scan_expression(target, ExpressionContext::Store)?;
+                        self.extend_namedexpr_scope(id, *target_range)?;
                     }
+
+                    // CPython resolves the comprehension binding first,
+                    // then visits the value before validating the store.
+                    self.scan_expression(value, ExpressionContext::Load)?;
+                    self.scan_expression(target, ExpressionContext::Store)?;
                 }
             }
             Ok(())
         })();
         self.recursion_depth -= 1;
+        result
+    }
+
+    fn scan_comprehension_iter(&mut self, iter: &ast::Expr) -> SymbolTableResult {
+        // Like ste_comp_iter_expr, this restriction is inherited by nested
+        // scopes without changing the normal Load context of the expression.
+        let previous = core::mem::replace(&mut self.in_iter_def_exp, true);
+        let result = self.scan_expression(iter, ExpressionContext::Load);
+        self.in_iter_def_exp = previous;
         result
     }
 
@@ -2661,10 +2628,7 @@ impl SymbolTableBuilder {
 
         // CPython evaluates the outermost iterator in the enclosing scope
         // before entering the comprehension scope.
-        let was_in_iter_def_exp = self.in_iter_def_exp;
-        self.in_iter_def_exp = true;
-        self.scan_expression(&outermost.iter, ExpressionContext::IterDefinitionExp)?;
-        self.in_iter_def_exp = was_in_iter_def_exp;
+        self.scan_comprehension_iter(&outermost.iter)?;
 
         // Comprehensions are compiled as functions, so create a scope for them:
         self.enter_scope(
@@ -2707,10 +2671,7 @@ impl SymbolTableBuilder {
 
         for generator in &generators[1..] {
             self.scan_expression(&generator.target, ExpressionContext::Iter)?;
-            let was_in_iter_def_exp = self.in_iter_def_exp;
-            self.in_iter_def_exp = true;
-            self.scan_expression(&generator.iter, ExpressionContext::IterDefinitionExp)?;
-            self.in_iter_def_exp = was_in_iter_def_exp;
+            self.scan_comprehension_iter(&generator.iter)?;
             for if_expr in &generator.ifs {
                 self.scan_expression(if_expr, ExpressionContext::Load)?;
             }
@@ -3499,6 +3460,109 @@ mod tests {
             lambda.lookup(&"__class__".into()).is_some(),
             "CPython symtable Name_kind treats super as a __class__ use in any function-like scope"
         );
+    }
+
+    #[test]
+    fn comprehension_iterators_resolve_super_like_other_loads() {
+        for generators in [
+            "for x in super()",
+            "for x in super",
+            "for unused in () for x in super()",
+        ] {
+            let table = scan_source(&format!(
+                "class C:\n def f(self):\n  return [x {generators}]"
+            ));
+            let class = table
+                .sub_tables
+                .iter()
+                .find(|table| table.name == "C")
+                .unwrap();
+            let method = class
+                .sub_tables
+                .iter()
+                .find(|table| table.name == "f")
+                .unwrap();
+            let class_ref = method.lookup(&"__class__".into()).unwrap();
+            assert_eq!(class_ref.scope, super::SymbolScope::Free, "{generators}");
+        }
+    }
+
+    #[test]
+    fn named_expression_checks_binding_value_and_store_in_cpython_order() {
+        for (source, message, line, start, end) in [
+            (
+                "(__debug__ := await foo())",
+                "'await' outside function",
+                1,
+                15,
+                26,
+            ),
+            (
+                "class A:\n r = [(__debug__ := 1) for i in xs]",
+                "assignment expression within a comprehension cannot be used in a class body",
+                2,
+                8,
+                17,
+            ),
+            (
+                "[(x := 0) for x in xs]",
+                "assignment expression cannot rebind comprehension iteration variable 'x'",
+                1,
+                3,
+                4,
+            ),
+            (
+                "[i for i in xs if (q := 0) for q in ys]",
+                "comprehension inner loop cannot rebind assignment expression target 'q'",
+                1,
+                32,
+                33,
+            ),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(error.error, message, "{source}");
+            let location = error.location.unwrap();
+            assert_eq!(location.line.get(), line, "{source}");
+            assert_eq!(location.character_offset.get(), start, "{source}");
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn comprehension_iterable_restriction_is_inherited_by_nested_scopes() {
+        for (source, start, end) in [
+            (
+                "[item for item in (lambda arg=(saved := 1): arg)()]",
+                32,
+                42,
+            ),
+            ("[item for item in (lambda: (saved := 1))()]", 29, 39),
+            ("[item for item in [[(saved := 1) for x in xs]]]", 22, 32),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(
+                error.error,
+                "assignment expression cannot be used in a comprehension iterable expression",
+                "{source}"
+            );
+            assert_eq!(
+                error.location.unwrap().character_offset.get(),
+                start,
+                "{source}"
+            );
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
+
+        // Leaving the iterable restores the enclosing context.
+        scan_source("[i for i in xs]; (saved := 1)");
     }
 
     #[test]
