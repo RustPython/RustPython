@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-    builtins::{PyBaseExceptionRef, PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef},
+    builtins::{
+        PyBaseExceptionRef, PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef,
+        builtin_func::PyNativeFunction, descriptor::PyMethodDescriptor,
+    },
     class::StaticType,
     function::{FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods},
@@ -45,6 +48,14 @@ pub(super) const INTERNAL_MEMORYVIEW_AT_ADDR: usize = 4;
 
 // PyCFuncPtr - Function pointer implementation
 
+fn argument_from_carg(carg: CArgObject, vm: &VirtualMachine) -> Argument {
+    let value = carg.value.clone();
+    Argument {
+        keep: Some(carg.into_ref(&vm.ctx).into()),
+        value,
+    }
+}
+
 /// ConvParam: convert one Python object into a foreign-call argument.
 /// `index` is 0-based; the "Don't know how to convert" message is 1-based.
 fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<Argument> {
@@ -69,11 +80,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
     // 3. ctypes objects -> use paramfunc
     if value.class().stg_info_opt().is_some() {
         let carg = super::base::call_paramfunc(value, vm)?;
-        let value = carg.value.clone();
-        return Ok(Argument {
-            keep: Some(carg.into_ref(&vm.ctx).into()),
-            value,
-        });
+        return Ok(argument_from_carg(carg, vm));
     }
 
     // 4. Python str -> wide string pointer (like PyUnicode_AsWideCharString)
@@ -183,6 +190,32 @@ fn conv_param_for_call(value: &PyObject, index: usize, vm: &VirtualMachine) -> P
     }
 }
 
+fn standard_aggregate_argtype<'a>(
+    converter: &'a PyObject,
+    vm: &VirtualMachine,
+) -> Option<&'a Py<PyType>> {
+    let native = converter.downcast_ref::<PyNativeFunction>()?;
+    let declared_ty = native.get_self()?.downcast_ref::<PyType>()?;
+    let from_param_name = vm.ctx.intern_str("from_param");
+    let is_standard = [
+        super::structure::PyCStructType::static_type(),
+        super::union::PyCUnionType::static_type(),
+    ]
+    .into_iter()
+    .any(|meta| {
+        meta.get_direct_attr(from_param_name)
+            .and_then(|attr| attr.downcast::<PyMethodDescriptor>().ok())
+            .is_some_and(|descr| core::ptr::eq(native.value, descr.method))
+    });
+    if !is_standard {
+        return None;
+    }
+    declared_ty
+        .stg_info_opt()
+        .is_some_and(|info| matches!(info.paramfunc, ParamFunc::Structure | ParamFunc::Union))
+        .then_some(declared_ty)
+}
+
 fn convert_arg_for_call(
     converter: &PyObject,
     arg: PyObjectRef,
@@ -193,7 +226,16 @@ fn convert_arg_for_call(
         Ok(converted) => converted,
         Err(error) => return Err(wrap_arg_error(error, index, vm)),
     };
-    let mut argument = match conv_param(&converted, index, vm) {
+    let argument_res = if let Some(declared_ty) = standard_aggregate_argtype(converter, vm)
+        && converted.class().fast_issubclass(declared_ty)
+        && converted.downcast_ref::<PyCData>().is_some()
+    {
+        super::base::call_aggregate_paramfunc(&converted, declared_ty, vm)
+            .map(|carg| argument_from_carg(carg, vm))
+    } else {
+        conv_param(&converted, index, vm)
+    };
+    let mut argument = match argument_res {
         Ok(argument) => argument,
         Err(error) => return Err(wrap_arg_error(error, index, vm)),
     };
@@ -2695,6 +2737,163 @@ raising = RaisingConverter()
                     assert_eq!(bytes.len(), 8);
                 }
                 other => panic!("expected CArgValue::Aggregate, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn aggregate_subclass_preserves_declared_layout() {
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            vm.import("_ctypes", 0).unwrap();
+            let scope = vm.new_scope_with_builtins();
+            let code = r#"
+import _ctypes
+
+class c_int(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class c_longlong(_ctypes._SimpleCData):
+    _type_ = "q"
+
+class Base(_ctypes.Structure):
+    _fields_ = [("a", c_int)]
+
+class Sub(Base):
+    _fields_ = [("b", c_longlong), ("c", c_longlong)]
+
+class UBase(_ctypes.Union):
+    _fields_ = [("a", c_int)]
+
+class USub(UBase):
+    _fields_ = [("b", c_longlong * 4)]
+
+class Wrapper:
+    def __init__(self, obj):
+        self._as_parameter_ = obj
+
+class PassThroughConverter:
+    @classmethod
+    def from_param(cls, val):
+        return val
+
+class StructCallback(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = (Base, c_int)
+
+class UnionCallback(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = (UBase, c_int)
+
+class c_void_p(_ctypes._SimpleCData):
+    _type_ = "P"
+
+class GenericFunc(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+
+sub = Sub(10, 20, 30)
+wrapped = Wrapper(sub)
+usub = USub()
+usub.a = 7
+base_size = _ctypes.sizeof(Base)
+sub_size = _ctypes.sizeof(Sub)
+ubase_size = _ctypes.sizeof(UBase)
+
+struct_cb = StructCallback(lambda b, x: b.a * 100 + x)
+assert struct_cb(sub, 42) == 1042
+assert struct_cb(wrapped, 42) == 1042
+
+struct_func = GenericFunc(c_void_p.from_buffer(struct_cb).value)
+struct_func.argtypes = [Base, c_int]
+assert struct_func(sub, 42) == 1042
+
+union_cb = UnionCallback(lambda u, x: u.a * 100 + x)
+assert union_cb(usub, 99) == 799
+"#;
+            vm.run_string(scope.clone(), code, "test.py").unwrap();
+            let base_ty = scope.globals.get_item("Base", vm).unwrap();
+            let ubase_ty = scope.globals.get_item("UBase", vm).unwrap();
+            let pass_through = scope.globals.get_item("PassThroughConverter", vm).unwrap();
+            let sub = scope.globals.get_item("sub", vm).unwrap();
+            let wrapped = scope.globals.get_item("wrapped", vm).unwrap();
+            let usub = scope.globals.get_item("usub", vm).unwrap();
+            let base_size: usize = scope
+                .globals
+                .get_item("base_size", vm)
+                .unwrap()
+                .try_into_value(vm)
+                .unwrap();
+            let sub_size: usize = scope
+                .globals
+                .get_item("sub_size", vm)
+                .unwrap()
+                .try_into_value(vm)
+                .unwrap();
+            let ubase_size: usize = scope
+                .globals
+                .get_item("ubase_size", vm)
+                .unwrap()
+                .try_into_value(vm)
+                .unwrap();
+            assert!(sub_size > base_size);
+
+            let convs = converters_from_argtypes(
+                vm.ctx
+                    .new_tuple(vec![base_ty, ubase_ty, pass_through])
+                    .as_object(),
+                vm,
+            )
+            .unwrap();
+            let convs = convs.downcast_ref::<PyTuple>().unwrap().as_slice();
+
+            // Direct Base.from_param(sub) still returns sub unchanged.
+            let direct = convs[0].call((sub.clone(),), vm).unwrap();
+            assert!(direct.is(&sub));
+
+            // Passing a larger Structure subclass uses the declared Base layout.
+            for input in [sub.clone(), wrapped] {
+                let arg = convert_arg_for_call(&convs[0], input, 0, vm).unwrap();
+                match arg.value {
+                    CArgValue::Aggregate {
+                        layout: CTypeLayout::Struct { fields, size },
+                        bytes,
+                    } => {
+                        assert_eq!(size, base_size);
+                        assert_eq!(fields.len(), 1);
+                        assert_eq!(bytes, (10 as c_int).to_ne_bytes());
+                    }
+                    other => panic!("expected declared Struct aggregate, got {other:?}"),
+                }
+            }
+
+            // Passing a larger Union subclass uses the declared UBase layout.
+            let uarg = convert_arg_for_call(&convs[1], usub, 0, vm).unwrap();
+            match uarg.value {
+                CArgValue::Aggregate {
+                    layout: CTypeLayout::Union { size, .. },
+                    bytes,
+                } => {
+                    assert_eq!(size, ubase_size);
+                    assert_eq!(bytes, (7 as c_int).to_ne_bytes());
+                }
+                other => panic!("expected declared Union aggregate, got {other:?}"),
+            }
+
+            // Custom converters returning Sub preserve Sub's full layout.
+            let custom_arg = convert_arg_for_call(&convs[2], sub, 0, vm).unwrap();
+            match custom_arg.value {
+                CArgValue::Aggregate {
+                    layout: CTypeLayout::Struct { size, .. },
+                    bytes,
+                } => {
+                    assert_eq!(size, sub_size);
+                    assert_eq!(bytes.len(), sub_size);
+                }
+                other => panic!("expected full Sub aggregate, got {other:?}"),
             }
         });
     }
