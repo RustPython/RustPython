@@ -104,11 +104,6 @@ pub struct SymbolTable {
     /// Annotations are compiled as a separate `__annotate__` function
     pub annotation_block: Option<Box<Self>>,
 
-    /// True only for deferred function/class/module annotation scopes that
-    /// should resolve outer names as if they were siblings of the owning
-    /// function body, matching PEP 649 lookup rules.
-    pub skip_enclosing_function_scope: bool,
-
     /// PEP 649: Whether this scope has conditional annotations
     /// (annotations inside if/for/while/etc. blocks or at module level)
     pub has_conditional_annotations: bool,
@@ -156,7 +151,6 @@ impl SymbolTable {
             in_unevaluated_annotation: false,
             comp_inlined: false,
             annotation_block: None,
-            skip_enclosing_function_scope: false,
             has_conditional_annotations: false,
             future_annotations: false,
             mangled_names: None,
@@ -625,7 +619,7 @@ use stack::StackStack;
 #[derive(Default)]
 #[repr(transparent)]
 struct SymbolTableAnalyzer {
-    tables: StackStack<(SymbolMap, CompilerScope, bool)>,
+    tables: StackStack<(SymbolMap, CompilerScope)>,
 }
 
 impl SymbolTableAnalyzer {
@@ -667,11 +661,7 @@ impl SymbolTableAnalyzer {
         let mut child_frees: Vec<(IndexSet<Name>, bool)> = Vec::new();
         let mut annotation_free: Option<IndexSet<Name>> = None;
 
-        let mut info = (
-            symbols,
-            symbol_table.typ,
-            symbol_table.skip_enclosing_function_scope,
-        );
+        let mut info = (symbols, symbol_table.typ);
         let class_scope_entry = if is_class {
             class_symbols_clone.as_ref()
         } else {
@@ -688,7 +678,9 @@ impl SymbolTableAnalyzer {
                 child_frees.push((child_free, sub_table.comp_inlined));
             }
             // PEP 649: Analyze annotation block if present
-            if let Some(annotation_table) = annotation_block {
+            if let Some(annotation_table) = annotation_block
+                && !annotation_table.future_annotations
+            {
                 let ann_class_entry = annotation_table
                     .can_see_class_scope
                     .then_some(class_scope_entry)
@@ -723,14 +715,10 @@ impl SymbolTableAnalyzer {
             }
             newfree.extend(child_free);
         }
-        if let Some(ann_free) = annotation_free
-            && symbol_table.typ == CompilerScope::Class
-        {
-            // Annotation-only free variables should not leak into function
-            // bodies. We only need to propagate them through class scopes so
-            // drop_class_free() can materialize implicit class cells when
-            // annotation scopes reference them.
-            newfree.extend(ann_free);
+        // The non-stringized AnnAssign block is a child in CPython's
+        // analyze_block(), even when its expressions will not emit code.
+        if let Some(ann_free) = &annotation_free {
+            newfree.extend(ann_free.iter().cloned());
         }
 
         let mut inlined_blocks = Vec::new();
@@ -767,13 +755,16 @@ impl SymbolTableAnalyzer {
         // closure. Keep its free names out of drop_class_free().
         let mut scope_free = IndexSet::default();
         for symbol in symbol_table.symbols.values_mut() {
-            self.analyze_symbol(
-                symbol,
-                symbol_table.typ,
-                symbol_table.skip_enclosing_function_scope,
-                sub_tables,
-                class_entry,
-            )?;
+            self.analyze_symbol(symbol, symbol_table.typ, sub_tables, class_entry)?;
+
+            if function_like_scope
+                && symbol.scope == SymbolScope::Local
+                && annotation_free
+                    .as_ref()
+                    .is_some_and(|free| free.contains(&symbol.name))
+            {
+                symbol.scope = SymbolScope::Cell;
+            }
 
             // analyze_cells(): once a function-like scope owns a
             // child-requested name as a cell, that name is no longer free in
@@ -835,7 +826,6 @@ impl SymbolTableAnalyzer {
         &mut self,
         symbol: &mut Symbol,
         st_typ: CompilerScope,
-        skip_enclosing_function_scope: bool,
         sub_tables: &[SymbolTable],
         class_entry: Option<&SymbolMap>,
     ) -> SymbolTableResult {
@@ -857,11 +847,7 @@ impl SymbolTableAnalyzer {
                     let scope_depth = self.tables.as_ref().len();
                     // check if the name is already defined in any outer scope
                     if scope_depth < 2
-                        || self.found_in_outer_scope(
-                            &symbol.name,
-                            st_typ,
-                            skip_enclosing_function_scope,
-                        ) != Some(SymbolScope::Free)
+                        || self.found_in_outer_scope(&symbol.name) != Some(SymbolScope::Free)
                     {
                         return Err(SymbolTableError {
                             error: format!("no binding for nonlocal '{}' found", symbol.name),
@@ -870,7 +856,7 @@ impl SymbolTableAnalyzer {
                         });
                     }
                     // Check if the nonlocal binding refers to a type parameter
-                    for (symbols, _typ, _skip) in self.tables.iter().rev() {
+                    for (symbols, _typ) in self.tables.iter().rev() {
                         if let Some(sym) = symbols.get(&symbol.name) {
                             if sym.flags.contains(SymbolFlags::DEF_TYPE_PARAM) {
                                 return Err(SymbolTableError {
@@ -932,9 +918,7 @@ impl SymbolTableAnalyzer {
                     })
                 {
                     scope
-                } else if let Some(scope) =
-                    self.found_in_outer_scope(&symbol.name, st_typ, skip_enclosing_function_scope)
-                {
+                } else if let Some(scope) = self.found_in_outer_scope(&symbol.name) {
                     // If found in enclosing scope (function/TypeParams), use that
                     scope
                 } else {
@@ -947,31 +931,11 @@ impl SymbolTableAnalyzer {
         Ok(())
     }
 
-    fn found_in_outer_scope(
-        &mut self,
-        name: &Name,
-        st_typ: CompilerScope,
-        skip_enclosing_function_scope: bool,
-    ) -> Option<SymbolScope> {
+    fn found_in_outer_scope(&mut self, name: &Name) -> Option<SymbolScope> {
         let mut decl_depth = None;
-        for (i, (symbols, typ, _skip)) in self.tables.iter().rev().enumerate() {
+        for (i, (symbols, typ)) in self.tables.iter().rev().enumerate() {
             if matches!(typ, CompilerScope::Module)
                 || matches!(typ, CompilerScope::Class if name != "__class__" && name != "__classdict__" && name != "__conditional_annotations__")
-            {
-                continue;
-            }
-
-            // Real PEP 649 annotation blocks resolve names as siblings of the
-            // owning function body. Other annotation-like scopes such as type
-            // aliases and TypeVar bound/default evaluators keep normal lexical
-            // lookup and therefore leave this path disabled.
-            if st_typ == CompilerScope::Annotation
-                && skip_enclosing_function_scope
-                && i == 0
-                && matches!(
-                    typ,
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                )
             {
                 continue;
             }
@@ -1017,7 +981,7 @@ impl SymbolTableAnalyzer {
             let is_class_implicit =
                 name == "__classdict__" || name == "__conditional_annotations__";
 
-            for (table, typ, _skip) in self.tables.iter_mut().rev().take(decl_depth) {
+            for (table, typ) in self.tables.iter_mut().rev().take(decl_depth) {
                 if is_class_implicit
                     && matches!(
                         typ,
@@ -1349,7 +1313,7 @@ impl SymbolTableBuilder {
             );
             // Annotation scope in class can see class scope
             annotation_table.can_see_class_scope = can_see_class_scope;
-            annotation_table.skip_enclosing_function_scope = true;
+            annotation_table.future_annotations = self.future_annotations;
             annotation_table.add_format_parameter();
             self.tables.last_mut().unwrap().annotation_block = Some(Box::new(annotation_table));
         }
