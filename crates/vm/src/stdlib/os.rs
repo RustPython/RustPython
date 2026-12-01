@@ -241,8 +241,8 @@ pub(super) mod _os {
         convert::{IntoPyException, ToPyException, ToPyObject},
         exceptions::OSErrorBuilder,
         function::{
-            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgumentError, Either, FromArgs, FsPath,
-            FuncArgs, OptionalArg, Param,
+            ArgBytesLike, ArgCInt, ArgIntoBool, ArgMemoryBuffer, ArgumentError, Either, FromArgs,
+            FsPath, FuncArgs, OptionalArg, Param,
         },
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
@@ -1847,8 +1847,8 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    pub fn isatty(fd: i32) -> bool {
-        crate::host_env::os::isatty(fd)
+    pub fn isatty(fd: ArgCInt) -> bool {
+        crate::host_env::os::isatty(fd.into_primitive())
     }
 
     #[pyfunction]
@@ -2404,7 +2404,7 @@ pub(super) mod _os {
     #[pyfunction]
     fn device_encoding(fd: DeviceEncodingArgs, vm: &VirtualMachine) -> Option<String> {
         let fd = fd.fd;
-        if cfg!(not(windows)) && !isatty(fd) {
+        if cfg!(not(windows)) && !crate::host_env::os::isatty(fd) {
             return None;
         }
 

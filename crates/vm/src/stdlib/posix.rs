@@ -1716,18 +1716,16 @@ pub mod module {
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcgetpgrp(fd: i32, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcgetpgrp(fd).map_err(|err| err.into_pyexception(vm))
+    fn tcgetpgrp(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
+        rustpython_host_env::posix::tcgetpgrp(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcsetpgrp(fd: i32, pgid: libc::pid_t, vm: &VirtualMachine) -> PyResult<()> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcsetpgrp(fd, pgid).map_err(|err| err.into_pyexception(vm))
+    fn tcsetpgrp(fd: ArgCInt, pgid: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::tcsetpgrp(fd.into_primitive(), pgid.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     fn try_from_id(vm: &VirtualMachine, obj: PyObjectRef, typ_name: &str) -> PyResult<u32> {
@@ -2380,13 +2378,15 @@ pub mod module {
 
     #[pyfunction]
     fn get_terminal_size(
-        fd: OptionalArg<i32>,
+        fd: OptionalArg<ArgCInt>,
         vm: &VirtualMachine,
     ) -> PyResult<_os::TerminalSizeData> {
-        let (columns, lines) =
-            rustpython_host_env::posix::get_terminal_size(fd.unwrap_or(libc::STDOUT_FILENO))
-                .map(|(columns, lines)| (columns.into(), lines.into()))
-                .map_err(|err| err.into_pyexception(vm))?;
+        let (columns, lines) = rustpython_host_env::posix::get_terminal_size(
+            fd.map(ArgCInt::into_primitive)
+                .unwrap_or(libc::STDOUT_FILENO),
+        )
+        .map(|(columns, lines)| (columns.into(), lines.into()))
+        .map_err(|err| err.into_pyexception(vm))?;
         Ok(_os::TerminalSizeData { columns, lines })
     }
 
