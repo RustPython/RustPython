@@ -4,6 +4,7 @@ use crate::{IndexMap, IndexSet, error::InternalError};
 use malachite_bigint::BigInt;
 use num_complex::Complex;
 use num_traits::{Signed, ToPrimitive, Zero};
+use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
 
 use rustpython_compiler_core::{
@@ -4744,14 +4745,11 @@ fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option
                 if l.is_zero() {
                     return None;
                 }
-                let base = l.to_f64()?;
-                if !base.is_finite() {
-                    return None;
-                }
+                let base = bigint_to_finite_float(l)?;
                 let result = if let Some(exp) = r.to_i32() {
                     base.powi(exp)
                 } else {
-                    base.powf(r.to_f64()?)
+                    base.powf(bigint_to_finite_float(r)?)
                 };
                 if !result.is_finite() {
                     return None;
@@ -5234,7 +5232,7 @@ fn eval_const_binop(
         }
         // Int op Float or Float op Int → Float
         (ConstantData::Integer { value: l }, ConstantData::Float { value: r }) => {
-            let l_f = l.to_f64()?;
+            let l_f = bigint_to_finite_float(l)?;
             eval_const_binop(
                 &ConstantData::Float { value: l_f },
                 &ConstantData::Float { value: *r },
@@ -5242,7 +5240,7 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Float { value: l }, ConstantData::Integer { value: r }) => {
-            let r_f = r.to_f64()?;
+            let r_f = bigint_to_finite_float(r)?;
             eval_const_binop(
                 &ConstantData::Float { value: *l },
                 &ConstantData::Float { value: r_f },
@@ -5250,20 +5248,10 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Integer { value: l }, ConstantData::Complex { value: r }) => {
-            eval_const_mixed_complex_binop(
-                l.to_f64().filter(|value| value.is_finite())?,
-                *r,
-                true,
-                op,
-            )
+            eval_const_mixed_complex_binop(bigint_to_finite_float(l)?, *r, true, op)
         }
         (ConstantData::Complex { value: l }, ConstantData::Integer { value: r }) => {
-            eval_const_mixed_complex_binop(
-                r.to_f64().filter(|value| value.is_finite())?,
-                *l,
-                false,
-                op,
-            )
+            eval_const_mixed_complex_binop(bigint_to_finite_float(r)?, *l, false, op)
         }
         (ConstantData::Float { value: l }, ConstantData::Complex { value: r }) => {
             eval_const_mixed_complex_binop(*l, *r, true, op)
@@ -7261,6 +7249,24 @@ mod tests {
             }
         }
         assert!(eval_const_binop(&int_const(1), &huge, BinaryOperator::Lshift).is_none());
+    }
+
+    #[test]
+    fn mixed_numeric_folding_leaves_overflow_to_runtime() {
+        let integer = ConstantData::Integer {
+            value: BigInt::from(1) << 1024usize,
+        };
+        let float = ConstantData::Float { value: 0.0 };
+        assert!(eval_const_binop(&integer, &float, oparg::BinaryOperator::Add).is_none());
+        assert!(eval_const_binop(&float, &integer, oparg::BinaryOperator::Add).is_none());
+        let exponent = ConstantData::Integer {
+            value: -(BigInt::from(1) << 1024usize),
+        };
+        assert!(const_folding_safe_power(&int_const(2), &exponent).is_none());
+        assert!(matches!(
+            const_folding_safe_power(&int_const(2), &int_const(-1075)),
+            Some(ConstantData::Float { value: 0.0 })
+        ));
     }
 
     #[test]

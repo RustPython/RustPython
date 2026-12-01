@@ -1,8 +1,8 @@
 use malachite_bigint::{BigInt, BigUint, Sign};
 use malachite_q::Rational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 
-pub use rustpython_literal::float::true_div;
+pub use rustpython_literal::float::{bigint_to_finite_float, true_div};
 
 #[must_use]
 pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
@@ -189,18 +189,6 @@ fn word_all_ascii_digits(word: u64) -> bool {
     let below = word.wrapping_sub(0x3030_3030_3030_3030);
     let above = 0x3939_3939_3939_3939u64.wrapping_sub(word);
     (below | above) & 0x8080_8080_8080_8080 == 0
-}
-
-/// Convert an integer to a finite float, or return None when it overflows.
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    // malachite-bigint's ToPrimitive returns None when the input exceeds
-    // the largest finite magnitude, even when nearest rounding is finite.
-    let value = int
-        .to_f64()
-        .unwrap_or_else(|| true_div(int, &BigInt::one()));
-    value.is_finite().then_some(value)
 }
 
 #[cfg(test)]

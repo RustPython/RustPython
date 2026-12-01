@@ -84,7 +84,9 @@ pub(crate) fn format_spec_error(
         FormatSpecError::NotAllowed(s) => {
             vm.new_value_error(format!("{s} not allowed with integer format specifier 'c'"))
         }
-        FormatSpecError::UnableToConvert => vm.new_value_error("Unable to convert int to float"),
+        FormatSpecError::UnableToConvert => {
+            vm.new_overflow_error("int too large to convert to float")
+        }
         FormatSpecError::CodeNotInRange => vm.new_overflow_error("%c arg not in range(0x110000)"),
         FormatSpecError::IntTooLargeForCLong => {
             vm.new_overflow_error("Python int too large to convert to C long")
