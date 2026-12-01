@@ -9,7 +9,6 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["malachite-bigint"]
 malachite-bigint = ["rustpython-compiler-core/malachite-bigint"]
 num-bigint = ["rustpython-compiler-core/num-bigint"]
 

@@ -12,7 +12,6 @@ rust-version = { workspace = true }
 workspace = true
 
 [features]
-default = ["malachite-bigint"]
 malachite-bigint = ["rustpython-bigint/malachite-bigint"]
 num-bigint = ["rustpython-bigint/num-bigint"]
 

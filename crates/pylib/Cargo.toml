@@ -10,7 +10,6 @@ rust-version.workspace = true
 repository.workspace = true
 
 [features]
-default = ["malachite-bigint"]
 malachite-bigint = ["rustpython-compiler-core?/malachite-bigint", "rustpython-derive?/malachite-bigint"]
 num-bigint = ["rustpython-compiler-core?/num-bigint", "rustpython-derive?/num-bigint"]
 freeze-stdlib = ["dep:rustpython-compiler-core", "dep:rustpython-derive", "dep:sha2"]

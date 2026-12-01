@@ -12,7 +12,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["malachite-bigint"]
 malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-pylib/malachite-bigint", "rustpython-stdlib/malachite-bigint", "rustpython-vm/malachite-bigint"]
 num-bigint = ["rustpython-bigint/num-bigint", "rustpython-pylib/num-bigint", "rustpython-stdlib/num-bigint", "rustpython-vm/num-bigint"]
 

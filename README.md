@@ -110,8 +110,9 @@ OpenSSL version 3 is expected and tested in CI. Older versions may not work.
 
 ### Big integer backends
 
-RustPython uses Malachite by default. A build with `--no-default-features`
-must select `malachite-bigint` or `num-bigint` explicitly. For example:
+Only the `rustpython` executable package enables Malachite by default.
+Library consumers and executable builds using `--no-default-features` must
+select `malachite-bigint` or `num-bigint` explicitly. For example:
 
 ```sh
 cargo build --no-default-features --features num-bigint,stdlib,stdio,host_env,threading
@@ -119,8 +120,8 @@ cargo build --no-default-features --features num-bigint,stdlib,stdio,host_env,th
 
 Cargo features are additive, so don't combine both backends or enable
 `num-bigint` on top of the default features. Embedders that directly depend
-on more than one RustPython crate must select the same backend for all of
-them, disabling each dependency's defaults for the `num-bigint` build.
+on more than one RustPython crate should select the same backend throughout.
+RustPython library defaults do not select a backend.
 
 ### WASI
 

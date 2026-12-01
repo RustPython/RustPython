@@ -9,7 +9,7 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["malachite-bigint", "std"]
+default = ["std"]
 malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-compiler-core/malachite-bigint", "rustpython-literal/malachite-bigint"]
 num-bigint = ["rustpython-bigint/num-bigint", "rustpython-compiler-core/num-bigint", "rustpython-literal/num-bigint"]
 std = ["thiserror/std", "itertools/use_std"]
