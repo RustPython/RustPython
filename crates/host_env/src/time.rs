@@ -258,14 +258,35 @@ pub fn getloadavg() -> std::io::Result<[f64; 3]> {
 }
 
 #[cfg(unix)]
-pub fn waitstatus_to_exitcode(status: libc::c_int) -> Option<i32> {
+pub fn waitstatus_to_exitcode(status: libc::c_int) -> Result<i32, WaitStatusError> {
     if libc::WIFEXITED(status) {
-        return Some(libc::WEXITSTATUS(status));
+        let exitcode = libc::WEXITSTATUS(status);
+        if exitcode < 0 {
+            Err(WaitStatusError::InvalidExitStatus(exitcode))
+        } else {
+            Ok(exitcode)
+        }
+    } else if libc::WIFSIGNALED(status) {
+        let signal = libc::WTERMSIG(status);
+        if signal <= 0 {
+            Err(WaitStatusError::InvalidTermSignal(signal))
+        } else {
+            Ok(-signal)
+        }
+    } else if libc::WIFSTOPPED(status) {
+        Err(WaitStatusError::Stopped(libc::WSTOPSIG(status)))
+    } else {
+        Err(WaitStatusError::InvalidStatus(status))
     }
-    if libc::WIFSIGNALED(status) {
-        return Some(-libc::WTERMSIG(status));
-    }
-    None
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum WaitStatusError {
+    InvalidExitStatus(i32),
+    InvalidTermSignal(i32),
+    Stopped(i32),
+    InvalidStatus(i32),
 }
 
 #[cfg(any(unix, all(target_arch = "wasm32", target_os = "emscripten")))]
