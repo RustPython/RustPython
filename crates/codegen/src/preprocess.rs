@@ -3,8 +3,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use num_traits::ToPrimitive;
-use rustpython_bigint::BigInt;
+use rustpython_bigint::{BigInt, bigint_to_finite_float};
 
 use ruff_python_ast::{
     self as ast, AtomicNodeIndex, ConversionFlag, Expr, ExprFString, FString, FStringFlags,
@@ -946,11 +945,7 @@ fn fold_match_number_binop(left: &Expr, op: Operator, right: &Expr) -> Option<Ma
         MatchNumber::Int(value) => {
             // CPython refuses to convert an overflowing integer to float and
             // leaves the binary expression unfolded in this optimization pass.
-            let value = value.to_f64()?;
-            if !value.is_finite() {
-                return None;
-            }
-            value
+            bigint_to_finite_float(&value)?
         }
         MatchNumber::Float(value) => value,
         MatchNumber::Complex {

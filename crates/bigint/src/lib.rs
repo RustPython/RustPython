@@ -11,6 +11,20 @@ pub use malachite_bigint::{BigInt, BigUint, Sign, ToBigInt};
 #[cfg(all(feature = "num-bigint", not(feature = "malachite-bigint")))]
 pub use num_bigint::{BigInt, BigUint, Sign, ToBigInt};
 
+/// Convert an integer to a finite float, or return None when it overflows.
+#[inline(always)]
+#[must_use]
+pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
+    use num_traits::{One, ToPrimitive};
+
+    // malachite-bigint's ToPrimitive returns None when the input exceeds
+    // the largest finite magnitude, even when nearest rounding is finite.
+    let value = int
+        .to_f64()
+        .unwrap_or_else(|| true_div(int, &BigInt::one()));
+    value.is_finite().then_some(value)
+}
+
 /// Express a finite binary64 value as a reduced ratio with a positive denominator.
 #[cfg(feature = "malachite-bigint")]
 #[must_use]
@@ -68,10 +82,14 @@ pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
     use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
     use malachite_q::Rational;
 
+    // Rational has no signed zero. Preserve the division sign before
+    // converting a zero numerator, as CPython's long_true_divide does.
     if numerator.sign() == Sign::NoSign && denominator.sign() == Sign::Minus {
         return -0.0;
     }
     let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
+    // Nearest rounding can return the largest finite value for a quotient
+    // slightly beyond it; overflow starts at the halfway rounding boundary.
     rational.rounding_into(RoundingMode::Nearest).0
 }
 
@@ -149,6 +167,17 @@ extern crate alloc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_to_float_checks_the_halfway_overflow_boundary() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        assert_eq!(bigint_to_finite_float(&just_below), Some(f64::MAX));
+        assert_eq!(bigint_to_finite_float(&-&just_below), Some(-f64::MAX));
+        assert_eq!(bigint_to_finite_float(&halfway), None);
+        assert_eq!(bigint_to_finite_float(&-&halfway), None);
+    }
 
     #[test]
     fn exact_float_ratios() {

@@ -1,7 +1,7 @@
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::Zero;
 use rustpython_bigint::{BigInt, BigUint, Sign};
 
-pub use rustpython_bigint::{float_to_ratio, true_div};
+pub use rustpython_bigint::{bigint_to_finite_float, float_to_ratio, true_div};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BytesToIntError {
@@ -174,21 +174,10 @@ fn word_all_ascii_digits(word: u64) -> bool {
     (below | above) & 0x8080_8080_8080_8080 == 0
 }
 
-/// Convert an integer to a finite float, or return None when it overflows.
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    // malachite-bigint's ToPrimitive returns None when the input exceeds
-    // the largest finite magnitude, even when nearest rounding is finite.
-    let value = int
-        .to_f64()
-        .unwrap_or_else(|| true_div(int, &BigInt::one()));
-    value.is_finite().then_some(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_traits::One;
 
     #[test]
     fn true_div_signed_zero() {
