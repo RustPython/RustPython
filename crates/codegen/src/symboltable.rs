@@ -89,6 +89,8 @@ pub struct SymbolTable {
     /// Whether this block visited at least one annotation expression.
     pub annotations_used: bool,
 
+    has_nonlocal_directives: bool,
+
     /// Optional description of the current type-variable evaluator context.
     pub scope_info: Option<&'static str>,
 
@@ -147,6 +149,7 @@ impl SymbolTable {
             is_coroutine: false,
             returns_value: false,
             annotations_used: false,
+            has_nonlocal_directives: false,
             scope_info: None,
             in_unevaluated_annotation: false,
             comp_inlined: false,
@@ -622,6 +625,11 @@ struct SymbolTableAnalyzer {
     tables: StackStack<(SymbolMap, CompilerScope)>,
 }
 
+enum OuterBinding {
+    Global,
+    Local(usize),
+}
+
 impl SymbolTableAnalyzer {
     /// Analyze a symbol table and return the set of free variables.
     /// See symtable.c analyze_block().
@@ -631,6 +639,16 @@ impl SymbolTableAnalyzer {
         symbol_table: &mut SymbolTable,
         class_entry: Option<&SymbolMap>,
     ) -> SymbolTableResult<IndexSet<Name>> {
+        // CPython's analyze_block() checks explicit directives before processing
+        // child blocks. This read-only phase leaves closure propagation below.
+        if symbol_table.typ != CompilerScope::Module && symbol_table.has_nonlocal_directives {
+            for symbol in symbol_table.symbols.values() {
+                if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) && symbol.location.is_some() {
+                    self.validate_nonlocal(symbol)?;
+                }
+            }
+        }
+
         let symbols = core::mem::take(&mut symbol_table.symbols);
         let sub_tables = &mut *symbol_table.sub_tables;
 
@@ -822,6 +840,49 @@ impl SymbolTableAnalyzer {
         Ok(newfree)
     }
 
+    fn validate_nonlocal(&self, symbol: &Symbol) -> SymbolTableResult {
+        let error = if symbol.flags.contains(SymbolFlags::DEF_GLOBAL) {
+            format!("name '{}' is nonlocal and global", symbol.name)
+        } else if self.tables.is_empty() {
+            format!(
+                "nonlocal {} defined at place without an enclosing scope",
+                symbol.name
+            )
+        } else if self.tables.len() < 2
+            || !matches!(
+                self.find_outer_binding(&symbol.name),
+                Some(OuterBinding::Local(_))
+            )
+        {
+            format!("no binding for nonlocal '{}' found", symbol.name)
+        } else {
+            // Keep the existing type-parameter lookup rules.
+            for (symbols, _typ) in self.tables.iter().rev() {
+                if let Some(sym) = symbols.get(&symbol.name) {
+                    if sym.flags.contains(SymbolFlags::DEF_TYPE_PARAM) {
+                        return Err(SymbolTableError {
+                            error: format!(
+                                "nonlocal binding not allowed for type parameter '{}'",
+                                symbol.name
+                            ),
+                            location: symbol.location,
+                            end_location: symbol.end_location,
+                        });
+                    }
+                    if sym.is_bound() {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        };
+        Err(SymbolTableError {
+            error,
+            location: symbol.location,
+            end_location: symbol.end_location,
+        })
+    }
+
     fn analyze_symbol(
         &mut self,
         symbol: &mut Symbol,
@@ -829,60 +890,14 @@ impl SymbolTableAnalyzer {
         sub_tables: &[SymbolTable],
         class_entry: Option<&SymbolMap>,
     ) -> SymbolTableResult {
-        if symbol
-            .flags
-            .contains(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL)
+        if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL)
+            && (st_typ == CompilerScope::Module || symbol.location.is_none())
         {
-            return Err(SymbolTableError {
-                error: format!("name '{}' is nonlocal and global", symbol.name),
-                location: symbol.location,
-                end_location: symbol.end_location,
-            });
+            self.validate_nonlocal(symbol)?;
         }
         match symbol.scope {
-            // Only an explicit `nonlocal` has to name a binding. Every other free
-            // variable was already resolved by the scope it travelled up from.
             SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
-                if !self.tables.as_ref().is_empty() {
-                    let scope_depth = self.tables.as_ref().len();
-                    // check if the name is already defined in any outer scope
-                    if scope_depth < 2
-                        || self.found_in_outer_scope(&symbol.name) != Some(SymbolScope::Free)
-                    {
-                        return Err(SymbolTableError {
-                            error: format!("no binding for nonlocal '{}' found", symbol.name),
-                            location: symbol.location,
-                            end_location: symbol.end_location,
-                        });
-                    }
-                    // Check if the nonlocal binding refers to a type parameter
-                    for (symbols, _typ) in self.tables.iter().rev() {
-                        if let Some(sym) = symbols.get(&symbol.name) {
-                            if sym.flags.contains(SymbolFlags::DEF_TYPE_PARAM) {
-                                return Err(SymbolTableError {
-                                    error: format!(
-                                        "nonlocal binding not allowed for type parameter '{}'",
-                                        symbol.name
-                                    ),
-                                    location: symbol.location,
-                                    end_location: symbol.end_location,
-                                });
-                            }
-                            if sym.is_bound() {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    return Err(SymbolTableError {
-                        error: format!(
-                            "nonlocal {} defined at place without an enclosing scope",
-                            symbol.name
-                        ),
-                        location: symbol.location,
-                        end_location: symbol.end_location,
-                    });
-                }
+                self.found_in_outer_scope(&symbol.name);
             }
             SymbolScope::Free => {}
             SymbolScope::GlobalExplicit | SymbolScope::GlobalImplicit => {}
@@ -931,7 +946,7 @@ impl SymbolTableAnalyzer {
         Ok(())
     }
 
-    fn found_in_outer_scope(&mut self, name: &Name) -> Option<SymbolScope> {
+    fn find_outer_binding(&self, name: &Name) -> Option<OuterBinding> {
         let mut decl_depth = None;
         for (i, (symbols, typ)) in self.tables.iter().rev().enumerate() {
             if matches!(typ, CompilerScope::Module)
@@ -960,7 +975,7 @@ impl SymbolTableAnalyzer {
                 match sym.scope {
                     // A global declaration binds nothing, so a name it covers is
                     // global here only by not being found anywhere else.
-                    SymbolScope::GlobalExplicit => return Some(SymbolScope::GlobalImplicit),
+                    SymbolScope::GlobalExplicit => return Some(OuterBinding::Global),
                     SymbolScope::GlobalImplicit => {}
                     _ => {
                         if sym.is_bound() {
@@ -972,35 +987,37 @@ impl SymbolTableAnalyzer {
             }
         }
 
-        if let Some(decl_depth) = decl_depth {
-            // decl_depth is the number of tables between the current one and
-            // the one that declared the cell var
-            // For implicit class scope variables (__classdict__, __conditional_annotations__),
-            // only propagate free to annotation/type-param scopes, not regular functions.
-            // Regular method functions don't need these in their freevars.
-            let is_class_implicit =
-                name == "__classdict__" || name == "__conditional_annotations__";
+        decl_depth.map(OuterBinding::Local)
+    }
 
-            for (table, typ) in self.tables.iter_mut().rev().take(decl_depth) {
-                if is_class_implicit
-                    && matches!(
-                        typ,
-                        CompilerScope::Function
-                            | CompilerScope::AsyncFunction
-                            | CompilerScope::Lambda
-                    )
-                {
-                    // Skip: don't add __classdict__/__conditional_annotations__
-                    // as free vars in regular functions — only annotation/type scopes need them
-                } else if !table.contains_key(name) {
-                    let mut symbol = Symbol::new(name.clone());
-                    symbol.scope = SymbolScope::Free;
-                    table.insert(name.to_owned(), symbol);
-                }
+    fn found_in_outer_scope(&mut self, name: &Name) -> Option<SymbolScope> {
+        let decl_depth = match self.find_outer_binding(name)? {
+            OuterBinding::Global => return Some(SymbolScope::GlobalImplicit),
+            OuterBinding::Local(depth) => depth,
+        };
+        // decl_depth is the number of tables between the current one and
+        // the one that declared the cell var
+        // For implicit class scope variables (__classdict__, __conditional_annotations__),
+        // only propagate free to annotation/type-param scopes, not regular functions.
+        // Regular method functions don't need these in their freevars.
+        let is_class_implicit = name == "__classdict__" || name == "__conditional_annotations__";
+
+        for (table, typ) in self.tables.iter_mut().rev().take(decl_depth) {
+            if is_class_implicit
+                && matches!(
+                    typ,
+                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
+                )
+            {
+                // Skip: don't add __classdict__/__conditional_annotations__
+                // as free vars in regular functions — only annotation/type scopes need them
+            } else if !table.contains_key(name) {
+                let mut symbol = Symbol::new(name.clone());
+                symbol.scope = SymbolScope::Free;
+                table.insert(name.to_owned(), symbol);
             }
         }
-
-        decl_depth.map(|_| SymbolScope::Free)
+        Some(SymbolScope::Free)
     }
 
     fn found_in_inner_scope(
@@ -3251,6 +3268,7 @@ impl SymbolTableBuilder {
         let flags = &mut symbol.flags;
         match role {
             SymbolUsage::Nonlocal => {
+                table.has_nonlocal_directives = true;
                 symbol.scope = SymbolScope::Free;
                 flags.insert(SymbolFlags::DEF_NONLOCAL);
             }
@@ -3968,6 +3986,63 @@ def f(x=(lambda: 1)()):
             assert_eq!(err.error, message);
             let start = err.location.unwrap();
             assert_eq!((start.line.get(), start.character_offset.get()), (4, 9));
+        }
+    }
+
+    #[test]
+    fn parent_directive_errors_precede_child_scope_analysis() {
+        for (source, error, line, column, end_column) in [
+            (
+                "def f():\n    def g():\n        nonlocal child\n    nonlocal parent",
+                "no binding for nonlocal 'parent' found",
+                4,
+                5,
+                20,
+            ),
+            (
+                "def f():\n    def g():\n        nonlocal child\n    global outer\n    nonlocal outer",
+                "name 'outer' is nonlocal and global",
+                4,
+                5,
+                17,
+            ),
+            (
+                "def f[T]():\n    def g():\n        nonlocal child\n    nonlocal T",
+                "nonlocal binding not allowed for type parameter 'T'",
+                4,
+                5,
+                15,
+            ),
+            (
+                "class C:\n    def f(self):\n        nonlocal child\n    nonlocal outer",
+                "no binding for nonlocal 'outer' found",
+                4,
+                5,
+                19,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, error, "{source}");
+            let start = err.location.unwrap();
+            let end = err.end_location.unwrap();
+            assert_eq!(
+                (start.line.get(), start.character_offset.get()),
+                (line, column)
+            );
+            assert_eq!(
+                (end.line.get(), end.character_offset.get()),
+                (line, end_column)
+            );
+        }
+
+        for source in [
+            "def f():\n    x = 1\n    class C:\n        x = 2\n        def g(self):\n            nonlocal x\n            return x",
+            "def f():\n    x = 1\n    class C:\n        nonlocal x\n        x = 2\n    return x",
+            "def f[T]():\n    T = 1\n    def g():\n        nonlocal T\n        return T",
+            "class C[T]:\n    T = 1\n    def g(self):\n        nonlocal T",
+            "class C[T]:\n    def g(self):\n        nonlocal __class__\n        return __class__",
+        ] {
+            assert!(scan_source_result(source).is_ok(), "{source}");
         }
     }
 
