@@ -94,19 +94,20 @@ mod _socket {
     // put IPPROTO_MAX later
     use host_socket::{
         AF_INET, AF_INET6, AF_UNSPEC, INADDR_ANY, INADDR_LOOPBACK, INADDR_NONE, IPPROTO_ICMP,
-        IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_TCP as SOL_TCP, IPPROTO_UDP,
-        MSG_CTRUNC, MSG_DONTROUTE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST,
-        NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR,
-        SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR,
-        SO_SNDBUF, SO_TYPE, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
+        IPPROTO_ICMPV6, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_PUP,
+        IPPROTO_RAW, IPPROTO_TCP, IPPROTO_TCP as SOL_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE,
+        MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN,
+        NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR,
+        SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
+        SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
     };
 
     #[cfg(not(target_os = "redox"))]
     #[pyattr]
     use host_socket::{
         AF_APPLETALK, AF_DECnet, AF_IPX, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_EGP, IPPROTO_ESP,
-        IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IPIP, IPPROTO_NONE,
-        IPPROTO_PIM, IPPROTO_PUP, IPPROTO_RAW, IPPROTO_ROUTING,
+        IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP, IPPROTO_NONE, IPPROTO_PIM,
+        IPPROTO_ROUTING,
     };
 
     #[cfg(unix)]
@@ -114,11 +115,13 @@ mod _socket {
     use host_socket::{AF_UNIX, SO_REUSEPORT};
 
     #[pyattr]
-    use host_socket::{AI_ADDRCONFIG, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE};
+    use host_socket::{
+        AI_ADDRCONFIG, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE, SOCK_RAW, SOCK_SEQPACKET,
+    };
 
     #[cfg(not(target_os = "redox"))]
     #[pyattr]
-    use host_socket::{SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET};
+    use host_socket::SOCK_RDM;
 
     #[cfg(target_os = "android")]
     #[pyattr]
@@ -135,6 +138,10 @@ mod _socket {
         IP_RECVTTL, IP_UNBLOCK_SOURCE, IPPROTO_MAX, IPPROTO_SCTP, MSG_NOSIGNAL,
         TCP_CONNECTION_INFO,
     };
+
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::IPPROTO_MAX;
 
     #[cfg(target_os = "linux")]
     #[pyattr]
@@ -446,7 +453,8 @@ mod _socket {
         target_os = "freebsd",
         target_os = "fuchsia",
         target_os = "linux",
-        target_vendor = "apple"
+        target_vendor = "apple",
+        target_os = "redox"
     ))]
     #[pyattr]
     use host_socket::IP_RECVTOS;
@@ -508,6 +516,7 @@ mod _socket {
         target_os = "fuchsia",
         target_os = "linux",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -519,6 +528,7 @@ mod _socket {
         target_os = "netbsd",
         target_os = "openbsd",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -568,7 +578,8 @@ mod _socket {
         target_os = "fuchsia",
         target_os = "linux",
         target_os = "netbsd",
-        target_vendor = "apple"
+        target_vendor = "apple",
+        target_os = "redox"
     ))]
     #[pyattr]
     use host_socket::{TCP_KEEPCNT, TCP_KEEPINTVL};
@@ -602,6 +613,10 @@ mod _socket {
         MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG,
     };
 
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::{EAI_OVERFLOW, MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG};
+
     #[cfg(any(
         target_os = "android",
         target_os = "dragonfly",
@@ -623,6 +638,7 @@ mod _socket {
         target_os = "netbsd",
         target_os = "openbsd",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -643,6 +659,13 @@ mod _socket {
     use host_socket::{
         EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY, EAI_MEMORY, EAI_NONAME, EAI_SERVICE,
         EAI_SOCKTYPE, IP_HDRINCL, IP_TOS, IPV6_RECVTCLASS, IPV6_TCLASS, SOMAXCONN,
+    };
+
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::{
+        EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY, EAI_MEMORY, EAI_NONAME, EAI_SERVICE,
+        EAI_SOCKTYPE, IP_TOS,
     };
 
     #[cfg(not(any(
@@ -3973,12 +3996,12 @@ mod _socket {
         Ok((py_a, py_b))
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
+    #[cfg(unix)]
     type IfIndex = c::c_uint;
     #[cfg(windows)]
     type IfIndex = u32; // NET_IFINDEX but windows-sys 0.59 doesn't have it
 
-    #[cfg(not(target_os = "redox"))]
+    #[cfg(any(unix, windows))]
     #[pyfunction]
     fn if_nametoindex(oname: FsPath, vm: &VirtualMachine) -> PyResult<IfIndex> {
         #[cfg(windows)]
@@ -4000,7 +4023,7 @@ mod _socket {
         }
     }
 
-    #[cfg(not(target_os = "redox"))]
+    #[cfg(any(unix, windows))]
     #[pyfunction]
     fn if_indextoname(if_index: IfIndex, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         #[cfg(windows)]

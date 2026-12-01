@@ -1201,8 +1201,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn nice(increment: i32, vm: &VirtualMachine) -> PyResult<i32> {
-        rustpython_host_env::posix::nice(increment).map_err(|err| err.into_pyexception(vm))
+    fn nice(increment: ArgCInt, vm: &VirtualMachine) -> PyResult<i32> {
+        rustpython_host_env::posix::nice(increment.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1649,12 +1650,12 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPgidArgs {
         #[pyarg(any)]
-        pid: u32,
+        pid: ArgCInt,
     }
 
     #[pyfunction]
     fn getpgid(pid: GetPgidArgs, vm: &VirtualMachine) -> PyResult {
-        let pid = pid.pid;
+        let pid = pid.pid.into_primitive();
         let pgid = rustpython_host_env::posix::getpgid(pid).map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(pgid))
     }
@@ -1666,8 +1667,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn getsid(pid: u32, vm: &VirtualMachine) -> PyResult {
-        let sid = rustpython_host_env::posix::getsid(pid).map_err(|e| e.into_pyexception(vm))?;
+    fn getsid(pid: ArgCInt, vm: &VirtualMachine) -> PyResult {
+        let sid = rustpython_host_env::posix::getsid(pid.into_primitive())
+            .map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(sid))
     }
 
@@ -1696,8 +1698,9 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn setpgid(pid: u32, pgrp: u32, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::posix::setpgid(pid, pgrp).map_err(|err| err.into_pyexception(vm))
+    fn setpgid(pid: ArgCInt, pgrp: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::setpgid(pid.into_primitive(), pgrp.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -1714,18 +1717,16 @@ pub mod module {
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcgetpgrp(fd: i32, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcgetpgrp(fd).map_err(|err| err.into_pyexception(vm))
+    fn tcgetpgrp(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
+        rustpython_host_env::posix::tcgetpgrp(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcsetpgrp(fd: i32, pgid: libc::pid_t, vm: &VirtualMachine) -> PyResult<()> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcsetpgrp(fd, pgid).map_err(|err| err.into_pyexception(vm))
+    fn tcsetpgrp(fd: ArgCInt, pgid: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::tcsetpgrp(fd.into_primitive(), pgid.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     fn try_from_id(vm: &VirtualMachine, obj: PyObjectRef, typ_name: &str) -> PyResult<u32> {
@@ -1830,8 +1831,8 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn umask(mask: libc::mode_t) -> libc::mode_t {
-        rustpython_host_env::posix::umask(mask)
+    fn umask(mask: ArgCInt) -> libc::mode_t {
+        rustpython_host_env::posix::umask(mask.into_primitive() as libc::mode_t)
     }
 
     #[pyfunction]
@@ -2202,47 +2203,47 @@ pub mod module {
     #[derive(FromArgs)]
     struct StatusArg {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[pyfunction(name = "WCOREDUMP")]
-    fn wcoredump(status: i32) -> bool {
-        rustpython_host_env::posix::wcoredump(status)
+    fn wcoredump(status: ArgCInt) -> bool {
+        rustpython_host_env::posix::wcoredump(status.into_primitive())
     }
 
     #[pyfunction(name = "WIFCONTINUED")]
     fn wifcontinued(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifcontinued(status.status)
+        rustpython_host_env::posix::wifcontinued(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSTOPPED")]
     fn wifstopped(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifstopped(status.status)
+        rustpython_host_env::posix::wifstopped(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSIGNALED")]
     fn wifsignaled(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifsignaled(status.status)
+        rustpython_host_env::posix::wifsignaled(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFEXITED")]
     fn wifexited(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifexited(status.status)
+        rustpython_host_env::posix::wifexited(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WEXITSTATUS")]
     fn wexitstatus(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wexitstatus(status.status)
+        rustpython_host_env::posix::wexitstatus(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WSTOPSIG")]
     fn wstopsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wstopsig(status.status)
+        rustpython_host_env::posix::wstopsig(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WTERMSIG")]
     fn wtermsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wtermsig(status.status)
+        rustpython_host_env::posix::wtermsig(status.status.into_primitive())
     }
 
     #[cfg(target_os = "linux")]
@@ -2378,13 +2379,15 @@ pub mod module {
 
     #[pyfunction]
     fn get_terminal_size(
-        fd: OptionalArg<i32>,
+        fd: OptionalArg<ArgCInt>,
         vm: &VirtualMachine,
     ) -> PyResult<_os::TerminalSizeData> {
-        let (columns, lines) =
-            rustpython_host_env::posix::get_terminal_size(fd.unwrap_or(libc::STDOUT_FILENO))
-                .map(|(columns, lines)| (columns.into(), lines.into()))
-                .map_err(|err| err.into_pyexception(vm))?;
+        let (columns, lines) = rustpython_host_env::posix::get_terminal_size(
+            fd.map(ArgCInt::into_primitive)
+                .unwrap_or(libc::STDOUT_FILENO),
+        )
+        .map(|(columns, lines)| (columns.into(), lines.into()))
+        .map_err(|err| err.into_pyexception(vm))?;
         Ok(_os::TerminalSizeData { columns, lines })
     }
 
@@ -2483,16 +2486,16 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn getpriority(args: GetPriorityArgs, vm: &VirtualMachine) -> PyResult {
         let GetPriorityArgs { which, who } = args;
-        rustpython_host_env::posix::getpriority(which, who)
+        rustpython_host_env::posix::getpriority(which.into_primitive(), who.into_primitive())
             .map(|retval| vm.ctx.new_int(retval).into())
             .map_err(|err| err.into_pyexception(vm))
     }
@@ -2501,11 +2504,11 @@ pub mod module {
     #[derive(FromArgs)]
     struct SetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
         #[pyarg(any)]
-        priority: i32,
+        priority: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -2516,8 +2519,12 @@ pub mod module {
             who,
             priority,
         } = args;
-        rustpython_host_env::posix::setpriority(which, who, priority)
-            .map_err(|err| err.into_pyexception(vm))
+        rustpython_host_env::posix::setpriority(
+            which.into_primitive(),
+            who.into_primitive(),
+            priority.into_primitive(),
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     struct PathconfName(i32);

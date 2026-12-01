@@ -239,8 +239,8 @@ pub(super) mod _os {
         convert::{IntoPyException, ToPyException, ToPyObject},
         exceptions::OSErrorBuilder,
         function::{
-            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgumentError, Either, FromArgs, FsPath,
-            FuncArgs, OptionalArg, Param,
+            ArgBytesLike, ArgCInt, ArgIntoBool, ArgMemoryBuffer, ArgumentError, Either, FromArgs,
+            FsPath, FuncArgs, OptionalArg, Param,
         },
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
@@ -308,8 +308,8 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn closerange(fd_low: i32, fd_high: i32) {
-        crt_fd::closerange(fd_low, fd_high);
+    fn closerange(fd_low: ArgCInt, fd_high: ArgCInt) {
+        crt_fd::closerange(fd_low.into_primitive(), fd_high.into_primitive());
     }
 
     // Signal callbacks can close this descriptor between open attempts.
@@ -1845,8 +1845,8 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    pub fn isatty(fd: i32) -> bool {
-        crate::host_env::os::isatty(fd)
+    pub fn isatty(fd: ArgCInt) -> bool {
+        crate::host_env::os::isatty(fd.into_primitive())
     }
 
     #[pyfunction]
@@ -2276,13 +2276,13 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn strerror(code: i32) -> String {
-        crate::host_env::time::strerror(code)
+    fn strerror(code: ArgCInt) -> String {
+        crate::host_env::time::strerror(code.into_primitive())
     }
 
     #[pyfunction]
-    fn ftruncate(fd: i32, length: crt_fd::Offset, vm: &VirtualMachine) -> PyResult<()> {
-        ftruncate_impl(fd, length, vm)
+    fn ftruncate(fd: ArgCInt, length: crt_fd::Offset, vm: &VirtualMachine) -> PyResult<()> {
+        ftruncate_impl(fd.into_primitive(), length, vm)
     }
 
     fn ftruncate_impl(
@@ -2370,22 +2370,24 @@ pub(super) mod _os {
     #[derive(FromArgs)]
     struct WaitStatusArgs {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[cfg(unix)]
     #[pyfunction]
     fn waitstatus_to_exitcode(status: WaitStatusArgs, vm: &VirtualMachine) -> PyResult<i32> {
-        let status = status.status;
-        let status = u32::try_from(status)
-            .map_err(|_| vm.new_value_error(format!("invalid WEXITSTATUS: {status}")))?;
-
-        if let Some(exitcode) = crate::host_env::time::waitstatus_to_exitcode(status as libc::c_int)
-        {
-            return Ok(exitcode);
-        }
-
-        Err(vm.new_value_error(format!("Invalid wait status: {}", status as libc::c_int)))
+        use crate::host_env::time::{WaitStatusError, waitstatus_to_exitcode};
+        waitstatus_to_exitcode(status.status.into_primitive()).map_err(|err| {
+            let message = match err {
+                WaitStatusError::InvalidExitStatus(code) => format!("invalid WEXITSTATUS: {code}"),
+                WaitStatusError::InvalidTermSignal(signal) => format!("invalid WTERMSIG: {signal}"),
+                WaitStatusError::Stopped(signal) => {
+                    format!("process stopped by delivery of signal {signal}")
+                }
+                WaitStatusError::InvalidStatus(status) => format!("invalid wait status: {status}"),
+            };
+            vm.new_value_error(message)
+        })
     }
 
     #[cfg(windows)]
@@ -2416,7 +2418,7 @@ pub(super) mod _os {
     #[pyfunction]
     fn device_encoding(fd: DeviceEncodingArgs, vm: &VirtualMachine) -> Option<String> {
         let fd = fd.fd;
-        if cfg!(not(windows)) && !isatty(fd) {
+        if cfg!(not(windows)) && !crate::host_env::os::isatty(fd) {
             return None;
         }
 

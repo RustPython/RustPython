@@ -2728,35 +2728,37 @@ mod tests {
         #[cfg(not(feature = "threading"))]
         static_assertions::assert_not_impl_any!(PyRef<PyAnyDict>: Send, Sync);
 
-        let ctx = Context::genesis();
-        let dict: PyRef<PyAnyDict> = PyDict::default().into_ref(ctx).into();
-        let frozen: PyRef<PyAnyDict> = PyFrozenDict::from_dict(PyDict::default())
-            .into_ref(ctx)
-            .into();
-        for owner in [dict, frozen] {
-            let object = owner.as_object() as *const PyObject;
-            assert_eq!(owner.as_object().strong_count(), 1);
-            let borrowed = PyAnyDict::from_object(owner.as_object()).unwrap();
-            assert!(core::ptr::eq(borrowed.as_object(), object));
-            assert_eq!(owner.as_object().strong_count(), 1);
-            assert_eq!(borrowed.as_mutable().is_none(), borrowed.is_frozen());
-            let copy = borrowed.to_owned();
-            assert_eq!(owner.as_object().strong_count(), 2);
-            let clone = owner.clone();
-            assert_eq!(owner.as_object().strong_count(), 3);
-            let erased = clone.into_object();
-            assert_eq!(erased.strong_count(), 3);
-            assert!(core::ptr::eq(&*erased, object));
-            let mut visited = 0;
-            owner.traverse(&mut |edge| {
-                assert!(core::ptr::eq(edge, object));
-                visited += 1;
-            });
-            assert_eq!(visited, 1);
-            drop(copy);
-            drop(owner);
-            assert_eq!(erased.strong_count(), 1);
-        }
+        // Allocate inside a VM so other tests cannot pin these objects in a GC snapshot.
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict: PyRef<PyAnyDict> = PyDict::default().into_ref(&vm.ctx).into();
+            let frozen: PyRef<PyAnyDict> = PyFrozenDict::from_dict(PyDict::default())
+                .into_ref(&vm.ctx)
+                .into();
+            for owner in [dict, frozen] {
+                let object = owner.as_object() as *const PyObject;
+                assert_eq!(owner.as_object().strong_count(), 1);
+                let borrowed = PyAnyDict::from_object(owner.as_object()).unwrap();
+                assert!(core::ptr::eq(borrowed.as_object(), object));
+                assert_eq!(owner.as_object().strong_count(), 1);
+                assert_eq!(borrowed.as_mutable().is_none(), borrowed.is_frozen());
+                let copy = borrowed.to_owned();
+                assert_eq!(owner.as_object().strong_count(), 2);
+                let clone = owner.clone();
+                assert_eq!(owner.as_object().strong_count(), 3);
+                let erased = clone.into_object();
+                assert_eq!(erased.strong_count(), 3);
+                assert!(core::ptr::eq(&*erased, object));
+                let mut visited = 0;
+                owner.traverse(&mut |edge| {
+                    assert!(core::ptr::eq(edge, object));
+                    visited += 1;
+                });
+                assert_eq!(visited, 1);
+                drop(copy);
+                drop(owner);
+                assert_eq!(erased.strong_count(), 1);
+            }
+        });
     }
 
     #[test]

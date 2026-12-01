@@ -1326,8 +1326,8 @@ pub fn getegid() -> u32 {
     nix::unistd::getegid().as_raw()
 }
 
-pub fn getpgid(pid: u32) -> std::io::Result<libc::pid_t> {
-    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+pub fn getpgid(pid: libc::pid_t) -> std::io::Result<libc::pid_t> {
+    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))
         .map(nix::unistd::Pid::as_raw)
         .map_err(std::io::Error::from)
 }
@@ -1337,8 +1337,8 @@ pub fn getpgrp() -> libc::pid_t {
 }
 
 #[cfg(not(target_os = "redox"))]
-pub fn getsid(pid: u32) -> std::io::Result<libc::pid_t> {
-    nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+pub fn getsid(pid: libc::pid_t) -> std::io::Result<libc::pid_t> {
+    nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid)))
         .map(nix::unistd::Pid::as_raw)
         .map_err(std::io::Error::from)
 }
@@ -1361,10 +1361,10 @@ pub fn setegid(egid: u32) -> std::io::Result<()> {
     nix::unistd::setegid(gid_from_raw(egid)).map_err(std::io::Error::from)
 }
 
-pub fn setpgid(pid: u32, pgid: u32) -> std::io::Result<()> {
+pub fn setpgid(pid: libc::pid_t, pgid: libc::pid_t) -> std::io::Result<()> {
     nix::unistd::setpgid(
-        nix::unistd::Pid::from_raw(pid as i32),
-        nix::unistd::Pid::from_raw(pgid as i32),
+        nix::unistd::Pid::from_raw(pid),
+        nix::unistd::Pid::from_raw(pgid),
     )
     .map_err(std::io::Error::from)
 }
@@ -1382,19 +1382,39 @@ pub fn setsid() -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcgetpgrp(fd: BorrowedFd<'_>) -> std::io::Result<libc::pid_t> {
-    nix::unistd::tcgetpgrp(fd)
-        .map(nix::unistd::Pid::as_raw)
-        .map_err(std::io::Error::from)
+pub fn tcgetpgrp(fd: libc::c_int) -> std::io::Result<libc::pid_t> {
+    let pgid = unsafe { libc::tcgetpgrp(fd) };
+    if pgid < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(pgid)
+    }
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcsetpgrp(fd: BorrowedFd<'_>, pgid: libc::pid_t) -> std::io::Result<()> {
-    nix::unistd::tcsetpgrp(fd, nix::unistd::Pid::from_raw(pgid)).map_err(std::io::Error::from)
+pub fn tcsetpgrp(fd: libc::c_int, pgid: libc::pid_t) -> std::io::Result<()> {
+    if unsafe { libc::tcsetpgrp(fd, pgid) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "redox"))]
-pub fn getpriority(which: PriorityWhichType, who: PriorityWhoType) -> std::io::Result<i32> {
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc priority argument types vary by target"
+)]
+fn libc_priority_args(
+    which: libc::c_int,
+    who: libc::c_int,
+) -> (PriorityWhichType, PriorityWhoType) {
+    (which as PriorityWhichType, who as PriorityWhoType)
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn getpriority(which: libc::c_int, who: libc::c_int) -> std::io::Result<i32> {
+    let (which, who) = libc_priority_args(which, who);
     crate::os::clear_errno();
     let retval = unsafe { libc::getpriority(which, who) };
     if crate::os::get_errno() != 0 {
@@ -1406,10 +1426,11 @@ pub fn getpriority(which: PriorityWhichType, who: PriorityWhoType) -> std::io::R
 
 #[cfg(not(target_os = "redox"))]
 pub fn setpriority(
-    which: PriorityWhichType,
-    who: PriorityWhoType,
-    priority: i32,
+    which: libc::c_int,
+    who: libc::c_int,
+    priority: libc::c_int,
 ) -> std::io::Result<()> {
+    let (which, who) = libc_priority_args(which, who);
     let retval = unsafe { libc::setpriority(which, who, priority) };
     if retval == -1 {
         Err(std::io::Error::last_os_error())
