@@ -2203,47 +2203,47 @@ pub mod module {
     #[derive(FromArgs)]
     struct StatusArg {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[pyfunction(name = "WCOREDUMP")]
-    fn wcoredump(status: i32) -> bool {
-        rustpython_host_env::posix::wcoredump(status)
+    fn wcoredump(status: ArgCInt) -> bool {
+        rustpython_host_env::posix::wcoredump(status.into_primitive())
     }
 
     #[pyfunction(name = "WIFCONTINUED")]
     fn wifcontinued(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifcontinued(status.status)
+        rustpython_host_env::posix::wifcontinued(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSTOPPED")]
     fn wifstopped(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifstopped(status.status)
+        rustpython_host_env::posix::wifstopped(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSIGNALED")]
     fn wifsignaled(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifsignaled(status.status)
+        rustpython_host_env::posix::wifsignaled(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFEXITED")]
     fn wifexited(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifexited(status.status)
+        rustpython_host_env::posix::wifexited(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WEXITSTATUS")]
     fn wexitstatus(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wexitstatus(status.status)
+        rustpython_host_env::posix::wexitstatus(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WSTOPSIG")]
     fn wstopsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wstopsig(status.status)
+        rustpython_host_env::posix::wstopsig(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WTERMSIG")]
     fn wtermsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wtermsig(status.status)
+        rustpython_host_env::posix::wtermsig(status.status.into_primitive())
     }
 
     #[cfg(target_os = "linux")]
