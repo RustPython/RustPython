@@ -1564,14 +1564,6 @@ impl Block {
         self.instruction_used = 0;
     }
 
-    /// CPython direct `b_instr[0]` access. Some passes set `b_iused = 0`
-    /// without clearing the backing array, so an empty basic block can still have
-    /// a first raw instruction slot.
-    fn basicblock_raw_first_instr_mut(&mut self) -> &mut InstructionInfo {
-        debug_assert!(self.instruction_allocation > 0);
-        &mut self.instructions[0]
-    }
-
     /// flowgraph.c BB_NO_FALLTHROUGH
     fn bb_no_fallthrough(&self) -> bool {
         self.basicblock_nofallthrough()
@@ -2631,10 +2623,18 @@ impl Blocks {
             }
 
             if last.is_jump() {
-                let target = last.target;
+                let mut target = last.target;
                 debug_assert!(target != BlockIdx::NULL);
-                if self[target].predecessors == 1 {
-                    let instr = self[target].basicblock_raw_first_instr_mut();
+                // CPython propagates through empty blocks only while the
+                // jump is still the unique source of the location.
+                while target != BlockIdx::NULL
+                    && self[target].instruction_used == 0
+                    && self[target].predecessors == 1
+                {
+                    target = self[target].next;
+                }
+                if target != BlockIdx::NULL && self[target].predecessors == 1 {
+                    let instr = &mut self[target].instructions[0];
                     if instr.instruction_is_no_location() {
                         instr.instr_set_location(prev_location);
                     }
@@ -8262,25 +8262,52 @@ mod tests {
     }
 
     #[test]
-    fn propagate_line_numbers_updates_empty_jump_target_raw_slot_like_cpython() {
-        let mut blocks = Blocks::from([Block::default(), Block::default(), Block::default()]);
-        blocks[0].next = BlockIdx::new(2);
-        test_block_push(&mut blocks[0], test_cond_jump(BlockIdx::new(1), 10));
-        test_block_push(&mut blocks[1], test_instr(Instruction::Nop, 20));
-        blocks[1].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
-        blocks[1].basicblock_clear();
-        test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
+    fn propagate_line_numbers_crosses_only_single_predecessor_empty_targets() {
+        for shared_target in [false, true] {
+            let mut blocks = Blocks::from([
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+            ]);
+            let empty = BlockIdx::new(2);
+            blocks[0].next = BlockIdx::new(1);
+            blocks[1].next = empty;
+            blocks[2].next = BlockIdx::new(3);
+            blocks[3].next = BlockIdx::new(4);
+            test_block_push(&mut blocks[0], test_cond_jump(empty, 10));
+            if shared_target {
+                test_block_push(&mut blocks[1], test_jump(empty, 11));
+            } else {
+                test_block_push(&mut blocks[1], test_instr(Instruction::ReturnValue, 11));
+            }
+            for i in [2, 3] {
+                test_block_push(&mut blocks[i], test_instr(Instruction::Nop, 20));
+                blocks[i].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
+                blocks[i].basicblock_clear();
+            }
+            test_block_push(&mut blocks[4], test_instr(Instruction::ReturnValue, 30));
+            blocks[4].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
 
-        blocks
-            .remove_unreachable()
-            .expect("remove_unreachable succeeds");
-        blocks.propagate_line_numbers();
+            blocks.remove_unreachable().expect("reachable graph");
+            blocks.propagate_line_numbers();
 
-        // CPython `propagate_line_numbers()` directly reads `target->b_instr[0]`
-        // for jump targets without checking `b_iused`. If
-        // `remove_redundant_nops()` emptied the target, that writes the stale
-        // backing slot rather than an active instruction.
-        assert_eq!(blocks[1].instructions[0].instruction_lineno(), 10);
+            // Skipped blocks' inactive instruction slots are not locations.
+            for i in [2, 3] {
+                assert_eq!(
+                    blocks[i].instructions[0].lineno_override,
+                    Some(NO_LOCATION_OVERRIDE)
+                );
+            }
+            assert_eq!(
+                blocks[4].instructions[0].lineno_override,
+                shared_target.then_some(NO_LOCATION_OVERRIDE)
+            );
+            if !shared_target {
+                assert_eq!(blocks[4].instructions[0].instruction_lineno(), 10);
+            }
+        }
     }
 
     #[test]
