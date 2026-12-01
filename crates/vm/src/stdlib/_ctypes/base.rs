@@ -3913,6 +3913,22 @@ pub(super) fn call_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CA
     }
 }
 
+/// Build a by-value aggregate argument for `obj` using the declared
+/// `Structure` or `Union` type's layout.
+pub(super) fn call_aggregate_paramfunc(
+    obj: &PyObject,
+    declared_ty: &Py<PyType>,
+    vm: &VirtualMachine,
+) -> PyResult<CArgObject> {
+    let stg_info = declared_ty
+        .stg_info_opt()
+        .ok_or_else(|| vm.new_type_error("not a ctypes type"))?;
+    match stg_info.paramfunc {
+        ParamFunc::Structure | ParamFunc::Union => Ok(struct_union_paramfunc(obj, &stg_info, vm)),
+        _ => Err(vm.new_type_error("not an aggregate ctypes type")),
+    }
+}
+
 /// PyCSimpleType_paramfunc
 fn simple_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject> {
     use super::simple::PyCSimple;
@@ -3993,7 +4009,8 @@ fn struct_union_paramfunc(obj: &PyObject, stg_info: &StgInfo, _vm: &VirtualMachi
     // is built here from the already-borrowed `stg_info` to avoid re-locking.
     let (bytes, size) = if let Some(cdata) = obj.downcast_ref::<PyCData>() {
         let buffer = cdata.buffer.read();
-        (buffer.to_vec(), buffer.len())
+        let slice = buffer.get(..stg_info.size).unwrap_or(&buffer);
+        (slice.to_vec(), slice.len())
     } else {
         (Vec::new(), stg_info.size)
     };
