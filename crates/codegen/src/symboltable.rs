@@ -3218,19 +3218,20 @@ impl SymbolTableBuilder {
                 });
             }
 
-            if matches!(role, SymbolUsage::Parameter) && flags.contains(SymbolFlags::DEF_PARAM) {
+            // CPython's symtable_add_def_helper() checks the mangled key
+            // but formats both duplicate diagnostics using the original name.
+            let duplicate_parameter = match role {
+                SymbolUsage::Parameter if flags.contains(SymbolFlags::DEF_PARAM) => Some(format!(
+                    "duplicate parameter '{original_name}' in function definition"
+                )),
+                SymbolUsage::TypeParam if flags.contains(SymbolFlags::DEF_TYPE_PARAM) => {
+                    Some(format!("duplicate type parameter '{original_name}'"))
+                }
+                _ => None,
+            };
+            if let Some(error) = duplicate_parameter {
                 return Err(SymbolTableError {
-                    error: format!("duplicate parameter '{original_name}' in function definition"),
-                    location,
-                    end_location,
-                });
-            }
-
-            // Role already set..
-            if matches!(role, SymbolUsage::TypeParam) && flags.contains(SymbolFlags::DEF_TYPE_PARAM)
-            {
-                return Err(SymbolTableError {
-                    error: format!("duplicate type parameter '{name}'"),
+                    error,
                     location,
                     end_location,
                 });
@@ -3479,6 +3480,121 @@ mod tests {
             err.error,
             "duplicate parameter '_C__x' in function definition"
         );
+    }
+
+    #[test]
+    fn type_parameter_diagnostics_preserve_source_spelling_and_range() {
+        for (source, message, line, start, end) in [
+            (
+                "class C:\n def f[__T, __T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                16,
+            ),
+            (
+                "class C:\n def f[__T, *__T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                17,
+            ),
+            (
+                "class C:\n def f[__T, **__T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                18,
+            ),
+            (
+                "class C:\n def f[__T, _C__T](self): pass",
+                "duplicate type parameter '_C__T'",
+                2,
+                13,
+                18,
+            ),
+            (
+                "class C:\n class D[__T, __T]: pass",
+                "duplicate type parameter '__T'",
+                2,
+                15,
+                18,
+            ),
+            (
+                "class C:\n type A[__T, __T: int] = tuple",
+                "duplicate type parameter '__T'",
+                2,
+                14,
+                22,
+            ),
+            (
+                "class _C:\n type A[__T, __T] = tuple",
+                "duplicate type parameter '__T'",
+                2,
+                14,
+                17,
+            ),
+            (
+                "def public[T, T](): pass",
+                "duplicate type parameter 'T'",
+                1,
+                15,
+                16,
+            ),
+            (
+                "type A[__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                21,
+            ),
+            (
+                "type A[*__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                22,
+            ),
+            (
+                "type A[**__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                23,
+            ),
+            (
+                "type A[__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                17,
+            ),
+            (
+                "type A[*__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                18,
+            ),
+            (
+                "type A[**__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                19,
+            ),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(error.error, message, "{source}");
+            let location = error.location.unwrap();
+            assert_eq!(location.line.get(), line, "{source}");
+            assert_eq!(location.character_offset.get(), start, "{source}");
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
     }
 
     #[test]
