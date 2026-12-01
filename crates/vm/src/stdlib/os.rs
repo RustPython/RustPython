@@ -310,8 +310,8 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn closerange(fd_low: i32, fd_high: i32) {
-        crt_fd::closerange(fd_low, fd_high);
+    fn closerange(fd_low: ArgCInt, fd_high: ArgCInt) {
+        crt_fd::closerange(fd_low.into_primitive(), fd_high.into_primitive());
     }
 
     // Signal callbacks can close this descriptor between open attempts.
@@ -2264,13 +2264,13 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn strerror(code: i32) -> String {
-        crate::host_env::time::strerror(code)
+    fn strerror(code: ArgCInt) -> String {
+        crate::host_env::time::strerror(code.into_primitive())
     }
 
     #[pyfunction]
-    fn ftruncate(fd: i32, length: crt_fd::Offset, vm: &VirtualMachine) -> PyResult<()> {
-        ftruncate_impl(fd, length, vm)
+    fn ftruncate(fd: ArgCInt, length: crt_fd::Offset, vm: &VirtualMachine) -> PyResult<()> {
+        ftruncate_impl(fd.into_primitive(), length, vm)
     }
 
     fn ftruncate_impl(

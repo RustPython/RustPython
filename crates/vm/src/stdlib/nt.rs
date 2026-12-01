@@ -1055,8 +1055,8 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn umask(mask: i32, vm: &VirtualMachine) -> PyResult<i32> {
-        host_nt::umask(mask).map_err(|e| e.to_pyexception(vm))
+    fn umask(mask: ArgCInt, vm: &VirtualMachine) -> PyResult<i32> {
+        host_nt::umask(mask.into_primitive()).map_err(|e| e.to_pyexception(vm))
     }
 
     #[pyfunction]
