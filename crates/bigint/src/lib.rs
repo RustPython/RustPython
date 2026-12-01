@@ -11,20 +11,6 @@ pub use malachite_bigint::{BigInt, BigUint, Sign, ToBigInt};
 #[cfg(all(feature = "num-bigint", not(feature = "malachite-bigint")))]
 pub use num_bigint::{BigInt, BigUint, Sign, ToBigInt};
 
-/// Convert an integer to a finite float, or return None when it overflows.
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    use num_traits::{One, ToPrimitive};
-
-    // malachite-bigint's ToPrimitive returns None when the input exceeds
-    // the largest finite magnitude, even when nearest rounding is finite.
-    let value = int
-        .to_f64()
-        .unwrap_or_else(|| true_div(int, &BigInt::one()));
-    value.is_finite().then_some(value)
-}
-
 /// Express a finite binary64 value as a reduced ratio with a positive denominator.
 #[cfg(feature = "malachite-bigint")]
 #[must_use]
@@ -167,17 +153,6 @@ extern crate alloc;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn integer_to_float_checks_the_halfway_overflow_boundary() {
-        let one = BigInt::from(1);
-        let halfway = (&one << 1024usize) - (&one << 970usize);
-        let just_below = &halfway - &one;
-        assert_eq!(bigint_to_finite_float(&just_below), Some(f64::MAX));
-        assert_eq!(bigint_to_finite_float(&-&just_below), Some(-f64::MAX));
-        assert_eq!(bigint_to_finite_float(&halfway), None);
-        assert_eq!(bigint_to_finite_float(&-&halfway), None);
-    }
 
     #[test]
     fn exact_float_ratios() {

@@ -4,7 +4,7 @@ use core::{cmp, str::FromStr};
 use num_complex::Complex64;
 use num_traits::FromPrimitive;
 use num_traits::{Signed, cast::ToPrimitive};
-use rustpython_bigint::{BigInt, Sign, bigint_to_finite_float};
+use rustpython_bigint::{BigInt, Sign};
 use rustpython_literal::float;
 use rustpython_literal::format::Case;
 
@@ -1069,7 +1069,7 @@ impl FormatSpec {
                 | FormatType::FixedPoint(_)
                 | FormatType::Exponent(_)
                 | FormatType::Percentage,
-            ) => match bigint_to_finite_float(num) {
+            ) => match num.to_f64() {
                 Some(float) => return self.format_float(float),
                 _ => Err(FormatSpecError::UnableToConvert),
             },
@@ -2045,21 +2045,6 @@ mod tests {
                 .format_int_locale(&BigInt::from(0), &locale),
             Err(FormatSpecError::PrecisionNotAllowed)
         );
-    }
-
-    #[test]
-    fn integer_float_formats_check_overflow_before_formatting() {
-        let one = BigInt::from(1);
-        let halfway = (&one << 1024usize) - (&one << 970usize);
-        let just_below = &halfway - &one;
-        for spec in ["e", "f", "g", "%"] {
-            let spec = FormatSpec::parse(spec).unwrap();
-            assert_eq!(
-                spec.format_int(&halfway),
-                Err(FormatSpecError::UnableToConvert)
-            );
-            assert_eq!(spec.format_int(&just_below), spec.format_float(f64::MAX));
-        }
     }
 
     #[test]

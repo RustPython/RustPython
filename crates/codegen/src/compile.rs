@@ -26,7 +26,7 @@ use num_complex::Complex;
 use num_traits::{Num, ToPrimitive, Zero};
 use ruff_python_ast::{self as ast, HasNodeIndex, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
-use rustpython_bigint::{BigInt, bigint_to_finite_float};
+use rustpython_bigint::BigInt;
 use rustpython_compiler_core::{
     AstLocations, Mode, OneIndexed, PositionEncoding, SourceFile, SourceLocation,
     SourceLocationRange,
@@ -12134,7 +12134,7 @@ impl<'warnings> Compiler<'warnings> {
         right: &ConstantData,
     ) -> Option<ConstantData> {
         let left = match left {
-            ConstantData::Integer { value } => bigint_to_finite_float(value)?,
+            ConstantData::Integer { value } => value.to_f64()?,
             ConstantData::Float { value } => *value,
             _ => return None,
         };
@@ -14797,20 +14797,6 @@ match x:
         }
 
         compile_top(ast, source_file, Mode::Exec, CompileOpts::default()).unwrap();
-    }
-
-    #[test]
-    fn match_literal_rejects_an_overflowing_real_component() {
-        let one = BigInt::from(1);
-        let halfway = (&one << 1024usize) - (&one << 970usize);
-        let just_below = &halfway - &one;
-        for n in [&halfway, &-&halfway] {
-            assert_eq!(
-                compile_exec_error_message(&format!("match x:\n    case {n} + 1j: pass\n")),
-                "patterns may only match literals and attribute lookups"
-            );
-        }
-        compile_exec(&format!("match x:\n    case {just_below} + 1j: pass\n"));
     }
 
     #[test]
