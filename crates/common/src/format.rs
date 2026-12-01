@@ -1070,7 +1070,7 @@ impl FormatSpec {
                 | FormatType::FixedPoint(_)
                 | FormatType::Exponent(_)
                 | FormatType::Percentage,
-            ) => match num.to_f64() {
+            ) => match float::bigint_to_finite_float(num) {
                 Some(float) => return self.format_float(float),
                 _ => Err(FormatSpecError::UnableToConvert),
             },
@@ -2044,6 +2044,21 @@ mod tests {
                 .format_int_locale(&BigInt::from(0), &locale),
             Err(FormatSpecError::PrecisionNotAllowed)
         );
+    }
+
+    #[test]
+    fn integer_float_formats_check_overflow_before_formatting() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        for spec in ["e", "f", "g", "%"] {
+            let spec = FormatSpec::parse(spec).unwrap();
+            assert_eq!(
+                spec.format_int(&halfway),
+                Err(FormatSpecError::UnableToConvert)
+            );
+            assert_eq!(spec.format_int(&just_below), spec.format_float(f64::MAX));
+        }
     }
 
     #[test]
