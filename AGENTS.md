@@ -102,7 +102,7 @@ Markers take one of these forms:
 
 ## Other Notes
 
-- **WebAssembly**: `cargo build --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib --release`
+- **WebAssembly**: `cargo build --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib --release`
 - **Linux build and debug on macOS**: see [CONTRIBUTING.md](CONTRIBUTING.md#testing-on-linux-from-macos).
 - **venvlauncher (Windows)**: all 4 venvlauncher binaries use the same source code. Do NOT add multiple `[[bin]]` entries to Cargo.toml. Build once and copy with different names.
 - **CI workflows**: a change to any file under `.github/workflows/` must pass a [zizmor](https://docs.zizmor.sh/) scan in CI.

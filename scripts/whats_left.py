@@ -65,7 +65,10 @@ def parse_args():
     parser.add_argument(
         "--no-default-features",
         action="store_true",
-        help="disable default features when building RustPython",
+        help=(
+            "disable default features; select malachite-bigint or num-bigint "
+            "with --features"
+        ),
     )
     parser.add_argument(
         "--features",

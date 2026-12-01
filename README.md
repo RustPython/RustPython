@@ -108,6 +108,20 @@ Note that to use OpenSSL on Windows, you may need to install OpenSSL, or you can
 which compiles OpenSSL for you but requires a C compiler, perl, and `make`.
 OpenSSL version 3 is expected and tested in CI. Older versions may not work.
 
+### Big integer backends
+
+RustPython uses Malachite by default. A build with `--no-default-features`
+must select `malachite-bigint` or `num-bigint` explicitly. For example:
+
+```sh
+cargo build --no-default-features --features num-bigint,stdlib,stdio,host_env,threading
+```
+
+Cargo features are additive, so don't combine both backends or enable
+`num-bigint` on top of the default features. Embedders that directly depend
+on more than one RustPython crate must select the same backend for all of
+them, disabling each dependency's defaults for the `num-bigint` build.
+
 ### WASI
 
 You can compile RustPython to a standalone WebAssembly WASI module so it can run anywhere.
@@ -115,7 +129,7 @@ You can compile RustPython to a standalone WebAssembly WASI module so it can run
 Build
 
 ```bash
-cargo build --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib --release
+cargo build --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib --release
 ```
 
 Run by wasmer

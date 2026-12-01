@@ -94,7 +94,7 @@ mod gc {
             i32::try_from(index.as_bigint()).map(Self).map_err(|_| {
                 let message = if core::ffi::c_long::try_from(index.as_bigint()).is_err() {
                     "Python int too large to convert to C long"
-                } else if index.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                } else if index.as_bigint().sign() == rustpython_bigint::Sign::Minus {
                     "signed integer is less than minimum"
                 } else {
                     "signed integer is greater than maximum"

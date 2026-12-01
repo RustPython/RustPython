@@ -1,24 +1,7 @@
-use malachite_bigint::{BigInt, BigUint, Sign};
-use malachite_q::Rational;
 use num_traits::{One, ToPrimitive, Zero};
+use rustpython_bigint::{BigInt, BigUint, Sign};
 
-pub use rustpython_literal::float::true_div;
-
-#[must_use]
-pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
-    let sign = match core::cmp::PartialOrd::partial_cmp(&value, &0.0)? {
-        core::cmp::Ordering::Less => Sign::Minus,
-        core::cmp::Ordering::Equal => return Some((BigInt::zero(), BigInt::one())),
-        core::cmp::Ordering::Greater => Sign::Plus,
-    };
-    Rational::try_from(value).ok().map(|x| {
-        let (numer, denom) = x.into_numerator_and_denominator();
-        (
-            BigInt::from_biguint(sign, numer.into()),
-            BigUint::from(denom).into(),
-        )
-    })
-}
+pub use rustpython_bigint::{float_to_ratio, true_div};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BytesToIntError {

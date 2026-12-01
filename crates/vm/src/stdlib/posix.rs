@@ -1120,7 +1120,7 @@ pub mod module {
                     )))
                 })?;
                 let fd = i32::try_from(fd.as_bigint()).map_err(|_| {
-                    let message = if fd.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                    let message = if fd.as_bigint().sign() == rustpython_bigint::Sign::Minus {
                         "fd is less than minimum"
                     } else {
                         "fd is greater than maximum"
@@ -1393,7 +1393,7 @@ pub mod module {
                 )))
             })?;
             i32::try_from(fd.as_bigint()).map(Self).map_err(|_| {
-                let message = if fd.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                let message = if fd.as_bigint().sign() == rustpython_bigint::Sign::Minus {
                     "fd is less than minimum"
                 } else {
                     "fd is greater than maximum"

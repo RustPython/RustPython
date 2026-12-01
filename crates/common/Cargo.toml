@@ -9,7 +9,9 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["std"]
+default = ["malachite-bigint", "std"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-literal/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint", "rustpython-literal/num-bigint"]
 binascii = ["dep:crc32fast"]
 bz2 = ["std", "dep:bzip2"]
 cjk-codecs = []
@@ -48,9 +50,7 @@ getrandom = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
 libz-rs-sys = { workspace = true, optional = true }
-malachite-bigint = { workspace = true }
-malachite-q = { workspace = true }
-malachite-base = { workspace = true }
+rustpython-bigint = { workspace = true }
 md-5 = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 num-traits = { workspace = true }

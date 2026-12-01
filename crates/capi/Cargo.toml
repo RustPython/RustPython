@@ -11,11 +11,16 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["malachite-bigint"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-pylib/malachite-bigint", "rustpython-stdlib/malachite-bigint", "rustpython-vm/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint", "rustpython-pylib/num-bigint", "rustpython-stdlib/num-bigint", "rustpython-vm/num-bigint"]
+
 [dependencies]
 bitflags = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 num-complex = { workspace = true }
 rustpython-vm = { workspace = true, features = ["threading", "compiler", "importlib", "host_env"] }
 rustpython-stdlib = {workspace = true, features = ["threading"] }

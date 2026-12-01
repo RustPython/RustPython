@@ -16,8 +16,8 @@ mod winreg {
     use crate::{Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine};
     use core::ptr;
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::Sign;
     use num_traits::ToPrimitive;
+    use rustpython_bigint::Sign;
     use rustpython_common::wtf8::Wtf8Buf;
     use rustpython_host_env::windows::ToWideString;
     use rustpython_host_env::winreg as host_winreg;
