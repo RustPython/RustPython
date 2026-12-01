@@ -82,6 +82,7 @@ pub enum FBlockType {
     ExceptionHandler,
     ExceptionGroupHandler,
     AsyncComprehensionGenerator,
+    InlinedComprehension,
     StopIteration,
 }
 
@@ -2548,6 +2549,7 @@ impl<'warnings> Compiler<'warnings> {
             | FBlockType::ExceptionHandler
             | FBlockType::ExceptionGroupHandler
             | FBlockType::AsyncComprehensionGenerator
+            | FBlockType::InlinedComprehension
             | FBlockType::StopIteration => {
                 // No cleanup needed
             }
@@ -11317,6 +11319,13 @@ impl<'warnings> Compiler<'warnings> {
             // emits BUILD_LIST/BUILD_SET/BUILD_MAP for the result object.
             let cleanup_block = if !pushed_locals.is_empty() {
                 let cleanup_block = self.new_block();
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                self.push_fblock_labels(
+                    FBlockType::InlinedComprehension,
+                    cleanup_label,
+                    ir::InstructionSequenceLabel::NO_LABEL,
+                    FBlockDatum::None,
+                )?;
                 emit!(
                     self,
                     PseudoInstruction::SetupFinally {
@@ -11485,6 +11494,8 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(comprehension_range);
             if let Some(cleanup_block) = cleanup_block {
                 emit!(self, PseudoInstruction::PopBlock);
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                self.pop_fblock_label(FBlockType::InlinedComprehension, cleanup_label);
                 self.set_no_location();
 
                 // Match CPython codegen_pop_inlined_comprehension_locals():
@@ -17815,6 +17826,52 @@ def f(self):
             "CPython codegen_push_inlined_comprehension_locals() emits SETUP_FINALLY before BUILD_LIST, so the virtual cleanup table starts at BUILD_LIST with saved locals depth; build_list_idx={build_list_idx}, entries={entries:?}, instructions={:?}",
             f.instructions
         );
+    }
+
+    #[test]
+    fn inlined_comprehension_counts_and_releases_its_cleanup_block() {
+        // Seed the compiler's bookkeeping directly. The Python input is
+        // shallow and never runs, and siblings must share the available slot.
+        let source = "result = ([i for i in ()], {j for j in ()}, {k: k for k in ()})";
+        for active in [CO_MAXBLOCKS - 1, CO_MAXBLOCKS] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap()
+            .into_syntax();
+            let ast::Mod::Module(module) = parsed else {
+                unreachable!();
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            );
+            let label = compiler.current_code_info().new_instr_sequence_label();
+            for _ in 0..active {
+                compiler
+                    .push_fblock_labels(
+                        FBlockType::WhileLoop,
+                        label,
+                        ir::InstructionSequenceLabel::NO_LABEL,
+                        FBlockDatum::None,
+                    )
+                    .unwrap();
+            }
+
+            let result = compiler.compile_program(&module, symbols);
+            assert_eq!(compiler.current_code_info().fblock.len(), active);
+            if active == CO_MAXBLOCKS {
+                let error = result.unwrap_err();
+                assert_eq!(error.error.to_string(), "too many statically nested blocks");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]
