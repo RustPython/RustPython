@@ -9,6 +9,7 @@ use crate::{
     VirtualMachine,
     anystr::{self, AnyStr, StringRange},
     atomic_func,
+    builtins::PyBaseExceptionRef,
     byte::{bytearray_extend_from_object, bytearray_from_object, value_from_object},
     bytes_inner::{
         ByteInnerFindOptions, ByteInnerHexOptions, ByteInnerNewOptions, ByteInnerPaddingOptions,
@@ -306,9 +307,33 @@ impl PyByteArray {
         self.inner().mul(value, vm).map(|x| x.into())
     }
 
-    fn _setitem_by_index(&self, i: isize, value: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+    fn index_out_of_range(vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.new_index_error("bytearray index out of range")
+    }
+
+    fn _getitem_by_index(&self, index: isize, vm: &VirtualMachine) -> PyResult<u8> {
+        let bytes = self.borrow_buf();
+        let pos = index
+            .wrapped_at(bytes.len())
+            .ok_or_else(|| Self::index_out_of_range(vm))?;
+        Ok(bytes[pos])
+    }
+
+    fn _setitem_by_index(
+        &self,
+        index: isize,
+        value: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        // __index__ may run Python, so take the buffer and check its current
+        // length only after converting the assigned byte.
         let value = value_from_object(vm, value)?;
-        self.borrow_buf_mut().setitem_by_index(vm, i, value)
+        let mut bytes = self.borrow_buf_mut();
+        let pos = index
+            .wrapped_at(bytes.len())
+            .ok_or_else(|| Self::index_out_of_range(vm))?;
+        bytes[pos] = value;
+        Ok(())
     }
 
     fn _setitem(
@@ -350,8 +375,7 @@ impl PyByteArray {
     fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
         match SequenceIndex::try_from_borrowed_object::<NameBytearray>(vm, needle)? {
             SequenceIndex::Int(i) => self
-                .borrow_buf()
-                .getitem_by_index(vm, i)
+                ._getitem_by_index(i, vm)
                 .map(|x| vm.ctx.new_int(x).into()),
             SequenceIndex::Slice(slice) => self
                 .borrow_buf()
@@ -1491,8 +1515,7 @@ impl AsSequence for PyByteArray {
             }),
             item: atomic_func!(|seq, i, vm| {
                 PyByteArray::sequence_downcast(seq)
-                    .borrow_buf()
-                    .getitem_by_index(vm, i)
+                    ._getitem_by_index(i, vm)
                     .map(|x| vm.ctx.new_int(x).into())
             }),
             ass_item: atomic_func!(|seq, i, value, vm| {
