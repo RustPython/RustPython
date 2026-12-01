@@ -1228,7 +1228,6 @@ impl<'warnings> Compiler<'warnings> {
                 cellvars: IndexSet::default(),
                 freevars: IndexSet::default(),
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
@@ -2152,7 +2151,6 @@ impl<'warnings> Compiler<'warnings> {
                 cellvars: cellvar_cache,
                 freevars: freevar_cache,
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: arg_count,
                 posonlyargcount: posonlyarg_count,
                 kwonlyargcount: kwonlyarg_count,
@@ -9433,17 +9431,6 @@ impl<'warnings> Compiler<'warnings> {
                 node_index: _,
                 range: _,
             }) => {
-                // Walrus targets in inlined comps should NOT be hidden from locals()
-                if self.current_code_info().in_inlined_comp
-                    && let ast::Expr::Name(ast::ExprName { id, .. }) = target.as_ref()
-                {
-                    let name = self.mangle(id);
-                    let info = self.code_stack.last_mut().unwrap();
-                    info.metadata.fast_hidden.insert(name.to_string(), false);
-                    info.metadata
-                        .fast_hidden_final
-                        .swap_remove(name.into_owned().as_str());
-                }
                 self.compile_expression(value)?;
                 self.restore_source_span(expression_span);
                 emit!(self, Instruction::Copy { i: 1 });
@@ -11248,10 +11235,6 @@ impl<'warnings> Compiler<'warnings> {
                             .metadata
                             .fast_hidden
                             .insert(name.clone().into(), true);
-                        self.current_code_info()
-                            .metadata
-                            .fast_hidden_final
-                            .insert(name.clone().into());
                         changed_fast_hidden.push(name.clone());
                     }
                 }
@@ -11544,6 +11527,7 @@ impl<'warnings> Compiler<'warnings> {
         for (name, original_sym) in temp_symbols {
             current_table.symbols.insert(name, original_sym);
         }
+        // Keep the keys for assembly; only the temporary name resolution ends.
         for name in changed_fast_hidden {
             self.current_code_info()
                 .metadata
@@ -32975,6 +32959,52 @@ def f(seq, emit):
             "inlined comprehension namedexpr target should not use NAME ops, got names={:?}",
             f.names
         );
+    }
+
+    #[test]
+    fn inlined_comprehension_hidden_slots_match_cpython() {
+        use bytecode::CO_FAST_HIDDEN;
+
+        let cases: [(&str, Option<&str>, &[&str]); 6] = [
+            ("[x for x in (1,)]", None, &["x"]),
+            (
+                "[x for x in (1,)]\n[(x := y) for y in (2,)]",
+                None,
+                &["x", "y"],
+            ),
+            (
+                "[(x := y) for y in (2,)]\n[x for x in (1,)]",
+                None,
+                &["y", "x"],
+            ),
+            (
+                "[[(w := i) for i in (j,)] for j in (1,)]",
+                None,
+                &["j", "i", "w"],
+            ),
+            (
+                "class C:\n    a = 7\n    b = [x for x in (a,)]",
+                Some("C"),
+                &["x"],
+            ),
+            (
+                "def f():\n    [(x := y) for y in (2,)]\n    return x",
+                Some("f"),
+                &[],
+            ),
+        ];
+
+        for (source, nested, expected) in cases {
+            let module = compile_exec(source);
+            let code = nested.map_or(&module, |name| find_code(&module, name).unwrap());
+            let hidden = code
+                .varnames
+                .iter()
+                .zip(code.localspluskinds.iter())
+                .filter_map(|(name, kind)| (kind & CO_FAST_HIDDEN != 0).then_some(name.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(hidden, expected, "{source}");
+        }
     }
 
     #[test]

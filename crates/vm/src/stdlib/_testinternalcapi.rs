@@ -2355,7 +2355,6 @@ fn metadata_to_code_unit(
         cellvars: cellvars.into_iter().collect(),
         freevars: freevars.into_iter().collect(),
         fast_hidden: Default::default(),
-        fast_hidden_final: Default::default(),
         argcount: dict_nonneg_int(metadata, "argcount", vm)?,
         posonlyargcount: dict_nonneg_int(metadata, "posonlyargcount", vm)?,
         kwonlyargcount: dict_nonneg_int(metadata, "kwonlyargcount", vm)?,
