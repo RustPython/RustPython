@@ -53,6 +53,65 @@ pub fn parse_with_name_runtime(
     parser::parse_unchecked_with_runtime(source, options, runtime.unwrap_or(&UnicodeNames))
 }
 
+mod owned_drop;
+
+/// Own a Ruff parse through all diagnostic exits. Unlike Ruff's raw result,
+/// releasing this owner cannot recursively drop an unchecked AST.
+#[doc(hidden)]
+pub struct GuardedParse(Option<parser::Parsed<ast::Mod>>);
+
+impl From<parser::Parsed<ast::Mod>> for GuardedParse {
+    fn from(parsed: parser::Parsed<ast::Mod>) -> Self {
+        Self(Some(parsed))
+    }
+}
+
+impl ::core::ops::Deref for GuardedParse {
+    type Target = parser::Parsed<ast::Mod>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("parse still owns its AST")
+    }
+}
+
+impl GuardedParse {
+    /// Transfer syntax after the consumer has checked its depth.
+    #[must_use]
+    pub fn into_checked_syntax(mut self) -> ast::Mod {
+        self.0
+            .take()
+            .expect("parse still owns its AST")
+            .into_syntax()
+    }
+}
+
+impl Drop for GuardedParse {
+    fn drop(&mut self) {
+        if let Some(parsed) = self.0.take() {
+            owned_drop::drain(parsed.into_syntax());
+        }
+    }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn parse_guarded(
+    source: &str,
+    options: parser::ParseOptions,
+    runtime: Option<&dyn parser::ParseRuntime>,
+) -> GuardedParse {
+    parse_with_name_runtime(source, options, runtime).into()
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn parse_guarded_with_unicode_names(
+    source: &str,
+    options: parser::ParseOptions,
+) -> GuardedParse {
+    parse_guarded(source, options, None)
+}
+
 #[derive(Error, Debug)]
 pub enum CompileErrorType {
     #[error(transparent)]
@@ -372,7 +431,7 @@ fn cpython_parse_diagnostic_override(
         // EOF as `E_LINECONT` instead.
         if matches!(mode, Mode::Exec) && error.location.start().to_usize() == source_text.len() {
             let source_with_newline = format!("{source_text}\n");
-            let parsed = parse_with_unicode_names(
+            let parsed = parse_guarded_with_unicode_names(
                 &source_with_newline,
                 parser::ParseOptions::from(parser::Mode::Module),
             );
@@ -491,8 +550,10 @@ fn fails_at_eof_token(error: &parser::ParseError, source: &str, mode: Mode) -> b
             && !source.ends_with('\n') =>
         {
             let source = format!("{source}\n");
-            let parsed =
-                parse_with_unicode_names(&source, parser::ParseOptions::from(parser::Mode::Module));
+            let parsed = parse_guarded_with_unicode_names(
+                &source,
+                parser::ParseOptions::from(parser::Mode::Module),
+            );
             parsed
                 .errors()
                 .first()
@@ -1342,12 +1403,12 @@ pub fn expression_initial_indent_error(
 }
 
 fn first_parse_error(
-    parsed: parser::Parsed<ast::Mod>,
+    parsed: GuardedParse,
     source_file: &SourceFile,
     mode: Mode,
     prepared_source: &str,
     parser_options: &parser::ParseOptions,
-) -> Result<parser::Parsed<ast::Mod>, CompileError> {
+) -> Result<GuardedParse, CompileError> {
     let Some((first, rest)) = parsed.errors().split_first() else {
         return Ok(parsed);
     };
@@ -1644,7 +1705,7 @@ fn call_argument_unpacking_diagnostic(
         return None;
     }
     let slice = prepared_source.get(usize::from(opening.start())..usize::from(closing.end()))?;
-    let reparsed = parse_with_unicode_names(
+    let reparsed = parse_guarded_with_unicode_names(
         slice,
         parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(options.target_version()),
@@ -2358,7 +2419,7 @@ fn _compile_with_syntax_warning_handler<'a>(
             .contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     pre_parse_source_error(&source_file)?;
-    let parsed = parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
+    let parsed = parse_guarded(barry_source.source(), parser_options.clone(), runtime);
     if matches!(mode, Mode::Single)
         && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
     {
@@ -2382,8 +2443,8 @@ fn _compile_with_syntax_warning_handler<'a>(
     if let Some(error) = post_parse_source_error(&source_file, parsed.tokens(), &opts) {
         return Err(error);
     }
-    let ast = parsed.into_syntax();
-    too_deeply_nested_error(&ast, &source_file, opts.recursion_limit)?;
+    too_deeply_nested_error(parsed.syntax(), &source_file, opts.recursion_limit)?;
+    let ast = parsed.into_checked_syntax();
     if let Some(error) = unsupported_grammar_error(&ast, &source_file) {
         return Err(error);
     }
@@ -2535,7 +2596,7 @@ pub fn prepare_barry_as_flufl_source(
     inherited: bool,
 ) -> BarrySource<'_> {
     let scanned = (inherited || source.contains("barry_as_FLUFL"))
-        .then(|| parse_with_unicode_names(source, parser_options));
+        .then(|| parse_guarded_with_unicode_names(source, parser_options));
     let enabled = scanned.as_ref().is_some_and(|scanned| {
         inherited
             || codegen::preprocess::future_features(scanned.syntax())
@@ -2608,7 +2669,7 @@ pub fn interactive_input(
         options.clone(),
         future_features.contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
-    let parsed = parse_with_unicode_names(prepared.source(), options.clone());
+    let parsed = parse_guarded_with_unicode_names(prepared.source(), options.clone());
     if let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed) {
         return Err(error);
     }
@@ -2629,6 +2690,11 @@ pub fn interactive_input(
     if !terminated && module.body.first().is_some_and(is_compound_stmt) {
         return Ok(None);
     }
+    too_deeply_nested_error(
+        parsed.syntax(),
+        &source_file,
+        CompileOpts::default().recursion_limit,
+    )?;
     if let Some(error) = unsupported_grammar_error(parsed.syntax(), &source_file) {
         return Err(error);
     }
@@ -2759,8 +2825,7 @@ fn compile_symtable_source(
     let res = match mode {
         Mode::Exec | Mode::Single | Mode::BlockExpr => {
             pre_parse_source_error(&source_file)?;
-            let parsed =
-                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
+            let parsed = parse_guarded(barry_source.source(), parser_options.clone(), runtime);
             if matches!(mode, Mode::Single)
                 && let Some(error) = single_mode_multiple_statements_error(&source_file, &parsed)
             {
@@ -2781,8 +2846,12 @@ fn compile_symtable_source(
             {
                 return Err(error);
             }
-            let ast = ast.into_syntax();
-            too_deeply_nested_error(&ast, &source_file, CompileOpts::default().recursion_limit)?;
+            too_deeply_nested_error(
+                ast.syntax(),
+                &source_file,
+                CompileOpts::default().recursion_limit,
+            )?;
+            let ast = ast.into_checked_syntax();
             if let Some(error) = unsupported_grammar_error(&ast, &source_file) {
                 return Err(error);
             }
@@ -2793,8 +2862,7 @@ fn compile_symtable_source(
         }
         Mode::Eval => {
             pre_parse_source_error(&source_file)?;
-            let parsed =
-                parse_with_name_runtime(barry_source.source(), parser_options.clone(), runtime);
+            let parsed = parse_guarded(barry_source.source(), parser_options.clone(), runtime);
             if let Some(error) = barry_source.diagnostic(parsed.errors().first(), &source_file) {
                 return Err(error);
             }
@@ -2810,8 +2878,12 @@ fn compile_symtable_source(
             {
                 return Err(error);
             }
-            let ast = ast.into_syntax();
-            too_deeply_nested_error(&ast, &source_file, CompileOpts::default().recursion_limit)?;
+            too_deeply_nested_error(
+                ast.syntax(),
+                &source_file,
+                CompileOpts::default().recursion_limit,
+            )?;
+            let ast = ast.into_checked_syntax();
             if let Some(error) = unsupported_grammar_error(&ast, &source_file) {
                 return Err(error);
             }
