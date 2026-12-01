@@ -1902,7 +1902,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         explicit_future_features.contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     rustpython_compiler::pre_parse_source_error(&source_file)?;
-    let parsed = rustpython_compiler::parse_with_name_runtime(
+    let parsed = rustpython_compiler::parse_guarded(
         barry_source.source(),
         options,
         runtime.map(|runtime| runtime as &dyn parser::ParseRuntime),
@@ -2082,7 +2082,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     if let Some(error) = rustpython_compiler::leading_byte_order_mark_error(&source_file) {
         return Err(error.into());
     }
-    let mut top = parsed.into_syntax();
+    let mut top = parsed.into_checked_syntax();
     if let Some(error) = rustpython_compiler::unsupported_grammar_error(&top, &source_file) {
         return Err(error.into());
     }
@@ -2236,7 +2236,7 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
         let source_file = SourceFileBuilder::new(filename.to_owned(), expr_src.to_owned()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse_unchecked_with_runtime(expr_src, options, &runtime);
+        let parsed = rustpython_compiler::parse_guarded(expr_src, options, Some(&runtime));
         if let Some(parse_error) = parsed.errors().first() {
             if let Some(exception) =
                 vm.format_spec_decode_error(&parse_error.error, parse_error.location, expr_src)
@@ -2261,7 +2261,7 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
             &source_file,
             rustpython_compiler::CompileOpts::default().recursion_limit,
         )?;
-        let ast::Mod::Expression(expression) = parsed.into_syntax() else {
+        let ast::Mod::Expression(expression) = parsed.into_checked_syntax() else {
             unreachable!();
         };
         Ok(*expression.body)
@@ -2284,7 +2284,7 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
         let source_file = SourceFileBuilder::new(filename.to_owned(), call_source.clone()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse_unchecked_with_runtime(&call_source, options, &runtime);
+        let parsed = rustpython_compiler::parse_guarded(&call_source, options, Some(&runtime));
         if let Some(parse_error) = parsed.errors().first() {
             if let Some(exception) =
                 vm.format_spec_decode_error(&parse_error.error, parse_error.location, &call_source)
@@ -2309,7 +2309,7 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
             &source_file,
             rustpython_compiler::CompileOpts::default().recursion_limit,
         )?;
-        let ast::Mod::Expression(expression) = parsed.into_syntax() else {
+        let ast::Mod::Expression(expression) = parsed.into_checked_syntax() else {
             unreachable!();
         };
         let ast::Expr::Call(call) = *expression.body else {
