@@ -15,7 +15,7 @@ pub(crate) mod _signal {
 
     cfg_select! {
         any(unix, windows, target_os = "wasi") => {
-            use crate::convert::IntoPyException;
+            use crate::{convert::IntoPyException, function::ArgCInt};
             use rustpython_host_env::signal as host_signal;
         }
         _ => {}
@@ -496,13 +496,13 @@ pub(crate) mod _signal {
     #[derive(FromArgs)]
     struct PidfdSendSignalArgs {
         #[pyarg(positional)]
-        pidfd: i32,
+        pidfd: ArgCInt,
         #[pyarg(positional)]
-        signalnum: core::ffi::c_int,
+        signalnum: ArgCInt,
         #[pyarg(positional, default = None)]
         siginfo: Option<PyObjectRef>,
-        #[pyarg(positional, default)]
-        flags: core::ffi::c_int,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "0")]
+        flags: ArgCInt,
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -520,8 +520,12 @@ pub(crate) mod _signal {
             return Err(vm.new_type_error("siginfo must be None"));
         }
 
-        host_signal::pidfd_send_signal(pidfd, signalnum, flags as u32)
-            .map_err(|_| vm.new_last_errno_error())
+        host_signal::pidfd_send_signal(
+            pidfd.into_primitive(),
+            signalnum.into_primitive(),
+            flags.into_primitive() as u32,
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
@@ -532,20 +536,22 @@ pub(crate) mod _signal {
 
     #[cfg(any(unix, windows, target_os = "wasi"))]
     #[pyfunction]
-    fn raise_signal(signalnum: i32, vm: &VirtualMachine) -> PyResult<()> {
-        let signalnum = SignalNum::try_from(signalnum).map_err(cfg_select! {
-            windows => |_| {
-                vm.new_errno_error(libc::EINVAL, "Invalid argument")
-                    .upcast()
-            },
-            _ => |msg| vm.new_value_error(msg),
-        })?;
+    fn raise_signal(signalnum: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        let signalnum = signalnum.into_primitive();
+        // Passing zero probes the current process without delivering a
+        // signal. Keep validation for real signals until the VM's supported
+        // range matches the host's.
+        if !cfg!(unix) || signalnum != 0 {
+            SignalNum::try_from(signalnum).map_err(cfg_select! {
+                windows => |_| {
+                    vm.new_errno_error(libc::EINVAL, "Invalid argument").upcast()
+                },
+                _ => |msg| vm.new_value_error(msg),
+            })?;
+        }
 
-        vm.allow_threads(|| host_signal::raise_signal(signalnum.into()))
-            .map_err(|_| vm.new_os_error(format!("raise_signal failed for signal {signalnum}")))?;
-
-        // Check if a signal was triggered and handle it
-
+        vm.allow_threads(|| host_signal::raise_signal(signalnum))
+            .map_err(|err| err.into_pyexception(vm))?;
         signal::check_signals(vm)?;
 
         Ok(())

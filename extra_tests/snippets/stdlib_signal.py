@@ -412,3 +412,22 @@ def check_interpreter_helper_handlers():
 
 if "_thread" in sys.builtin_module_names:
     check_interpreter_helper_handlers()
+
+
+def check_signal_integer_conversion():
+    class SignalIndex:
+        def __index__(self):
+            return 0
+
+    # POSIX raise(0) succeeds without delivering a signal.
+    assert signal.raise_signal(SignalIndex()) is None
+
+    expected = "Python int too large to convert to C int"
+    assert_raises(OverflowError, signal.raise_signal, 2**63, _msg=expected)
+    if hasattr(signal, "pidfd_send_signal"):
+        for args in ((2**63, 0), (-1, 2**63), (-1, 0, None, 2**63)):
+            assert_raises(OverflowError, signal.pidfd_send_signal, *args, _msg=expected)
+
+
+if sys.platform.startswith("linux"):
+    check_signal_integer_conversion()
