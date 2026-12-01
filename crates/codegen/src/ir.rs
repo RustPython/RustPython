@@ -2,7 +2,7 @@ use core::ops::{Deref, DerefMut, Index, IndexMut};
 
 use crate::{IndexMap, IndexSet, error::InternalError};
 use num_complex::Complex;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use rustpython_bigint::BigInt;
 use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
@@ -4667,12 +4667,15 @@ fn repeat_wtf8(value: &Wtf8Buf, n: usize) -> Option<Wtf8Buf> {
     Some(result)
 }
 
-fn checked_repeat_count(n: &BigInt, item_size: usize) -> Option<usize> {
+fn checked_repeat_count(n: &BigInt, item_size: usize, budget: usize) -> Option<usize> {
+    // PyNumber_Multiply converts a sequence repeat count to Py_ssize_t
+    // even for an empty sequence. Once converted, an empty input needs no work.
     let n = n.to_isize()?;
-    if item_size != 0 && (n < 0 || n as usize > MAX_STR_SIZE / item_size) {
-        return None;
+    if item_size == 0 {
+        return Some(0);
     }
-    Some(n.max(0) as usize)
+    let n = usize::try_from(n).ok()?;
+    (n <= budget / item_size).then_some(n)
 }
 
 /// flowgraph.c const_folding_safe_multiply
@@ -4688,7 +4691,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             Some(ConstantData::Float { value: l * r })
         }
         (ConstantData::Str { value: s }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, s.code_points().count())?;
+            let n = checked_repeat_count(n, s.code_points().count(), MAX_STR_SIZE)?;
             Some(ConstantData::Str {
                 value: repeat_wtf8(s, n)?,
             })
@@ -4697,7 +4700,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Bytes { value: b }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, b.len())?;
+            let n = checked_repeat_count(n, b.len(), MAX_STR_SIZE)?;
             let mut value = Vec::new();
             value.try_reserve_exact(b.len().checked_mul(n)?).ok()?;
             for _ in 0..n {
@@ -4709,16 +4712,8 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Tuple { elements }, ConstantData::Integer { value: n }) => {
-            if elements.is_empty() {
-                return Some(ConstantData::Tuple {
-                    elements: Vec::new(),
-                });
-            }
-            let n = n.to_usize()?;
+            let n = checked_repeat_count(n, elements.len(), MAX_COLLECTION_SIZE)?;
             if n != 0 {
-                if n > MAX_COLLECTION_SIZE / elements.len() {
-                    return None;
-                }
                 const_folding_check_complexity(
                     &ConstantData::Tuple {
                         elements: elements.clone(),
@@ -4786,9 +4781,18 @@ fn const_folding_safe_lshift(left: &ConstantData, right: &ConstantData) -> Optio
     else {
         return None;
     };
+    if r.is_negative() {
+        return None;
+    }
+    // CPython's size guard applies only when neither operand is zero.
+    // The integer operation itself handles a zero left operand before
+    // converting the shift count to a native integer.
+    if l.is_zero() || r.is_zero() {
+        return Some(ConstantData::Integer { value: l.clone() });
+    }
     let shift: u64 = r.try_into().ok()?;
     let shift_usize = usize::try_from(shift).ok()?;
-    if shift > MAX_INT_SIZE || (!l.is_zero() && l.bits() > MAX_INT_SIZE - shift) {
+    if shift > MAX_INT_SIZE || l.bits() > MAX_INT_SIZE - shift {
         return None;
     }
     Some(ConstantData::Integer {
@@ -5185,8 +5189,15 @@ fn eval_const_binop(
                 BinOp::Power => return const_folding_safe_power(left, right),
                 BinOp::Lshift => return const_folding_safe_lshift(left, right),
                 BinOp::Rshift => {
-                    let shift: u32 = r.try_into().ok()?;
-                    l >> (shift as usize)
+                    if r.is_negative() {
+                        return None;
+                    }
+                    // Bits beyond the magnitude are the sign extension, even
+                    // when the shift count exceeds the native integer range.
+                    match r.to_u64() {
+                        Some(shift) if shift < l.bits() => l >> usize::try_from(shift).ok()?,
+                        _ => BigInt::from(if l.is_negative() { -1 } else { 0 }),
+                    }
                 }
                 BinOp::And => l & r,
                 BinOp::Or => l | r,
@@ -7177,6 +7188,67 @@ mod tests {
 
     fn nan_const() -> ConstantData {
         ConstantData::Float { value: f64::NAN }
+    }
+
+    #[test]
+    fn empty_sequence_repeat_validates_the_signed_size() {
+        let empty = [
+            ConstantData::Str {
+                value: Wtf8Buf::new(),
+            },
+            ConstantData::Bytes { value: Vec::new() },
+            ConstantData::Tuple {
+                elements: Vec::new(),
+            },
+        ];
+        let valid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX),
+        };
+        let invalid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX) + 1,
+        };
+        for sequence in &empty {
+            for count in [&valid, &int_const(-3)] {
+                assert_eq!(
+                    const_folding_safe_multiply(sequence, count).as_ref(),
+                    Some(sequence)
+                );
+                assert_eq!(
+                    const_folding_safe_multiply(count, sequence).as_ref(),
+                    Some(sequence)
+                );
+            }
+            assert!(const_folding_safe_multiply(sequence, &invalid).is_none());
+            assert!(const_folding_safe_multiply(&invalid, sequence).is_none());
+        }
+    }
+
+    #[test]
+    fn constant_shifts_apply_zero_and_sign_extension_before_size_limits() {
+        use oparg::BinaryOperator;
+        let huge = ConstantData::Integer {
+            value: BigInt::from(1) << 80usize,
+        };
+        assert_eq!(
+            eval_const_binop(&int_const(0), &huge, BinaryOperator::Lshift),
+            Some(int_const(0))
+        );
+        for left in [&huge, &int_const(1), &int_const(-3)] {
+            assert_eq!(
+                eval_const_binop(left, &int_const(0), BinaryOperator::Lshift).as_ref(),
+                Some(left)
+            );
+        }
+        for (left, expected) in [(1, 0), (-3, -1), (0, 0)] {
+            assert_eq!(
+                eval_const_binop(&int_const(left), &huge, BinaryOperator::Rshift),
+                Some(int_const(expected))
+            );
+            for op in [BinaryOperator::Lshift, BinaryOperator::Rshift] {
+                assert!(eval_const_binop(&int_const(left), &int_const(-1), op).is_none());
+            }
+        }
+        assert!(eval_const_binop(&int_const(1), &huge, BinaryOperator::Lshift).is_none());
     }
 
     #[test]

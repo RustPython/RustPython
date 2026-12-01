@@ -82,6 +82,7 @@ pub enum FBlockType {
     ExceptionHandler,
     ExceptionGroupHandler,
     AsyncComprehensionGenerator,
+    InlinedComprehension,
     StopIteration,
 }
 
@@ -2039,15 +2040,6 @@ impl<'warnings> Compiler<'warnings> {
 
         // Build freevars using dictbytype (FREE scope, offset by cellvars size)
         let mut freevar_cache = IndexSet::default();
-        let annotation_free_names: IndexSet<Name> =
-            ste.annotation_block.as_ref().map_or_default(|annotation| {
-                annotation
-                    .symbols
-                    .iter()
-                    .filter(|(_, s)| s.scope == SymbolScope::Free)
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            });
         let mut free_names: Vec<_> = ste
             .symbols
             .iter()
@@ -2058,15 +2050,6 @@ impl<'warnings> Compiler<'warnings> {
                     || (scope_type == CompilerScope::Class
                         && s.flags.contains(SymbolFlags::DEF_FREE_CLASS)
                         && self.has_enclosing_non_module_code_scope())
-            })
-            .filter(|(name, symbol)| {
-                if !matches!(
-                    scope_type,
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                ) {
-                    return true;
-                }
-                !(annotation_free_names.contains(*name) && symbol.flags.is_empty())
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2548,6 +2531,7 @@ impl<'warnings> Compiler<'warnings> {
             | FBlockType::ExceptionHandler
             | FBlockType::ExceptionGroupHandler
             | FBlockType::AsyncComprehensionGenerator
+            | FBlockType::InlinedComprehension
             | FBlockType::StopIteration => {
                 // No cleanup needed
             }
@@ -11317,6 +11301,13 @@ impl<'warnings> Compiler<'warnings> {
             // emits BUILD_LIST/BUILD_SET/BUILD_MAP for the result object.
             let cleanup_block = if !pushed_locals.is_empty() {
                 let cleanup_block = self.new_block();
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                self.push_fblock_labels(
+                    FBlockType::InlinedComprehension,
+                    cleanup_label,
+                    ir::InstructionSequenceLabel::NO_LABEL,
+                    FBlockDatum::None,
+                )?;
                 emit!(
                     self,
                     PseudoInstruction::SetupFinally {
@@ -11485,6 +11476,8 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(comprehension_range);
             if let Some(cleanup_block) = cleanup_block {
                 emit!(self, PseudoInstruction::PopBlock);
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                self.pop_fblock_label(FBlockType::InlinedComprehension, cleanup_label);
                 self.set_no_location();
 
                 // Match CPython codegen_pop_inlined_comprehension_locals():
@@ -17818,6 +17811,52 @@ def f(self):
     }
 
     #[test]
+    fn inlined_comprehension_counts_and_releases_its_cleanup_block() {
+        // Seed the compiler's bookkeeping directly. The Python input is
+        // shallow and never runs, and siblings must share the available slot.
+        let source = "result = ([i for i in ()], {j for j in ()}, {k: k for k in ()})";
+        for active in [CO_MAXBLOCKS - 1, CO_MAXBLOCKS] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap()
+            .into_syntax();
+            let ast::Mod::Module(module) = parsed else {
+                unreachable!();
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            );
+            let label = compiler.current_code_info().new_instr_sequence_label();
+            for _ in 0..active {
+                compiler
+                    .push_fblock_labels(
+                        FBlockType::WhileLoop,
+                        label,
+                        ir::InstructionSequenceLabel::NO_LABEL,
+                        FBlockDatum::None,
+                    )
+                    .unwrap();
+            }
+
+            let result = compiler.compile_program(&module, symbols);
+            assert_eq!(compiler.current_code_info().fblock.len(), active);
+            if active == CO_MAXBLOCKS {
+                let error = result.unwrap_err();
+                assert_eq!(error.error.to_string(), "too many statically nested blocks");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn listcomp_build_list_from_arg_option() {
         let has = |source: &str, build_list_from_arg: bool| {
             let code = compile_exec_with_options(
@@ -21853,6 +21892,50 @@ def f():
             "method body must not close over function-local annotation-only name, got freevars={:?}",
             init.freevars
         );
+    }
+
+    #[test]
+    fn local_annotation_children_can_capture_enclosing_bindings() {
+        let code = compile_exec(
+            "\
+def outer():
+    o = 1
+    def inner(p):
+        direct: p
+        captured: lambda: p + o
+        named: [(y := z) for z in ()]
+        return y
+    return inner
+",
+        );
+        let outer = find_code(&code, "outer").unwrap();
+        let inner = find_code(&code, "inner").unwrap();
+        assert_eq!(outer.cellvars.as_ref(), ["o"]);
+        assert_eq!(inner.cellvars.as_ref(), ["p", "y"]);
+        assert_eq!(inner.freevars.as_ref(), ["o"]);
+        assert!(find_code(&code, "<lambda>").is_none());
+    }
+
+    #[test]
+    fn future_local_annotation_children_do_not_propagate_free_variables() {
+        let code = compile_exec(
+            "\
+from __future__ import annotations
+def outer():
+    o = 1
+    def inner(p):
+        captured: lambda: p + o
+        named: [(y := z) for z in ()]
+        return y
+    return inner
+",
+        );
+        let outer = find_code(&code, "outer").unwrap();
+        let inner = find_code(&code, "inner").unwrap();
+        assert!(outer.cellvars.is_empty());
+        assert!(inner.cellvars.is_empty());
+        assert!(inner.freevars.is_empty());
+        assert!(inner.varnames.iter().any(|name| name == "y"));
     }
 
     #[test]

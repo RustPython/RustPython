@@ -1172,6 +1172,11 @@ pub mod sys {
     }
 
     #[pyfunction]
+    fn _is_immortal(op: PyObjectRef) -> bool {
+        op.is_immortal()
+    }
+
+    #[pyfunction]
     fn getrecursionlimit(vm: &VirtualMachine) -> usize {
         vm.recursion_limit.get()
     }

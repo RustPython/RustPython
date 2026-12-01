@@ -490,6 +490,38 @@ impl Transformer for AstPreprocessor<'_> {
                     self.visit_decorator(decorator);
                 }
             }
+            // Ruff's general transformer follows evaluation order. The
+            // astfold pass instead walks these fields in CPython AST order.
+            ast::Stmt::Assign(node) => {
+                for target in &mut node.targets {
+                    self.visit_expr(target);
+                }
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::AugAssign(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::AnnAssign(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_annotation(&mut node.annotation);
+                if let Some(value) = &mut node.value {
+                    self.visit_expr(value);
+                }
+            }
+            ast::Stmt::TypeAlias(node) => {
+                self.visit_expr(&mut node.name);
+                if let Some(type_params) = &mut node.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::For(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_expr(&mut node.iter);
+                self.visit_body(&mut node.body);
+                self.visit_body(&mut node.orelse);
+            }
             _ => transformer::walk_stmt(self, stmt),
         }
     }
@@ -497,6 +529,47 @@ impl Transformer for AstPreprocessor<'_> {
     fn visit_annotation(&self, expr: &mut Expr) {
         if !self.future_annotations {
             transformer::walk_annotation(self, expr);
+        }
+    }
+
+    /// ast_preprocess.c astfold_arguments: positional defaults come last.
+    fn visit_parameters(&self, parameters: &mut ast::Parameters) {
+        for arg in &mut parameters.posonlyargs {
+            self.visit_parameter(&mut arg.parameter);
+        }
+        for arg in &mut parameters.args {
+            self.visit_parameter(&mut arg.parameter);
+        }
+        if let Some(arg) = &mut parameters.vararg {
+            self.visit_parameter(arg);
+        }
+        for arg in &mut parameters.kwonlyargs {
+            self.visit_parameter(&mut arg.parameter);
+        }
+        for arg in &mut parameters.kwonlyargs {
+            if let Some(default) = &mut arg.default {
+                self.visit_expr(default);
+            }
+        }
+        if let Some(arg) = &mut parameters.kwarg {
+            self.visit_parameter(arg);
+        }
+        for arg in parameters
+            .posonlyargs
+            .iter_mut()
+            .chain(&mut parameters.args)
+        {
+            if let Some(default) = &mut arg.default {
+                self.visit_expr(default);
+            }
+        }
+    }
+
+    fn visit_comprehension(&self, comprehension: &mut ast::Comprehension) {
+        self.visit_expr(&mut comprehension.target);
+        self.visit_expr(&mut comprehension.iter);
+        for filter in &mut comprehension.ifs {
+            self.visit_expr(filter);
         }
     }
 
@@ -517,7 +590,47 @@ impl Transformer for AstPreprocessor<'_> {
     }
 
     fn visit_expr(&self, expr: &mut Expr) {
-        transformer::walk_expr(self, expr);
+        match expr {
+            Expr::Dict(node) => {
+                for item in &mut node.items {
+                    if let Some(key) = &mut item.key {
+                        self.visit_expr(key);
+                    }
+                }
+                for item in &mut node.items {
+                    self.visit_expr(&mut item.value);
+                }
+            }
+            Expr::ListComp(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::SetComp(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::DictComp(node) => {
+                if let Some(key) = &mut node.key {
+                    self.visit_expr(key);
+                }
+                self.visit_expr(&mut node.value);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::Generator(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::Named(node) => self.visit_expr(&mut node.value),
+            _ => transformer::walk_expr(self, expr),
+        }
         widen_implicit_call_generator_range(expr);
         if self.constant_folding {
             if let Some(mut optimized) = optimize_format(expr) {
@@ -795,7 +908,10 @@ fn take_docstring(body: &mut ast::Suite) -> Option<TextRange> {
     let ast::Stmt::Expr(expr_stmt) = body.first()? else {
         return None;
     };
-    if let Some((_, range)) = string_literal_expr_value(&expr_stmt.value) {
+    if string_literal_expr_value(&expr_stmt.value).is_some() {
+        // CPython anchors a replacement pass at the original statement,
+        // even when parentheses move the literal to a different line.
+        let range = expr_stmt.range;
         body.remove(0);
         return Some(range);
     }
@@ -818,11 +934,7 @@ fn wrap_first_docstring_as_fstring(body: &mut [ast::Stmt], explicit_locations: b
     };
     let value = value.to_string();
     let literal_index = expr_stmt.value.node_index().clone();
-    let wrapper_range = if explicit_locations {
-        expr_stmt.range
-    } else {
-        range
-    };
+    let wrapper_range = expr_stmt.range;
     let wrapper_index = if explicit_locations {
         expr_stmt.node_index.clone()
     } else {
@@ -978,6 +1090,61 @@ fn fold_match_number_binop(left: &Expr, op: Operator, right: &Expr) -> Option<Ma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_pass_uses_the_statement_start() {
+        for (source, start) in [
+            ("(\"doc\")", 0),
+            ("class C:\n    (\n        \"doc\"\n    )", 13),
+        ] {
+            let ast::Mod::Module(module) = preprocess_source_with_optimize(source, 2) else {
+                panic!("expected module");
+            };
+            let body = if let [ast::Stmt::ClassDef(class)] = &module.body[..] {
+                &class.body
+            } else {
+                &module.body
+            };
+            let [ast::Stmt::Pass(pass)] = &body[..] else {
+                panic!("expected a replacement pass");
+            };
+            assert_eq!(pass.range, TextRange::new(start.into(), (start + 4).into()));
+        }
+    }
+
+    #[test]
+    fn astfold_dict_visits_all_keys_before_its_values() {
+        let source = "{'a %r' % (x,): 'b %r' % (x,), 'c %r' % (x,): 'd %r' % (x,)}";
+        let mut tree =
+            ruff_python_parser::parse(source, ruff_python_parser::Mode::Expression.into())
+                .unwrap()
+                .into_syntax();
+        preprocess_mod_with_locations(&mut tree, 0, false, false, &mut AstLocations::default())
+            .unwrap();
+        let ast::Mod::Expression(expression) = tree else {
+            panic!("expected expression");
+        };
+        let Expr::Dict(dict) = *expression.body else {
+            panic!("expected dictionary");
+        };
+        let id = |expr: &Expr| {
+            let Expr::FString(expr) = expr else {
+                panic!("expected formatted string");
+            };
+            let part = expr.value.f_strings().next().unwrap();
+            part.elements[0].node_index().load().as_u32().unwrap()
+        };
+        let [first, second] = &dict.items[..] else {
+            panic!("expected two dictionary items");
+        };
+        let ids = [
+            id(first.key.as_ref().unwrap()),
+            id(second.key.as_ref().unwrap()),
+            id(&first.value),
+            id(&second.value),
+        ];
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
 
     #[test]
     fn preprocessing_preserves_first_location_error() {

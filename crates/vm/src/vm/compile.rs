@@ -2951,7 +2951,7 @@ mod escape_warnings {
                 options.clone(),
                 inherited_barry_as_flufl,
             );
-            let parsed = compiler::parse_with_unicode_names(barry_source.source(), options);
+            let parsed = compiler::parse_guarded_with_unicode_names(barry_source.source(), options);
             let first_error = parsed
                 .errors()
                 .iter()
@@ -3237,8 +3237,10 @@ mod escape_warnings {
                 return Ok(());
             }
             let mut warnings = Vec::new();
-            let parsed =
-                compiler::parse_with_unicode_names(source, ruff_python_parser::Mode::Module.into());
+            let parsed = compiler::parse_guarded_with_unicode_names(
+                source,
+                ruff_python_parser::Mode::Module.into(),
+            );
             if parsed.has_valid_syntax() {
                 let mut visitor = EscapeWarningVisitor {
                     source,
