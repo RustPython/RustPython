@@ -1,7 +1,7 @@
 use std::io;
 
 #[cfg(unix)]
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 #[cfg(not(target_os = "wasi"))]
 use rustix::fs::{self, FlockOperation};
@@ -80,35 +80,41 @@ pub fn validate_fd(fd: i32) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn get_inheritable(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    use nix::fcntl as nix_fcntl;
+    get_inheritable_raw(fd.as_raw_fd())
+}
 
-    let flags = nix_fcntl::FdFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFD).map_err(io::Error::from)?,
-    );
-    Ok(!flags.contains(nix_fcntl::FdFlag::FD_CLOEXEC))
+#[cfg(unix)]
+pub fn get_inheritable_raw(fd: libc::c_int) -> io::Result<bool> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFD) }.check_libc_neg()?;
+    Ok(flags & FD_CLOEXEC == 0)
 }
 
 #[cfg(unix)]
 pub fn get_blocking(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    use nix::fcntl as nix_fcntl;
+    get_blocking_raw(fd.as_raw_fd())
+}
 
-    let flags = nix_fcntl::OFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFL).map_err(io::Error::from)?,
-    );
-    Ok(!flags.contains(nix_fcntl::OFlag::O_NONBLOCK))
+#[cfg(unix)]
+pub fn get_blocking_raw(fd: libc::c_int) -> io::Result<bool> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    Ok(flags & libc::O_NONBLOCK == 0)
 }
 
 #[cfg(unix)]
 pub fn set_blocking(fd: BorrowedFd<'_>, blocking: bool) -> io::Result<()> {
-    use nix::fcntl as nix_fcntl;
+    set_blocking_raw(fd.as_raw_fd(), blocking)
+}
 
-    let flags = nix_fcntl::OFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFL).map_err(io::Error::from)?,
-    );
-    let mut new_flags = flags;
-    new_flags.set(nix_fcntl::OFlag::O_NONBLOCK, !blocking);
+#[cfg(unix)]
+pub fn set_blocking_raw(fd: libc::c_int, blocking: bool) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let new_flags = if blocking {
+        flags & !libc::O_NONBLOCK
+    } else {
+        flags | libc::O_NONBLOCK
+    };
     if flags != new_flags {
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_SETFL(new_flags)).map_err(io::Error::from)?;
+        unsafe { libc::fcntl(fd, F_SETFL, new_flags) }.check_libc_neg()?;
     }
     Ok(())
 }
