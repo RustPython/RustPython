@@ -80,22 +80,30 @@ pub use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub fn get_blocking(fd: crt_fd::Borrowed<'_>) -> io::Result<bool> {
-    let handle = crt_fd::as_handle(fd)?;
-    let mode = crate::winapi::get_named_pipe_handle_state(handle.as_raw_handle())?;
+    get_blocking_raw(fd.as_raw())
+}
+
+pub fn get_blocking_raw(fd: crt_fd::Raw) -> io::Result<bool> {
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
     Ok(mode & windows_sys::Win32::System::Pipes::PIPE_NOWAIT == 0)
 }
 
 pub fn set_blocking(fd: crt_fd::Borrowed<'_>, blocking: bool) -> io::Result<()> {
+    set_blocking_raw(fd.as_raw(), blocking)
+}
+
+pub fn set_blocking_raw(fd: crt_fd::Raw, blocking: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
 
-    let handle = crt_fd::as_handle(fd)?;
-    let mode = crate::winapi::get_named_pipe_handle_state(handle.as_raw_handle())?;
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
     let mode = if blocking {
         mode & !PIPE_NOWAIT
     } else {
         mode | PIPE_NOWAIT
     };
-    crate::winapi::set_named_pipe_handle_state(handle.as_raw_handle(), Some(mode), None, None)
+    crate::winapi::set_named_pipe_handle_state(handle, Some(mode), None, None)
 }
 
 pub type Handle = HANDLE;

@@ -22,17 +22,16 @@ pub(crate) mod module {
     use rustpython_host_env::nt as host_nt;
     use rustpython_host_env::winapi as host_winapi;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::AsRawHandle;
 
     #[pyfunction]
-    fn get_blocking(fd: crt_fd::Borrowed<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        vm.allow_threads(|| host_nt::get_blocking(fd))
+    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        vm.allow_threads(|| host_nt::get_blocking_raw(fd.into_primitive()))
             .map_err(|err| err.to_pyexception(vm))
     }
 
     #[pyfunction]
-    fn set_blocking(fd: crt_fd::Borrowed<'_>, blocking: bool, vm: &VirtualMachine) -> PyResult<()> {
-        vm.allow_threads(|| host_nt::set_blocking(fd, blocking))
+    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
+        vm.allow_threads(|| host_nt::set_blocking_raw(fd.into_primitive(), blocking.into_bool()))
             .map_err(|err| err.to_pyexception(vm))
     }
 
@@ -125,13 +124,9 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn set_inheritable(
-        fd: crt_fd::Borrowed<'_>,
-        inheritable: bool,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        let handle = crt_fd::as_handle(fd).map_err(|e| e.to_pyexception(vm))?;
-        set_handle_inheritable(handle.as_raw_handle() as _, inheritable, vm)
+    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        let handle = crt_fd::raw_handle(fd.into_primitive()).map_err(|e| e.to_pyexception(vm))?;
+        set_handle_inheritable(handle as intptr_t, inheritable.into_primitive() != 0, vm)
     }
 
     #[pyattr]
@@ -975,10 +970,9 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn get_inheritable(fd: i32, vm: &VirtualMachine) -> PyResult<bool> {
-        let borrowed = unsafe { crt_fd::Borrowed::borrow_raw(fd) };
-        let handle = crt_fd::as_handle(borrowed).map_err(|e| e.to_pyexception(vm))?;
-        get_handle_inheritable(handle.as_raw_handle() as _, vm)
+    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        let handle = crt_fd::raw_handle(fd.into_primitive()).map_err(|e| e.to_pyexception(vm))?;
+        get_handle_inheritable(handle as intptr_t, vm)
     }
 
     #[pyfunction]

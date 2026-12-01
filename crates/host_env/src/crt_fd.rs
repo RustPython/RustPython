@@ -422,16 +422,19 @@ pub fn ftruncate_raw(fd: Raw, len: Offset) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn as_handle(fd: Borrowed<'_>) -> io::Result<BorrowedHandle<'_>> {
+    raw_handle(fd.as_raw()).map(|handle| unsafe { BorrowedHandle::borrow_raw(handle) })
+}
+
+/// Resolve a caller-supplied CRT descriptor without constructing a Rust I/O borrow.
+#[cfg(windows)]
+pub fn raw_handle(fd: Raw) -> io::Result<windows_sys::Win32::Foundation::HANDLE> {
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-    unsafe extern "C" {
-        fn _get_osfhandle(fd: Borrowed<'_>) -> c::intptr_t;
-    }
-    let handle = unsafe { suppress_iph!(_get_osfhandle(fd)) };
-    if handle as HANDLE == INVALID_HANDLE_VALUE {
+    let handle = unsafe { suppress_iph!(libc::get_osfhandle(fd)) as HANDLE };
+    if handle == INVALID_HANDLE_VALUE {
         // _get_osfhandle is a CRT function that sets errno, not GetLastError()
         Err(crate::os::errno_io_error())
     } else {
-        Ok(unsafe { BorrowedHandle::borrow_raw(handle as _) })
+        Ok(handle)
     }
 }
 
