@@ -1649,12 +1649,12 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPgidArgs {
         #[pyarg(any)]
-        pid: u32,
+        pid: ArgCInt,
     }
 
     #[pyfunction]
     fn getpgid(pid: GetPgidArgs, vm: &VirtualMachine) -> PyResult {
-        let pid = pid.pid;
+        let pid = pid.pid.into_primitive();
         let pgid = rustpython_host_env::posix::getpgid(pid).map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(pgid))
     }
@@ -1666,8 +1666,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn getsid(pid: u32, vm: &VirtualMachine) -> PyResult {
-        let sid = rustpython_host_env::posix::getsid(pid).map_err(|e| e.into_pyexception(vm))?;
+    fn getsid(pid: ArgCInt, vm: &VirtualMachine) -> PyResult {
+        let sid = rustpython_host_env::posix::getsid(pid.into_primitive())
+            .map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(sid))
     }
 
@@ -1696,8 +1697,9 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn setpgid(pid: u32, pgrp: u32, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::posix::setpgid(pid, pgrp).map_err(|err| err.into_pyexception(vm))
+    fn setpgid(pid: ArgCInt, pgrp: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::setpgid(pid.into_primitive(), pgrp.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -2483,16 +2485,16 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn getpriority(args: GetPriorityArgs, vm: &VirtualMachine) -> PyResult {
         let GetPriorityArgs { which, who } = args;
-        rustpython_host_env::posix::getpriority(which, who)
+        rustpython_host_env::posix::getpriority(which.into_primitive(), who.into_primitive())
             .map(|retval| vm.ctx.new_int(retval).into())
             .map_err(|err| err.into_pyexception(vm))
     }
@@ -2501,11 +2503,11 @@ pub mod module {
     #[derive(FromArgs)]
     struct SetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
         #[pyarg(any)]
-        priority: i32,
+        priority: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -2516,8 +2518,12 @@ pub mod module {
             who,
             priority,
         } = args;
-        rustpython_host_env::posix::setpriority(which, who, priority)
-            .map_err(|err| err.into_pyexception(vm))
+        rustpython_host_env::posix::setpriority(
+            which.into_primitive(),
+            who.into_primitive(),
+            priority.into_primitive(),
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     struct PathconfName(i32);
