@@ -10,9 +10,12 @@ license.workspace = true
 
 autotests = false
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
-malachite-bigint = ["rustpython-compiler-core/malachite-bigint"]
-num-bigint = ["rustpython-compiler-core/num-bigint"]
+malachite-bigint = ["rustpython-compiler-core/malachite-bigint", "rustpython-derive/malachite-bigint"]
+num-bigint = ["rustpython-compiler-core/num-bigint", "rustpython-derive/num-bigint"]
 
 [dependencies]
 rustpython-compiler-core = { workspace = true }

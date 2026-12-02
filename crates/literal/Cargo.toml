@@ -11,6 +11,9 @@ rust-version = { workspace = true }
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 malachite-bigint = ["rustpython-bigint/malachite-bigint"]
 num-bigint = ["rustpython-bigint/num-bigint"]

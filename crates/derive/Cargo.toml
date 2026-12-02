@@ -11,6 +11,9 @@ license.workspace = true
 [lib]
 proc-macro = true
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 malachite-bigint = ["rustpython-compiler/malachite-bigint", "rustpython-derive-impl/malachite-bigint"]
 num-bigint = ["rustpython-compiler/num-bigint", "rustpython-derive-impl/num-bigint"]

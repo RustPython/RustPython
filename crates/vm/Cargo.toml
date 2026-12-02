@@ -9,6 +9,9 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 default = ["compiler", "wasmbind", "gc", "host_env", "stdio", "doc"]
 malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-common/malachite-bigint", "rustpython-compiler?/malachite-bigint", "rustpython-compiler-core/malachite-bigint", "rustpython-codegen?/malachite-bigint", "rustpython-derive/malachite-bigint", "rustpython-jit?/malachite-bigint", "rustpython-literal/malachite-bigint"]

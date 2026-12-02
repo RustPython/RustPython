@@ -11,6 +11,9 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 default = ["freeze-stdlib", "doc", "ucd_3_2_0"]
 malachite-bigint = ["rustpython-common/malachite-bigint", "rustpython-pylib?/malachite-bigint", "rustpython-stdlib?/malachite-bigint", "rustpython-vm/malachite-bigint"]

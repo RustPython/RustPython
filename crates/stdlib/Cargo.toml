@@ -10,6 +10,9 @@ license.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 default = ["compiler", "host_env", "doc", "ucd_3_2_0"]
 malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-common/malachite-bigint", "rustpython-derive/malachite-bigint", "rustpython-vm/malachite-bigint", "pymath/malachite-bigint", "rustpython-pylib/malachite-bigint"]
