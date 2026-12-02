@@ -473,6 +473,7 @@ fn lower_ast<'a>(
         if let Some(locations) = &mut locations {
             preprocess::preprocess_statements_with_locations(
                 &mut module.body,
+                &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
@@ -481,6 +482,7 @@ fn lower_ast<'a>(
         } else {
             preprocess::preprocess_statements(
                 &mut module.body,
+                &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
@@ -490,13 +492,20 @@ fn lower_ast<'a>(
     } else if let Some(locations) = &mut locations {
         preprocess::preprocess_mod_with_locations(
             &mut ast,
+            &source_file,
             opts.optimize,
             future_annotations,
             false,
             locations,
         )
     } else {
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         Ok(())
     };
     location_error.map_err(|error| CodegenError {
@@ -13955,7 +13964,13 @@ mod tests {
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
@@ -13994,12 +14009,19 @@ mod tests {
         {
             preprocess::preprocess_statements(
                 &mut module.body,
+                &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
             );
         } else {
-            preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+            preprocess::preprocess_mod(
+                &mut ast,
+                &source_file,
+                opts.optimize,
+                future_annotations,
+                false,
+            );
         }
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
@@ -14152,7 +14174,13 @@ mod tests {
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
@@ -20721,6 +20749,36 @@ def f(self, pid):
                 )
             }),
             "expected CPython-style if-line NOP before fallthrough finally body, got ops={ops:?}"
+        );
+    }
+
+    #[test]
+    fn percent_format_preserves_replacement_character_in_generated_literal() {
+        let code = compile_exec("def f(value):\n    return '\\ufffd%%:%s' % (value,)\n");
+        let f = find_code(&code, "f").expect("missing function code");
+        assert!(f.constants.iter().any(|constant| {
+            matches!(constant, ConstantData::Str { value }
+                if value.as_str() == Ok("\u{fffd}%:"))
+        }));
+        assert!(
+            !f.instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
+        );
+    }
+
+    #[test]
+    fn percent_format_leaves_surrogates_to_the_runtime_formatter() {
+        let code = compile_exec("def f(value):\n    return '\\ud800%%:%s' % (value,)\n");
+        let f = find_code(&code, "f").expect("missing function code");
+        assert!(f.constants.iter().any(|constant| {
+            matches!(constant, ConstantData::Str { value }
+                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 37, 58, 37, 115]))
+        }));
+        assert!(
+            f.instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
         );
     }
 
@@ -29944,7 +30002,13 @@ x = 1
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
