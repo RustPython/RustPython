@@ -3279,16 +3279,6 @@ impl<'warnings> Compiler<'warnings> {
         symboltable::maybe_mangle_name(private.map(Name::from).as_ref(), mangled_names, name)
     }
 
-    fn module_name_declared_global_in_nested_scope(table: &SymbolTable, name: &Name) -> bool {
-        table.sub_tables.iter().any(|subtable| {
-            (!subtable.comp_inlined
-                && subtable
-                    .lookup(name)
-                    .is_some_and(|symbol| symbol.scope == SymbolScope::GlobalExplicit))
-                || Self::module_name_declared_global_in_nested_scope(subtable, name)
-        })
-    }
-
     // = compiler_nameop
     fn compile_name(&mut self, name: &Name, usage: NameUsage) -> CompileResult<()> {
         enum NameOp {
@@ -3409,20 +3399,12 @@ impl<'warnings> Compiler<'warnings> {
             }
         };
 
-        let module_global_from_nested_scope = {
-            let current_table = self.current_symbol_table();
-            current_table.typ == CompilerScope::Module
-                && Self::module_name_declared_global_in_nested_scope(current_table, name.as_ref())
-        };
-
         // Determine operation type based on scope
         let op_type = match actual_scope {
             SymbolScope::Free => NameOp::Deref,
             SymbolScope::Cell => NameOp::Deref,
             SymbolScope::Local => {
-                if module_global_from_nested_scope {
-                    NameOp::Global
-                } else if is_function_like
+                if is_function_like
                     || self
                         .current_code_info()
                         .metadata
@@ -3458,13 +3440,7 @@ impl<'warnings> Compiler<'warnings> {
                     NameOp::Global
                 }
             }
-            SymbolScope::Unknown => {
-                if module_global_from_nested_scope {
-                    NameOp::Global
-                } else {
-                    NameOp::Name
-                }
-            }
+            SymbolScope::Unknown => NameOp::Name,
         };
 
         // Generate appropriate instructions based on operation type
@@ -20176,6 +20152,44 @@ class C:
             }
             _ => false,
         }));
+    }
+
+    #[test]
+    fn inlined_comprehension_shadows_global_declared_in_nested_scope() {
+        for expression in [
+            "[x for x in (1, 2)]",
+            "{x: x + 1 for x in (1, 2)}",
+            "{x for x in (1, 2)}",
+        ] {
+            let code = compile_exec(&format!(
+                "def f():\n    global x\nx = 9\nresult = ({expression}, x)"
+            ));
+            let x_local = code.varnames.iter().position(|name| name == "x").unwrap();
+            let store_global = code
+                .instructions
+                .iter()
+                .filter(|unit| match unit.op {
+                    Instruction::StoreGlobal { namei } => {
+                        code.names[namei.get(OpArg::new(u32::from(u8::from(unit.arg))))] == "x"
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                store_global, 1,
+                "only the outer assignment is global: {expression}"
+            );
+            assert!(
+                code.instructions.iter().any(|unit| match unit.op {
+                    Instruction::LoadFastAndClear { var_num } => {
+                        usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg)))))
+                            == x_local
+                    }
+                    _ => false,
+                }),
+                "the comprehension saves a fast slot: {expression}"
+            );
+        }
     }
 
     fn find_module_doc_store(code: &CodeObject) -> Option<&Instruction> {
