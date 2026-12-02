@@ -15,6 +15,7 @@ type IndexMap<K, V> = indexmap::IndexMap<K, V, rapidhash::quality::RandomState>;
 type IndexSet<T> = indexmap::IndexSet<T, rapidhash::quality::RandomState>;
 
 pub mod compile;
+mod constants;
 pub mod error;
 pub mod ir;
 pub mod preprocess;
