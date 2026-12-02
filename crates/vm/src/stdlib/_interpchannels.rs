@@ -5,13 +5,16 @@
 #[cfg_attr(not(feature = "threading"), allow(unused_imports))]
 pub(crate) use _interpchannels::clear_interpreter;
 pub(crate) use _interpchannels::module_def;
-pub(crate) use _interpchannels::{channel_id_from_parts, channel_id_parts};
+pub(crate) use _interpchannels::{
+    channel_from_xid, channel_xid_decref, channel_xid_incref, channel_xid_parts,
+    is_shareable_channel,
+};
 
 #[pymodule]
 pub(crate) mod _interpchannels {
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyInt, PyMemoryView, PyModule, PyType},
+        builtins::{PyBaseExceptionRef, PyInt, PyMemoryView, PyModule, PyTuple, PyType, PyTypeRef},
         convert::ToPyObject,
         function::{ArgSpec, Either, FuncArgs, PyComparisonValue},
         protocol::{PyNumber, PyNumberMethods},
@@ -746,7 +749,7 @@ pub(crate) mod _interpchannels {
     }
 
     /// `newchannelid`.
-    pub(crate) fn channel_id_from_parts(
+    fn channel_id_from_parts(
         cid: i64,
         end: i32,
         force: bool,
@@ -762,9 +765,134 @@ pub(crate) mod _interpchannels {
         Ok(ChannelID { cid, end, resolve }.to_pyobject(vm))
     }
 
-    pub(crate) fn channel_id_parts(obj: &PyObject) -> Option<(i64, i32)> {
-        obj.downcast_ref::<ChannelID>()
-            .map(|c| (c.cid, c.end.as_i32()))
+    pub(crate) fn channel_xid_incref(cid: i64) -> bool {
+        add_cid_object(cid).is_ok()
+    }
+
+    pub(crate) fn channel_xid_decref(cid: i64) {
+        // A retired item can own another channel lease. Queue those nested
+        // releases on the current thread rather than recursively dropping the
+        // queues. No borrow or lock is held while a payload is destroyed.
+        std::thread_local! {
+            static RETIRING: core::cell::RefCell<Option<Vec<i64>>> =
+                const { core::cell::RefCell::new(None) };
+        }
+        RETIRING.with(|pending| {
+            {
+                let mut pending = pending.borrow_mut();
+                if let Some(pending) = pending.as_mut() {
+                    pending.push(cid);
+                    return;
+                }
+                *pending = Some(Vec::new());
+            }
+
+            let mut next = Some(cid);
+            while let Some(cid) = next {
+                release_waiters_detached(release_cid_object(cid));
+                let mut pending = pending.borrow_mut();
+                next = pending.as_mut().expect("retirement is active").pop();
+                if next.is_none() {
+                    *pending = None;
+                }
+            }
+        });
+    }
+
+    // The module's native state keeps the latest registration per interpreter.
+    // Read one snapshot so a reload cannot mix two generations of endpoint types.
+    fn registered_types(vm: &VirtualMachine) -> Option<crate::PyRef<PyTuple>> {
+        let module = vm
+            .state
+            .modules
+            .get()?
+            .get_item_opt("_interpchannels", vm)
+            .ok()??;
+        let module = module.downcast_ref::<PyModule>()?;
+        module.native_state()?.downcast::<PyTuple>().ok()
+    }
+
+    fn is_registered_endpoint(obj: &PyObject, vm: &VirtualMachine) -> bool {
+        registered_types(vm).is_some_and(|types| {
+            types
+                .as_slice()
+                .iter()
+                .any(|cls| obj.class().as_object().is(cls))
+        })
+    }
+
+    pub(crate) fn is_shareable_channel(obj: &PyObject, vm: &VirtualMachine) -> bool {
+        obj.downcastable::<ChannelID>() || is_registered_endpoint(obj, vm)
+    }
+
+    pub(crate) fn channel_xid_parts(
+        obj: &PyObject,
+        vm: &VirtualMachine,
+    ) -> Option<PyResult<(i64, i32, bool, bool)>> {
+        if let Some(id) = obj.downcast_ref::<ChannelID>() {
+            return Some(Ok((id.cid, id.end.as_i32(), id.resolve, false)));
+        }
+        if !is_registered_endpoint(obj, vm) {
+            return None;
+        }
+        Some(obj.get_attr("_id", vm).and_then(|obj| {
+            obj.downcast_ref::<ChannelID>()
+                .map(|id| (id.cid, id.end.as_i32(), id.resolve, true))
+                .ok_or_else(|| {
+                    vm.new_type_error(format!(
+                        "'_id' attribute must be an _interpchannels.ChannelID object, not {}",
+                        obj.class().slot_name()
+                    ))
+                })
+        }))
+    }
+
+    fn endpoint_type(end: ChannelEnd, vm: &VirtualMachine) -> PyResult<PyTypeRef> {
+        let index = usize::from(end == ChannelEnd::Recv);
+        let lookup = || {
+            registered_types(vm).and_then(|types| {
+                types
+                    .as_slice()
+                    .get(index)?
+                    .clone()
+                    .downcast::<PyType>()
+                    .ok()
+            })
+        };
+        if let Some(cls) = lookup() {
+            return Ok(cls);
+        }
+        if vm.import("concurrent.interpreters._channels", 0).is_err() {
+            vm.import("test.support.channels", 0)?;
+        }
+        lookup().ok_or_else(|| vm.new_runtime_error("channel end type is not registered"))
+    }
+
+    pub(crate) fn channel_from_xid(
+        cid: i64,
+        end: i32,
+        resolve: bool,
+        endpoint: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        vm.import("_interpchannels", 0)?;
+        let id = channel_id_from_parts(cid, end, false, false, vm)?;
+        let direction = ChannelEnd::from_i32(end).unwrap_or(ChannelEnd::Both);
+        if direction == ChannelEnd::Both {
+            return Ok(id);
+        }
+        let build_end = || {
+            endpoint_type(direction, vm)?
+                .as_object()
+                .call((id.clone(),), vm)
+        };
+        if endpoint {
+            build_end()
+        } else if resolve {
+            Ok(build_end().unwrap_or(id))
+        } else {
+            Ok(id)
+        }
     }
 
     /// `_channelid_new`.
@@ -1194,11 +1322,11 @@ pub(crate) mod _interpchannels {
                 ])
                 .into());
         };
-        let obj = data.into_object(vm)?;
+        let obj = data.into_object(vm);
         if let Some(w) = waiting {
-            release_waiters(vec![(w, true)], vm);
+            release_waiters(vec![(w, obj.is_ok())], vm);
         }
-        Ok(vm.ctx.new_tuple(vec![obj, vm.ctx.none()]).into())
+        Ok(vm.ctx.new_tuple(vec![obj?, vm.ctx.none()]).into())
     }
 
     /// `_channel_next`.
@@ -1364,7 +1492,11 @@ pub(crate) mod _interpchannels {
     }
 
     #[pyfunction]
-    fn _register_end_types(args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+    fn _register_end_types(
+        module: &Py<PyModule>,
+        args: FuncArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         let parsed = ArgSpec {
             fname: "_register_end_types",
             keywords: &["send", "recv"],
@@ -1377,6 +1509,8 @@ pub(crate) mod _interpchannels {
                 return Err(vm.new_type_error(format!("expected a type for '{name}'")));
             }
         }
+        let types = parsed.into_iter().flatten().collect::<Vec<_>>();
+        module.set_native_state(vm.ctx.new_tuple(types).into());
         Ok(())
     }
 

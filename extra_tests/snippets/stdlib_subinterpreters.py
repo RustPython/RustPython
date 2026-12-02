@@ -677,3 +677,41 @@ finally:
 list(int.__subclasses__())
 int.__mro__
 (1).__class__
+
+
+# A queued ChannelID keeps the referenced mailbox alive, even after the
+# sender drops its last local ID. An explicitly resolvable ID reconstructs
+# the high-level endpoint without changing its direction.
+def check_channel_transport():
+    from concurrent import interpreters
+
+    import _interpchannels as low
+    from test.support import channels
+
+    mailbox = low.create()
+    receiver, sender = channels.create()
+    try:
+        assert interpreters.is_shareable(receiver)
+        assert interpreters.is_shareable(sender)
+        source = low._channel_id(int(sender.id), send=True, _resolve=True)
+        low.send(mailbox, source, blocking=False)
+        del source, sender
+        got, unbound = low.recv(mailbox)
+        assert type(got) is channels.SendChannel
+        assert unbound is None
+        got.send_nowait(b"resolved")
+        assert receiver.recv_nowait() == b"resolved"
+
+        payload = low.create()
+        expected = int(payload)
+        low.send(mailbox, payload, blocking=False)
+        del payload
+        received_id, unbound = low.recv(mailbox)
+        assert int(received_id) == expected
+        assert unbound is None
+    finally:
+        receiver.close()
+        low.destroy(mailbox)
+
+
+check_channel_transport()
