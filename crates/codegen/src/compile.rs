@@ -29011,6 +29011,59 @@ def g():
     }
 
     #[test]
+    fn bool_mixed_binop_constants_fold_like_cpython() {
+        for (expression, expected_constant) in [
+            ("True + 2.5", "3.5"),
+            ("2.5 - True", "1.5"),
+            ("False * (-2.5)", "-0.0"),
+            ("True + 2j", "(1+2j)"),
+            ("2j - True", "(-1+2j)"),
+            ("'word' * True", "'word'"),
+            ("False * 'word'", "''"),
+            ("True * b'byte'", "b'byte'"),
+            ("b'byte' * False", "b''"),
+            ("(1, 2) * True", "(1, 2)"),
+            ("False * (1, 2)", "()"),
+        ] {
+            let code = compile_exec(&format!("x = {expression}"));
+            let control = compile_exec(&format!("x = {expected_constant}"));
+            let loaded = |code: &CodeObject| {
+                code.instructions
+                    .iter()
+                    .filter_map(|unit| match unit.op {
+                        Instruction::LoadConst { consti } => {
+                            let index = consti.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                            Some((unit.op.as_opcode(), 0, Some(code.constants[index].clone())))
+                        }
+                        Instruction::LoadCommonConstant { .. }
+                        | Instruction::LoadSmallInt { .. } => {
+                            Some((unit.op.as_opcode(), u8::from(unit.arg), None))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold before execution"
+            );
+            assert_eq!(loaded(&code), loaded(&control), "{expression}");
+        }
+        for expression in ["True @ 2.0", "False / 0.0"] {
+            let code = compile_exec(&format!("x = {expression}"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must still raise at execution"
+            );
+        }
+    }
+
+    #[test]
     fn double_not_expression_folds_to_bool_conversion() {
         let code = compile_exec(
             "\
