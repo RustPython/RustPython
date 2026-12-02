@@ -97,7 +97,12 @@ Native file objects retain their table owner, including across reinitialization
 and finalization. Numeric arguments and custom opener results refer to that
 table, not process descriptors. Operations pin a resource before releasing the
 table lock, so blocking I/O does not lock unrelated files. Closing a table entry
-revokes subsequent lookups; an operation already in progress can finish.
+revokes subsequent lookups, even if the slot is reused; an operation that
+already pinned its resource can finish.
+
+Virtual native paths are matched by normalized components against the longest
+matching preopen. Parent components are rejected rather than resolved across
+symlinks, and an empty filename is not a mount lookup.
 
 This mode shares WASI UTF-8 path and capability semantics, not every native
 filesystem behavior: non-UTF-8 paths are rejected, `isatty()` is false, and lent
