@@ -7514,7 +7514,7 @@ impl<'warnings> Compiler<'warnings> {
     fn match_mapping_keys_equal(left: &ConstantData, right: &ConstantData) -> bool {
         use ConstantData::{Bytes, Ellipsis, None, Str};
 
-        if Self::match_mapping_numeric_keys_equal(left, right).unwrap_or(false) {
+        if crate::constants::numeric_eq(left, right).unwrap_or(false) {
             return true;
         }
 
@@ -7550,93 +7550,6 @@ impl<'warnings> Compiler<'warnings> {
             ConstantData::Ellipsis => "...".to_owned(),
             other => other.to_string(),
         }
-    }
-
-    fn match_mapping_numeric_keys_equal(left: &ConstantData, right: &ConstantData) -> Option<bool> {
-        use ConstantData::{Boolean, Complex, Float, Integer};
-
-        match (left, right) {
-            (Integer { value: left }, Integer { value: right }) => Some(left == right),
-            (Boolean { value: left }, Boolean { value: right }) => Some(left == right),
-            (Boolean { value }, Integer { value: int })
-            | (Integer { value: int }, Boolean { value }) => {
-                Some(BigInt::from(u8::from(*value)) == *int)
-            }
-            (Float { value: left }, Float { value: right }) => Some(left == right),
-            (Integer { value: int }, Float { value: float })
-            | (Float { value: float }, Integer { value: int }) => {
-                Some(Self::match_mapping_float_integer_equal(*float, int))
-            }
-            (Boolean { value }, Float { value: float })
-            | (Float { value: float }, Boolean { value }) => Some(
-                Self::match_mapping_float_integer_equal(*float, &BigInt::from(u8::from(*value))),
-            ),
-            (Complex { value: left }, Complex { value: right }) => {
-                Some(left.re == right.re && left.im == right.im)
-            }
-            (Complex { value: complex }, other) | (other, Complex { value: complex }) => Some(
-                complex.im == 0.0
-                    && Self::match_mapping_float_real_constant_equal(complex.re, other)
-                        .unwrap_or(false),
-            ),
-            _ => Option::None,
-        }
-    }
-
-    fn match_mapping_float_real_constant_equal(float: f64, other: &ConstantData) -> Option<bool> {
-        match other {
-            ConstantData::Integer { value } => {
-                Some(Self::match_mapping_float_integer_equal(float, value))
-            }
-            ConstantData::Boolean { value } => Some(Self::match_mapping_float_integer_equal(
-                float,
-                &BigInt::from(u8::from(*value)),
-            )),
-            ConstantData::Float { value } => Some(float == *value),
-            _ => None,
-        }
-    }
-
-    fn match_mapping_float_integer_equal(float: f64, int: &BigInt) -> bool {
-        Self::match_mapping_float_to_integer(float).is_some_and(|float_int| &float_int == int)
-    }
-
-    fn match_mapping_float_to_integer(value: f64) -> Option<BigInt> {
-        if !value.is_finite() {
-            return None;
-        }
-        if value == 0.0 {
-            return Some(BigInt::from(0));
-        }
-
-        let bits = value.to_bits();
-        let negative = (bits >> 63) != 0;
-        let exponent_bits = i32::try_from((bits >> 52) & 0x7ff).ok()?;
-        let fraction = bits & ((1_u64 << 52) - 1);
-        let (mantissa, exponent) = if exponent_bits == 0 {
-            (fraction, -1074)
-        } else {
-            ((1_u64 << 52) | fraction, exponent_bits - 1023 - 52)
-        };
-
-        let mut integer = if exponent >= 0 {
-            BigInt::from(mantissa) << u32::try_from(exponent).ok()?
-        } else {
-            let shift = u32::try_from(-exponent).ok()?;
-            if shift >= u64::BITS {
-                return None;
-            }
-            let mask = (1_u64 << shift) - 1;
-            if mantissa & mask != 0 {
-                return None;
-            }
-            BigInt::from(mantissa >> shift)
-        };
-
-        if negative {
-            integer = -integer;
-        }
-        Some(integer)
     }
 
     fn compile_pattern_or(
@@ -32294,6 +32207,32 @@ def f(x):
             frozensets.iter().any(|elements| elements.len() == 1),
             "missing duplicate-collapsed frozenset constant for {{1, 1}}"
         );
+    }
+
+    #[test]
+    fn folded_sets_remove_equal_values_before_interning_typed_keys() {
+        for (source, expected_sizes) in [
+            ("x in {1, True, 2}, x in {1, 2}", &[2][..]),
+            ("x in {True, 1, 2}, x in {1, True, 2}", &[2, 2]),
+            ("x in {0.0, -0.0, 2}, x in {-0.0, 0.0, 2}", &[2, 2]),
+            ("x in {(1, 2), (True, 2), 3}, x in {(1, 2), 3}", &[2]),
+            ("x in {1.0, 1+0j, 3}, x in {1.0, 3}", &[2]),
+            ("x in {9007199254740993, 9007199254740992.0}", &[2]),
+            ("x in {9007199254740992, 9007199254740992.0}", &[1]),
+            ("{1, True, 2}, {1, 2, 2}", &[2]),
+        ] {
+            let code = compile_exec(&format!("def f(x):\n    return {source}\n"));
+            let f = find_code(&code, "f").expect("missing function code");
+            let sizes: Vec<_> = f
+                .constants
+                .iter()
+                .filter_map(|constant| match constant {
+                    ConstantData::Frozenset { elements } => Some(elements.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sizes, expected_sizes, "{source}");
+        }
     }
 
     #[test]

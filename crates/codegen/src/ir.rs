@@ -110,6 +110,31 @@ impl ConstantPool {
         }
     }
 
+    fn set_element_eq(left: &ConstantData, right: &ConstantData) -> bool {
+        if let Some(equal) = crate::constants::numeric_eq(left, right) {
+            return equal;
+        }
+        match (left, right) {
+            (ConstantData::Tuple { elements: left }, ConstantData::Tuple { elements: right }) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left, right)| Self::set_element_eq(left, right))
+            }
+            (
+                ConstantData::Frozenset { elements: left },
+                ConstantData::Frozenset { elements: right },
+            ) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .all(|left| right.iter().any(|right| Self::set_element_eq(left, right)))
+            }
+            _ => left == right,
+        }
+    }
+
     fn canonicalize_constant_key(constant: ConstantData) -> crate::InternalResult<ConstantData> {
         match constant {
             ConstantData::Tuple { elements } => {
@@ -141,7 +166,13 @@ impl ConstantPool {
                     .map_err(|_| InternalError::MalformedControlFlowGraph)?;
                 for element in elements {
                     let element = Self::canonicalize_constant_key(element)?;
-                    if !Self::frozenset_key_contains(&canonical, &element) {
+                    // PyFrozenSet_New keeps the first equal element. Only
+                    // after construction does CPython compute a typed key,
+                    // so distinct frozensets can retain different representatives.
+                    if !canonical
+                        .iter()
+                        .any(|existing| Self::set_element_eq(existing, &element))
+                    {
                         canonical.push(element);
                     }
                 }
