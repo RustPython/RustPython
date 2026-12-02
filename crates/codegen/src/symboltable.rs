@@ -403,7 +403,32 @@ impl core::fmt::Debug for SymbolTable {
 /* Perform some sort of analysis on nonlocals, globals etc..
   See also: https://github.com/python/cpython/blob/main/Python/symtable.c#L410
 */
-fn analyze_symbol_table(symbol_table: &mut SymbolTable) -> SymbolTableResult {
+fn analyze_symbol_table(
+    symbol_table: &mut SymbolTable,
+    has_module_nonlocal: bool,
+) -> SymbolTableResult {
+    // CPython's analyze_block() checks the current scope's directives
+    // before its children. Do this for the module, where no enclosing
+    // binding can make a nonlocal valid. Statement scanning has already
+    // finished, so later scan errors still take precedence.
+    if has_module_nonlocal
+        && let Some(symbol) = symbol_table
+            .symbols
+            .values()
+            .find(|symbol| symbol.flags.contains(SymbolFlags::DEF_NONLOCAL))
+    {
+        let error = if symbol.flags.contains(SymbolFlags::DEF_GLOBAL) {
+            format!("name '{}' is nonlocal and global", symbol.name)
+        } else {
+            "nonlocal declaration not allowed at module level".into()
+        };
+        return Err(SymbolTableError {
+            error,
+            location: symbol.location,
+            end_location: symbol.end_location,
+        });
+    }
+
     let mut analyzer = SymbolTableAnalyzer::default();
     // Discard the newfree set at the top level - it's only needed for propagation
     // Pass None for class_entry at top level
@@ -1071,6 +1096,7 @@ struct SymbolTableBuilder {
     tables: Vec<SymbolTable>,
     future_annotations: bool,
     allow_top_level_await: bool,
+    has_module_nonlocal: bool,
     source_file: SourceFile,
     // Track if we're inside an iterable definition expression (for nested comprehensions)
     in_iter_def_exp: bool,
@@ -1112,6 +1138,7 @@ impl SymbolTableBuilder {
             tables: vec![],
             future_annotations: false,
             allow_top_level_await: false,
+            has_module_nonlocal: false,
             source_file,
             in_iter_def_exp: false,
             comprehension_yield_context: None,
@@ -1174,7 +1201,7 @@ impl SymbolTableBuilder {
         let mut symbol_table = self.tables.pop().unwrap();
         // Propagate future_annotations to the symbol table
         symbol_table.future_annotations = self.future_annotations;
-        analyze_symbol_table(&mut symbol_table)?;
+        analyze_symbol_table(&mut symbol_table, self.has_module_nonlocal)?;
         Ok(symbol_table)
     }
 
@@ -1679,6 +1706,7 @@ impl SymbolTableBuilder {
                     }
                 }
                 Stmt::Nonlocal(StmtNonlocal { names, .. }) => {
+                    self.has_module_nonlocal |= self.tables.len() == 1;
                     for name in names {
                         self.register_name(name.id(), SymbolUsage::Nonlocal, statement.range())?;
                     }
@@ -3110,7 +3138,6 @@ impl SymbolTableBuilder {
             self.check_name(name, ExpressionContext::Store, range)?;
         }
 
-        let scope_depth = self.tables.len();
         let table = self.tables.last_mut().unwrap();
         let current_scope = table.typ;
 
@@ -3220,21 +3247,6 @@ impl SymbolTableBuilder {
             }
             symbol
         } else {
-            // The symbol does not present on this scope level.
-            // Some checks to insert new symbol into symbol table:
-            match role {
-                SymbolUsage::Nonlocal if scope_depth < 2 => {
-                    return Err(SymbolTableError {
-                        error: "nonlocal declaration not allowed at module level".into(),
-                        location,
-                        end_location,
-                    });
-                }
-                _ => {
-                    // Ok!
-                }
-            }
-            // Insert symbol when required:
             let symbol = Symbol::new(name.clone().into_owned());
             table
                 .symbols
@@ -4057,6 +4069,80 @@ def f(x=(lambda: 1)()):
         // definition flags checked by a scope directive.
         assert!(scan_source_result("global x\nglobal x\n").is_ok());
         assert!(scan_source_result("def f():\n    global x\n    import x\n    global x\n").is_ok());
+    }
+
+    #[test]
+    fn module_nonlocal_is_rejected_during_scope_analysis() {
+        let module_error = "nonlocal declaration not allowed at module level";
+        let conflict = "name 'x' is nonlocal and global";
+        for (source, error, line, start_col, end_col) in [
+            ("nonlocal x", module_error, 1, 1, 11),
+            ("nonlocal x\nnonlocal x", module_error, 1, 1, 11),
+            (
+                "x\nnonlocal x",
+                "name 'x' is used prior to nonlocal declaration",
+                2,
+                1,
+                11,
+            ),
+            (
+                "x: int\nnonlocal x",
+                "annotated name 'x' can't be nonlocal",
+                2,
+                1,
+                11,
+            ),
+            ("global x\nnonlocal x", conflict, 1, 1, 9),
+            ("nonlocal x\nglobal x", conflict, 1, 1, 11),
+            ("nonlocal x\ndef f():\n    global x", conflict, 1, 1, 11),
+            (
+                "nonlocal x\n__debug__ = 42",
+                "cannot assign to __debug__",
+                2,
+                1,
+                10,
+            ),
+            (
+                "nonlocal x\ndef f(x):\n    global x",
+                "name 'x' is parameter and global",
+                3,
+                5,
+                13,
+            ),
+            (
+                "def f():\n    nonlocal missing\nnonlocal x",
+                module_error,
+                3,
+                1,
+                11,
+            ),
+            (
+                "def f():\n    nonlocal x",
+                "no binding for nonlocal 'x' found",
+                2,
+                5,
+                15,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, error, "{source}");
+            let start = err.location.unwrap();
+            let end = err.end_location.unwrap();
+            assert_eq!(
+                (start.line.get(), start.character_offset.get()),
+                (line, start_col),
+                "{source}"
+            );
+            assert_eq!(
+                (end.line.get(), end.character_offset.get()),
+                (line, end_col),
+                "{source}"
+            );
+        }
+
+        assert!(scan_source_result(
+            "def f():\n    x = 0\n    def g():\n        nonlocal x\n        return x\n    return g"
+        ).is_ok());
     }
 
     #[test]
