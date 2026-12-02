@@ -182,7 +182,7 @@ impl Initializer for PyBaseObject {
 // _PyType_GetSlotNames
 fn type_slot_names(typ: &Py<PyType>, vm: &VirtualMachine) -> PyResult<Option<super::PyListRef>> {
     // The class caches its slot names in `__slotnames__`.
-    if let Some(slot_names) = typ.get_direct_attr(identifier!(vm.ctx, __slotnames__)) {
+    if let Some(slot_names) = typ.get_direct_attr(identifier!(vm.ctx, __slotnames__), vm) {
         return match_class!(match slot_names {
             l @ super::PyList => Ok(Some(l)),
             _n @ super::PyNone => Ok(None),

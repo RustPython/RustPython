@@ -197,6 +197,17 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             let extend_impl = context.attribute_items.validate()?;
             let slots_impl = context.extend_slots_items.validate()?;
             let class_extensions = &context.class_extensions;
+            let has_user_extend_slots = imp
+                .items
+                .iter()
+                .any(|item| matches!(item, syn::ImplItem::Fn(f) if f.sig.ident == "extend_slots"));
+            let call_user_extend_slots = if has_user_extend_slots {
+                quote! {
+                    Self::extend_slots(slots);
+                }
+            } else {
+                quote! {}
+            };
 
             let extra_methods = [
                 parse_quote! {
@@ -222,6 +233,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                         fn __extend_slots(slots: &mut ::rustpython_vm::types::PyTypeSlots) {
                             #itemsize_impl
                             #slots_impl
+                            #call_user_extend_slots
                         }
                     }
                 },
@@ -340,9 +352,10 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             let extend_impl = &context.attribute_items.validate()?;
             let slots_impl = &context.extend_slots_items.validate()?;
             let class_extensions = &context.class_extensions;
+            let trai_ident = &trai.ident;
             let call_extend_slots = if has_extend_slots {
                 quote! {
-                    Self::extend_slots(slots);
+                    <Self as #trai_ident>::extend_slots(slots);
                 }
             } else {
                 quote! {}

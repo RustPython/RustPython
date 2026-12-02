@@ -12,11 +12,14 @@ use rustpython_common::static_cell;
 
 /// Immutable recipes captured before slot inheritance. Replaying a native
 /// namespace must not install wrappers for slots inherited later.
+#[derive(Clone)]
 pub struct NativeOperators {
     wrappers: Vec<NativeOperator>,
     unhashable: bool,
+    install_new: bool,
 }
 
+#[derive(Clone)]
 struct NativeOperator {
     name: &'static str,
     wrapped: crate::builtins::descriptor::SlotFunc,
@@ -26,11 +29,26 @@ struct NativeOperator {
 }
 
 impl NativeOperators {
-    fn capture<T: PyClassDef>(class: &'static Py<PyType>) -> Self {
+    fn capture<T: PyClassDef>(ctx: &Context, class: &'static Py<PyType>) -> Self {
         let unhashable =
             class.slots().hash.load().is_some_and(|h| {
                 fn_addr(h) == fn_addr(hash_not_implemented as crate::types::HashFunc)
             });
+        let install_new = if class
+            .slots()
+            .flags
+            .has_feature(PyTypeFlags::DISALLOW_INSTANTIATION)
+        {
+            false
+        } else if let Some(slot_new) = class.slots().new.load() {
+            let object_new = ctx.types.object_type.slots().new.load();
+            let is_object_itself = core::ptr::eq(class, ctx.types.object_type);
+            let is_inherited_from_object = !is_object_itself
+                && object_new.is_some_and(|obj_new| fn_addr(slot_new) == fn_addr(obj_new));
+            !is_inherited_from_object
+        } else {
+            false
+        };
         let wrappers = SLOT_DEFS
             .iter()
             .filter_map(|def| {
@@ -61,16 +79,23 @@ impl NativeOperators {
         Self {
             wrappers,
             unhashable,
+            install_new,
         }
     }
 
-    fn populate(&self, ctx: &Context, class: &'static Py<PyType>) {
+    fn populate(&self, ctx: &'static Context, class: &'static Py<PyType>) {
+        if self.install_new {
+            let bound_new = ctx
+                .slot_new_wrapper
+                .build_bound_function(ctx, class.to_owned().into());
+            class.set_attr(ctx.names.__new__, bound_new.into());
+        }
         if self.unhashable {
             class.set_attr(ctx.names.__hash__, ctx.none.clone().into());
         }
         for def in &self.wrappers {
             let name = ctx.intern_str(def.name);
-            if class.attributes().contains(name) {
+            if class_namespace_contains(class, name) {
                 continue;
             }
             let wrapper = PyWrapper {
@@ -84,6 +109,22 @@ impl NativeOperators {
             class.set_attr(name, wrapper.into_ref(ctx).into());
         }
     }
+}
+
+fn class_namespace_contains(
+    class: &Py<PyType>,
+    name: &'static crate::builtins::PyStrInterned,
+) -> bool {
+    crate::vm::thread::try_with_current_vm(|vm| class.namespace(vm).contains(name))
+        .unwrap_or_else(|| class.attributes().contains(name))
+}
+
+fn class_namespace_get(
+    class: &Py<PyType>,
+    name: &'static crate::builtins::PyStrInterned,
+) -> Option<crate::PyObjectRef> {
+    crate::vm::thread::try_with_current_vm(|vm| class.namespace(vm).get(name))
+        .unwrap_or_else(|| class.attributes().get(name))
 }
 
 pub trait StaticType {
@@ -253,7 +294,7 @@ pub fn assign_missing_doc(vm: &VirtualMachine, class: &Py<PyType>, doc: ItemDoc)
     };
     let doc_name = identifier!(vm, __doc__);
     let missing = class
-        .attributes()
+        .namespace(vm)
         .get(doc_name)
         .is_none_or(|value| value.is(&vm.ctx.none));
     if missing {
@@ -293,7 +334,9 @@ pub trait PyClassImpl: PyClassDef {
 
     fn extend_slots(slots: &mut PyTypeSlots);
 
-    fn extend_class(ctx: &'static Context, class: &'static Py<PyType>)
+    /// Run-once slot inheritance and native-operator capture. Static types
+    /// store the dict-fill recipe on the process-wide managed-static record.
+    fn extend_class_slots(ctx: &'static Context, class: &'static Py<PyType>) -> NativeOperators
     where
         Self: Sized,
     {
@@ -307,6 +350,39 @@ pub trait PyClassImpl: PyClassDef {
 
         let _ = ctx.intern_str(Self::NAME); // intern type name
 
+        let operators = NativeOperators::capture::<Self>(ctx, class);
+
+        // Same walk as init_slots: a slot such as tp_init is copied only from
+        // a base that defines it, so a static grandchild must see that base
+        // in the MRO, not only its direct bases.
+        let mro = {
+            let guard = class.mro.read();
+            guard[1..].to_vec()
+        };
+        for base in &mro {
+            class.inherit_slots(base);
+        }
+
+        if class
+            .static_type_index
+            .load(core::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            PyType::store_static_dict_fill(class, Self::extend_class_dict, operators.clone());
+        }
+
+        operators
+    }
+
+    /// Per-interpreter namespace fill: members, `#[extend_class]` dict writes,
+    /// `__doc__` / `__module__` / `__new__`, native wrappers, methods.
+    fn extend_class_dict(
+        ctx: &'static Context,
+        class: &'static Py<PyType>,
+        operators: &NativeOperators,
+    ) where
+        Self: Sized,
+    {
         if Self::TP_FLAGS.contains(&PyTypeFlags::HAS_DICT)
             && !Self::MEMBERS.iter().any(|member| member.name == "__dict__")
         {
@@ -344,7 +420,7 @@ pub trait PyClassImpl: PyClassDef {
         // Only set __doc__ if it doesn't already exist (e.g., as a member descriptor)
         // This matches CPython's behavior in type_dict_set_doc
         let doc_attr_name = identifier!(ctx, __doc__);
-        if class.attributes().get(doc_attr_name).is_none() {
+        if !class_namespace_contains(class, doc_attr_name) {
             let doc =
                 plain_doc(Self::DOC).map_or_else(|| ctx.none(), |doc| ctx.new_str(doc).into());
             class.set_attr(doc_attr_name, doc);
@@ -354,53 +430,30 @@ pub trait PyClassImpl: PyClassDef {
             let module_key = identifier!(ctx, __module__);
             // Don't overwrite a getset descriptor for __module__ (e.g. TypeAliasType
             // has an instance-level __module__ getset that should not be replaced)
-            let has_getset = class
-                .attributes()
-                .get(module_key)
+            let has_getset = class_namespace_get(class, module_key)
                 .is_some_and(|v| v.downcastable::<crate::builtins::PyGetSet>());
             if !has_getset {
                 class.set_attr(module_key, ctx.new_str(module_name).into());
             }
         }
 
-        // Don't add __new__ attribute if slot_new is inherited from object
-        // (Python doesn't add __new__ to __dict__ for inherited slots)
-        // Exception: object itself should have __new__ in its dict.
-        // DISALLOW_INSTANTIATION types must not expose an inherited __new__.
-        if !class
-            .slots()
-            .flags
-            .has_feature(PyTypeFlags::DISALLOW_INSTANTIATION)
-            && let Some(slot_new) = class.slots().new.load()
-        {
-            let object_new = ctx.types.object_type.slots().new.load();
-            let is_object_itself = core::ptr::eq(class, ctx.types.object_type);
-            let is_inherited_from_object = !is_object_itself
-                && object_new.is_some_and(|obj_new| fn_addr(slot_new) == fn_addr(obj_new));
-
-            if !is_inherited_from_object {
-                let bound_new = ctx
-                    .slot_new_wrapper
-                    .build_bound_function(ctx, class.to_owned().into());
-                class.set_attr(identifier!(ctx, __new__), bound_new.into());
-            }
-        }
-
-        let operators = NativeOperators::capture::<Self>(class);
         operators.populate(ctx, class);
 
-        // Same walk as init_slots: a slot such as tp_init is copied only from
-        // a base that defines it, so a static grandchild must see that base
-        // in the MRO, not only its direct bases.
-        let mro = {
-            let guard = class.mro.read();
-            guard[1..].to_vec()
-        };
-        for base in &mro {
-            class.inherit_slots(base);
-        }
-
         class.extend_methods(class.slots().methods, ctx);
+    }
+
+    fn extend_class(ctx: &'static Context, class: &'static Py<PyType>)
+    where
+        Self: Sized,
+    {
+        let operators = Self::extend_class_slots(ctx, class);
+        if class
+            .static_type_index
+            .load(core::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            Self::extend_class_dict(ctx, class, &operators);
+        }
     }
 
     #[must_use]

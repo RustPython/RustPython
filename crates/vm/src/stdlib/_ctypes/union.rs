@@ -75,7 +75,7 @@ impl Initializer for PyCUnionType {
 
         // Check for _abstract_ attribute - skip initialization if present
         if new_type
-            .get_direct_attr(vm.ctx.intern_str("_abstract_"))
+            .get_direct_attr(vm.ctx.intern_str("_abstract_"), vm)
             .is_some()
         {
             return Ok(());
@@ -85,7 +85,7 @@ impl Initializer for PyCUnionType {
 
         // Process _fields_ if defined directly on this class (not inherited)
         // Use set_attr to trigger setattro
-        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             new_type
                 .as_object()
                 .set_attr(vm.ctx.intern_str("_fields_"), fields_attr, vm)?;
@@ -432,7 +432,7 @@ impl PyCUnionType {
         cls.mark_bases_final();
 
         // Check if _fields_ is defined
-        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             Self::process_fields(&cls, &fields_attr, vm)?;
         }
         Ok(())
@@ -582,7 +582,7 @@ impl PyCUnion {
         }
 
         // 2. Process this class's _fields_
-        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             let fields: Vec<PyObjectRef> = fields_attr.try_to_value(vm)?;
 
             for field in &fields {

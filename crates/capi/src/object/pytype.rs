@@ -364,7 +364,7 @@ pub const Py_tp_new: c_int = CSlotId::TpNew as c_int;
 /// Fails on a static type, on a type that already has C slots, and on a type
 /// that defines `__new__` itself, since the C slot would then be shadowed.
 pub fn set_tp_new(vm: &VirtualMachine, ty: &Py<PyType>, tp_new: newfunc) -> PyResult<()> {
-    if ty.attributes.contains(identifier!(vm, __new__)) {
+    if ty.namespace(vm).contains(identifier!(vm, __new__)) {
         return Err(vm.new_type_error(format!("type '{}' already defines __new__", ty.name())));
     }
     let c_slots = CSlots::new();

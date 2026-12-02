@@ -14,10 +14,10 @@ use crate::{
         function::{PyCellRef, PyFunction},
         tuple::{IntoPyTuple, PyTuple},
     },
-    class::{PyClassDef, PyClassImpl, StaticType},
+    class::{NativeOperators, PyClassDef, PyClassImpl, StaticType},
     common::{
         borrow::BorrowedValue,
-        lock::{PyMutex, PyRwLock, PyRwLockReadGuard},
+        lock::{OnceCell, PyMutex, PyRwLock, PyRwLockReadGuard},
     },
     function::{
         ArgumentError, FromArgs, FuncArgs, ItemDoc, KwArgs, Param, PyMethodDef, PySetterValue,
@@ -104,11 +104,14 @@ pub struct PyType {
 /// generic path).
 static NEXT_TYPE_VERSION: AtomicU32 = AtomicU32::new(1);
 
-/// Analog of `managed_static_type_state` for this slice: the interpreter's
-/// subclass list for one static type.
+/// Analog of `managed_static_type_state`: this interpreter's subclass list
+/// and `tp_dict` for one static type.
 pub(crate) struct ManagedStaticTypeState {
     ready: AtomicBool,
     subclasses: PyRwLock<Vec<PyRef<PyWeak>>>,
+    /// Unique-initialized to a live dict before `ready` is published;
+    /// afterwards only interior-mutated through `TypeNamespace`.
+    attributes: OnceCell<TypeNamespace>,
 }
 
 impl Default for ManagedStaticTypeState {
@@ -116,62 +119,132 @@ impl Default for ManagedStaticTypeState {
         Self {
             ready: AtomicBool::new(false),
             subclasses: PyRwLock::default(),
+            attributes: OnceCell::new(),
         }
     }
 }
 
+/// Bucket `k` holds `2^k` slots. 32 buckets cover every `u32` index.
+const STATIC_TYPE_BUCKETS: usize = 32;
+
+#[inline]
+fn static_type_bucket(i: usize) -> (usize, usize) {
+    let n = i + 1;
+    let bucket = (usize::BITS - n.leading_zeros() - 1) as usize;
+    let offset = n - (1 << bucket);
+    (bucket, offset)
+}
+
 /// Per-interpreter managed static types, indexed by `PyType.static_type_index - 1`.
+///
+/// Append-only segmented table: a read of an existing slot is atomic loads
+/// only. A missing bucket is allocated under `grow` and never moved or freed
+/// until this state drops.
 pub(crate) struct StaticTypesState {
-    /// Boxed so `slot`/`get` can return `&` after this mutex is dropped;
-    /// the vec may grow, but boxes are never moved or removed.
-    #[allow(clippy::vec_box)]
-    initialized: PyMutex<Vec<Box<ManagedStaticTypeState>>>,
+    buckets: [AtomicPtr<ManagedStaticTypeState>; STATIC_TYPE_BUCKETS],
+    grow: PyMutex<()>,
     pub(crate) cache: TypeCache,
 }
 
 impl Default for StaticTypesState {
     fn default() -> Self {
         Self {
-            initialized: PyMutex::new(Vec::new()),
+            buckets: [const { AtomicPtr::new(core::ptr::null_mut()) }; STATIC_TYPE_BUCKETS],
+            grow: PyMutex::new(()),
             cache: TypeCache::default(),
         }
     }
 }
 
+impl Drop for StaticTypesState {
+    fn drop(&mut self) {
+        for (bucket, cell) in self.buckets.iter_mut().enumerate() {
+            let ptr = *cell.get_mut();
+            if !ptr.is_null() {
+                let len = 1 << bucket;
+                // SAFETY: we allocated this bucket with `Box::into_raw` of
+                // length `len`, and no other owner remains.
+                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
+            }
+        }
+    }
+}
+
 impl StaticTypesState {
-    /// Slot for `index` (1-based). Grows the vec; boxes keep addresses stable.
+    /// Slot for `index` (1-based). Existing slots are lock-free.
+    #[inline]
     fn slot(&self, index: u32) -> &ManagedStaticTypeState {
         debug_assert!(index != 0);
         let i = (index - 1) as usize;
-        let mut guard = self.initialized.lock();
-        if guard.len() <= i {
-            guard.resize_with(i + 1, || Box::new(ManagedStaticTypeState::default()));
+        let (bucket, offset) = static_type_bucket(i);
+        let ptr = self.buckets[bucket].load(Ordering::Acquire);
+        if ptr.is_null() {
+            return self.slot_slow(bucket, offset);
         }
-        let ptr: *const ManagedStaticTypeState = &*guard[i];
-        drop(guard);
-        // SAFETY: boxes are never removed from `initialized`, so the
-        // pointed-to state outlives this borrow of `StaticTypesState`.
-        unsafe { &*ptr }
+        // SAFETY: the bucket is never freed until `StaticTypesState` drops.
+        unsafe { &*ptr.add(offset) }
     }
 
-    fn get(&self, index: u32) -> Option<&ManagedStaticTypeState> {
-        if index == 0 {
-            return None;
+    #[cold]
+    fn slot_slow(&self, bucket: usize, offset: usize) -> &ManagedStaticTypeState {
+        let _guard = self.grow.lock();
+        let mut ptr = self.buckets[bucket].load(Ordering::Acquire);
+        if ptr.is_null() {
+            let len = 1 << bucket;
+            let mut entries = Vec::with_capacity(len);
+            entries.resize_with(len, ManagedStaticTypeState::default);
+            ptr = Box::into_raw(entries.into_boxed_slice()) as *mut ManagedStaticTypeState;
+            self.buckets[bucket].store(ptr, Ordering::Release);
         }
-        let i = (index - 1) as usize;
-        let guard = self.initialized.lock();
-        let slot = guard.get(i)?;
-        let ptr: *const ManagedStaticTypeState = &**slot;
-        drop(guard);
-        // SAFETY: same as `slot`.
-        Some(unsafe { &*ptr })
+        // SAFETY: the bucket is never freed until `StaticTypesState` drops.
+        unsafe { &*ptr.add(offset) }
+    }
+
+    fn for_each_slot(&self, mut f: impl FnMut(&ManagedStaticTypeState)) {
+        for (bucket, cell) in self.buckets.iter().enumerate() {
+            let ptr = cell.load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            let len = 1 << bucket;
+            // SAFETY: the bucket is never freed until `StaticTypesState` drops.
+            let slots = unsafe { core::slice::from_raw_parts(ptr, len) };
+            for slot in slots {
+                f(slot);
+            }
+        }
+    }
+
+    fn for_each_slot_rev(&self, mut f: impl FnMut(&ManagedStaticTypeState)) {
+        for (bucket, cell) in self.buckets.iter().enumerate().rev() {
+            let ptr = cell.load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            let len = 1 << bucket;
+            // SAFETY: the bucket is never freed until `StaticTypesState` drops.
+            let slots = unsafe { core::slice::from_raw_parts(ptr, len) };
+            for slot in slots.iter().rev() {
+                f(slot);
+            }
+        }
     }
 
     pub(crate) fn clear_subclasses(&self) {
-        let guard = self.initialized.lock();
-        for slot in guard.iter() {
+        self.for_each_slot(|slot| {
             slot.subclasses.write().clear();
-        }
+        });
+    }
+
+    pub(crate) fn clear_attributes(&self) {
+        self.for_each_slot_rev(|slot| {
+            if slot.ready.load(Ordering::Acquire)
+                && let Some(ns) = slot.attributes.get()
+                && let Some(dict) = ns.as_dict()
+            {
+                dict.clear();
+            }
+        });
     }
 }
 
@@ -180,6 +253,8 @@ struct ManagedStaticRecord {
     typ: Option<&'static Py<PyType>>,
     /// Heap types created with no current interpreter that subclass `typ`.
     heap_subclasses: Vec<PyRef<PyWeak>>,
+    populate: Option<fn(&'static Context, &'static Py<PyType>, &NativeOperators)>,
+    operators: Option<NativeOperators>,
 }
 
 struct ManagedStaticRuntime {
@@ -907,6 +982,51 @@ impl PyType {
         }
     }
 
+    /// Heap types: payload `tp_dict`. Static types: this interpreter's dict.
+    #[inline]
+    pub(crate) fn namespace<'a>(&'a self, vm: &'a VirtualMachine) -> &'a TypeNamespace {
+        let index = self.static_type_index.load(Ordering::Relaxed);
+        if index == 0 {
+            &self.attributes
+        } else if let Some(ns) = vm.state.types.slot(index).attributes.get() {
+            ns
+        } else {
+            self.namespace_miss(vm, index)
+        }
+    }
+
+    #[cold]
+    fn namespace_miss<'a>(&'a self, vm: &'a VirtualMachine, index: u32) -> &'a TypeNamespace {
+        // SAFETY: a `PyType` is only ever the payload of a `Py<PyType>`.
+        let typ = unsafe { &*Py::<Self>::from_payload_ptr(self) };
+        Self::ensure_static_type_state(as_static_type(typ), vm);
+        vm.state
+            .types
+            .slot(index)
+            .attributes
+            .get_or_init(|| TypeNamespace::Dict(vm.ctx.new_dict()))
+    }
+
+    pub(crate) fn store_static_dict_fill(
+        typ: &Py<Self>,
+        populate: fn(&'static Context, &'static Py<Self>, &NativeOperators),
+        operators: NativeOperators,
+    ) {
+        let typ = as_static_type(typ);
+        let index = typ.static_type_index.load(Ordering::Relaxed);
+        debug_assert!(index != 0);
+        let i = (index - 1) as usize;
+        let mut table = managed_static_runtime().types.lock();
+        if table.len() <= i {
+            table.resize_with(i + 1, ManagedStaticRecord::default);
+        }
+        table[i].populate = Some(populate);
+        table[i].operators = Some(operators);
+        if table[i].typ.is_none() {
+            table[i].typ = Some(typ);
+        }
+    }
+
     pub(crate) fn with_subclass_list<R>(
         &self,
         f: impl FnOnce(&PyRwLock<Vec<PyRef<PyWeak>>>) -> R,
@@ -937,30 +1057,52 @@ impl PyType {
             return;
         }
         let slot = vm.state.types.slot(index);
-        if slot.ready.swap(true, Ordering::AcqRel) {
+        if slot.ready.load(Ordering::Acquire) {
             return;
         }
-        let Some(weak) = typ
-            .as_object()
-            .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
-        else {
-            slot.ready.store(false, Ordering::Release);
-            return;
-        };
-        // `ready` is set only here, so this interpreter has not registered
-        // `typ` on its bases yet.
-        for base in typ.bases.read().as_slice() {
-            base.subclass_list(vm).write().push(weak.clone());
-        }
-        let heap_subs = {
+        let (populate, operators) = {
             let table = managed_static_runtime().types.lock();
-            table
-                .get((index - 1) as usize)
-                .map_or_default(|record| record.heap_subclasses.clone())
+            let Some(record) = table.get((index - 1) as usize) else {
+                return;
+            };
+            let Some(populate) = record.populate else {
+                return;
+            };
+            let Some(operators) = record.operators.clone() else {
+                return;
+            };
+            (populate, operators)
         };
-        if !heap_subs.is_empty() {
-            typ.subclass_list(vm).write().extend(heap_subs);
-        }
+        Self::with_type_lock(vm, || {
+            if slot.ready.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(weak) = typ
+                .as_object()
+                .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
+            else {
+                return;
+            };
+            slot.attributes
+                .get_or_init(|| TypeNamespace::Dict(vm.ctx.new_dict()));
+            let ctx: &'static Context = Context::genesis();
+            populate(ctx, as_static_type(typ), &operators);
+            // `ready` is set only here, so this interpreter has not registered
+            // `typ` on its bases yet.
+            for base in typ.bases.read().as_slice() {
+                base.subclass_list(vm).write().push(weak.clone());
+            }
+            let heap_subs = {
+                let table = managed_static_runtime().types.lock();
+                table
+                    .get((index - 1) as usize)
+                    .map_or_default(|record| record.heap_subclasses.clone())
+            };
+            if !heap_subs.is_empty() {
+                typ.subclass_list(vm).write().extend(heap_subs);
+            }
+            slot.ready.store(true, Ordering::Release);
+        });
     }
 
     pub(crate) fn init_static_types_for_interpreter(vm: &VirtualMachine) {
@@ -1030,24 +1172,7 @@ impl PyType {
         if old_version == 0 {
             return;
         }
-        let index = self.static_type_index.load(Ordering::Relaxed);
-        let subclasses = if index == 0 {
-            Self::collect_subclass_types(&self.subclasses)
-        } else if !self.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE) {
-            // Walk every interpreter until type namespaces are per-interpreter:
-            // a mutable static type shares its namespace, so a change in one
-            // interpreter can invalidate cached lookups on another
-            // interpreter's heap subclasses.
-            let mut subclasses = Vec::new();
-            for state in crate::vm::runtime::live_interpreter_states() {
-                if let Some(slot) = state.types.get(index) {
-                    subclasses.extend(Self::collect_subclass_types(&slot.subclasses));
-                }
-            }
-            subclasses
-        } else {
-            self.with_subclass_list(Self::collect_subclass_types)
-        };
+        let subclasses = self.with_subclass_list(Self::collect_subclass_types);
         for sub in subclasses {
             sub.modified_inner();
         }
@@ -1519,24 +1644,29 @@ impl PyType {
         #[allow(clippy::mutable_key_type)]
         let mut slot_name_set = std::collections::HashSet::new();
 
-        // mro[0] is self, so skip it; self.attributes is checked separately below
-        for cls in &self.mro.read()[1..] {
-            for name in cls.attributes.interned_names(ctx) {
+        let collect_names = |cls: &Self, set: &mut std::collections::HashSet<_>| {
+            let names =
+                crate::vm::thread::try_with_current_vm(|vm| cls.namespace(vm).interned_names(ctx))
+                    .unwrap_or_else(|| cls.attributes.interned_names(ctx));
+            for name in names {
                 if name.as_bytes().starts_with(b"__") && name.as_bytes().ends_with(b"__") {
-                    slot_name_set.insert(name);
+                    set.insert(name);
                 }
             }
+        };
+
+        // mro[0] is self, so skip it; self.attributes is checked separately below
+        for cls in &self.mro.read()[1..] {
+            collect_names(cls, &mut slot_name_set);
         }
-        for name in self.attributes.interned_names(ctx) {
-            if name.as_bytes().starts_with(b"__") && name.as_bytes().ends_with(b"__") {
-                slot_name_set.insert(name);
-            }
-        }
+        collect_names(self, &mut slot_name_set);
         // Sort for deterministic iteration order (important for slot processing)
         let mut slot_names: Vec<_> = slot_name_set.into_iter().collect();
         slot_names.sort_by_key(|name| name.as_str());
         for attr_name in slot_names {
-            self.update_slot::<true>(attr_name, ctx);
+            crate::vm::thread::try_with_current_vm(|vm| {
+                self.update_slot::<true>(attr_name, vm);
+            });
         }
 
         Self::set_new(&self.slots, self.base.deref(), true);
@@ -1549,7 +1679,7 @@ impl PyType {
     /// present in the current MRO, this iterates the full `SLOT_DEFS` name table so
     /// a slot whose method left the MRO is reset instead of left stale. Must be
     /// called under the type lock after MROs have been recomputed.
-    pub(crate) fn update_all_slots(&self, ctx: &Context) {
+    pub(crate) fn update_all_slots(&self, vm: &VirtualMachine) {
         // Invalidate version tags first; cascades to subclasses.
         self.modified_inner();
         // Distinct names only; update_slot fans out to every SLOT_DEFS entry
@@ -1557,8 +1687,8 @@ impl PyType {
         let mut seen = std::collections::HashSet::new();
         for def in SLOT_DEFS {
             if seen.insert(def.name) {
-                let name = ctx.intern_str(def.name);
-                self.update_slot::<true>(name, ctx);
+                let name = vm.ctx.intern_str(def.name);
+                self.update_slot::<true>(name, vm);
             }
         }
     }
@@ -1640,7 +1770,18 @@ impl PyType {
         // pointers in cache entries are nullified while the source objects
         // are still alive.
         self.modified();
-        self.attributes.set(attr_name, value);
+        let index = self.static_type_index.load(Ordering::Relaxed);
+        if index == 0 {
+            self.attributes.set(attr_name, value);
+            return;
+        }
+        if crate::vm::thread::try_with_current_vm(|vm| {
+            self.namespace(vm).set(attr_name, value);
+        })
+        .is_none()
+        {
+            debug_assert!(false, "static type dict write without a running VM");
+        }
     }
 
     /// Internal get_attr implementation for fast lookup on a class.
@@ -1702,7 +1843,7 @@ impl PyType {
             } else {
                 self.tp_version_tag.load(Ordering::Acquire)
             };
-            let result = self.find_name_in_mro_uncached(name);
+            let result = self.find_name_in_mro_uncached(name, vm);
             if assigned != 0
                 && !cache.clearing.load(Ordering::Acquire)
                 && self.tp_version_tag.load(Ordering::Acquire) == assigned
@@ -1826,8 +1967,12 @@ impl PyType {
         Some((getitem, cached_version))
     }
 
-    pub fn get_direct_attr(&self, attr_name: &'static PyStrInterned) -> Option<PyObjectRef> {
-        self.attributes.get(attr_name)
+    pub fn get_direct_attr(
+        &self,
+        attr_name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) -> Option<PyObjectRef> {
+        self.namespace(vm).get(attr_name)
     }
 
     /// find_name_in_mro with method cache (MCACHE).
@@ -1839,15 +1984,32 @@ impl PyType {
         // No current VM: this thread is not registered for QSBR, so the
         // lock-free cache read protocol is not sound here. Walk the MRO
         // under the attributes locks instead (the dicts hold strong refs).
-        .unwrap_or_else(|| self.find_name_in_mro_uncached(name))
+        .unwrap_or_else(|| self.find_name_in_mro_payload(name))
     }
 
     /// Raw MRO walk without cache.
-    fn find_name_in_mro_uncached(&self, name: &'static PyStrInterned) -> Option<PyObjectRef> {
+    fn find_name_in_mro_uncached(
+        &self,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) -> Option<PyObjectRef> {
         // Keep a strong snapshot of the MRO because tp_mro can be replaced
         // during dict lookup, e.g. when comparing to non-string keys.
         let mro: Vec<PyTypeRef> = self.mro.read().iter().cloned().collect();
         for cls in &mro {
+            if let Some(value) = cls.namespace(vm).get(name) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn find_name_in_mro_payload(&self, name: &'static PyStrInterned) -> Option<PyObjectRef> {
+        let mro: Vec<PyTypeRef> = self.mro.read().iter().cloned().collect();
+        for cls in &mro {
+            if cls.static_type_index.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
             if let Some(value) = cls.attributes.get(name) {
                 return Some(value);
             }
@@ -1861,11 +2023,15 @@ impl PyType {
         self.lookup_ref_and_version_interned(interned_name, vm).0
     }
 
-    pub fn get_super_attr(&self, attr_name: &'static PyStrInterned) -> Option<PyObjectRef> {
+    pub fn get_super_attr(
+        &self,
+        attr_name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) -> Option<PyObjectRef> {
         let mro = self.mro.read();
         mro.get(1..)?
             .iter()
-            .find_map(|class| class.attributes.get(attr_name))
+            .find_map(|class| class.namespace(vm).get(attr_name))
     }
 
     /// Fast lookup for attribute existence on a class.
@@ -1909,13 +2075,13 @@ impl PyType {
         .unwrap_or_else(|| self.find_name_in_mro(name).is_some())
     }
 
-    pub fn get_attributes(&self, ctx: &Context) -> PyAttributes {
+    pub fn get_attributes(&self, vm: &VirtualMachine) -> PyAttributes {
         // Gather all members here:
         let mut attributes = PyAttributes::default();
 
         // mro[0] is self, so we iterate through the entire MRO in reverse
         for bc in self.mro.read().iter().map(|cls| -> &Self { cls }).rev() {
-            attributes.extend(bc.attributes.attributes(ctx));
+            attributes.extend(bc.namespace(vm).attributes(&vm.ctx));
         }
 
         attributes
@@ -1992,7 +2158,7 @@ impl PyType {
         // text before the last `.` of the type name, or `builtins`.
         if self.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
             return self
-                .attributes
+                .namespace(vm)
                 .get(identifier!(vm, __module__))
                 .ok_or_else(|| vm.new_attribute_error("__module__"));
         }
@@ -2102,6 +2268,11 @@ impl Py<PyType> {
     #[inline]
     pub fn attributes(&self) -> &TypeNamespace {
         &self.payload().attributes
+    }
+
+    #[inline]
+    pub fn namespace<'a>(&'a self, vm: &'a VirtualMachine) -> &'a TypeNamespace {
+        self.payload().namespace(vm)
     }
 
     #[inline]
@@ -2678,7 +2849,7 @@ impl Constructor for PyType {
                 // the attribute is actually present on the type.
                 if attr_name.as_bytes().starts_with(b"__") && attr_name.as_bytes().ends_with(b"__")
                 {
-                    typ.update_slot::<true>(attr_name, &vm.ctx);
+                    typ.update_slot::<true>(attr_name, vm);
                 }
             }
         }
@@ -2700,7 +2871,7 @@ impl Constructor for PyType {
                 .mro
                 .read()
                 .iter()
-                .any(|base| base.attributes.contains(__dict__));
+                .any(|base| base.namespace(vm).contains(__dict__));
             if !typ.attributes.contains(__dict__) && !has_inherited_dict {
                 typ.attributes.set(
                     __dict__,
@@ -2717,7 +2888,7 @@ impl Constructor for PyType {
                 .mro
                 .read()
                 .iter()
-                .any(|base| base.attributes.contains(__weakref__));
+                .any(|base| base.namespace(vm).contains(__weakref__));
             if !typ.attributes.contains(__weakref__) && !has_inherited_weakref {
                 typ.attributes.set(
                     __weakref__,
@@ -2986,7 +3157,7 @@ impl Py<PyType> {
 
         // Check if there's a __doc__ in THIS type's dict only (not MRO)
         // CPython returns None if __doc__ is not in the type's own dict
-        if let Some(doc_attr) = self.get_direct_attr(vm.ctx.intern_str("__doc__")) {
+        if let Some(doc_attr) = self.get_direct_attr(vm.ctx.intern_str("__doc__"), vm) {
             // If it's a descriptor, call its __get__ method
             let descr_get = doc_attr.class().slots().descr_get.load();
             if let Some(descr_get) = descr_get {
@@ -3007,7 +3178,7 @@ impl Py<PyType> {
 
         let _prev_value = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            self.attributes.insert(identifier!(vm, __doc__), value)
+            self.namespace(vm).insert(identifier!(vm, __doc__), value)
         });
 
         Ok(())
@@ -3214,7 +3385,7 @@ impl Py<PyType> {
                 remove_as_subclass(old_bases.as_slice(), &mut retired);
                 add_as_subclass(bases.as_slice());
                 zelf.update_subclass_flags_recursive(&vm.ctx);
-                zelf.update_all_slots(&vm.ctx);
+                zelf.update_all_slots(vm);
             }
 
             retired.push(old_bases.into_untyped().into());
@@ -3231,7 +3402,7 @@ impl Py<PyType> {
         if zelf.is(vm.ctx.types.type_type) {
             return Err(vm.new_attribute_error("__abstractmethods__"));
         }
-        zelf.get_direct_attr(identifier!(vm, __abstractmethods__))
+        zelf.get_direct_attr(identifier!(vm, __abstractmethods__), vm)
             .ok_or_else(|| vm.new_attribute_error("__abstractmethods__"))
     }
 
@@ -3246,14 +3417,14 @@ impl Py<PyType> {
             PySetterValue::Assign(val) => {
                 PyType::with_type_lock(vm, || {
                     self.modified_inner();
-                    let _prev = self.attributes.insert(key, val);
+                    let _prev = self.namespace(vm).insert(key, val);
                     self.set_is_abstract(is_abstract);
                 });
             }
             PySetterValue::Delete => {
                 let removed = PyType::with_type_lock(vm, || {
                     self.modified_inner();
-                    let removed = self.attributes.remove(key);
+                    let removed = self.namespace(vm).remove(key);
                     if removed.is_some() {
                         self.set_is_abstract(false);
                     }
@@ -3331,23 +3502,23 @@ impl Py<PyType> {
 
         let annotate_key = identifier!(vm, __annotate__);
         let annotate_func_key = identifier!(vm, __annotate_func__);
-        if let Some(annotate) = self.attributes.get(annotate_key) {
+        if let Some(annotate) = self.namespace(vm).get(annotate_key) {
             return Ok(annotate);
         }
-        if let Some(annotate) = self.attributes.get(annotate_func_key) {
+        if let Some(annotate) = self.namespace(vm).get(annotate_func_key) {
             return Ok(annotate);
         }
 
         let none = vm.ctx.none();
         let (result, _prev) = PyType::with_type_lock(vm, || {
-            if let Some(annotate) = self.attributes.get(annotate_key) {
+            if let Some(annotate) = self.namespace(vm).get(annotate_key) {
                 return (annotate, None);
             }
-            if let Some(annotate) = self.attributes.get(annotate_func_key) {
+            if let Some(annotate) = self.namespace(vm).get(annotate_func_key) {
                 return (annotate, None);
             }
             self.modified_inner();
-            let prev = self.attributes.insert(annotate_func_key, none.clone());
+            let prev = self.namespace(vm).insert(annotate_func_key, none.clone());
             (none, prev)
         });
         Ok(result)
@@ -3376,7 +3547,7 @@ impl Py<PyType> {
         let clear_annotations = !vm.is_none(&value);
         let old_annotate = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            self.attributes
+            self.namespace(vm)
                 .insert(identifier!(vm, __annotate_func__), value)
         });
         drop(old_annotate);
@@ -3384,7 +3555,7 @@ impl Py<PyType> {
         if clear_annotations {
             let _old_annotations = PyType::with_type_lock(vm, || {
                 self.modified_inner();
-                self.attributes
+                self.namespace(vm)
                     .remove(identifier!(vm, __annotations_cache__))
             });
         }
@@ -3396,7 +3567,7 @@ impl Py<PyType> {
     fn __annotations__(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let annotations_key = identifier!(vm, __annotations__);
         let annotations_cache_key = identifier!(vm, __annotations_cache__);
-        if let Some(annotations) = self.attributes.get(annotations_key) {
+        if let Some(annotations) = self.namespace(vm).get(annotations_key) {
             // Ignore the __annotations__ descriptor stored on type itself.
             if !annotations.class().is(vm.ctx.types.getset_type) {
                 if vm.is_none(&annotations)
@@ -3411,7 +3582,7 @@ impl Py<PyType> {
                 )));
             }
         }
-        if let Some(annotations) = self.attributes.get(annotations_cache_key) {
+        if let Some(annotations) = self.namespace(vm).get(annotations_cache_key) {
             if vm.is_none(&annotations)
                 || annotations.class().is(vm.ctx.types.dict_type)
                 || self.slots.flags.has_feature(PyTypeFlags::HEAPTYPE)
@@ -3450,7 +3621,7 @@ impl Py<PyType> {
         drop(annotate);
         let _old_annotations = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            self.attributes
+            self.namespace(vm)
                 .insert(annotations_cache_key, annotations.clone())
         });
         Ok(annotations)
@@ -3472,15 +3643,19 @@ impl Py<PyType> {
         let deleting = matches!(&value, PySetterValue::Delete);
         let (has_annotations, old_annotations) = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            let has_annotations = self.attributes.contains(identifier!(vm, __annotations__));
+            let has_annotations = self
+                .namespace(vm)
+                .contains(identifier!(vm, __annotations__));
             let key = if has_annotations {
                 identifier!(vm, __annotations__)
             } else {
                 identifier!(vm, __annotations_cache__)
             };
             let old_annotations = match value {
-                crate::function::PySetterValue::Assign(value) => self.attributes.insert(key, value),
-                crate::function::PySetterValue::Delete => self.attributes.remove(key),
+                crate::function::PySetterValue::Assign(value) => {
+                    self.namespace(vm).insert(key, value)
+                }
+                crate::function::PySetterValue::Delete => self.namespace(vm).remove(key),
             };
             (has_annotations, old_annotations)
         });
@@ -3491,7 +3666,7 @@ impl Py<PyType> {
         if has_annotations {
             let _old_cache = PyType::with_type_lock(vm, || {
                 self.modified_inner();
-                self.attributes
+                self.namespace(vm)
                     .remove(identifier!(vm, __annotations_cache__))
             });
         }
@@ -3501,7 +3676,7 @@ impl Py<PyType> {
         ] {
             let _old_annotate = PyType::with_type_lock(vm, || {
                 self.modified_inner();
-                self.attributes.remove(key)
+                self.namespace(vm).remove(key)
             });
         }
 
@@ -3518,8 +3693,10 @@ impl Py<PyType> {
         let value = self.check_set_special_type_attr(identifier!(vm, __module__), value, vm)?;
         let _prev_values = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            let removed = self.attributes.remove(identifier!(vm, __firstlineno__));
-            let prev = self.attributes.insert(identifier!(vm, __module__), value);
+            let removed = self.namespace(vm).remove(identifier!(vm, __firstlineno__));
+            let prev = self
+                .namespace(vm)
+                .insert(identifier!(vm, __module__), value);
             (removed, prev)
         });
         Ok(())
@@ -3597,7 +3774,7 @@ impl Py<PyType> {
             return Some(signature.to_string());
         }
         if self.slots.flags.has_feature(PyTypeFlags::HEAPTYPE)
-            && let Some(doc_attr) = self.get_direct_attr(identifier!(vm, __doc__))
+            && let Some(doc_attr) = self.get_direct_attr(identifier!(vm, __doc__), vm)
             && let Some(doc) = doc_attr.downcast_ref::<PyStr>()
             && let Some(doc) = doc.to_str()
             && let Some(signature) = get_text_signature_from_internal_doc(&name, doc)
@@ -3610,7 +3787,7 @@ impl Py<PyType> {
     #[pygetset]
     fn __type_params__(&self, vm: &VirtualMachine) -> PyObjectRef {
         let key = identifier!(vm, __type_params__);
-        if let Some(params) = self.attributes.get(key)
+        if let Some(params) = self.namespace(vm).get(key)
             // Builtin type namespaces store the getset wrapper under this
             // name; heap types store the actual value.
             && !params.class().is(vm.ctx.types.getset_type)
@@ -3626,7 +3803,7 @@ impl Py<PyType> {
         let value = self.check_set_special_type_attr(key, value, vm)?;
         let _prev_value = PyType::with_type_lock(vm, || {
             self.modified_inner();
-            self.attributes.insert(key, value)
+            self.namespace(vm).insert(key, value)
         });
         Ok(())
     }
@@ -3665,9 +3842,9 @@ impl SetAttr for PyType {
             zelf.modified_inner();
 
             let prev_value = if let PySetterValue::Assign(value) = value {
-                zelf.attributes().insert(attr_name, value)
+                zelf.namespace(vm).insert(attr_name, value)
             } else {
-                let prev_value = zelf.attributes().remove(attr_name);
+                let prev_value = zelf.namespace(vm).remove(attr_name);
                 if prev_value.is_none() {
                     let exc = vm.new_attribute_error(format!(
                         "type object '{}' has no attribute '{}'",
@@ -3688,9 +3865,9 @@ impl SetAttr for PyType {
             // dict mutation and version invalidation.
             if attr_name.as_wtf8().starts_with("__") && attr_name.as_wtf8().ends_with("__") {
                 if assign {
-                    zelf.update_slot::<true>(attr_name, &vm.ctx);
+                    zelf.update_slot::<true>(attr_name, vm);
                 } else {
-                    zelf.update_slot::<false>(attr_name, &vm.ctx);
+                    zelf.update_slot::<false>(attr_name, vm);
                 }
             }
             Ok(prev_value)
@@ -4158,11 +4335,12 @@ fn mro_invoke(typ: &Py<PyType>, vm: &VirtualMachine) -> PyResult<Vec<PyTypeRef>>
 fn type_mro_modified(typ: &Py<PyType>, vm: &VirtualMachine) {
     let custom_mro = !typ.class().is(vm.ctx.types.type_type)
         && match (
-            typ.class().find_name_in_mro_uncached(identifier!(vm, mro)),
+            typ.class()
+                .find_name_in_mro_uncached(identifier!(vm, mro), vm),
             vm.ctx
                 .types
                 .type_type
-                .find_name_in_mro_uncached(identifier!(vm, mro)),
+                .find_name_in_mro_uncached(identifier!(vm, mro), vm),
         ) {
             (Some(actual), Some(default)) => !actual.is(&default),
             (None, None) => false,

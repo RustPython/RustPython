@@ -715,3 +715,37 @@ def check_channel_transport():
 
 
 check_channel_transport()
+
+
+# Per-interpreter static type namespace.
+import ast
+
+assert not hasattr(ast.AST, "_rp_marker")
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+import ast
+ast.AST._rp_marker = 1
+assert ast.AST._rp_marker == 1
+""",
+    )
+    assert res is None, res
+    assert not hasattr(ast.AST, "_rp_marker")
+finally:
+    _interpreters.destroy(interp)
+
+main_add_id = id(int.__add__)
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+assert id(int.__add__) != {main_add_id}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert int.__add__(1, 2) == 3

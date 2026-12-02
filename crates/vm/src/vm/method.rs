@@ -109,7 +109,7 @@ impl PyMethod {
     ) -> PyResult<Option<Self>> {
         let obj_cls = obj.class();
         let attr = if DIRECT {
-            obj_cls.get_direct_attr(name)
+            obj_cls.get_direct_attr(name, vm)
         } else {
             obj_cls.get_attr(name)
         };

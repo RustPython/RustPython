@@ -24,13 +24,13 @@ pub(crate) mod _ast {
 
     #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_DICT))]
     impl NodeAst {
+        fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
+            slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+            slots.repr.store(Some(ast_repr));
+        }
+
         #[extend_class]
         fn extend_class(ctx: &Context, class: &'static Py<PyType>) {
-            // AST types are mutable (heap types, not IMMUTABLETYPE).
-            class
-                .slots
-                .flags
-                .remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
             let empty_tuple = ctx.empty_tuple.clone();
             class.set_str_attr("_fields", empty_tuple.clone(), ctx);
             class.set_str_attr("_attributes", empty_tuple.clone(), ctx);
@@ -50,7 +50,6 @@ pub(crate) mod _ast {
                 AST_DEEPCOPY.to_proper_method(class, ctx),
                 ctx,
             );
-            class.slots.repr.store(Some(ast_repr));
         }
 
         #[pyattr]

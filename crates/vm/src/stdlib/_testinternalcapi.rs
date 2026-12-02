@@ -550,7 +550,7 @@ mod _testinternalcapi {
     fn identify_type_slot_wrappers(vm: &VirtualMachine) -> Vec<PyObjectRef> {
         let object = vm.ctx.types.object_type;
         object
-            .get_attributes(&vm.ctx)
+            .get_attributes(vm)
             .into_iter()
             .filter(|(_, value)| value.downcastable::<PyWrapper>())
             .map(|(name, _)| name.to_owned().into())

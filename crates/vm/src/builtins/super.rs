@@ -191,11 +191,32 @@ fn super_init_without_args(vm: &VirtualMachine) -> PyResult<(PyTypeRef, PyObject
     Ok((typ, obj))
 }
 
+const SUPER_DOC: &str = "\
+super() -> same as super(__class__, <first argument>)
+super(type) -> unbound super object
+super(type, obj) -> bound super object; requires isinstance(obj, type)
+super(type, type2) -> bound super object; requires issubclass(type2, type)
+Typical use to call a cooperative superclass method:
+class C(B):
+    def meth(self, arg):
+        super().meth(arg)
+This works for class methods too:
+class C(B):
+    @classmethod
+    def cmeth(cls, arg):
+        super().cmeth(arg)
+";
+
 #[pyclass(
     with(GetAttr, GetDescriptor, Constructor, Initializer, Representable),
     flags(BASETYPE)
 )]
-impl PySuper {}
+impl PySuper {
+    #[extend_class]
+    fn extend_pyclass(ctx: &Context, class: &'static Py<PyType>) {
+        class.set_attr(ctx.intern_str("__doc__"), ctx.new_str(SUPER_DOC).into());
+    }
+}
 
 impl GetAttr for PySuper {
     fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
@@ -226,7 +247,7 @@ impl GetAttr for PySuper {
                 // overrides run, and fresh names reach live class dictionaries.
                 // Raw lookup must propagate failures rather than try super's
                 // own attributes or a dictionary subclass's __missing__.
-                descr = cls.attributes.get_item_opt(name.as_object(), vm)?;
+                descr = cls.namespace(vm).get_item_opt(name.as_object(), vm)?;
                 if descr.is_some() {
                     break;
                 }
@@ -336,26 +357,5 @@ fn super_check(ty: &Py<PyType>, obj: &PyObject, vm: &VirtualMachine) -> PyResult
 }
 
 pub(crate) fn init(context: &'static Context) {
-    let super_type = &context.types.super_type;
-    PySuper::extend_class(context, super_type);
-
-    const SUPER_DOC: &str = "\
-super() -> same as super(__class__, <first argument>)
-super(type) -> unbound super object
-super(type, obj) -> bound super object; requires isinstance(obj, type)
-super(type, type2) -> bound super object; requires issubclass(type2, type)
-Typical use to call a cooperative superclass method:
-class C(B):
-    def meth(self, arg):
-        super().meth(arg)
-This works for class methods too:
-class C(B):
-    @classmethod
-    def cmeth(cls, arg):
-        super().cmeth(arg)
-";
-
-    extend_class!(context, super_type, {
-        "__doc__" => context.new_str(SUPER_DOC),
-    });
+    PySuper::extend_class(context, context.types.super_type);
 }
