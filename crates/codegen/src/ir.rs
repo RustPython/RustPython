@@ -4761,13 +4761,61 @@ fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option
             })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
-            let result = l.powf(*r);
-            result
-                .is_finite()
-                .then_some(ConstantData::Float { value: result })
+            const_float_power(*l, *r)
         }
         _ => None,
     }
+}
+
+/// CPython floatobject.c float_pow, with errors deferred to runtime.
+fn const_float_power(base: f64, exponent: f64) -> Option<ConstantData> {
+    let magnitude = base.abs();
+    let value = if exponent == 0.0 {
+        1.0
+    } else if base.is_nan() {
+        base
+    } else if exponent.is_nan() {
+        if base == 1.0 { 1.0 } else { exponent }
+    } else if exponent.is_infinite() {
+        if magnitude == 1.0 {
+            1.0
+        } else if (exponent > 0.0) == (magnitude > 1.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else {
+        let odd = exponent.abs() % 2.0 == 1.0;
+        if base.is_infinite() {
+            let result = if exponent > 0.0 { f64::INFINITY } else { 0.0 };
+            if odd { result.copysign(base) } else { result }
+        } else if base == 0.0 {
+            if exponent < 0.0 {
+                return None;
+            }
+            if odd { base } else { 0.0 }
+        } else if base < 0.0 && exponent != exponent.floor() {
+            // _Py_c_pow for (base + 0j) ** (exponent + 0j): hypot is |base|
+            // and atan2(+0, base) is pi. Skip the general complex terms.
+            let len = magnitude.powf(exponent);
+            let phase = core::f64::consts::PI * exponent;
+            let value = Complex::new(len * phase.cos(), len * phase.sin());
+            return (!(value.re.is_infinite() || value.im.is_infinite()))
+                .then_some(ConstantData::Complex { value });
+        } else {
+            let result = if magnitude == 1.0 {
+                1.0
+            } else {
+                magnitude.powf(exponent)
+            };
+            // Unlike an infinite input, overflow from finite inputs raises.
+            if result.is_infinite() {
+                return None;
+            }
+            if base < 0.0 && odd { -result } else { result }
+        }
+    };
+    Some(ConstantData::Float { value })
 }
 
 /// flowgraph.c const_folding_safe_lshift
@@ -5220,9 +5268,6 @@ fn eval_const_binop(
                 BinOp::Power => return const_folding_safe_power(left, right),
                 _ => return None,
             };
-            if matches!(op, BinOp::Power) && !result.is_finite() {
-                return None;
-            }
             Some(ConstantData::Float { value: result })
         }
         // Int op Float or Float op Int → Float
