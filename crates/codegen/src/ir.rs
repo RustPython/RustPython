@@ -4945,8 +4945,9 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let len = i64::try_from(len).ok()?;
     let start = slice_bound(&slice[0])?;
     let stop = slice_bound(&slice[1])?;
-    let step = slice_bound(&slice[2])?.unwrap_or(1);
-    if step == 0 || step == i64::MIN {
+    // PySlice_Unpack clips the minimum step to -PY_SSIZE_T_MAX.
+    let step = slice_bound(&slice[2])?.unwrap_or(1).max(-i64::MAX);
+    if step == 0 {
         return None;
     }
 
@@ -4954,7 +4955,10 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let lower = if step_is_negative { -1 } else { 0 };
     let upper = if step_is_negative { len - 1 } else { len };
     let adjust = |value: Option<i64>, default: i64| {
-        let mut value = value.unwrap_or(default);
+        // A missing bound is already normalized; an explicit -1 is not.
+        let Some(mut value) = value else {
+            return default;
+        };
         if value < 0 {
             value = value.saturating_add(len);
             if value < 0 {
@@ -5020,38 +5024,34 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
             ConstantData::Str { value },
             ConstantData::Integer { .. } | ConstantData::Boolean { .. },
         ) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let index = adjusted_const_index(chars.len(), index)?;
-            Some(ConstantData::Str {
-                value: chars[index].to_string().into(),
-            })
+            // Python strings index code points, including surrogate code
+            // points. Take the selected point directly from the WTF-8 string.
+            let index = constant_as_index(index)?;
+            let mut points = value.code_points();
+            let point = if index < 0 {
+                points.nth_back(usize::try_from(index.unsigned_abs() - 1).ok()?)
+            } else {
+                points.nth(usize::try_from(index).ok()?)
+            }?;
+            let mut result = Wtf8Buf::new();
+            result.try_reserve_exact(point.len_wtf8()).ok()?;
+            result.push(point);
+            Some(ConstantData::Str { value: result })
         }
         (ConstantData::Str { value }, ConstantData::Slice { elements }) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let indices = adjusted_slice_indices(chars.len(), elements)?;
+            let mut points = Vec::new();
+            points.try_reserve_exact(value.code_points().count()).ok()?;
+            points.extend(value.code_points());
+            let indices = adjusted_slice_indices(points.len(), elements)?;
             let capacity = indices.iter().try_fold(0usize, |capacity, &index| {
-                capacity.checked_add(chars[index].len_utf8())
+                capacity.checked_add(points[index].len_wtf8())
             })?;
-            let mut result = String::new();
+            let mut result = Wtf8Buf::new();
             result.try_reserve_exact(capacity).ok()?;
             for index in indices {
-                result.push(chars[index]);
+                result.push(points[index]);
             }
-            Some(ConstantData::Str {
-                value: result.into(),
-            })
+            Some(ConstantData::Str { value: result })
         }
         (
             ConstantData::Bytes { value },
@@ -7183,6 +7183,30 @@ mod tests {
 
     fn nan_const() -> ConstantData {
         ConstantData::Float { value: f64::NAN }
+    }
+
+    #[test]
+    fn omitted_reverse_slice_stop_differs_from_explicit_negative_one() {
+        let minus_one = ConstantData::Integer {
+            value: BigInt::from(-1),
+        };
+        let mut slice = [ConstantData::None, ConstantData::None, minus_one.clone()];
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![2, 1, 0]));
+        slice[1] = minus_one;
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![]));
+    }
+
+    #[test]
+    fn minimum_constant_slice_step_is_clipped_like_cpython() {
+        for step in [BigInt::from(i64::MIN), BigInt::from(i64::MIN) - 1u8] {
+            let slice = [
+                ConstantData::None,
+                ConstantData::None,
+                ConstantData::Integer { value: step },
+            ];
+            assert_eq!(adjusted_slice_indices(2, &slice), Some(vec![1]));
+            assert_eq!(adjusted_slice_indices(0, &slice), Some(vec![]));
+        }
     }
 
     #[test]
