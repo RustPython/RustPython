@@ -3291,14 +3291,6 @@ impl<'warnings> Compiler<'warnings> {
 
         let name = self.mangle(name);
 
-        // Special handling for __debug__
-        if NameUsage::Load == usage && name.as_str() == "__debug__" {
-            self.emit_load_const(ConstantData::Boolean {
-                value: self.opts.optimize == 0,
-            });
-            return Ok(());
-        }
-
         // Determine the operation type based on symbol scope
         let is_function_like = self.ctx.in_func();
 
@@ -3861,13 +3853,7 @@ impl<'warnings> Compiler<'warnings> {
                                 statement.range(),
                             ));
                         }
-                        let debug_constant = matches!(
-                            &**v,
-                            ast::Expr::Name(ast::ExprName { id, ctx, .. })
-                                if matches!(ctx, ast::ExprContext::Load)
-                                    && id.as_str() == "__debug__"
-                        );
-                        let folded_constant = if self.is_constant_expr(v) || debug_constant {
+                        let folded_constant = if self.is_constant_expr(v) {
                             self.try_fold_constant_expr(v)?
                         } else {
                             None
@@ -11722,13 +11708,6 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::BooleanLiteral(b) => ConstantData::Boolean { value: b.value },
             ast::Expr::NoneLiteral(_) => ConstantData::None,
             ast::Expr::EllipsisLiteral(_) => ConstantData::Ellipsis,
-            ast::Expr::Name(ast::ExprName { id, ctx, .. })
-                if matches!(ctx, ast::ExprContext::Load) && id.as_str() == "__debug__" =>
-            {
-                ConstantData::Boolean {
-                    value: self.opts.optimize == 0,
-                }
-            }
             ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
                 let mut elements = Vec::with_capacity(elts.len());
                 for elt in elts {
@@ -22329,6 +22308,45 @@ def f(x):
                 .map(|unit| unit.op)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn match_value_and_mapping_key_keep_debug_lookup() {
+        for optimize in [0, 1, 2] {
+            let opts = CompileOpts {
+                optimize,
+                ..CompileOpts::default()
+            };
+            let code = compile_exec_with_options(
+                "\
+def f(subject):
+    match subject:
+        case __debug__.real | -1:
+            return True
+        case {__debug__.real: [__debug__.real]}:
+            return True
+    return __debug__
+",
+                opts,
+            );
+            let f = find_code(&code, "f").expect("missing function code");
+            assert_eq!(
+                f.names
+                    .iter()
+                    .filter(|name| name.as_str() == "__debug__")
+                    .count(),
+                1
+            );
+            let debug_reads = f
+                .instructions
+                .iter()
+                .filter(|unit| matches!(unit.op, Instruction::LoadGlobal { .. }))
+                .count();
+            assert_eq!(
+                debug_reads, 3,
+                "only value and key patterns should load __debug__"
+            );
+        }
     }
 
     #[test]
