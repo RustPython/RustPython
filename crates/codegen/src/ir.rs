@@ -259,8 +259,7 @@ pub struct CodeUnitMetadata {
     pub varnames: IndexSet<String>,          // u_varnames
     pub cellvars: IndexSet<String>,          // u_cellvars
     pub freevars: IndexSet<String>,          // u_freevars
-    pub fast_hidden: IndexMap<String, bool>, // u_fast_hidden
-    pub fast_hidden_final: IndexSet<String>, // final CO_FAST_HIDDEN names
+    pub fast_hidden: IndexMap<String, bool>, // u_fasthidden; value selects fast name resolution
     pub argcount: u32,                       // u_argcount
     pub posonlyargcount: u32,                // u_posonlyargcount
     pub kwonlyargcount: u32,                 // u_kwonlyargcount
@@ -1362,9 +1361,7 @@ fn compute_localsplus_info(
                 .expect("varname index is in range")
                 .as_str();
             let mut kind = CO_FAST_LOCAL | argkind;
-            if umd.fast_hidden.get(name).copied().unwrap_or(false)
-                || umd.fast_hidden_final.contains(name)
-            {
+            if umd.fast_hidden.contains_key(name) {
                 kind |= CO_FAST_HIDDEN;
             }
             if umd.cellvars.contains(name) {
@@ -4202,7 +4199,6 @@ pub fn optimize_cfg_for_tests(
         cellvars: IndexSet::default(),
         freevars: IndexSet::default(),
         fast_hidden: IndexMap::default(),
-        fast_hidden_final: IndexSet::default(),
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
@@ -4262,7 +4258,6 @@ fn assemble_code_object(
         cellvars: _,
         freevars: freevar_cache,
         fast_hidden: _,
-        fast_hidden_final: _,
         argcount: arg_count,
         posonlyargcount: posonlyarg_count,
         kwonlyargcount: kwonlyarg_count,
@@ -7377,7 +7372,6 @@ mod tests {
                 cellvars: IndexSet::default(),
                 freevars: IndexSet::default(),
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
