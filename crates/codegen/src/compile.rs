@@ -30599,20 +30599,54 @@ values = [item for item in [r\"\\\\'a\\\\'\", r\"\\t3\", r\"\\\\\"[0]]]\n",
     }
 
     #[test]
-    fn constant_string_subscript_with_surrogate_skips_lossy_fold() {
-        let code = compile_exec("value = \"\\ud800\"[0]\n");
+    fn constant_string_subscript_preserves_python_code_points() {
+        let cases: &[(&str, &[u32])] = &[
+            (r#""a\ud800z"[1]"#, &[0xd800]),
+            (r#""x\udc00"[-1]"#, &[0xdc00]),
+            (r#""a\ufffd\U0001f600"[1]"#, &[0xfffd]),
+            (r#""a\U0001f600z"[True]"#, &[0x1f600]),
+            (r#""\ud800x\udc00"[::2]"#, &[0xd800, 0xdc00]),
+            (r#""ab\ud800\xe9\U0001f600"[1:5:2]"#, &[0x62, 0xe9]),
+            (r#""a\ud800\U0001f600"[:2]"#, &[0x61, 0xd800]),
+        ];
+        for (expression, expected) in cases {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold before execution"
+            );
+            let loaded = code.instructions.iter().find_map(|unit| {
+                let Instruction::LoadConst { consti } = unit.op else {
+                    return None;
+                };
+                let index = consti.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                let ConstantData::Str { value } = &code.constants[index] else {
+                    return None;
+                };
+                Some(
+                    value
+                        .code_points()
+                        .map(|point| point.to_u32())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(loaded.as_deref(), Some(*expected), "{expression}");
+        }
 
-        assert!(
-            code.instructions.iter().any(|unit| match unit.op {
-                Instruction::BinaryOp { op } => {
-                    op.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        == oparg::BinaryOperator::Subscr
-                }
-                _ => false,
-            }),
-            "expected runtime subscript for surrogate literal, got instructions={:?}",
-            code.instructions
-        );
+        for expression in [r#""\ud800"[1]"#, r#""\ud800"[::0]"#] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions.iter().any(|unit| matches!(
+                    unit.op, Instruction::BinaryOp { op }
+                        if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == oparg::BinaryOperator::Subscr
+                )),
+                "{expression} must still raise at execution"
+            );
+        }
     }
 
     #[test]
