@@ -8,7 +8,11 @@ Usage:
     python scripts/update_lib migrate cpython/Lib/example.py --new-file-adaptations new.json
 
 Remaining metadata names the exact repository-relative target and its existing
-decorator patches. An optional "doctests" object selects existing guarded inputs
+decorator patches. Optional "retire_conditional" entries name a "class", a
+"method" ("__self__" for the class itself), and the exact original "decorator"
+including indentation and line endings. Each named expectedFailureIf, skip,
+or skipUnless must be omitted from "patches" and removed exactly once.
+An optional "doctests" object selects existing guarded inputs
 by exact source text, mapping each to a single-line reason. Guarded doctests need
 this explicit selection; an empty object retires all their guards. Canonical
 expected output is never copied from the old file. Optional "blocks" lists

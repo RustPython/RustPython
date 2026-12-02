@@ -581,14 +581,20 @@ def _conditional_retirements(document, old_content):
         ]
         if len(classes) != 1:
             raise ValueError("Missing or ambiguous conditional retirement class")
-        methods = [
-            node for node in _iter_class_methods(classes[0]) if node.name == key[1]
-        ]
-        if len(methods) != 1:
-            raise ValueError("Missing or ambiguous conditional retirement method")
+        (cls,) = classes
+        methods = [node for node in _iter_class_methods(cls) if node.name == key[1]]
+        if key[1] == "__self__":
+            # The patch format reserves this selector for the class itself.
+            if methods:
+                raise ValueError("Ambiguous conditional retirement class selector")
+            target = cls
+        else:
+            if len(methods) != 1:
+                raise ValueError("Missing or ambiguous conditional retirement method")
+            (target,) = methods
         matches = [
             node
-            for node in methods[0].decorator_list
+            for node in target.decorator_list
             if "".join(lines[node.lineno - 1 : node.end_lineno]) == entry["decorator"]
         ]
         if len(matches) != 1:
@@ -599,9 +605,10 @@ def _conditional_retirements(document, old_content):
         if marker is None or marker.ut_method not in (
             UtMethod.ExpectedFailureIf,
             UtMethod.Skip,
+            UtMethod.SkipUnless,
         ):
             raise ValueError(
-                "Only explicit expectedFailureIf and skip retirements are supported"
+                "Only explicit expectedFailureIf, skip, and skipUnless retirements are supported"
             )
         result[key] = marker
     return result
