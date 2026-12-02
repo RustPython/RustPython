@@ -4790,9 +4790,16 @@ fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option
                     .is_finite()
                     .then_some(ConstantData::Float { value: result });
             }
+            // CPython bypasses the exponent size guard for a zero base.
+            // Its nonnegative power is independent of the exponent's width.
+            if l.is_zero() {
+                return Some(ConstantData::Integer {
+                    value: BigInt::from(u8::from(r.is_zero())),
+                });
+            }
             let exp: u64 = r.try_into().ok()?;
             let exp_usize = usize::try_from(exp).ok()?;
-            if !l.is_zero() && exp > 0 && l.bits() > MAX_INT_SIZE / exp {
+            if exp > 0 && l.bits() > MAX_INT_SIZE / exp {
                 return None;
             }
             Some(ConstantData::Integer {
