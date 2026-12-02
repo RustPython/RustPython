@@ -1434,12 +1434,7 @@ class BytesTest(BaseBytesTest, unittest.TestCase):
 class ByteArrayTest(BaseBytesTest, unittest.TestCase):
     type2test = bytearray
 
-    # TODO: RUSTPYTHON; import_helper.import_module here cause the entire test stopping
-    # _testlimitedcapi = import_helper.import_module('_testlimitedcapi')
-    try:
-        import _testlimitedcapi
-    except ImportError:
-        _testlimitedcapi = None
+    _testlimitedcapi = import_helper.import_module('_testlimitedcapi')
 
     def test_getitem_error(self):
         b = bytearray(b'python')
@@ -1785,7 +1780,6 @@ class ByteArrayTest(BaseBytesTest, unittest.TestCase):
         self.assertEqual(take(ba, lambda b: b.extend(b'efgh'), 8), b'abcdefgh')
         self.assertEqual(ba, b'')
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_setitem(self):
         def setitem_as_mapping(b, i, val):
             b[i] = val
@@ -1833,7 +1827,6 @@ class ByteArrayTest(BaseBytesTest, unittest.TestCase):
         with self.subTest("tp_as_sequence"):
             do_tests(setitem_as_sequence)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_delitem(self):
         def del_as_mapping(b, i):
             del b[i]
@@ -2270,7 +2263,6 @@ class ByteArrayTest(BaseBytesTest, unittest.TestCase):
         self.assertEqual(b1, b)
         self.assertEqual(b3, b'xcxcxc')
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_mutating_index(self):
         # bytearray slice assignment can call into python code
         # that reallocates the internal buffer
@@ -2291,7 +2283,6 @@ class ByteArrayTest(BaseBytesTest, unittest.TestCase):
             with self.assertRaises(IndexError):
                 self._testlimitedcapi.sequence_setitem(b, 0, Boom())
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_mutating_index_inbounds(self):
         # gh-91153 continued
         # Ensure buffer is not broken even if length is correct
