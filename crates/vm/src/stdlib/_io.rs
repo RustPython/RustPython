@@ -6769,8 +6769,12 @@ mod fileio {
 
             let fd = if let Some(fd) = arg_fd {
                 #[cfg(not(native_host_io))]
-                zelf.closefd.store(args.closefd);
-                fd
+                {
+                    zelf.closefd.store(args.closefd);
+                    fd
+                }
+                #[cfg(native_host_io)]
+                owner.descriptor_key(fd).map_err(|e| e.to_pyexception(vm))?
             } else {
                 #[cfg(not(native_host_io))]
                 zelf.closefd.store(true);
@@ -6787,7 +6791,11 @@ mod fileio {
                     if fd < 0 {
                         return Err(vm.new_value_error(format!("opener returned {fd}")));
                     }
-                    fd
+                    #[cfg(not(native_host_io))]
+                    let result = fd;
+                    #[cfg(native_host_io)]
+                    let result = owner.descriptor_key(fd).map_err(|e| e.to_pyexception(vm))?;
+                    result
                 } else {
                     let path = path.take().expect("a filename was resolved above");
                     #[cfg(any(not(windows), native_host_io))]

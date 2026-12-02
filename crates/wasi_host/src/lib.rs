@@ -157,11 +157,16 @@ pub struct Preopen {
     pub write: bool,
 }
 
+struct PreopenName {
+    guest: Vec<u8>,
+    native: Vec<u8>,
+}
+
 enum Resource {
     File(File),
     Dir {
         dir: Dir,
-        preopen_name: Option<Vec<u8>>,
+        preopen_name: Option<PreopenName>,
     },
 }
 
@@ -412,7 +417,7 @@ impl Entry {
             Resource::Dir {
                 preopen_name: Some(name),
                 ..
-            } => Ok(name.as_slice()),
+            } => Ok(&name.guest),
             _ => Err(BADF),
         }
     }
@@ -471,14 +476,35 @@ pub enum Stdio {
     Err,
 }
 
+/// Identifies one binding of a descriptor slot without keeping its file open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DescriptorKey {
+    fd: i32,
+    generation: u64,
+}
+
+impl DescriptorKey {
+    #[must_use]
+    pub fn fd(self) -> i32 {
+        self.fd
+    }
+}
+
+struct Slot {
+    generation: u64,
+    entry: Entry,
+}
+
 pub struct Table {
-    entries: Vec<Option<Entry>>,
+    entries: Vec<Option<Slot>>,
+    next_generation: u64,
 }
 
 impl Default for Table {
     fn default() -> Self {
         Self {
-            entries: vec![None, None, None],
+            entries: (0..3).map(|_| None).collect(),
+            next_generation: 0,
         }
     }
 }
@@ -495,7 +521,7 @@ impl Table {
             Stdio::Out => (1, RIGHTS_FD_WRITE),
             Stdio::Err => (2, RIGHTS_FD_WRITE),
         };
-        self.entries[index] = Some(Entry {
+        let entry = Entry {
             resource: Arc::new(Resource::File(File::from_std(file))),
             rights_base: rights,
             rights_inheriting: 0,
@@ -505,20 +531,20 @@ impl Table {
             } else {
                 FILETYPE_UNKNOWN
             },
-        });
+        };
+        self.put(index, entry)
+            .map_err(|_| io::Error::other("descriptor generation exhausted"))?;
         Ok(())
     }
     /// Resolve live preopens without filesystem I/O; caller can unlock before opening.
     pub fn resolve_preopen(&self, path: &[u8]) -> Result<(Handle, Vec<u8>), u16> {
-        let absolute = if path.starts_with(b"/") {
-            path.to_vec()
-        } else {
-            let mut path = path.to_vec();
-            path.insert(0, b'/');
-            path
-        };
+        if path.is_empty() {
+            return Err(NOENT);
+        }
+        let absolute = native_guest_path(path)?;
         let mut best = None;
-        for entry in self.entries.iter().skip(3).flatten() {
+        for slot in self.entries.iter().skip(3).flatten() {
+            let entry = &slot.entry;
             let Resource::Dir {
                 preopen_name: Some(name),
                 ..
@@ -526,22 +552,10 @@ impl Table {
             else {
                 continue;
             };
-            let mut end = name.len();
-            while end > 0 && name[end - 1] == b'/' {
-                end -= 1;
-            }
-            let name = &name[..end];
-            let name = if name.is_empty() || name == b"." {
-                b"/".as_slice()
-            } else {
-                name
-            };
-            let matches = if name == b"/" {
-                true
-            } else {
-                absolute.starts_with(name)
-                    && (absolute.len() == name.len() || absolute.get(name.len()) == Some(&b'/'))
-            };
+            let name = &name.native;
+            let matches = name == b"/"
+                || absolute.starts_with(name)
+                    && (absolute.len() == name.len() || absolute.get(name.len()) == Some(&b'/'));
             if matches && best.is_none_or(|(len, _): (usize, &Entry)| name.len() > len) {
                 best = Some((name.len(), entry));
             }
@@ -554,11 +568,18 @@ impl Table {
         } else {
             len + 1
         };
-        let relative = if start == absolute.len() {
+        let mut relative = if start == absolute.len() {
             b".".to_vec()
         } else {
             absolute[start..].to_vec()
         };
+        // Normalization must not turn a directory-only request into a file open.
+        let last = path
+            .rsplit(|&b| b == b'/' || cfg!(windows) && b == b'\\')
+            .next();
+        if relative != b"." && matches!(last, Some(b"" | b".")) {
+            relative.extend_from_slice(b"/.");
+        }
         checked_path(&relative)?;
         Ok((Handle(entry.clone()), relative))
     }
@@ -566,6 +587,12 @@ impl Table {
     pub fn with_preopens(preopens: impl IntoIterator<Item = Preopen>) -> io::Result<Self> {
         let mut table = Self::default();
         for preopen in preopens {
+            let name = PreopenName {
+                native: native_guest_path(&preopen.guest).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid guest preopen path")
+                })?,
+                guest: preopen.guest,
+            };
             let dir = Dir::open_ambient_dir(&preopen.host, ambient_authority())?;
             let rights = if preopen.write {
                 RIGHTS_ALL
@@ -576,7 +603,7 @@ impl Table {
                 .push(Entry {
                     resource: Arc::new(Resource::Dir {
                         dir,
-                        preopen_name: Some(preopen.guest),
+                        preopen_name: Some(name),
                     }),
                     rights_base: rights,
                     rights_inheriting: rights,
@@ -588,23 +615,38 @@ impl Table {
         Ok(table)
     }
 
-    fn push(&mut self, entry: Entry) -> Result<i32, u16> {
-        let index = self
-            .entries
+    fn put(&mut self, index: usize, entry: Entry) -> Result<DescriptorKey, Entry> {
+        let Ok(fd) = i32::try_from(index) else {
+            return Err(entry);
+        };
+        let generation = self.next_generation;
+        let Some(next) = generation.checked_add(1) else {
+            return Err(entry);
+        };
+        self.next_generation = next;
+        if index >= self.entries.len() {
+            self.entries.resize_with(index + 1, || None);
+        }
+        self.entries[index] = Some(Slot { generation, entry });
+        Ok(DescriptorKey { fd, generation })
+    }
+
+    fn vacant_slot(&self) -> usize {
+        self.entries
             .iter()
             .enumerate()
             .skip(3)
             .find_map(|(index, slot)| slot.is_none().then_some(index))
-            .unwrap_or_else(|| self.entries.len().max(3));
-        let fd = i32::try_from(index).map_err(|_| MFILE)?;
-        if index >= self.entries.len() {
-            self.entries.resize_with(index + 1, || None);
-        }
-        self.entries[index] = Some(entry);
-        Ok(fd)
+            .unwrap_or_else(|| self.entries.len().max(3))
     }
 
-    fn get(&self, fd: i32) -> Result<&Entry, u16> {
+    fn push(&mut self, entry: Entry) -> Result<i32, u16> {
+        self.put(self.vacant_slot(), entry)
+            .map(DescriptorKey::fd)
+            .map_err(|_| MFILE)
+    }
+
+    fn slot(&self, fd: i32) -> Result<&Slot, u16> {
         usize::try_from(fd)
             .ok()
             .and_then(|fd| self.entries.get(fd))
@@ -612,40 +654,62 @@ impl Table {
             .ok_or(BADF)
     }
 
+    fn get(&self, fd: i32) -> Result<&Entry, u16> {
+        Ok(&self.slot(fd)?.entry)
+    }
+
+    pub fn descriptor_key(&self, fd: i32) -> Result<DescriptorKey, u16> {
+        Ok(DescriptorKey {
+            fd,
+            generation: self.slot(fd)?.generation,
+        })
+    }
+
+    pub fn pin_key(&self, key: DescriptorKey) -> Result<Handle, u16> {
+        let slot = self.slot(key.fd)?;
+        if slot.generation != key.generation {
+            return Err(BADF);
+        }
+        Ok(Handle(slot.entry.clone()))
+    }
+
+    pub fn take_key(&mut self, key: DescriptorKey) -> Result<Handle, u16> {
+        if self.slot(key.fd)?.generation != key.generation {
+            return Err(BADF);
+        }
+        self.take(key.fd)
+    }
+
     pub fn pin(&self, fd: i32) -> Result<Handle, u16> {
         Ok(Handle(self.get(fd)?.clone()))
     }
+
     pub fn take(&mut self, fd: i32) -> Result<Handle, u16> {
         self.entries
             .get_mut(usize::try_from(fd).map_err(|_| BADF)?)
             .and_then(Option::take)
-            .map(Handle)
+            .map(|slot| Handle(slot.entry))
             .ok_or(BADF)
     }
+
     pub fn close(&mut self, fd: i32) -> Result<(), u16> {
         drop(self.take(fd)?);
         Ok(())
     }
-    pub fn try_insert(&mut self, handle: Handle) -> Result<i32, (u16, Handle)> {
-        let index = self
-            .entries
-            .iter()
-            .enumerate()
-            .skip(3)
-            .find_map(|(i, slot)| slot.is_none().then_some(i))
-            .unwrap_or_else(|| self.entries.len().max(3));
-        let Ok(fd) = i32::try_from(index) else {
-            return Err((MFILE, handle));
-        };
-        if index >= self.entries.len() {
-            self.entries.resize_with(index + 1, || None);
-        }
-        self.entries[index] = Some(handle.0);
-        Ok(fd)
+
+    pub fn try_insert_key(&mut self, handle: Handle) -> Result<DescriptorKey, (u16, Handle)> {
+        self.put(self.vacant_slot(), handle.0)
+            .map_err(|entry| (MFILE, Handle(entry)))
     }
+
+    pub fn try_insert(&mut self, handle: Handle) -> Result<i32, (u16, Handle)> {
+        self.try_insert_key(handle).map(DescriptorKey::fd)
+    }
+
     pub fn insert(&mut self, handle: Handle) -> Result<i32, u16> {
         self.try_insert(handle).map_err(|(error, _)| error)
     }
+
     #[allow(clippy::too_many_arguments)]
     pub fn path_open(
         &mut self,
@@ -754,6 +818,34 @@ fn transfer_write(mut file: &File, bufs: &[&[u8]]) -> Result<usize, u16> {
     Ok(total)
 }
 
+// Native preopens have a virtual root. Normalize before comparing mount
+// prefixes and reject parent components instead of collapsing across symlinks.
+fn native_guest_path(bytes: &[u8]) -> Result<Vec<u8>, u16> {
+    if bytes.len() > MAX_PATH as usize {
+        return Err(NAMETOOLONG);
+    }
+    if bytes.contains(&0) {
+        return Err(INVAL);
+    }
+    let text = core::str::from_utf8(bytes).map_err(|_| INVAL)?;
+    let relative = text.trim_start_matches('/');
+    let mut absolute = vec![b'/'];
+    for part in Path::new(relative).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or(INVAL)?;
+                if absolute.len() > 1 {
+                    absolute.push(b'/');
+                }
+                absolute.extend_from_slice(name.as_bytes());
+            }
+            _ => return Err(NOTCAPABLE),
+        }
+    }
+    Ok(absolute)
+}
+
 fn guest_path(bytes: &[u8]) -> Result<&Path, u16> {
     if bytes.is_empty() {
         return Ok(Path::new("."));
@@ -774,6 +866,10 @@ fn guest_path(bytes: &[u8]) -> Result<&Path, u16> {
 }
 
 fn wasi_from_io(err: io::Error) -> u16 {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENAMETOOLONG) {
+        return NAMETOOLONG;
+    }
     match err.kind() {
         io::ErrorKind::NotFound => NOENT,
         io::ErrorKind::PermissionDenied => match err.raw_os_error() {
@@ -848,6 +944,71 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn native_guest_path_normalizes_components() {
+        assert_eq!(native_guest_path(b"assets").unwrap(), b"/assets");
+        assert_eq!(
+            native_guest_path(b"//assets//nested/.").unwrap(),
+            b"/assets/nested"
+        );
+        assert_eq!(native_guest_path(b".").unwrap(), b"/");
+        assert_eq!(native_guest_path(b"files/.."), Err(NOTCAPABLE));
+
+        let fixture = Fixture::new();
+        let table = Table::with_preopens([
+            Preopen {
+                host: fixture.0.clone(),
+                guest: b"/".to_vec(),
+                write: false,
+            },
+            Preopen {
+                host: fixture.0.clone(),
+                guest: b"assets".to_vec(),
+                write: false,
+            },
+        ])
+        .unwrap();
+        assert!(matches!(table.resolve_preopen(b""), Err(NOENT)));
+        assert_eq!(table.resolve_preopen(b"/assets").unwrap().1, b".");
+        assert_eq!(table.resolve_preopen(b"assets/dir/").unwrap().1, b"dir/.");
+        assert_eq!(table.prestat(4).unwrap(), b"assets");
+    }
+
+    #[test]
+    fn descriptor_keys_are_not_reassigned_when_a_slot_is_reused() {
+        let fixture = Fixture::new();
+        let mut table = Table::default();
+        let path = fixture.0.join("output");
+        table
+            .lend_stdio(Stdio::Out, std::fs::File::create(&path).unwrap())
+            .unwrap();
+        let old = table.descriptor_key(1).unwrap();
+        let pin = table.pin_key(old).unwrap();
+        drop(table.take_key(old).unwrap());
+        table
+            .lend_stdio(
+                Stdio::Out,
+                std::fs::File::create(fixture.0.join("next")).unwrap(),
+            )
+            .unwrap();
+        let new = table.descriptor_key(1).unwrap();
+        assert_ne!(old, new);
+        assert!(matches!(table.pin_key(old), Err(BADF)));
+        assert!(matches!(table.take_key(old), Err(BADF)));
+        assert!(table.pin_key(new).is_ok());
+        assert_eq!(pin.fd_write(&[b"pinned"]).unwrap(), 6);
+        assert_eq!(std::fs::read(path).unwrap(), b"pinned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filename_too_long_preserves_symbolic_errno() {
+        assert_eq!(
+            wasi_from_io(io::Error::from_raw_os_error(libc::ENAMETOOLONG)),
+            NAMETOOLONG
+        );
     }
 
     fn rights_read() -> u64 {
@@ -1280,9 +1441,8 @@ mod tests {
             table.resolve_preopen(b"/safe/input").unwrap().1,
             b"safe/input"
         );
-        let (directory, relative) = table.resolve_preopen(b"../outside").unwrap();
         assert!(matches!(
-            directory.open_child(&relative, 0, RIGHTS_FD_READ, 0, 0),
+            table.resolve_preopen(b"../outside"),
             Err(NOTCAPABLE)
         ));
     }

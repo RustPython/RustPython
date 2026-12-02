@@ -166,11 +166,18 @@ with _io.FileIO(read_fd, 'rb', closefd=False) as raw:
         let builder = Interpreter::builder(Default::default());
         #[cfg(native_host_io)]
         let builder = builder.host_io(
-            rustpython_wasi_host::Table::with_preopens([rustpython_wasi_host::Preopen {
-                host: directory,
-                guest: b"/hostio".to_vec(),
-                write: true,
-            }])
+            rustpython_wasi_host::Table::with_preopens([
+                rustpython_wasi_host::Preopen {
+                    host: directory.clone(),
+                    guest: b"/".to_vec(),
+                    write: false,
+                },
+                rustpython_wasi_host::Preopen {
+                    host: directory,
+                    guest: b"hostio".to_vec(),
+                    write: true,
+                },
+            ])
             .unwrap(),
         );
         builder.build().enter(|vm| {
@@ -219,6 +226,12 @@ except FileNotFoundError as error:
     assert error.filename == missing
 else:
     raise AssertionError('missing file unexpectedly opened')
+try:
+    _io.FileIO('', 'rb')
+except FileNotFoundError as error:
+    assert error.filename == ''
+else:
+    raise AssertionError('empty filename unexpectedly opened')
 "#,
             ) {
                 let mut message = String::new();

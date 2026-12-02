@@ -1560,7 +1560,7 @@ impl VirtualMachine {
     // PyUnicode_InitEncodings completes filesystem setup before creating stdio.
     pub(crate) fn write_stderr_fmt(&self, args: core::fmt::Arguments<'_>) {
         #[cfg(native_host_io)]
-        self.state.host_io.write_stderr(args);
+        self.state.host_io.write_stderr(self, args);
         #[cfg(not(native_host_io))]
         eprint!("{args}");
     }

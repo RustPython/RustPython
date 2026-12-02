@@ -1,9 +1,10 @@
 // cspell:ignore ACCES BADF DEADLK ILSEQ MFILE NOSPC SPIPE TXTBSY FDFLAGS fdflags fdstat
 //! Interpreter-owned native capability I/O, without ambient descriptor authority.
+use crate::VirtualMachine;
 use crate::common::{lock::PyMutex, rc::PyRc};
 use crate::host_env::{errno::errors as errno, os::ErrorExt};
 use core::ffi::CStr;
-use rustpython_wasi_host::{self as wasi, Handle, Table};
+use rustpython_wasi_host::{self as wasi, DescriptorKey, Handle, Table};
 use std::io;
 
 #[derive(Clone, Default)]
@@ -21,23 +22,31 @@ impl HostIo {
     pub(crate) fn contains(&self, fd: i32) -> bool {
         self.pin(fd).is_ok()
     }
-    pub(crate) fn close(&self, fd: i32) -> io::Result<()> {
-        let detached = self.0.lock().take(fd).map_err(native_error)?;
+    pub(crate) fn descriptor_key(&self, fd: i32) -> io::Result<DescriptorKey> {
+        self.0.lock().descriptor_key(fd).map_err(native_error)
+    }
+
+    fn close(&self, key: DescriptorKey) -> io::Result<()> {
+        let detached = self.0.lock().take_key(key).map_err(native_error)?;
         drop(detached);
         Ok(())
     }
-    pub(crate) fn write_stderr(&self, args: core::fmt::Arguments<'_>) {
+
+    pub(crate) fn write_stderr(&self, vm: &VirtualMachine, args: core::fmt::Arguments<'_>) {
         let Ok(handle) = self.pin(2) else { return };
         let message = args.to_string();
-        let mut bytes = message.as_bytes();
-        while !bytes.is_empty() {
-            match handle.fd_write(&[bytes]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => bytes = &bytes[n..],
+        vm.allow_threads(|| {
+            let mut bytes = message.as_bytes();
+            while !bytes.is_empty() {
+                match handle.fd_write(&[bytes]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes = &bytes[n..],
+                }
             }
-        }
+        });
     }
-    pub(crate) fn open_path(&self, path: &CStr, flags: i32) -> io::Result<i32> {
+
+    pub(crate) fn open_path(&self, path: &CStr, flags: i32) -> io::Result<DescriptorKey> {
         use crate::host_env::os::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
         let (directory, relative) = self
             .0
@@ -70,14 +79,14 @@ impl HostIo {
         let handle = directory
             .open_child(&relative, oflags, rights, 0, fdflags)
             .map_err(native_error)?;
-        let inserted = self.0.lock().try_insert(handle);
+        let inserted = self.0.lock().try_insert_key(handle);
         inserted.map_err(|(error, rejected)| {
             drop(rejected);
             native_error(error)
         })
     }
 }
-pub(crate) struct Descriptor(PyMutex<(Option<(HostIo, i32)>, bool)>);
+pub(crate) struct Descriptor(PyMutex<(Option<(HostIo, DescriptorKey)>, bool)>);
 impl Default for Descriptor {
     fn default() -> Self {
         Self(PyMutex::new((None, true)))
@@ -90,16 +99,16 @@ impl core::fmt::Debug for Descriptor {
 }
 impl Descriptor {
     pub(crate) fn load(&self) -> i32 {
-        self.0.lock().0.as_ref().map_or(-1, |(_, fd)| *fd)
+        self.0.lock().0.as_ref().map_or(-1, |(_, key)| key.fd())
     }
-    pub(crate) fn bind(&self, owner: HostIo, fd: i32, closefd: bool) -> io::Result<()> {
+    pub(crate) fn bind(&self, owner: HostIo, key: DescriptorKey, closefd: bool) -> io::Result<()> {
         let (old, owned) = {
             let mut state = self.0.lock();
             let same = state
                 .0
                 .as_ref()
-                .is_some_and(|(prior, old_fd)| *old_fd == fd && PyRc::ptr_eq(&prior.0, &owner.0));
-            let old = state.0.replace((owner, fd));
+                .is_some_and(|(prior, old_fd)| *old_fd == key && PyRc::ptr_eq(&prior.0, &owner.0));
+            let old = state.0.replace((owner, key));
             let owned = core::mem::replace(&mut state.1, closefd);
             (old, owned && !same)
         };
@@ -120,8 +129,8 @@ impl Descriptor {
     }
     pub(crate) fn pin(&self) -> io::Result<Handle> {
         let binding = self.0.lock().0.clone();
-        let (owner, fd) = binding.ok_or_else(|| native_error(wasi::BADF))?;
-        owner.pin(fd)
+        let (owner, key) = binding.ok_or_else(|| native_error(wasi::BADF))?;
+        owner.0.lock().pin_key(key).map_err(native_error)
     }
     pub(crate) fn close(&self) -> io::Result<()> {
         let (old, owned) = {
