@@ -2107,26 +2107,34 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             )?;
         }
     }
+    let ast_context = AstSourceContext::for_parser_output(source_file.clone());
     #[cfg(feature = "codegen")]
     {
         let future_annotations = explicit_future_features
             .contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS)
             || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        if interactive && let ast::Mod::Module(module) = &mut top {
-            codegen::preprocess::preprocess_statements(
-                &mut module.body,
-                optimize,
-                future_annotations,
-                !optimized_ast,
-            );
-        } else {
-            codegen::preprocess::preprocess_mod(
-                &mut top,
-                optimize,
-                future_annotations,
-                !optimized_ast,
-            );
-        }
+        let preprocess = |locations: &mut rustpython_compiler_core::AstLocations| {
+            if interactive && let ast::Mod::Module(module) = &mut top {
+                codegen::preprocess::preprocess_statements_with_locations(
+                    &mut module.body,
+                    optimize,
+                    future_annotations,
+                    !optimized_ast,
+                    locations,
+                )
+            } else {
+                codegen::preprocess::preprocess_mod_with_locations(
+                    &mut top,
+                    optimize,
+                    future_annotations,
+                    !optimized_ast,
+                    locations,
+                )
+            }
+        };
+        ast_context
+            .preprocess_locations(preprocess)
+            .map_err(|error| ast_location_exception(vm, error))?;
     }
     #[cfg(not(feature = "codegen"))]
     {
@@ -2144,7 +2152,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         }),
         ast::Mod::Expression(e) => Mod::Expression(e),
     };
-    let ast_context = AstSourceContext::new(source_file.clone());
     let obj = top.ast_to_object(vm, &ast_context);
     if let Some(lines) = &type_comment_source
         && obj.class().is(pyast::NodeModModule::static_type())

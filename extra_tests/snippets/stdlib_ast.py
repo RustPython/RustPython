@@ -264,6 +264,38 @@ assert (spec.lineno, spec.end_lineno, spec.col_offset, spec.end_col_offset) == (
     -1,
 )
 
+# Text parsing must run the same preprocessing as AST input, without
+# changing how raw Ruff string parts are normalized on ordinary f-strings.
+source = "'left %8s %% %.0r right' % (first, second)"
+flags = ast.PyCF_OPTIMIZED_AST
+for mode in ("eval", "exec", "single"):
+    parsed = compile(source, "<format>", mode, flags, optimize=0)
+    from_ast = compile(
+        ast.parse(source, mode=mode), "<format>", mode, flags, optimize=0
+    )
+    assert ast.dump(parsed, include_attributes=True) == ast.dump(
+        from_ast, include_attributes=True
+    )
+    expr = parsed.body if mode == "eval" else parsed.body[0].value
+    assert isinstance(expr, ast.JoinedStr)
+    assert [lit.value for lit in expr.values[::2]] == ["left ", " % ", " right"]
+    assert [item.format_spec.value for item in expr.values[1::2]] == [">8", ".0"]
+    for literal in expr.values[::2] + [item.format_spec for item in expr.values[1::2]]:
+        assert isinstance(literal, ast.Constant)
+        assert (
+            literal.lineno,
+            literal.end_lineno,
+            literal.col_offset,
+            literal.end_col_offset,
+        ) == (-1, -1, -1, -1)
+    plain = compile(source, "<format>", mode, ast.PyCF_ONLY_AST, optimize=0)
+    assert isinstance(plain.body if mode == "eval" else plain.body[0].value, ast.BinOp)
+
+usual = compile('f"a" f"b{value:>8}"', "<format>", "eval", flags, optimize=0).body
+assert [type(item) for item in usual.values] == [ast.Constant, ast.FormattedValue]
+assert usual.values[0].value == "ab"
+assert isinstance(usual.values[1].format_spec, ast.JoinedStr)
+
 # Parameter diagnostics preserve the complete ast.arg range through AST input,
 # including annotations but excluding the * and ** prefixes.
 for source, name, location in [

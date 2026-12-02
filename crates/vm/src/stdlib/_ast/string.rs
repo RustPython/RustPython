@@ -102,13 +102,23 @@ fn push_joined_str_literal(
     }
 }
 
-fn normalize_joined_str_parts(values: Vec<JoinedStrPart>) -> Vec<JoinedStrPart> {
+fn normalize_joined_str_parts(
+    values: Vec<JoinedStrPart>,
+    source: &AstSourceContext,
+) -> Vec<JoinedStrPart> {
     let mut output = Vec::with_capacity(values.len());
     let mut pending: Option<(Wtf8Buf, StringLiteralPrefix, TextRange)> = None;
 
     for part in values {
         match part {
             JoinedStrPart::Constant(constant) => {
+                // The percent-format optimizer already produced a single
+                // literal for this run, with CPython's artificial coordinates.
+                if source.location(constant.node_index.load()).is_some() {
+                    push_joined_str_literal(&mut output, &mut pending);
+                    output.push(JoinedStrPart::Constant(constant));
+                    continue;
+                }
                 let ConstantLiteral::Str { value, prefix } = constant.value else {
                     push_joined_str_literal(&mut output, &mut pending);
                     output.push(JoinedStrPart::Constant(constant));
@@ -492,10 +502,10 @@ fn ruff_format_spec_to_joined_str(
             for element in ruff_fstring_element_into_iter(elements) {
                 push_ruff_fstring_element(vm, source_file, flags, element, &mut values);
             }
-            let values = if source_file.has_locations() {
+            let values = if source_file.has_ast_object_locations() {
                 values
             } else {
-                normalize_joined_str_parts(values)
+                normalize_joined_str_parts(values, source_file)
             }
             .into_boxed_slice();
             Some(Box::new(JoinedStr {
@@ -970,10 +980,10 @@ pub(super) fn fstring_to_object(
             }
         }
     }
-    let values = if source_file.has_locations() {
+    let values = if source_file.has_ast_object_locations() {
         values
     } else {
-        normalize_joined_str_parts(values)
+        normalize_joined_str_parts(values, source_file)
     };
     let c = JoinedStr {
         node_index,
@@ -1399,7 +1409,7 @@ pub(super) fn tstring_to_object(
             push_ruff_tstring_element(vm, source_file, flags, element, &mut values);
         }
     }
-    let values = if source_file.has_locations() {
+    let values = if source_file.has_ast_object_locations() {
         values
     } else {
         normalize_template_str_parts(values)
