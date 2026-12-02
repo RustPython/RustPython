@@ -5091,15 +5091,6 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
     }
 }
 
-/// flowgraph.c eval_const_binop bool/int coercion
-fn constant_as_int(value: &ConstantData) -> Option<(BigInt, bool)> {
-    match value {
-        ConstantData::Boolean { value } => Some((BigInt::from(u8::from(*value)), true)),
-        ConstantData::Integer { value } => Some((value.clone(), false)),
-        _ => None,
-    }
-}
-
 /// flowgraph.c eval_const_binop
 fn eval_const_binop(
     left: &ConstantData,
@@ -5112,37 +5103,33 @@ fn eval_const_binop(
         return eval_const_subscript(left, right);
     }
 
-    if let (Some((left_int, left_is_bool)), Some((right_int, right_is_bool))) =
-        (constant_as_int(left), constant_as_int(right))
-        && (left_is_bool || right_is_bool)
+    // bool overrides the three bitwise operators only for another bool;
+    // otherwise it participates as an int in numeric dispatch and sequence
+    // repetition (via the inherited index slot).
+    if let (ConstantData::Boolean { value: left }, ConstantData::Boolean { value: right }) =
+        (left, right)
     {
-        if left_is_bool && right_is_bool {
-            match op {
-                BinOp::And => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() & !right_int.is_zero(),
-                    });
-                }
-                BinOp::Or => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() | !right_int.is_zero(),
-                    });
-                }
-                BinOp::Xor => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() ^ !right_int.is_zero(),
-                    });
-                }
-                _ => {}
-            }
+        let value = match op {
+            BinOp::And => Some(*left && *right),
+            BinOp::Or => Some(*left || *right),
+            BinOp::Xor => Some(*left ^ *right),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Some(ConstantData::Boolean { value });
         }
-
-        return eval_const_binop(
-            &ConstantData::Integer { value: left_int },
-            &ConstantData::Integer { value: right_int },
-            op,
-        );
     }
+
+    let bool_as_int = |operand: &ConstantData| match operand {
+        ConstantData::Boolean { value } => Some(ConstantData::Integer {
+            value: BigInt::from(u8::from(*value)),
+        }),
+        _ => None,
+    };
+    let left_int = bool_as_int(left);
+    let right_int = bool_as_int(right);
+    let left = left_int.as_ref().unwrap_or(left);
+    let right = right_int.as_ref().unwrap_or(right);
 
     match (left, right) {
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
