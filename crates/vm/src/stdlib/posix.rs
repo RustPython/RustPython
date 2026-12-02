@@ -2744,7 +2744,8 @@ pub mod module {
                     warn_if_bool_fd(&obj, vm)?;
                     let index = index?;
                     let fd = i32::try_from(index.as_bigint()).map_err(|_| {
-                        let message = if index.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                        let message = if index.as_bigint().sign() == rustpython_bigint::Sign::Minus
+                        {
                             "fd is less than minimum"
                         } else {
                             "fd is greater than maximum"
