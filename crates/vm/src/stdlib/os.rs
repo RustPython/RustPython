@@ -2276,8 +2276,15 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn strerror(code: ArgCInt) -> String {
-        crate::host_env::time::strerror(code.into_primitive())
+    fn strerror(code: ArgCInt, vm: &VirtualMachine) -> PyResult<crate::builtins::PyStrRef> {
+        let code = code.into_primitive();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let message = crate::host_env::errno::strerror_locale(code);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let message = crate::host_env::errno::strerror_string(code);
+        message
+            .map(|message| vm.ctx.new_str(message))
+            .ok_or_else(|| vm.new_value_error("strerror() argument out of range"))
     }
 
     #[pyfunction]

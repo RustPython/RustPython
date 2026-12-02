@@ -5,12 +5,42 @@
 #[cfg(any(unix, windows, target_os = "wasi"))]
 #[must_use]
 pub fn strerror_string(errno: i32) -> Option<String> {
-    let ptr = unsafe { libc::strerror(errno) };
-    if ptr.is_null() {
-        return None;
+    with_strerror_message(errno, |message| message.to_string_lossy().into_owned())
+}
+
+/// Decode a GNU/Linux error message in the calling thread's current locale.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn strerror_locale(errno: i32) -> Option<rustpython_wtf8::Wtf8Buf> {
+    with_strerror_message(errno, |message| {
+        crate::locale::decode_current_locale(message.to_bytes())
+    })
+}
+
+#[cfg(any(unix, windows, target_os = "wasi"))]
+fn with_strerror_message<T>(errno: i32, decode: impl FnOnce(&core::ffi::CStr) -> T) -> Option<T> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // The libc crate exposes the XSI signature on glibc. The GNU symbol
+        // preserves glibc's localized messages for unknown error numbers.
+        unsafe extern "C" {
+            fn strerror_r(
+                errno: libc::c_int,
+                buffer: *mut libc::c_char,
+                len: libc::size_t,
+            ) -> *mut libc::c_char;
+        }
+        // Like CPython, use a 100-byte buffer for GNU strerror_r.
+        let mut buffer = [0; 100];
+        // SAFETY: This is the GNU ABI. It returns a NUL-terminated message in
+        // our buffer or libc storage, consumed here before the buffer dies.
+        let message = unsafe { strerror_r(errno, buffer.as_mut_ptr(), buffer.len()) };
+        (!message.is_null()).then(|| decode(unsafe { core::ffi::CStr::from_ptr(message) }))
     }
-    let s = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
-    Some(s.into_owned())
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let message = unsafe { libc::strerror(errno) };
+        (!message.is_null()).then(|| decode(unsafe { core::ffi::CStr::from_ptr(message) }))
+    }
 }
 
 #[cfg(any(unix, windows, target_os = "wasi"))]
