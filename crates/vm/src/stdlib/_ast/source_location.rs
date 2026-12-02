@@ -8,7 +8,9 @@ use rustpython_compiler_core::{AstLocations, SourceFile, SourceLocationRange};
 
 pub(super) struct AstSourceContext {
     source_file: SourceFile,
-    // Outbound parser AST conversion never allocates a metadata table.
+    // Parser output normalizes Ruff string parts even if preprocessing
+    // attached exact coordinates to generated nodes.
+    parser_output: bool,
     locations: RefCell<Option<AstLocations>>,
 }
 
@@ -30,7 +32,15 @@ impl AstSourceContext {
     pub(super) fn new(source_file: SourceFile) -> Self {
         Self {
             source_file,
+            parser_output: false,
             locations: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn for_parser_output(source_file: SourceFile) -> Self {
+        Self {
+            parser_output: true,
+            ..Self::new(source_file)
         }
     }
 
@@ -67,8 +77,8 @@ impl AstSourceContext {
         f(self.locations.borrow_mut().get_or_insert_default())
     }
 
-    pub(super) fn has_locations(&self) -> bool {
-        self.locations.borrow().is_some()
+    pub(super) fn has_ast_object_locations(&self) -> bool {
+        !self.parser_output && self.locations.borrow().is_some()
     }
 
     pub(super) fn take_locations(&self) -> Option<AstLocations> {
