@@ -4036,13 +4036,15 @@ mod _socket {
         {
             let mut buf = [0; c::IF_NAMESIZE + 1];
             // in case 'if_indextoname' does not set errno
+            let errno = rustpython_host_env::os::get_errno();
             rustpython_host_env::os::set_errno(c::ENXIO);
             let ret = unsafe { c::if_indextoname(if_index, buf.as_mut_ptr()) };
             if ret.is_null() {
                 Err(vm.new_last_errno_error())
             } else {
                 use std::os::unix::ffi::OsStrExt;
-                let buf = unsafe { ffi::CStr::from_ptr(buf.as_ptr() as _) };
+                rustpython_host_env::os::set_errno(errno);
+                let buf = unsafe { ffi::CStr::from_ptr(ret) };
                 vm.fsdecode(std::ffi::OsStr::from_bytes(buf.to_bytes()))
             }
         }
