@@ -269,6 +269,7 @@ impl Node for ast::Expr {
                     &object,
                     range,
                 )?;
+                source_file.mark_formatted_value(range);
                 string::formatted_value_to_expr(true, formatted)
             }
             ExprKind::Interpolation => {

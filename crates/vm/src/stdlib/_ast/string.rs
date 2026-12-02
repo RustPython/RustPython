@@ -784,6 +784,15 @@ impl Node for JoinedStr {
             runtime_values,
             range,
         } = self;
+        if runtime_values.is_none()
+            && source_file.is_formatted_value(node_index.load())
+            && let [JoinedStrPart::FormattedValue(_)] = values.as_ref()
+        {
+            return Box::<[_]>::into_iter(values)
+                .next()
+                .unwrap()
+                .ast_to_object(vm, source_file);
+        }
         let node = NodeAst
             .into_ref_with_type(vm, pyast::NodeExprJoinedStr::static_type().to_owned())
             .unwrap();
