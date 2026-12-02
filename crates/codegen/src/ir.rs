@@ -4736,20 +4736,28 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
 fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option<ConstantData> {
     match (left, right) {
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
-            if r < &BigInt::from(0) {
-                if l.is_zero() {
-                    return None;
-                }
+            if r.is_negative() {
+                // long_pow delegates negative exponents to float_pow. powi
+                // can overflow before taking the reciprocal, losing subnormals.
                 let base = bigint_to_finite_float(l)?;
-                let result = if let Some(exp) = r.to_i32() {
-                    base.powi(exp)
-                } else {
-                    base.powf(bigint_to_finite_float(r)?)
-                };
-                if !result.is_finite() {
+                let exponent = bigint_to_finite_float(r)?;
+                let magnitude = base.abs();
+                if magnitude == 0.0 {
                     return None;
                 }
-                return Some(ConstantData::Float { value: result });
+                let result = if magnitude == 1.0 {
+                    1.0
+                } else {
+                    magnitude.powf(exponent)
+                };
+                let result = if base < 0.0 && exponent.abs() % 2.0 == 1.0 {
+                    -result
+                } else {
+                    result
+                };
+                return result
+                    .is_finite()
+                    .then_some(ConstantData::Float { value: result });
             }
             let exp: u64 = r.try_into().ok()?;
             let exp_usize = usize::try_from(exp).ok()?;

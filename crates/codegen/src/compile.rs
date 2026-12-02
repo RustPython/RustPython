@@ -30502,6 +30502,37 @@ z = 1e300 * 1e300 * 0\n",
     }
 
     #[test]
+    fn negative_integer_power_folds_through_float_power() {
+        for (source, expected_bits) in [
+            ("2 ** -1023", 1 << 51),
+            ("2 ** -1024", 1 << 50),
+            ("2 ** -1074", 1),
+            ("2 ** -1075", 0),
+            ("(-2) ** -1073", (1 << 63) | 2),
+            ("(-2) ** -1075", 1 << 63),
+            ("(-1) ** -9007199254740991", (-1.0f64).to_bits()),
+            ("(-1) ** -9007199254740993", 1.0f64.to_bits()),
+        ] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source} was not folded",
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Float { value } if value.to_bits() == expected_bits
+                )),
+                "{source} produced the wrong constant: {:?}",
+                code.constants.iter().collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
     fn float_power_overflow_constant_does_not_fold() {
         let code = compile_exec("x = 1e300 ** 2\n");
 
