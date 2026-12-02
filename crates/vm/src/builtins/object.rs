@@ -335,7 +335,7 @@ impl PyBaseObject {
         Ok(res)
     }
 
-    // __setattr__ and __delattr__ are added as slot wrappers by add_operators.
+    // __setattr__ and __delattr__ are added as slot wrappers by NativeOperators.
     #[pyslot]
     pub(crate) fn slot_setattro(
         obj: &PyObject,
@@ -479,7 +479,7 @@ impl PyBaseObject {
 
     // Return getattr(self, name).
     //
-    // __getattribute__ is added as a slot wrapper by add_operators.
+    // __getattribute__ is added as a slot wrapper by NativeOperators.
     #[pyslot]
     pub(crate) fn getattro(obj: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         vm_trace!("object.__getattribute__({:?}, {:?})", obj, name);

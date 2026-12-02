@@ -1279,7 +1279,7 @@ where
         let coexist = item_meta.coexist()?;
 
         // Disallow slot methods - they should be defined via trait implementations
-        // These are exposed as wrapper_descriptor via add_operators from SLOT_DEFS
+        // These are exposed as wrapper_descriptor via NativeOperators from SLOT_DEFS
         // unless the method is METH_COEXIST.
         if !args.context.is_trait && !coexist {
             const FORBIDDEN_SLOT_METHODS: &[(&str, &str)] = &[

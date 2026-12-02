@@ -10,81 +10,79 @@ use crate::{
 };
 use rustpython_common::static_cell;
 
-/// Add slot wrapper descriptors to a type's dict
-///
-/// Iterates SLOT_DEFS and creates a PyWrapper for each slot that:
-/// 1. Has a function set in the type's slots
-/// 2. Doesn't already have an attribute in the type's dict
-#[cfg(feature = "doc")]
-pub fn add_operators(class: &'static Py<PyType>, ctx: &Context, attr_docs: &[(&str, u32, u32)]) {
-    add_operators_inner(class, ctx, |name| match attr_doc(attr_docs, name) {
-        Some((offset, len)) if len != 0 => (offset, len),
-        _ => (0, 0),
-    })
+/// Immutable recipes captured before slot inheritance. Replaying a native
+/// namespace must not install wrappers for slots inherited later.
+pub struct NativeOperators {
+    wrappers: Vec<NativeOperator>,
+    unhashable: bool,
 }
 
-#[cfg(not(feature = "doc"))]
-pub fn add_operators(class: &'static Py<PyType>, ctx: &Context, attr_docs: &[&str]) {
-    add_operators_inner(class, ctx, |name| {
-        if attr_name_present(attr_docs, name) {
-            // Present in the database: do not fall back to the slot text.
-            (0, 1)
-        } else {
-            (0, 0)
-        }
-    })
+struct NativeOperator {
+    name: &'static str,
+    wrapped: crate::builtins::descriptor::SlotFunc,
+    doc: &'static str,
+    plain_off: u32,
+    plain_len: u32,
 }
 
-fn add_operators_inner(
-    class: &'static Py<PyType>,
-    ctx: &Context,
-    mut plain_span: impl FnMut(&str) -> (u32, u32),
-) {
-    for def in SLOT_DEFS {
-        let (plain_off, plain_len) = plain_span(def.name);
-        // Skip __new__ - it has special handling
-        if def.name == "__new__" {
-            continue;
-        }
-
-        // Special handling for __hash__ = None
-        if def.name == "__hash__"
-            && class.slots().hash.load().is_some_and(|h| {
+impl NativeOperators {
+    fn capture<T: PyClassDef>(class: &'static Py<PyType>) -> Self {
+        let unhashable =
+            class.slots().hash.load().is_some_and(|h| {
                 fn_addr(h) == fn_addr(hash_not_implemented as crate::types::HashFunc)
+            });
+        let wrappers = SLOT_DEFS
+            .iter()
+            .filter_map(|def| {
+                // __getattr__ is not an alias for the __getattribute__ wrapper.
+                if matches!(def.name, "__new__" | "__getattr__")
+                    || (def.name == "__hash__" && unhashable)
+                {
+                    return None;
+                }
+                let wrapped = def.accessor.get_slot_func_with_op(class.slots(), def.op)?;
+                #[cfg(feature = "doc")]
+                let (plain_off, plain_len) = match attr_doc(T::ATTR_DOCS, def.name) {
+                    Some((offset, len)) if len != 0 => (offset, len),
+                    _ => (0, 0),
+                };
+                #[cfg(not(feature = "doc"))]
+                let (plain_off, plain_len) =
+                    (0, u32::from(attr_name_present(T::ATTR_DOCS, def.name)));
+                Some(NativeOperator {
+                    name: def.name,
+                    wrapped,
+                    doc: def.doc,
+                    plain_off,
+                    plain_len,
+                })
             })
-        {
+            .collect();
+        Self {
+            wrappers,
+            unhashable,
+        }
+    }
+
+    fn populate(&self, ctx: &Context, class: &'static Py<PyType>) {
+        if self.unhashable {
             class.set_attr(ctx.names.__hash__, ctx.none.clone().into());
-            continue;
         }
-
-        // __getattr__ should only have a wrapper if the type explicitly defines it.
-        // Unlike __getattribute__, __getattr__ is not present on object by default.
-        // Both map to TpGetattro, but only __getattribute__ gets a wrapper from the slot.
-        if def.name == "__getattr__" {
-            continue;
+        for def in &self.wrappers {
+            let name = ctx.intern_str(def.name);
+            if class.attributes().contains(name) {
+                continue;
+            }
+            let wrapper = PyWrapper {
+                typ: class,
+                name,
+                wrapped: def.wrapped,
+                doc: Some(def.doc),
+                plain_off: def.plain_off,
+                plain_len: def.plain_len,
+            };
+            class.set_attr(name, wrapper.into_ref(ctx).into());
         }
-
-        // Get the slot function wrapped in SlotFunc
-        let Some(slot_func) = def.accessor.get_slot_func_with_op(class.slots(), def.op) else {
-            continue;
-        };
-
-        // Check if attribute already exists in dict
-        let attr_name = ctx.intern_str(def.name);
-        if class.attributes().contains(attr_name) {
-            continue;
-        }
-
-        // Create and add the wrapper
-        let wrapper = PyWrapper {
-            typ: class,
-            name: attr_name,
-            wrapped: slot_func,
-            doc: Some(def.doc),
-            plain_off,
-            plain_len,
-        };
-        class.set_attr(attr_name, wrapper.into_ref(ctx).into());
     }
 }
 
@@ -388,8 +386,8 @@ pub trait PyClassImpl: PyClassDef {
             }
         }
 
-        // Add slot wrappers using SLOT_DEFS array
-        add_operators(class, ctx, Self::ATTR_DOCS);
+        let operators = NativeOperators::capture::<Self>(class);
+        operators.populate(ctx, class);
 
         // Same walk as init_slots: a slot such as tp_init is copied only from
         // a base that defines it, so a static grandchild must see that base
