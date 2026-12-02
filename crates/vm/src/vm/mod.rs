@@ -933,6 +933,8 @@ pub struct PyGlobalState {
     pub global_profile_func: PyMutex<Option<PyObjectRef>>,
     /// Global type mutation/versioning mutex for CPython-style FT type operations.
     pub type_mutex: PyMutex<()>,
+    /// Per-interpreter subclass lists for static types. Analog of `managed_static_type_state`.
+    pub(crate) types: builtins::type_::StaticTypesState,
     /// Object-owned descriptors shared by heap types in this interpreter.
     pub(crate) common_type_descriptors: builtins::type_::CommonTypeDescriptors,
     /// Main thread identifier (pthread_self on Unix)

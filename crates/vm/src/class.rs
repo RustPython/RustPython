@@ -425,6 +425,9 @@ pub trait PyClassImpl: PyClassDef {
         // buys is that every reference to a builtin type from here on is a
         // branch rather than an atomic read-modify-write.
         typ.as_object().make_immortal();
+        crate::vm::thread::try_with_current_vm(|vm| {
+            PyType::ensure_static_type_state(typ, vm);
+        });
         (*typ).to_owned()
     }
 

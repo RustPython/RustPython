@@ -620,3 +620,60 @@ def check_interpreter_clinic():
 
 
 check_interpreter_clinic()
+
+
+def names(xs):
+    return {c.__name__ for c in xs}
+
+
+# Heap subclasses of a static type stay on the creating interpreter's list.
+main_before = names(int.__subclasses__())
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+class SubInt(int):
+    pass
+assert 'SubInt' in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+    assert "SubInt" not in names(int.__subclasses__())
+    assert names(int.__subclasses__()) == main_before
+
+    class MainSub(int):
+        pass
+
+    res = _interpreters.exec(
+        interp,
+        """
+assert 'MainSub' not in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert "SubInt" not in names(int.__subclasses__())
+assert "MainSub" in names(int.__subclasses__())
+
+
+# Static-to-static links are recreated for a fresh interpreter.
+assert int in object.__subclasses__()
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+assert int in object.__subclasses__()
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+
+
+# Main still works after destroy.
+list(int.__subclasses__())
+int.__mro__
+(1).__class__
