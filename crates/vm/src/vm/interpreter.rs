@@ -898,6 +898,7 @@ impl VirtualMachine {
 
         // Analog of `_PyStaticType_FiniBuiltin` / `clear_tp_subclasses`.
         vm.state.types.clear_subclasses();
+        vm.state.types.cache.clear();
 
         // CPython clears low-level cross-interpreter container data from
         // _PyAtExit_Fini(), after Python atexit callbacks and module

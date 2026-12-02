@@ -126,12 +126,14 @@ pub(crate) struct StaticTypesState {
     /// the vec may grow, but boxes are never moved or removed.
     #[allow(clippy::vec_box)]
     initialized: PyMutex<Vec<Box<ManagedStaticTypeState>>>,
+    pub(crate) cache: TypeCache,
 }
 
 impl Default for StaticTypesState {
     fn default() -> Self {
         Self {
             initialized: PyMutex::new(Vec::new()),
+            cache: TypeCache::default(),
         }
     }
 }
@@ -236,8 +238,8 @@ struct TypeCacheEntry {
     name: AtomicPtr<PyStrInterned>,
     /// Cached lookup result as raw pointer. null = empty.
     /// The cache holds a **borrowed** pointer (no refcount increment).
-    /// Safety: `type_cache_clear()` nullifies all entries during GC,
-    /// and `type_cache_clear_version()` nullifies entries when a type
+    /// Safety: `TypeCache::clear()` nullifies all entries during GC,
+    /// and `TypeCache::clear_version()` nullifies entries when a type
     /// is modified — both before the source dict entry is removed.
     /// Types are always part of reference cycles (via `mro` self-reference)
     /// so they are always collected by the cyclic GC (never refcount-freed).
@@ -325,19 +327,23 @@ impl TypeCacheEntry {
     }
 }
 
-// std::sync::LazyLock is used here (not crate::common::lock::LazyLock)
-// because TYPE_CACHE is a global shared across test threads. The common
-// LazyLock delegates to LazyCell in non-threading mode, which is !Sync.
-static TYPE_CACHE: std::sync::LazyLock<Box<[TypeCacheEntry]>> = std::sync::LazyLock::new(|| {
-    (0..TYPE_CACHE_SIZE)
-        .map(|_| TypeCacheEntry::new())
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
-});
+/// Borrowed lookup results never leave the interpreter that owns their
+/// namespace. Type version tags remain globally unique.
+pub(crate) struct TypeCache {
+    entries: Box<[TypeCacheEntry]>,
+    clearing: AtomicBool,
+}
 
-/// When true, find_name_in_mro skips populating the cache.
-/// Set during GC's type_cache_clear to prevent re-population from drops.
-static TYPE_CACHE_CLEARING: AtomicBool = AtomicBool::new(false);
+impl Default for TypeCache {
+    fn default() -> Self {
+        Self {
+            entries: (0..TYPE_CACHE_SIZE)
+                .map(|_| TypeCacheEntry::new())
+                .collect(),
+            clearing: AtomicBool::new(false),
+        }
+    }
+}
 
 /// MCACHE_HASH: XOR of version and name pointer hash, masked to cache size.
 #[inline]
@@ -346,55 +352,53 @@ fn type_cache_hash(version: u32, name: &'static PyStrInterned) -> usize {
     ((version ^ name_hash) as usize) & TYPE_CACHE_MASK
 }
 
-/// Invalidate cache entries for a specific version tag.
-/// Called from modified() when a type is changed.
-fn type_cache_clear_version(version: u32) {
-    for entry in TYPE_CACHE.iter() {
-        if entry.version.load(Ordering::Relaxed) == version {
-            entry.begin_write();
+impl TypeCache {
+    /// Invalidate cache entries for a specific version tag.
+    /// Called from modified() when a type is changed.
+    fn clear_version(&self, version: u32) {
+        for entry in &self.entries {
             if entry.version.load(Ordering::Relaxed) == version {
-                entry.version.store(0, Ordering::Release);
-                entry.clear_value();
+                entry.begin_write();
+                if entry.version.load(Ordering::Relaxed) == version {
+                    entry.version.store(0, Ordering::Release);
+                    entry.clear_value();
+                }
+                entry.end_write();
             }
+        }
+    }
+
+    /// Clear all method cache entries (_PyType_ClearCache).
+    /// Called during GC collection to nullify borrowed pointers before
+    /// the collector breaks cycles.
+    ///
+    /// Sets `clearing` to suppress cache re-population during the
+    /// entire operation, preventing concurrent lookups from repopulating
+    /// entries while we're clearing them.
+    pub(crate) fn clear(&self) {
+        self.clearing.store(true, Ordering::Release);
+        for entry in &self.entries {
+            entry.begin_write();
+            entry.version.store(0, Ordering::Release);
+            entry.clear_value();
             entry.end_write();
         }
+        self.clearing.store(false, Ordering::Release);
     }
-}
 
-/// Clear all method cache entries (_PyType_ClearCache).
-/// Called during GC collection to nullify borrowed pointers before
-/// the collector breaks cycles.
-///
-/// Sets TYPE_CACHE_CLEARING to suppress cache re-population during the
-/// entire operation, preventing concurrent lookups from repopulating
-/// entries while we're clearing them.
-pub(crate) fn type_cache_clear() {
-    TYPE_CACHE_CLEARING.store(true, Ordering::Release);
-    for entry in TYPE_CACHE.iter() {
-        entry.begin_write();
-        entry.version.store(0, Ordering::Release);
-        entry.clear_value();
-        entry.end_write();
-    }
-    TYPE_CACHE_CLEARING.store(false, Ordering::Release);
-}
-
-/// Repair type-cache SeqLock state in the post-fork child.
-///
-/// If fork happens while a writer holds an entry SeqLock, the child inherits
-/// the odd sequence value with no surviving writer to release it. Clear only
-/// those in-progress entries, matching `_PyTypes_AfterFork()`.
-#[cfg(all(feature = "host_env", unix))]
-pub(crate) unsafe fn type_cache_after_fork() {
-    for entry in TYPE_CACHE.iter() {
-        let seq = entry.sequence.load(Ordering::Relaxed);
-        if (seq & 1) == 0 {
-            continue;
+    /// A vanished fork writer may have left its sequence odd.
+    #[cfg(all(feature = "host_env", unix))]
+    pub(crate) unsafe fn after_fork(&self) {
+        for entry in &self.entries {
+            if (entry.sequence.load(Ordering::Relaxed) & 1) == 0 {
+                continue;
+            }
+            entry.value.store(core::ptr::null_mut(), Ordering::Relaxed);
+            entry.name.store(core::ptr::null_mut(), Ordering::Relaxed);
+            entry.version.store(0, Ordering::Relaxed);
+            entry.sequence.store(0, Ordering::Relaxed);
         }
-        entry.value.store(core::ptr::null_mut(), Ordering::Relaxed);
-        entry.name.store(core::ptr::null_mut(), Ordering::Relaxed);
-        entry.version.store(0, Ordering::Relaxed);
-        entry.sequence.store(0, Ordering::Relaxed);
+        self.clearing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1050,7 +1054,9 @@ impl PyType {
         self.tp_version_tag.store(0, Ordering::SeqCst);
         // Nullify borrowed pointers in cache entries for this version
         // so they don't dangle after the dict is modified.
-        type_cache_clear_version(old_version);
+        crate::vm::thread::try_with_current_vm(|vm| {
+            vm.state.types.cache.clear_version(old_version);
+        });
         if let Some(ext) = self.heaptype_ext.as_ref() {
             ext.specialization_cache.invalidate_for_type_modified();
         }
@@ -1658,10 +1664,11 @@ impl PyType {
         #[cfg(all(feature = "threading", debug_assertions))]
         crate::vm::thread::debug_assert_current_thread_attached();
 
+        let cache = &vm.state.types.cache;
         let version = self.tp_version_tag.load(Ordering::Acquire);
         if version != 0 {
             let idx = type_cache_hash(version, name);
-            let entry = &TYPE_CACHE[idx];
+            let entry = &cache.entries[idx];
             let name_ptr = name as *const _ as *mut _;
             loop {
                 let seq1 = entry.begin_read();
@@ -1697,11 +1704,11 @@ impl PyType {
             };
             let result = self.find_name_in_mro_uncached(name);
             if assigned != 0
-                && !TYPE_CACHE_CLEARING.load(Ordering::Acquire)
+                && !cache.clearing.load(Ordering::Acquire)
                 && self.tp_version_tag.load(Ordering::Acquire) == assigned
             {
                 let idx = type_cache_hash(assigned, name);
-                let entry = &TYPE_CACHE[idx];
+                let entry = &cache.entries[idx];
                 let name_ptr = name as *const _ as *mut _;
                 entry.begin_write();
                 entry.version.store(0, Ordering::Release);
@@ -1869,34 +1876,37 @@ impl PyType {
     /// Check if attribute exists in MRO, using method cache for fast check.
     /// Unlike find_name_in_mro, avoids cloning the value on cache hit.
     fn has_name_in_mro(&self, name: &'static PyStrInterned) -> bool {
-        #[cfg(all(feature = "threading", debug_assertions))]
-        crate::vm::thread::debug_assert_current_thread_attached();
+        crate::vm::thread::try_with_current_vm(|vm| {
+            #[cfg(all(feature = "threading", debug_assertions))]
+            crate::vm::thread::debug_assert_current_thread_attached();
 
-        let version = self.tp_version_tag.load(Ordering::Acquire);
-        if version != 0 {
-            let idx = type_cache_hash(version, name);
-            let entry = &TYPE_CACHE[idx];
-            let name_ptr = name as *const _ as *mut _;
-            loop {
-                let seq1 = entry.begin_read();
-                if entry.matching_version(&self.tp_version_tag).is_none()
-                    || !core::ptr::eq(entry.name.load(Ordering::Relaxed), name_ptr)
-                {
-                    break;
-                }
-                let ptr = entry.value.load(Ordering::Acquire);
-                if entry.end_read(seq1) {
-                    if !ptr.is_null() {
-                        return true;
+            let version = self.tp_version_tag.load(Ordering::Acquire);
+            if version != 0 {
+                let idx = type_cache_hash(version, name);
+                let entry = &vm.state.types.cache.entries[idx];
+                let name_ptr = name as *const _ as *mut _;
+                loop {
+                    let seq1 = entry.begin_read();
+                    if entry.matching_version(&self.tp_version_tag).is_none()
+                        || !core::ptr::eq(entry.name.load(Ordering::Relaxed), name_ptr)
+                    {
+                        break;
                     }
-                    break;
+                    let ptr = entry.value.load(Ordering::Acquire);
+                    if entry.end_read(seq1) {
+                        if !ptr.is_null() {
+                            return Some(true);
+                        }
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
-        }
 
-        // Cache miss — use find_name_in_mro which populates cache
-        self.find_name_in_mro(name).is_some()
+            None
+        })
+        .flatten()
+        .unwrap_or_else(|| self.find_name_in_mro(name).is_some())
     }
 
     pub fn get_attributes(&self, ctx: &Context) -> PyAttributes {

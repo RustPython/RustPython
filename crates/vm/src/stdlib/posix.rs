@@ -779,7 +779,10 @@ pub mod module {
         crate::object::reset_weakref_locks_after_fork();
 
         // Repair any type-cache entries left mid-update at fork time.
-        unsafe { crate::builtins::type_::type_cache_after_fork() };
+        // Fork copies every interpreter, so repair each cache.
+        for state in crate::vm::runtime::live_interpreter_states() {
+            unsafe { state.types.cache.after_fork() };
+        }
 
         // Reset QSBR: dead parent threads' slots would stall reclamation
         // forever, and retired memory can be freed immediately in the
