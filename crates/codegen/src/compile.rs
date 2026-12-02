@@ -5968,22 +5968,19 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    // Python/compile.c _PyCompile_MaybeAddStaticAttributeToClass
+    // CPython searches suspended units (c_stack), not the active unit (u).
     fn maybe_add_static_attribute_to_class(&mut self, value: &ast::Expr, attr: &str) {
         if !matches!(value, ast::Expr::Name(n) if n.id.as_str() == "self") {
             return;
         }
-        if let Some(class_unit) = self
+        if let Some(attributes) = self
             .code_stack
             .iter_mut()
             .rev()
-            .find(|unit| unit.static_attributes.is_some())
+            .skip(1)
+            .find_map(|unit| unit.static_attributes.as_mut())
         {
-            class_unit
-                .static_attributes
-                .as_mut()
-                .unwrap()
-                .insert(attr.to_owned());
+            attributes.insert(attr.to_owned());
         }
     }
 
@@ -26571,6 +26568,44 @@ class C:
             )),
             "expected nested function static attributes in class consts"
         );
+    }
+
+    #[test]
+    fn static_attributes_belong_to_the_nearest_suspended_class() {
+        let code = compile_exec(
+            "\
+class Outer:
+    self.body_attr = 1
+
+    class Inner:
+        self.inner_body_attr = 2
+
+        def method(self):
+            self.method_attr = 3
+
+class Top:
+    self.top_body_attr = 4
+",
+        );
+
+        for (class, attrs) in [
+            ("Outer", &["inner_body_attr"][..]),
+            ("Inner", &["method_attr"][..]),
+            ("Top", &[][..]),
+        ] {
+            let class_code = find_code(&code, class).expect("missing class code");
+            assert!(
+                class_code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Tuple { elements }
+                        if elements.len() == attrs.len()
+                            && elements.iter().zip(attrs).all(|(element, attr)| matches!(
+                                element, ConstantData::Str { value } if value.as_str() == Ok(*attr)
+                            ))
+                )),
+                "wrong static attributes for {class}"
+            );
+        }
     }
 
     #[test]
