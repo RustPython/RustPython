@@ -60,7 +60,7 @@ impl From<CompileError> for VmCompileError {
 impl fmt::Display for VmCompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exception(_) => f.write_str("AST validation raised an exception"),
+            Self::Exception(_) => f.write_str("compilation raised an exception"),
             Self::Compile(err) => err.fmt(f),
             Self::Warning(_) => f.write_str("compiler warning raised as an exception"),
         }
@@ -1028,6 +1028,67 @@ impl VirtualMachine {
         }
     }
 
+    /// CPython's _PyErr_EmitSyntaxWarning promotes only SyntaxWarning to
+    /// SyntaxError, retaining the compiler's full range and original message.
+    #[cfg(all(feature = "parser", feature = "compiler"))]
+    pub(crate) fn codegen_syntax_warning_handler<'a>(
+        &'a self,
+        filename: &'a Py<PyStr>,
+        module: Option<&'a PyObject>,
+        escalated: &'a core::cell::Cell<Option<PyBaseExceptionRef>>,
+    ) -> impl FnMut(
+        compiler::core::SourceLocationRange,
+        String,
+    ) -> Result<(), compiler::codegen::error::CodegenError>
+    + 'a {
+        move |location, message| {
+            let message = self.ctx.new_str(message);
+            let lineno = usize::try_from(location.line).unwrap_or(0);
+            crate::warn::warn_explicit(
+                Some(self.ctx.exceptions.syntax_warning.to_owned()),
+                message.as_object().to_owned(),
+                filename.to_owned(),
+                lineno,
+                module.map(ToOwned::to_owned),
+                self.ctx.none(),
+                None,
+                None,
+                self,
+            )
+            .map_err(|exception| {
+                let exception = if exception.fast_isinstance(self.ctx.exceptions.syntax_warning) {
+                    let text = self
+                        .fsencode(filename)
+                        .ok()
+                        .and_then(|path| self.program_text_with_newlines(path, lineno, true))
+                        .map_or_else(|| self.ctx.none(), |line| self.ctx.new_str(line).into());
+                    let details = self.ctx.new_tuple(vec![
+                        filename.to_owned().into(),
+                        self.ctx.new_int(location.line).into(),
+                        self.ctx.new_int(i64::from(location.col) + 1).into(),
+                        text,
+                        self.ctx.new_int(location.end_line).into(),
+                        self.ctx.new_int(i64::from(location.end_col) + 1).into(),
+                    ]);
+                    self.new_exception(
+                        self.ctx.exceptions.syntax_error.to_owned(),
+                        vec![message.into(), details.into()],
+                    )
+                } else {
+                    exception
+                };
+                escalated.set(Some(exception));
+                // Recovered below via `escalated`; this marker only aborts codegen.
+                compiler::codegen::error::CodegenError {
+                    location: None,
+                    end_location: None,
+                    error: compiler::codegen::error::CodegenErrorType::SyntaxError(String::new()),
+                    source_path: filename.to_string_lossy().into_owned(),
+                }
+            })
+        }
+    }
+
     fn compile_after_parser_warnings_object(
         &self,
         source: &str,
@@ -1047,27 +1108,9 @@ impl VirtualMachine {
             module,
             matches!(mode, compiler::Mode::Exec),
             |runtime| {
-                // A warning the filter escalates to an exception is stashed here so
-                // its precise category survives; codegen only sees an abort marker.
-                let escalated: core::cell::Cell<Option<CompileWarningError>> =
-                    core::cell::Cell::new(None);
-                let mut syntax_warning_handler = |location, message| {
-                    escape_warnings::warn_syntax_at_location(
-                        filename, module, location, message, self,
-                    )
-                    .map_err(|warning| {
-                        escalated.set(Some(warning));
-                        // Recovered below via `escalated`, so this is never surfaced.
-                        compiler::codegen::error::CodegenError {
-                            location: Some(location),
-                            end_location: None,
-                            error: compiler::codegen::error::CodegenErrorType::SyntaxError(
-                                String::new(),
-                            ),
-                            source_path: source_path.to_string(),
-                        }
-                    })
-                };
+                let escalated = core::cell::Cell::new(None);
+                let mut syntax_warning_handler =
+                    self.codegen_syntax_warning_handler(filename, module, &escalated);
                 let result = compiler::compile_with_name_provider(
                     source,
                     mode,
@@ -1077,7 +1120,7 @@ impl VirtualMachine {
                     Some(runtime),
                 );
                 match escalated.take() {
-                    Some(warning) => Err(VmCompileError::Warning(warning)),
+                    Some(warning) => Err(VmCompileError::Exception(warning)),
                     None => result.map_err(VmCompileError::Compile),
                 }
             },
@@ -1732,37 +1775,6 @@ mod escape_warnings {
             vm,
         )
         .map_err(|err| compile_warning_error(err, source, filename, original_filename, offset))
-    }
-
-    pub(super) fn warn_syntax_at_location(
-        filename: &Py<PyStr>,
-        module: Option<&PyObject>,
-        location: compiler::core::SourceLocation,
-        message: String,
-        vm: &VirtualMachine,
-    ) -> Result<(), CompileWarningError> {
-        let fname = filename.to_owned();
-        let message = vm.ctx.new_str(message);
-        warn::warn_explicit(
-            Some(vm.ctx.exceptions.syntax_warning.to_owned()),
-            message.into(),
-            fname,
-            location.line.get(),
-            module.map(ToOwned::to_owned),
-            vm.ctx.none(),
-            None,
-            None,
-            vm,
-        )
-        .map_err(|exception| CompileWarningError {
-            exception,
-            filename: filename.to_string_lossy().into_owned(),
-            original_filename: Some(filename.to_owned()),
-            lineno: location.line.get(),
-            offset: location.character_offset.get(),
-            replacement: None,
-            diagnostic_text: None,
-        })
     }
 
     fn is_ascii_identifier_char(byte: u8) -> bool {
@@ -3791,6 +3803,34 @@ mod escape_warnings {
                     .as_wtf8()
                     .to_string()
             })
+        }
+
+        #[test]
+        fn promoted_codegen_warning_has_syntax_error_location_arguments() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                install_syntax_warning_error_filter(vm);
+                let source = "é; x is (\n    3\n)";
+                let err = vm
+                    .compile(source, compiler::Mode::Exec, "<warning-probe>")
+                    .expect_err("expected compiler SyntaxWarning");
+                let exception = err.into_pyexception(vm, Some(source));
+                assert!(exception.fast_isinstance(vm.ctx.exceptions.syntax_error));
+                let args = exception.args();
+                assert_eq!(args.as_slice().len(), 2);
+                let details = args.as_slice()[1].downcast_ref::<PyTuple>().unwrap();
+                let expected = vm.ctx.new_tuple(vec![
+                    vm.ctx.new_str("<warning-probe>").into(),
+                    vm.ctx.new_int(1).into(),
+                    vm.ctx.new_int(5).into(),
+                    vm.ctx.none(),
+                    vm.ctx.new_int(3).into(),
+                    vm.ctx.new_int(2).into(),
+                ]);
+                assert!(
+                    vm.bool_eq(details.as_object(), expected.as_object())
+                        .unwrap()
+                );
+            });
         }
 
         fn compile_error_message(source: &str) -> String {
