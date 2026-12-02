@@ -4822,11 +4822,6 @@ fn const_folding_safe_mod(left: &ConstantData, right: &ConstantData) -> Option<C
     }
 }
 
-/// flowgraph.c eval_const_binop complex result construction
-fn eval_const_complex_const(value: Complex<f64>) -> Option<ConstantData> {
-    (value.re.is_finite() && value.im.is_finite()).then_some(ConstantData::Complex { value })
-}
-
 /// flowgraph.c eval_const_binop complex operations
 fn eval_const_complex_binop(
     left: Complex<f64>,
@@ -4849,35 +4844,18 @@ fn eval_const_complex_binop(
             Complex::new(re, im)
         }
         BinOp::Power => {
-            if left == Complex::new(0.0, 0.0) {
-                if right.im != 0.0 || right.re < 0.0 {
-                    return None;
-                }
-
-                return eval_const_complex_const(if right.re == 0.0 {
-                    Complex::new(1.0, 0.0)
-                } else {
-                    Complex::new(0.0, 0.0)
-                });
+            let (re, im) =
+                rustpython_literal::complex::power((left.re, left.im), (right.re, right.im))?;
+            // Keep nonfinite powers at runtime, where floating-point errors
+            // are handled; successful finite results may be folded.
+            if !re.is_finite() || !im.is_finite() {
+                return None;
             }
-
-            if right.im == 0.0
-                && right.re.fract() == 0.0
-                && right.re >= f64::from(i32::MIN)
-                && right.re <= f64::from(i32::MAX)
-            {
-                left.powi(right.re as i32)
-            } else {
-                left.powc(right)
-            }
+            Complex::new(re, im)
         }
         _ => return None,
     };
-    if matches!(op, BinOp::Power) {
-        eval_const_complex_const(value)
-    } else {
-        Some(ConstantData::Complex { value })
-    }
+    Some(ConstantData::Complex { value })
 }
 
 // Python keeps real/complex operands distinct; coercing the real operand to

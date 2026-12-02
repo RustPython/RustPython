@@ -164,8 +164,6 @@ fn to_op_complex(value: &PyObject, vm: &VirtualMachine) -> PyResult<Option<Compl
     Ok(r)
 }
 
-const ONE: Complex64 = Complex64::new(1.0, 0.0);
-
 fn prod(a: Complex64, b: Complex64) -> Complex64 {
     let (re, im) = rustpython_literal::complex::multiply((a.re, a.im), (b.re, b.im));
     Complex64::new(re, im)
@@ -184,75 +182,18 @@ fn inner_div(v1: Complex64, v2: Complex64, vm: &VirtualMachine) -> PyResult<Comp
     quot(v1, v2).ok_or_else(|| vm.new_zero_division_error("division by zero"))
 }
 
-/// Raise to a non-negative integer power by repeated squaring.
-fn pow_unsigned(x: Complex64, n: u32) -> Complex64 {
-    let mut r = ONE;
-    let mut p = x;
-    let mut mask = 1u32;
-    while mask > 0 && n >= mask {
-        if n & mask != 0 {
-            r = prod(r, p);
-        }
-        mask <<= 1;
-        p = prod(p, p);
-    }
-    r
-}
-
-/// Raise to an integer power. `None` stands for zero raised to a negative one.
-fn powi(x: Complex64, n: i32) -> Option<Complex64> {
-    if n > 0 {
-        Some(pow_unsigned(x, n as u32))
-    } else {
-        quot(ONE, pow_unsigned(x, n.unsigned_abs()))
-    }
-}
-
 pub(crate) fn complex_pow(
     v1: Complex64,
     v2: Complex64,
     vm: &VirtualMachine,
 ) -> PyResult<Complex64> {
-    // A small integer power is reached by multiplying, which stays exact
-    // where going through the polar form would not.
-    let exponent = v2.re as i32;
-    let result = if v2.im == 0.0 && v2.re == f64::from(exponent) && v2.re.abs() <= 100.0 {
-        powi(v1, exponent)
-    } else if v1.is_zero() && (v2.im != 0.0 || v2.re < 0.0) {
-        None
-    } else {
-        Some(powc(v1, v2))
-    };
-
-    let Some(result) = result else {
+    let Some((re, im)) = rustpython_literal::complex::power((v1.re, v1.im), (v2.re, v2.im)) else {
         return Err(vm.new_zero_division_error("zero to a negative or complex power"));
     };
-    if result.re.is_infinite() || result.im.is_infinite() {
+    if re.is_infinite() || im.is_infinite() {
         return Err(vm.new_overflow_error("complex exponentiation"));
     }
-    Ok(result)
-}
-
-/// Raise to a power through the polar form.
-fn powc(a: Complex64, exp: Complex64) -> Complex64 {
-    if exp.is_zero() {
-        return ONE;
-    }
-    if a.is_zero() {
-        return Complex64::new(0.0, 0.0);
-    }
-
-    let magnitude = a.norm();
-    let angle = a.arg();
-    let mut len = magnitude.powf(exp.re);
-    let mut phase = angle * exp.re;
-    // An exponent with no imaginary part leaves these alone, and reaching for
-    // them anyway would turn an infinite magnitude into a nan.
-    if exp.im != 0.0 {
-        len *= (-angle * exp.im).exp();
-        phase += exp.im * magnitude.ln();
-    }
-    Complex64::new(len * phase.cos(), len * phase.sin())
+    Ok(Complex64::new(re, im))
 }
 
 /// Whether underscore validation rejects the literal, including an embedded

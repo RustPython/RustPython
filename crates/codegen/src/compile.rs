@@ -30769,6 +30769,45 @@ zero = 0j ** 2
     }
 
     #[test]
+    fn complex_power_folding_uses_cpython_integer_cutoff_and_reciprocal() {
+        // CPython uses c_powi through |exponent| == 100, then switches
+        // to the polar formula (with a small but nonzero real residual).
+        for (expression, check) in [
+            (
+                "2j ** 100",
+                (|re: f64, im: f64| re == 2.0f64.powi(100) && im.to_bits() == 0)
+                    as fn(f64, f64) -> bool,
+            ),
+            ("2j ** 101", |re, im| {
+                re != 0.0 && (im / 2.0f64.powi(101) - 1.0).abs() < 1e-14
+            }),
+            ("2j ** -101", |re, im| {
+                re != 0.0 && (im / -2.0f64.powi(-101) - 1.0).abs() < 1e-14
+            }),
+            ("(1 + 2j) ** -3", |re, im| {
+                re.to_bits() == 0xbfb6_872b_020c_49bb && im.to_bits() == 0x3f90_624d_d2f1_a9fc
+            }),
+        ] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold"
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Complex { value } if check(value.re, value.im)
+                )),
+                "{expression}: {:?}",
+                code.constants.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn folded_nan_constants_are_not_deduplicated_like_cpython() {
         let code = compile_exec(
             "\
@@ -30792,16 +30831,16 @@ def f():
     }
 
     #[test]
-    fn zero_complex_power_exception_constants_do_not_fold() {
-        let code = compile_exec("value = 0j ** (3 - 2j)\n");
-
-        assert!(
-            code.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
-            "zero complex to complex power should stay runtime so ZeroDivisionError is preserved, got instructions={:?}",
-            code.instructions
-        );
+    fn complex_power_exception_constants_do_not_fold() {
+        for expression in ["0j ** (3 - 2j)", "0j ** -101", "(1e200 + 1j) ** 5"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must stay at runtime to raise its exception"
+            );
+        }
     }
 
     #[test]
