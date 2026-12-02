@@ -242,7 +242,7 @@ pub unsafe fn install_handler(signalnum: i32, handler: sighandler_t) -> io::Resu
 
 #[cfg(any(unix, windows))]
 pub fn raise_signal(signalnum: i32) -> io::Result<()> {
-    unsafe { libc::raise(signalnum) }.check_libc_zero()
+    unsafe { crate::suppress_iph!(libc::raise(signalnum)) }.check_libc_zero()
 }
 
 #[cfg(unix)]
