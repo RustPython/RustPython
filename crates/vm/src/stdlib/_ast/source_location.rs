@@ -1,6 +1,7 @@
 //! Per-conversion coordinates for Python AST input and output.
 
 use crate::{PyResult, VirtualMachine};
+use alloc::collections::BTreeSet;
 use core::{cell::RefCell, ops::Deref};
 use ruff_python_ast::{AtomicNodeIndex, NodeIndex};
 use ruff_text_size::TextRange;
@@ -10,6 +11,7 @@ pub(super) struct AstSourceContext {
     source_file: SourceFile,
     // Outbound parser AST conversion never allocates a metadata table.
     locations: RefCell<Option<AstLocations>>,
+    formatted_values: RefCell<BTreeSet<u32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +33,7 @@ impl AstSourceContext {
         Self {
             source_file,
             locations: RefCell::new(None),
+            formatted_values: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -52,6 +55,20 @@ impl AstSourceContext {
             range,
             index: NodeIndex::from(id),
         })
+    }
+
+    // Ruff has no standalone FormattedValue expression. Remember which
+    // singleton f-strings stand in for one during Python AST conversion.
+    pub(super) fn mark_formatted_value(&self, range: AstNodeRange) {
+        if let Some(id) = range.index.as_u32() {
+            self.formatted_values.borrow_mut().insert(id);
+        }
+    }
+
+    pub(super) fn is_formatted_value(&self, index: NodeIndex) -> bool {
+        index
+            .as_u32()
+            .is_some_and(|id| self.formatted_values.borrow().contains(&id))
     }
 
     pub(super) fn location(&self, index: NodeIndex) -> Option<SourceLocationRange> {

@@ -394,3 +394,19 @@ for input_tree in (source, plain):
     assert isinstance(value, ast.BinOp)
     assert isinstance(value.left, ast.Constant)
     assert value.left.value == -int(huge)
+
+# A FormattedValue represented internally by a singleton f-string must not
+# acquire a second JoinedStr on an optimized AST round trip.
+for fstring_source in ("f'{value}'", "f'{value=}'", "'x' f'{value!r:>8}y'"):
+    original = ast.parse(fstring_source, mode="eval")
+    formatted_value = next(
+        part for part in original.body.values if isinstance(part, ast.FormattedValue)
+    )
+    for tree in (original, ast.Expression(body=formatted_value)):
+        for optimization in (0, 1, 2):
+            result = compile(
+                tree, "<fstring>", "eval", ast.PyCF_OPTIMIZED_AST, optimize=optimization
+            )
+            assert ast.compare(tree, result, compare_attributes=True), ast.dump(result)
+    # A real one-element JoinedStr must stay a JoinedStr.
+    assert isinstance(original.body, ast.JoinedStr)
