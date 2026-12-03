@@ -20,6 +20,8 @@ from update_lib.cmd_migrate import (
     patch_single_content,
     retire_legacy_paths,
 )
+from update_lib.cmd_todo import get_original_files, get_untracked_files
+from update_lib.file_utils import compare_paths
 from update_lib.patch_spec import (
     CANONICAL_LOAD_TESTS,
     COMMENT,
@@ -1288,6 +1290,59 @@ class TestMigratePackage(unittest.TestCase):
     def test_unmarked_syntax_error_prevents_all_writes(self):
         (self.src / "broken.py").write_text("class :\n")
         self.assert_rejected()
+
+
+class TestCacheInventory(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = pathlib.Path(temporary)
+        self.cpython = self.root / "cpython"
+        self.source = self.cpython / "Lib"
+        self.destination = self.root / "Lib"
+        self.source.mkdir(parents=True)
+        self.destination.mkdir()
+
+    def write(self, root, relative, content=b"fixture"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    def test_ignore_only_cache_directories_in_upstream_inventory(self):
+        for relative in (
+            "__pycache__/module.cpython-315.pyc",
+            "assets/__pycache__/nested.cpython-315.pyc",
+            "assets/files/__pycache__",
+            "assets/fixture.pyc",
+            "test/test_example.py",
+        ):
+            self.write(self.source, relative)
+        self.write(self.destination, "assets/files/__pycache__/module.cpython-315.pyc")
+        expected = ["assets/files/__pycache__", "assets/fixture.pyc"]
+        self.assertEqual(
+            get_untracked_files(str(self.cpython), str(self.destination)),
+            [str(pathlib.Path(path)) for path in expected],
+        )
+
+    def test_original_file_named_like_a_cache_is_not_ignored(self):
+        self.write(self.destination, "__pycache__")
+        self.write(self.source, "__pycache__/module.cpython-315.pyc")
+        self.assertEqual(
+            get_original_files(str(self.cpython), str(self.destination)),
+            ["__pycache__"],
+        )
+
+    def test_directory_comparison_distinguishes_cache_and_fixture(self):
+        for root in (self.source, self.destination):
+            self.write(root, "package/__pycache__")
+        self.write(self.source, "__pycache__/module.cpython-315.pyc", b"old")
+        self.write(self.destination, "__pycache__/other.cpython-315.pyc", b"new")
+        self.assertTrue(compare_paths(self.source, self.destination))
+        (self.destination / "package/__pycache__").unlink()
+        self.assertFalse(compare_paths(self.source, self.destination))
+        self.write(self.destination, "package/__pycache__/module.cpython-315.pyc")
+        self.assertFalse(compare_paths(self.source, self.destination))
+        (self.source / "package/__pycache__").unlink()
+        self.assertTrue(compare_paths(self.source, self.destination))
 
 
 if __name__ == "__main__":

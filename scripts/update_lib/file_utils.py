@@ -239,17 +239,24 @@ def _files_are_same(left: pathlib.Path, right: pathlib.Path) -> bool:
 
 def _dircmp_is_same(dcmp: filecmp.dircmp) -> bool:
     """Recursively check if two directories are identical."""
-    if dcmp.left_only or dcmp.right_only or dcmp.common_funny:
+    left = pathlib.Path(dcmp.left)
+    right = pathlib.Path(dcmp.right)
+    if (
+        any(
+            name != "__pycache__" or not (directory / name).is_dir()
+            for directory, names in ((left, dcmp.left_only), (right, dcmp.right_only))
+            for name in names
+        )
+        or dcmp.common_funny
+    ):
         return False
 
     for name in dcmp.common_files:
-        if not _files_are_same(
-            pathlib.Path(dcmp.left) / name, pathlib.Path(dcmp.right) / name
-        ):
+        if not _files_are_same(left / name, right / name):
             return False
 
-    for subdir in dcmp.subdirs.values():
-        if not _dircmp_is_same(subdir):
+    for name, subdir in dcmp.subdirs.items():
+        if name != "__pycache__" and not _dircmp_is_same(subdir):
             return False
 
     return True
@@ -265,7 +272,10 @@ def compare_paths(cpython_path: pathlib.Path, local_path: pathlib.Path) -> bool:
             return local_path.is_file() and _files_are_same(cpython_path, local_path)
         if not cpython_path.is_dir() or not local_path.is_dir():
             return False
-        return _dircmp_is_same(filecmp.dircmp(cpython_path, local_path))
+        # filecmp ignores every entry named __pycache__; only directories
+        # with that name should be treated as generated.
+        ignore = [name for name in filecmp.DEFAULT_IGNORES if name != "__pycache__"]
+        return _dircmp_is_same(filecmp.dircmp(cpython_path, local_path, ignore=ignore))
     except OSError:
         return False
 
