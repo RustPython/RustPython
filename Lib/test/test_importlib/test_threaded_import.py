@@ -154,7 +154,6 @@ class ThreadedImportTests(unittest.TestCase):
         finally:
             sys.meta_path.remove(finder)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; maybe hang?
     @support.bigmemtest(size=50, memuse=76*2**20, dry_run=False)
     def test_parallel_path_hooks(self, size):
         # Here the Finder instance is only used to check concurrent calls
