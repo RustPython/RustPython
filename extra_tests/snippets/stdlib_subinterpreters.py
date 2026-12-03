@@ -749,3 +749,54 @@ assert id(int.__add__) != {main_add_id}
 finally:
     _interpreters.destroy(interp)
 assert int.__add__(1, 2) == 3
+
+
+# Per-interpreter weakrefs to static types.
+import weakref
+
+main_int_ref = weakref.ref(int)
+main_int_proxy = weakref.proxy(int)
+main_ref_ids = [id(x) for x in weakref.getweakrefs(int)]
+main_count = weakref.getweakrefcount(int)
+assert main_int_ref() is int
+assert weakref.ref(int) is main_int_ref
+assert id(main_int_ref) in main_ref_ids
+
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+import os
+import weakref
+
+r = weakref.ref(int)
+assert r() is int
+assert r is weakref.ref(int)
+assert id(r) != {id(main_int_ref)}
+child_ids = [id(x) for x in weakref.getweakrefs(int)]
+assert all(i not in child_ids for i in {main_ref_ids})
+p = weakref.proxy(int)
+assert id(p) != {id(main_int_proxy)}
+
+def cb(wr, _exit=os._exit):
+    _exit(3)
+cb_ref = weakref.ref(int, cb)
+assert any(
+    x.__callback__ is cb
+    for x in weakref.getweakrefs(int)
+    if isinstance(x, weakref.ref)
+)
+""",
+    )
+    assert res is None, res
+    assert weakref.ref(int) is main_int_ref
+    assert weakref.getweakrefcount(int) == main_count
+    assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids
+finally:
+    _interpreters.destroy(interp)
+
+assert weakref.ref(int) is main_int_ref
+assert weakref.ref(int)() is int
+assert weakref.getweakrefcount(int) == main_count
+assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids

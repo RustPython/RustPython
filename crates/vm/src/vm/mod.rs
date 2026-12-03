@@ -971,7 +971,7 @@ pub struct PyGlobalState {
     pub id_refcount: AtomicI64,
     /// When true, dropping the last ID ref destroys the interpreter.
     pub require_idref: AtomicBool,
-    /// Per-interpreter subclass lists and `tp_dict` for static types.
+    /// Per-interpreter subclass lists, `tp_dict`, and `tp_weaklist` for static types.
     /// Analog of `managed_static_type_state`. Last so the bucket table
     /// outlives other interpreter-owned objects that can still run Python
     /// while this state is dropped.

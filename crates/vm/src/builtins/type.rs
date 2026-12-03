@@ -104,14 +104,16 @@ pub struct PyType {
 /// generic path).
 static NEXT_TYPE_VERSION: AtomicU32 = AtomicU32::new(1);
 
-/// Analog of `managed_static_type_state`: this interpreter's subclass list
-/// and `tp_dict` for one static type.
+/// Analog of `managed_static_type_state`: this interpreter's subclass list,
+/// `tp_dict`, and `tp_weaklist` for one static type.
 pub(crate) struct ManagedStaticTypeState {
     ready: AtomicBool,
     subclasses: PyRwLock<Vec<PyRef<PyWeak>>>,
     /// Unique-initialized to a live dict before `ready` is published;
     /// afterwards only interior-mutated through `TypeNamespace`.
     attributes: OnceCell<TypeNamespace>,
+    /// Per-interpreter list of weakrefs to this static type (`tp_weaklist`).
+    pub(crate) weaklist: crate::object::WeakRefList,
 }
 
 impl Default for ManagedStaticTypeState {
@@ -120,6 +122,7 @@ impl Default for ManagedStaticTypeState {
             ready: AtomicBool::new(false),
             subclasses: PyRwLock::default(),
             attributes: OnceCell::new(),
+            weaklist: crate::object::WeakRefList::default(),
         }
     }
 }
@@ -173,7 +176,7 @@ impl Drop for StaticTypesState {
 impl StaticTypesState {
     /// Slot for `index` (1-based). Existing slots are lock-free.
     #[inline]
-    fn slot(&self, index: u32) -> &ManagedStaticTypeState {
+    pub(crate) fn slot(&self, index: u32) -> &ManagedStaticTypeState {
         debug_assert!(index != 0);
         let i = (index - 1) as usize;
         let (bucket, offset) = static_type_bucket(i);
@@ -244,6 +247,14 @@ impl StaticTypesState {
             {
                 dict.clear();
             }
+        });
+    }
+
+    /// `_PyStaticType_ClearWeakRefs`: unlink leftover weakrefs to static types
+    /// without taking or running callbacks.
+    pub(crate) fn clear_weakrefs(&self) {
+        self.for_each_slot(|slot| {
+            slot.weaklist.clear_refs_no_callbacks();
         });
     }
 }
@@ -1088,12 +1099,16 @@ impl PyType {
             if slot.ready.load(Ordering::Acquire) {
                 return;
             }
-            let Some(weak) = typ
-                .as_object()
-                .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
-            else {
-                return;
-            };
+            // Use this `vm`'s slot, not TLS: interpreter construction may
+            // call us before the VM is current on the thread.
+            let weak = slot.weaklist.add(
+                typ.as_object(),
+                super::PyWeak::static_type().to_owned(),
+                true,
+                false,
+                None,
+                None,
+            );
             slot.attributes
                 .get_or_init(|| TypeNamespace::Dict(vm.ctx.new_dict()));
             let ctx: &'static Context = Context::genesis();
