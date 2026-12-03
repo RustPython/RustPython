@@ -216,6 +216,7 @@ pub struct FutureFeatureError {
 }
 
 impl FutureFeatureError {
+    #[must_use]
     pub fn into_codegen_error(self, source_file: &SourceFile) -> CodegenError {
         let source_code = source_file.to_source_code();
         CodegenError {
