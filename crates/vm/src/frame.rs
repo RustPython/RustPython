@@ -7583,7 +7583,7 @@ impl ExecutingFrame<'_> {
                             }
                             continue;
                         }
-                        if let Some(descr) = cls.get_direct_attr(attr_name) {
+                        if let Some(descr) = cls.get_direct_attr(attr_name, vm) {
                             // Call descriptor __get__ if available
                             // Pass None for obj when self IS its own type (classmethod)
                             let obj_arg = if self_obj.is(start_type.as_object()) {
@@ -7638,7 +7638,7 @@ impl ExecutingFrame<'_> {
                             }
                             continue;
                         }
-                        if let Some(descr) = cls.get_direct_attr(attr_name) {
+                        if let Some(descr) = cls.get_direct_attr(attr_name, vm) {
                             let descr_cls = descr.class();
                             if descr_cls
                                 .slots()

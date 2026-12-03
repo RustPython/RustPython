@@ -1667,14 +1667,14 @@ pub mod sys {
         }
 
         // Remove __dict__ descriptor if present
-        r#type.attributes.remove(identifier!(vm, __dict__));
+        r#type.namespace(vm).remove(identifier!(vm, __dict__));
 
         // Remove __weakref__ descriptor if present
-        r#type.attributes.remove(identifier!(vm, __weakref__));
+        r#type.namespace(vm).remove(identifier!(vm, __weakref__));
 
         // Update slots to notify subclasses and recalculate cached values
-        r#type.update_slot::<true>(identifier!(vm, __dict__), &vm.ctx);
-        r#type.update_slot::<true>(identifier!(vm, __weakref__), &vm.ctx);
+        r#type.update_slot::<true>(identifier!(vm, __dict__), vm);
+        r#type.update_slot::<true>(identifier!(vm, __weakref__), vm);
 
         Ok(())
     }

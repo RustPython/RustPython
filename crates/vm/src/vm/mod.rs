@@ -933,8 +933,6 @@ pub struct PyGlobalState {
     pub global_profile_func: PyMutex<Option<PyObjectRef>>,
     /// Global type mutation/versioning mutex for CPython-style FT type operations.
     pub type_mutex: PyMutex<()>,
-    /// Per-interpreter subclass lists for static types. Analog of `managed_static_type_state`.
-    pub(crate) types: builtins::type_::StaticTypesState,
     /// Object-owned descriptors shared by heap types in this interpreter.
     pub(crate) common_type_descriptors: builtins::type_::CommonTypeDescriptors,
     /// Main thread identifier (pthread_self on Unix)
@@ -973,6 +971,11 @@ pub struct PyGlobalState {
     pub id_refcount: AtomicI64,
     /// When true, dropping the last ID ref destroys the interpreter.
     pub require_idref: AtomicBool,
+    /// Per-interpreter subclass lists and `tp_dict` for static types.
+    /// Analog of `managed_static_type_state`. Last so the bucket table
+    /// outlives other interpreter-owned objects that can still run Python
+    /// while this state is dropped.
+    pub(crate) types: builtins::type_::StaticTypesState,
 }
 
 impl PyGlobalState {

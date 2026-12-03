@@ -539,7 +539,11 @@ impl GcState {
 
         // Clear the method cache to release strong references that
         // might prevent cycle collection (_PyType_ClearCache).
-        crate::builtins::type_::type_cache_clear();
+        // Collection always runs on the current VM, which is this
+        // interpreter's VM (`vm.state.gc.collect*`).
+        crate::vm::thread::try_with_current_vm(|vm| {
+            vm.state.types.cache.clear();
+        });
 
         // Backstop for QSBR reclamation (threads may have missed requests).
         #[cfg(feature = "threading")]

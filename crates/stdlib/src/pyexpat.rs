@@ -116,7 +116,7 @@
 pub(crate) use _pyexpat::module_def;
 
 macro_rules! create_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let attr = $ctx.new_static_getset(
             $name,
             $class,
@@ -124,12 +124,12 @@ macro_rules! create_property {
             move |this: &Py<PyExpatLikeXmlParser>, func: PyObjectRef| *this.$element.write() = func,
         );
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
 macro_rules! create_readonly_int_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let getset = crate::vm::builtins::PyGetSet::new($name, $class, $ctx).with_get(
             move |this: &Py<PyExpatLikeXmlParser>, vm: &VirtualMachine| -> PyObjectRef {
                 vm.ctx.new_int(*this.$element.read()).into()
@@ -137,12 +137,12 @@ macro_rules! create_readonly_int_property {
         );
         let attr = crate::vm::PyRef::new_ref(getset, $ctx.types.getset_type.to_owned(), None);
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
 macro_rules! create_bool_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let attr = $ctx.new_static_getset(
             $name,
             $class,
@@ -157,7 +157,7 @@ macro_rules! create_bool_property {
             },
         );
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
@@ -1365,10 +1365,8 @@ mod _pyexpat {
 
         #[extend_class]
         fn extend_class_with_fields(ctx: &Context, class: &'static Py<PyType>) {
-            let attributes = &class.attributes;
-
-            create_property!(ctx, attributes, "StartElementHandler", class, start_element);
-            create_property!(ctx, attributes, "EndElementHandler", class, end_element);
+            create_property!(ctx, "StartElementHandler", class, start_element);
+            create_property!(ctx, "EndElementHandler", class, end_element);
             let attr = ctx.new_static_getset(
                 "CharacterDataHandler",
                 class,
@@ -1382,129 +1380,54 @@ mod _pyexpat {
                     Ok(())
                 },
             );
-            attributes.insert(ctx.intern_str("CharacterDataHandler"), attr.into());
-            create_property!(ctx, attributes, "EntityDeclHandler", class, entity_decl);
-            create_bool_property!(
-                ctx,
-                attributes,
-                "namespace_prefixes",
-                class,
-                namespace_prefixes
-            );
-            create_bool_property!(
-                ctx,
-                attributes,
-                "ordered_attributes",
-                class,
-                ordered_attributes
-            );
-            create_bool_property!(
-                ctx,
-                attributes,
-                "specified_attributes",
-                class,
-                specified_attributes
-            );
+            class.set_attr(ctx.intern_str("CharacterDataHandler"), attr.into());
+            create_property!(ctx, "EntityDeclHandler", class, entity_decl);
+            create_bool_property!(ctx, "namespace_prefixes", class, namespace_prefixes);
+            create_bool_property!(ctx, "ordered_attributes", class, ordered_attributes);
+            create_bool_property!(ctx, "specified_attributes", class, specified_attributes);
             for name in ["CurrentLineNumber", "ErrorLineNumber"] {
-                create_readonly_int_property!(ctx, attributes, name, class, current_line);
+                create_readonly_int_property!(ctx, name, class, current_line);
             }
             for name in ["CurrentColumnNumber", "ErrorColumnNumber"] {
-                create_readonly_int_property!(ctx, attributes, name, class, current_column);
+                create_readonly_int_property!(ctx, name, class, current_column);
             }
             for name in ["CurrentByteIndex", "ErrorByteIndex"] {
-                create_readonly_int_property!(ctx, attributes, name, class, current_byte_index);
+                create_readonly_int_property!(ctx, name, class, current_byte_index);
             }
             // Additional handlers (stubs for compatibility)
             create_property!(
                 ctx,
-                attributes,
                 "ProcessingInstructionHandler",
                 class,
                 processing_instruction
             );
             create_property!(
                 ctx,
-                attributes,
                 "UnparsedEntityDeclHandler",
                 class,
                 unparsed_entity_decl
             );
-            create_property!(ctx, attributes, "NotationDeclHandler", class, notation_decl);
+            create_property!(ctx, "NotationDeclHandler", class, notation_decl);
             create_property!(
                 ctx,
-                attributes,
                 "StartNamespaceDeclHandler",
                 class,
                 start_namespace_decl
             );
-            create_property!(
-                ctx,
-                attributes,
-                "EndNamespaceDeclHandler",
-                class,
-                end_namespace_decl
-            );
-            create_property!(ctx, attributes, "CommentHandler", class, comment);
-            create_property!(
-                ctx,
-                attributes,
-                "StartCdataSectionHandler",
-                class,
-                start_cdata_section
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "EndCdataSectionHandler",
-                class,
-                end_cdata_section
-            );
-            create_property!(ctx, attributes, "DefaultHandler", class, default);
-            create_property!(
-                ctx,
-                attributes,
-                "DefaultHandlerExpand",
-                class,
-                default_expand
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "NotStandaloneHandler",
-                class,
-                not_standalone
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "ExternalEntityRefHandler",
-                class,
-                external_entity_ref
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "StartDoctypeDeclHandler",
-                class,
-                start_doctype_decl
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "EndDoctypeDeclHandler",
-                class,
-                end_doctype_decl
-            );
-            create_property!(ctx, attributes, "XmlDeclHandler", class, xml_decl);
-            create_property!(ctx, attributes, "ElementDeclHandler", class, element_decl);
-            create_property!(ctx, attributes, "AttlistDeclHandler", class, attlist_decl);
-            create_property!(
-                ctx,
-                attributes,
-                "SkippedEntityHandler",
-                class,
-                skipped_entity
-            );
+            create_property!(ctx, "EndNamespaceDeclHandler", class, end_namespace_decl);
+            create_property!(ctx, "CommentHandler", class, comment);
+            create_property!(ctx, "StartCdataSectionHandler", class, start_cdata_section);
+            create_property!(ctx, "EndCdataSectionHandler", class, end_cdata_section);
+            create_property!(ctx, "DefaultHandler", class, default);
+            create_property!(ctx, "DefaultHandlerExpand", class, default_expand);
+            create_property!(ctx, "NotStandaloneHandler", class, not_standalone);
+            create_property!(ctx, "ExternalEntityRefHandler", class, external_entity_ref);
+            create_property!(ctx, "StartDoctypeDeclHandler", class, start_doctype_decl);
+            create_property!(ctx, "EndDoctypeDeclHandler", class, end_doctype_decl);
+            create_property!(ctx, "XmlDeclHandler", class, xml_decl);
+            create_property!(ctx, "ElementDeclHandler", class, element_decl);
+            create_property!(ctx, "AttlistDeclHandler", class, attlist_decl);
+            create_property!(ctx, "SkippedEntityHandler", class, skipped_entity);
         }
 
         fn encoding_map(

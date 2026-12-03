@@ -325,7 +325,10 @@ impl PyMethodDef {
         // Match PyCFunction_NewEx(meth, type, type_module(type)): snapshot
         // module metadata here so later mutation/deletion remains observable.
         let module = if class.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
-            class.attributes.get(ctx.intern_str("__module__"))
+            crate::vm::thread::try_with_current_vm(|vm| {
+                class.namespace(vm).get(ctx.intern_str("__module__"))
+            })
+            .unwrap_or_else(|| class.attributes.get(ctx.intern_str("__module__")))
         } else {
             let name = class.slot_name();
             let module = name

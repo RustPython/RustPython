@@ -210,7 +210,6 @@ where
         global_trace_func: PyMutex::default(),
         global_profile_func: PyMutex::default(),
         type_mutex: PyMutex::default(),
-        types: Default::default(),
         common_type_descriptors: crate::builtins::type_::CommonTypeDescriptors::new(&ctx),
         #[cfg(feature = "threading")]
         main_thread_ident,
@@ -231,6 +230,7 @@ where
         ready: AtomicBool::new(false),
         id_refcount: AtomicI64::new(0),
         require_idref: AtomicBool::new(false),
+        types: Default::default(),
     });
 
     // Create VM with the global state
@@ -896,9 +896,6 @@ impl VirtualMachine {
         // (while builtins is still available for __del__), then clear module dicts.
         vm.finalize_modules();
 
-        // Analog of `_PyStaticType_FiniBuiltin` / `clear_tp_subclasses`.
-        vm.state.types.clear_subclasses();
-
         // CPython clears low-level cross-interpreter container data from
         // _PyAtExit_Fini(), after Python atexit callbacks and module
         // finalization.  In particular, values sent by an atexit callback
@@ -917,10 +914,18 @@ impl VirtualMachine {
         crate::object::qsbr::QSBR.process();
 
         vm.clear_async_exception();
-        // Release this thread's ContextVar values before detaching its VM.
-        // A finalizer may use contextvars again, so drop outside the borrow.
-        let contexts = vm.context_stack.take();
-        drop(contexts);
+        // `PyThreadState_Clear` drops `tstate->context` before
+        // `_PyTypes_FiniTypes`. A `__del__` may still look up attributes
+        // on static types. Drop outside the `RefCell` borrow so a finalizer
+        // can use contextvars again.
+        drop(vm.context_stack.take());
+
+        // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
+        // that can run `__del__` are gone.
+        vm.state.types.clear_subclasses();
+        vm.state.types.cache.clear();
+        vm.state.types.clear_attributes();
+
         flush_status
     }
 }
