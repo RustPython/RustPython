@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use malachite_bigint::BigInt;
 use rustpython_compiler_core::bytecode::ConstantData;
 
@@ -82,4 +83,86 @@ fn float_to_integer(value: f64) -> Option<BigInt> {
         integer = -integer;
     }
     Some(integer)
+}
+
+/// Key used by codegen.c codegen_pattern_mapping_key's `seen` set.
+/// Normalize only for membership; pooling and diagnostics keep the original
+/// constant, including its type and any signed zero.
+pub(crate) fn mapping_pattern_key(constant: &ConstantData) -> Option<Cow<'_, ConstantData>> {
+    use ConstantData::{Boolean, Complex, Float, Integer};
+
+    let key = match constant {
+        Boolean { value } => Integer {
+            value: BigInt::from(u8::from(*value)),
+        },
+        // The caller handles non-reflexive constants by original AST object
+        // identity. Their floating-point bits do not form a value key.
+        Float { value } if value.is_nan() => return None,
+        Float { value } => match float_to_integer(*value) {
+            Some(value) => Integer { value },
+            None => return Some(Cow::Borrowed(constant)),
+        },
+        Complex { value } if value.re.is_nan() || value.im.is_nan() => return None,
+        Complex { value } if value.im == 0.0 => match float_to_integer(value.re) {
+            Some(value) => Integer { value },
+            None => Float { value: value.re },
+        },
+        Complex { value } if value.re.to_bits() == (-0.0_f64).to_bits() => Complex {
+            value: num_complex::Complex::new(0.0, value.im),
+        },
+        _ => return Some(Cow::Borrowed(constant)),
+    };
+    Some(Cow::Owned(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex;
+
+    #[test]
+    fn mapping_pattern_value_keys_agree_with_python_numeric_equality() {
+        let mut values = vec![
+            ConstantData::Boolean { value: false },
+            ConstantData::Boolean { value: true },
+        ];
+        for integer in [-1i64, 0, 1, 9_007_199_254_740_992, 9_007_199_254_740_993] {
+            values.push(ConstantData::Integer {
+                value: BigInt::from(integer),
+            });
+        }
+        for value in [
+            -0.0,
+            0.0,
+            1.0,
+            -1.0,
+            1.25,
+            9_007_199_254_740_992.0,
+            f64::INFINITY,
+        ] {
+            values.push(ConstantData::Float { value });
+            for imag in [-0.0, 0.0, 1.25] {
+                values.push(ConstantData::Complex {
+                    value: Complex::new(value, imag),
+                });
+            }
+        }
+        for left in &values {
+            for right in &values {
+                assert_eq!(
+                    mapping_pattern_key(left) == mapping_pattern_key(right),
+                    numeric_eq(left, right).unwrap(),
+                    "{left:?} vs {right:?}",
+                );
+            }
+        }
+        for value in [
+            ConstantData::Float { value: f64::NAN },
+            ConstantData::Complex {
+                value: Complex::new(0.0, f64::NAN),
+            },
+        ] {
+            assert!(mapping_pattern_key(&value).is_none());
+        }
+    }
 }
