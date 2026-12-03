@@ -574,18 +574,25 @@ impl Transformer for AstPreprocessor<'_> {
     }
 
     fn visit_pattern(&self, pattern: &mut ast::Pattern) {
-        transformer::walk_pattern(self, pattern);
-        if !self.constant_folding {
-            return;
-        }
+        // CPython astfold_pattern applies only numeric folding to value
+        // patterns and mapping keys, not the general expression visitor.
         match pattern {
-            ast::Pattern::MatchValue(value) => fold_match_value_constant_expr(&mut value.value),
-            ast::Pattern::MatchMapping(mapping) => {
-                for key in &mut mapping.keys {
-                    fold_match_value_constant_expr(key);
+            ast::Pattern::MatchValue(value) => {
+                if self.constant_folding {
+                    fold_match_value_constant_expr(&mut value.value);
                 }
             }
-            _ => {}
+            ast::Pattern::MatchMapping(mapping) => {
+                if self.constant_folding {
+                    for key in &mut mapping.keys {
+                        fold_match_value_constant_expr(key);
+                    }
+                }
+                for pattern in &mut mapping.patterns {
+                    self.visit_pattern(pattern);
+                }
+            }
+            _ => transformer::walk_pattern(self, pattern),
         }
     }
 
@@ -1235,6 +1242,50 @@ mod tests {
         let future_annotations = has_future_annotations(&module);
         preprocess_mod(&mut module, optimize, future_annotations, true);
         module
+    }
+
+    #[test]
+    fn preprocess_match_attributes_according_to_pattern_kind() {
+        let module = preprocess_source_with_optimize(
+            "\
+match subject:
+    case __debug__.real:
+        pass
+    case {__debug__.real: -1}:
+        pass
+    case __debug__.__class__():
+        pass
+",
+            1,
+        );
+        let ast::Mod::Module(module) = module else {
+            panic!("expected module");
+        };
+        let [ast::Stmt::Match(stmt)] = module.body.as_slice() else {
+            panic!("expected match");
+        };
+        let [value, mapping, class] = stmt.cases.as_slice() else {
+            panic!("expected three match cases");
+        };
+        let ast::Pattern::MatchValue(value) = &value.pattern else {
+            panic!("expected value pattern");
+        };
+        let ast::Pattern::MatchMapping(mapping) = &mapping.pattern else {
+            panic!("expected mapping pattern");
+        };
+        for expr in [&*value.value, &mapping.keys[0]] {
+            assert!(matches!(expr, Expr::Attribute(attr)
+                if matches!(&*attr.value, Expr::Name(name) if name.id.as_str() == "__debug__")));
+        }
+        assert!(
+            matches!(&mapping.patterns[0], ast::Pattern::MatchValue(value)
+            if matches!(&*value.value, Expr::Constant(_)))
+        );
+        let ast::Pattern::MatchClass(class) = &class.pattern else {
+            panic!("expected class pattern");
+        };
+        assert!(matches!(&*class.cls, Expr::Attribute(attr)
+            if matches!(&*attr.value, Expr::BooleanLiteral(literal) if !literal.value)));
     }
 
     #[test]
