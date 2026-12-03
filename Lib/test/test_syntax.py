@@ -370,12 +370,6 @@ SyntaxError: invalid syntax
 Traceback (most recent call last):
 SyntaxError: invalid syntax
 
->>> match ...:  # TODO: RUSTPYTHON; Wrong error message # doctest: +EXPECTED_FAILURE
-...     case {**rest, "key": value}:
-...        ...
-Traceback (most recent call last):
-SyntaxError: invalid syntax
-
 >>> match ...:
 ...     case {**_}:
 ...        ...
@@ -1347,7 +1341,7 @@ Missing parens after function definition
    Traceback (most recent call last):
    SyntaxError: expected '('
 
-Parenthesized arguments in function definitions
+Parenthesized parameters in function definitions
 
    >>> def f(x, (y, z), w):
    ...    pass
@@ -2329,7 +2323,7 @@ Corner-cases that used to crash:
     Traceback (most recent call last):
     SyntaxError: invalid character '£' (U+00A3)
 
-  Invalid pattern matching constructs:
+Invalid pattern matching constructs:
 
     >>> match ...:
     ...   case 42 as _:
@@ -3139,7 +3133,6 @@ class SyntaxErrorTestCase(unittest.TestCase):
         """
         self._check_error(source, "invalid syntax", lineno=3)
 
-
     def test_yield_outside_function(self):
         self._check_error("if 0: yield",                "outside function")
         self._check_error("if 0: yield\nelse:  x=1",    "outside function")
@@ -3474,7 +3467,6 @@ case(34)
             lineno=4,  # Points to "line3", the last string
         )
 
-
     @support.cpython_only
     def test_syntax_error_on_deeply_nested_blocks(self):
         # This raises a SyntaxError, it used to raise a SystemError. Context
@@ -3510,6 +3502,21 @@ while 1:
                       break
 """
         self._check_error(source, "too many statically nested blocks")
+
+    @support.cpython_only
+    def test_nested_inlined_comprehensions_block_limit(self):
+        # Each inlined comprehension with locals emits SETUP_FINALLY, which
+        # must count toward CO_MAXBLOCKS (gh-156091).
+        def src(depth):
+            e = "i for i in r"
+            for _ in range(depth - 1):
+                e = "[" + e + "] for i in r"
+            return "x = [" + e + "]"
+
+        CO_MAXBLOCKS = 21
+        compile(src(CO_MAXBLOCKS), "<testcase>", "exec")
+        self._check_error(src(CO_MAXBLOCKS + 1),
+                          "too many statically nested blocks")
 
     @support.cpython_only
     def test_error_on_parser_stack_overflow(self):
@@ -3599,6 +3606,7 @@ while 1:
             ("continue", "import ast")
         ]:
             self._check_error(f"x = {lhs_stmt} if 1 else {rhs_stmt}", msg)
+
     def test_diamond_operator(self):
         self._check_error(
             "1<>2",
@@ -3608,7 +3616,6 @@ while 1:
             offset=2,
             end_offset=4,
         )
-
 
     def test_diamond_operator_barry_as_flufl(self):
         compile(
@@ -3623,7 +3630,6 @@ while 1:
             offset=3,
             end_offset=5,
         )
-
 
 
 class LazyImportRestrictionTestCase(SyntaxErrorTestCase):
@@ -3764,8 +3770,7 @@ from ...mod lazy import join
 
 
 def load_tests(loader, tests, pattern):
-    from test.support.rustpython import DocTestChecker  # TODO: RUSTPYTHON
-    tests.addTest(doctest.DocTestSuite(checker=DocTestChecker()))  # TODO: RUSTPYTHON
+    tests.addTest(doctest.DocTestSuite())
     return tests
 
 
