@@ -604,11 +604,13 @@ def _conditional_retirements(document, old_content):
         marker = PatchSpec.try_from_ast_node(matches[0], old_content.splitlines())
         if marker is None or marker.ut_method not in (
             UtMethod.ExpectedFailureIf,
+            UtMethod.ExpectedSuccess,
             UtMethod.Skip,
             UtMethod.SkipUnless,
         ):
             raise ValueError(
-                "Only explicit expectedFailureIf, skip, and skipUnless retirements are supported"
+                "Only explicit expectedFailureIf, expectedSuccess, skip, and skipUnless "
+                "retirements are supported"
             )
         result[key] = marker
     return result
