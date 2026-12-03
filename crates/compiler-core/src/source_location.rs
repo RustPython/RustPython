@@ -19,6 +19,8 @@ pub struct SourceLocationRange {
 pub struct AstLocations {
     locations: alloc::collections::BTreeMap<u32, SourceLocationRange>,
     next_index: u32,
+    // Only Python-supplied NaN constants need identity in addition to value.
+    non_reflexive_constants: alloc::collections::BTreeMap<u32, u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,16 @@ impl AstLocations {
             self.insert(id, location)?;
         }
         Ok(id)
+    }
+
+    /// Record the same origin for occurrences of one Python NaN constant.
+    pub fn set_non_reflexive_constant_origin(&mut self, node: u32, origin: u32) {
+        self.non_reflexive_constants.insert(node, origin);
+    }
+
+    #[must_use]
+    pub fn non_reflexive_constant_origin(&self, node: u32) -> Option<u32> {
+        self.non_reflexive_constants.get(&node).copied()
     }
 
     /// An inherited identity may be shared only with identical coordinates.

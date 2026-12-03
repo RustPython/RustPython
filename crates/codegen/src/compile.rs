@@ -7333,8 +7333,9 @@ impl<'warnings> Compiler<'warnings> {
 
         // Step 2: Validate and compile all keys.
         let mut seen = Vec::new();
+        let mut non_reflexive_origins = IndexSet::default();
         for key in keys {
-            self.compile_pattern_mapping_key(&mut seen, p.range, key)?;
+            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p.range, key)?;
         }
         self.set_source_node(p.range, &p.node_index);
         // Stack: [subject, key1, key2, ..., key_n]
@@ -7447,6 +7448,7 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_pattern_mapping_key(
         &mut self,
         seen: &mut Vec<ConstantData>,
+        non_reflexive_origins: &mut IndexSet<u32>,
         pattern_range: TextRange,
         key: &ast::Expr,
     ) -> CompileResult<()> {
@@ -7474,9 +7476,23 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         if let Some(constant) = constant {
-            if seen
-                .iter()
-                .any(|seen| Self::match_mapping_keys_equal(seen, &constant))
+            // CPython's set lookup first recognizes the same object, even if
+            // its numeric value (NaN) does not compare equal to itself.
+            let repeated_origin = key.as_constant_expr().is_some()
+                && key
+                    .node_index()
+                    .load()
+                    .as_u32()
+                    .and_then(|id| {
+                        self.ast_locations
+                            .as_ref()?
+                            .non_reflexive_constant_origin(id)
+                    })
+                    .is_some_and(|origin| !non_reflexive_origins.insert(origin));
+            if repeated_origin
+                || seen
+                    .iter()
+                    .any(|seen| Self::match_mapping_keys_equal(seen, &constant))
             {
                 let key_repr = Self::match_mapping_key_repr(&constant);
                 return Err(self.error_ranged(
@@ -14714,6 +14730,72 @@ match x:
         }
 
         compile_top(ast, source_file, Mode::Exec, CompileOpts::default()).unwrap();
+    }
+
+    #[test]
+    fn match_mapping_nan_keys_compare_by_original_object_identity() {
+        let source = "match x:\n    case {1: _, 2: _}: pass\n";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        for (value, repr) in [
+            (ast::ConstantValue::Float(f64::NAN), "nan"),
+            (
+                ast::ConstantValue::Complex {
+                    real: f64::NAN,
+                    imag: 0.0,
+                },
+                "(nan+0j)",
+            ),
+        ] {
+            for shared in [false, true] {
+                let mut ast =
+                    ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+                        .unwrap()
+                        .into_syntax();
+                let ast::Mod::Module(module) = &mut ast else {
+                    unreachable!();
+                };
+                let ast::Stmt::Match(stmt) = &mut module.body[0] else {
+                    unreachable!();
+                };
+                let ast::Pattern::MatchMapping(mapping) = &mut stmt.cases[0].pattern else {
+                    unreachable!();
+                };
+                let mut locations = AstLocations::default();
+                let first_node = locations.allocate(None).unwrap();
+                let second_node = locations.allocate(None).unwrap();
+                for (key, node) in mapping.keys.iter_mut().zip([first_node, second_node]) {
+                    let origin = if shared { first_node } else { node };
+                    locations.set_non_reflexive_constant_origin(node, origin);
+                    let node_index = ast::AtomicNodeIndex::NONE;
+                    node_index.set(ast::NodeIndex::from(node));
+                    *key = ast::Expr::Constant(ast::ExprConstant {
+                        node_index,
+                        range: key.range(),
+                        value: value.clone(),
+                        kind: None,
+                        invalid_type: None,
+                    });
+                }
+                let result = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: source_file.clone(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                );
+                if shared {
+                    assert_eq!(
+                        result.unwrap_err().error.to_string(),
+                        format!("mapping pattern checks duplicate key ({repr})"),
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     #[test]
