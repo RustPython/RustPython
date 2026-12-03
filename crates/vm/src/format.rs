@@ -75,9 +75,22 @@ pub(crate) fn format_spec_error(
         FormatSpecError::ExclusiveFormat(c1, c2) => {
             vm.new_value_error(format!("Cannot specify both '{c1}' and '{c2}'."))
         }
-        FormatSpecError::UnknownFormatCode(c, s) => vm.new_value_error(format!(
-            "Unknown format code '{c}' for object of type '{s}'"
-        )),
+        FormatSpecError::UnknownFormatCode(code, _) => {
+            // Like CPython's unknown_presentation_type(), render only the
+            // non-space ASCII range literally and limit the C type name to
+            // 200 UTF-8 bytes without splitting a character.
+            let code = if code > ' ' && code.is_ascii() {
+                code.to_string()
+            } else {
+                format!("\\x{:x}", u32::from(code))
+            };
+            let message = {
+                let name = object.class().slot_name();
+                let name = &name[..name.floor_char_boundary(200)];
+                format!("Unknown format code '{code}' for object of type '{name}'")
+            };
+            vm.new_value_error(message)
+        }
         FormatSpecError::PrecisionNotAllowed => {
             vm.new_value_error("Precision not allowed in integer format specifier")
         }

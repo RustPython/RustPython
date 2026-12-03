@@ -384,3 +384,49 @@ def test_format_parse_error_messages():
 
 
 test_format_parse_error_messages()
+
+
+def test_unknown_format_code_messages():
+    values = (1, 1.5, 1 + 2j, "one", True)
+    values += tuple(
+        type(type(value).__name__.title() + "Child", (type(value),), {})(value)
+        for value in values[:-1]
+    )
+    codes = (
+        ("q", "q"),
+        ("\x7f", "\x7f"),
+        ("\t", r"\x9"),
+        ("\x80", r"\x80"),
+        ("é", r"\xe9"),
+        ("🙂", r"\x1f642"),
+    )
+
+    def expect_error(formatter, code, rendered, obj, typename):
+        try:
+            formatter(obj, code)
+        except ValueError as exc:
+            assert str(exc) == (
+                f"Unknown format code '{rendered}' for object of type '{typename}'"
+            ), str(exc)
+        else:
+            raise AssertionError(f"unexpected successful format with code {code!r}")
+
+    for value in values:
+        for code, rendered in codes:
+            for formatter in (
+                format,
+                lambda value, code: "{0:{1}}".format(value, code),
+                lambda value, code: f"{value:{code}}",
+            ):
+                expect_error(formatter, code, rendered, value, type(value).__name__)
+
+    for value in (1, True, "one"):
+        expect_error(format, "\0", r"\x0", value, type(value).__name__)
+
+    long_name = "x" * 199 + "é" + "z"
+    expect_error(format, "q", "q", type(long_name, (int,), {})(1), "x" * 199)
+    assert format(7, "é>4") == "ééé7"
+    assert format("x", "🙂^3") == "🙂x🙂"
+
+
+test_unknown_format_code_messages()
