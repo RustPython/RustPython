@@ -5156,6 +5156,87 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
     }
 }
 
+/// Bound the work of scanning and comparing compile-time set members.
+fn check_foldable_frozenset_elements(
+    elements: &[ConstantData],
+    remaining: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    *remaining = remaining.checked_sub(elements.len())?;
+    for element in elements {
+        match element {
+            ConstantData::Tuple { elements } | ConstantData::Frozenset { elements } => {
+                check_foldable_frozenset_elements(elements, remaining, depth)?;
+            }
+            // The compiler does not have enough object identity information
+            // to distinguish identical from distinct NaNs in these operands.
+            ConstantData::Float { value } if value.is_nan() => return None,
+            ConstantData::Complex { value } if value.re.is_nan() || value.im.is_nan() => {
+                return None;
+            }
+            ConstantData::Str { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Bytes { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Code { .. } | ConstantData::Slice { .. } => return None,
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+/// flowgraph.c eval_const_binop calls the frozenset number slots.
+fn eval_const_frozenset_binop(
+    left: &[ConstantData],
+    right: &[ConstantData],
+    op: oparg::BinaryOperator,
+) -> Option<ConstantData> {
+    use oparg::BinaryOperator as BinOp;
+
+    if !matches!(op, BinOp::Or | BinOp::And | BinOp::Subtract | BinOp::Xor)
+        || left.len().checked_add(right.len())? > MAX_COLLECTION_SIZE
+    {
+        return None;
+    }
+    let mut remaining = MAX_TOTAL_ITEMS as usize;
+    check_foldable_frozenset_elements(left, &mut remaining, 16)?;
+    check_foldable_frozenset_elements(right, &mut remaining, 16)?;
+    let contains = |set: &[ConstantData], key: &ConstantData| {
+        set.iter()
+            .any(|item| ConstantPool::set_element_eq(item, key))
+    };
+
+    let mut elements = Vec::new();
+    elements.try_reserve_exact(left.len() + right.len()).ok()?;
+    match op {
+        // set_or copies the left operand first, so equal right elements
+        // don't replace the left representative.
+        BinOp::Or => {
+            elements.extend_from_slice(left);
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+        }
+        BinOp::And => {
+            // set_intersection traverses the smaller collection, taking the
+            // right operand on a tie. Keep those elements, not their matches.
+            let (source, target) = if left.len() < right.len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            elements.extend(source.iter().filter(|key| contains(target, key)).cloned());
+        }
+        BinOp::Subtract => {
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        // set_symmetric_difference starts with the right operand.
+        BinOp::Xor => {
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        _ => unreachable!(),
+    }
+    Some(ConstantData::Frozenset { elements })
+}
+
 /// flowgraph.c eval_const_binop
 fn eval_const_binop(
     left: &ConstantData,
@@ -5197,6 +5278,10 @@ fn eval_const_binop(
     let right = right_int.as_ref().unwrap_or(right);
 
     match (left, right) {
+        (
+            ConstantData::Frozenset { elements: left },
+            ConstantData::Frozenset { elements: right },
+        ) => eval_const_frozenset_binop(left, right, op),
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
             let result = match op {
                 BinOp::Add => l + r,
@@ -7335,6 +7420,47 @@ mod tests {
             const_folding_safe_power(&int_const(2), &int_const(-1075)),
             Some(ConstantData::Float { value: 0.0 })
         ));
+    }
+
+    #[test]
+    fn frozenset_operator_folding_retains_numeric_representatives() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let a = ConstantData::Boolean { value: true };
+        let b = ConstantData::Float { value: 1.0 };
+        let c = int_const(2);
+        let d = int_const(3);
+        let left = frozen(vec![a.clone(), c.clone()]);
+        let right = frozen(vec![b.clone(), d.clone()]);
+
+        for (op, expected) in [
+            (BinOp::Or, vec![a.clone(), c.clone(), d.clone()]),
+            (BinOp::And, vec![b]),
+            (BinOp::Subtract, vec![c.clone()]),
+            (BinOp::Xor, vec![d, c]),
+        ] {
+            assert_eq!(eval_const_binop(&left, &right, op), Some(frozen(expected)));
+        }
+        assert_eq!(
+            eval_const_binop(&frozen(vec![a.clone()]), &right, BinOp::And),
+            Some(frozen(vec![a]))
+        );
+    }
+
+    #[test]
+    fn frozenset_operator_folding_defers_identity_and_cost_sensitive_cases() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let empty = frozen(vec![]);
+        let nan = frozen(vec![ConstantData::Tuple {
+            elements: vec![ConstantData::Float { value: f64::NAN }],
+        }]);
+        let larger = frozen(vec![int_const(0); MAX_COLLECTION_SIZE + 1]);
+        assert!(eval_const_binop(&nan, &nan, BinOp::Subtract).is_none());
+        assert!(eval_const_binop(&larger, &empty, BinOp::Or).is_none());
+        assert!(eval_const_binop(&empty, &empty, BinOp::Add).is_none());
     }
 
     #[test]
