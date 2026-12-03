@@ -13886,7 +13886,7 @@ mod tests {
     use super::*;
     use rustpython_compiler_core::{
         SourceFileBuilder,
-        bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg},
+        bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
 
     fn assert_scope_exit_locations(code: &CodeObject) {
@@ -15293,7 +15293,7 @@ def f(format, annotationlib, cls, annotation_fields, return_type, MISSING):
     }
 
     #[test]
-    fn preceding_match_or_default_tail_keeps_cpython_strong_load_fast() {
+    fn preceding_match_or_default_tail_borrows_format() {
         let code = compile_exec(
             "\
 def f(format):
@@ -15317,9 +15317,9 @@ def f(format):
             .position(|unit| matches!(unit.op, Instruction::RaiseVarargs { .. }))
             .expect("missing default raise");
         let load_format = &ops[raise - 2];
-        let Instruction::LoadFast { var_num } = load_format.op else {
+        let Instruction::LoadFastBorrow { var_num } = load_format.op else {
             panic!(
-                "CPython keeps the default raise argument strong when an earlier copied OR-pattern precedes the final non-default case; got ops={ops:?}"
+                "CPython keeps the default raise argument borrowed when an earlier copied OR-pattern precedes the final non-default case; got ops={ops:?}"
             );
         };
         let arg = OpArg::new(u32::from(u8::from(load_format.arg)));
@@ -15327,7 +15327,7 @@ def f(format):
     }
 
     #[test]
-    fn try_else_after_nested_try_except_exit_keeps_cpython_strong_load_fast() {
+    fn try_else_after_nested_try_except_exit_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -15359,13 +15359,13 @@ def f(self):
             })
             .expect("missing fail load");
         assert!(
-            matches!(ops[fail - 1].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_except() keeps the orelse entry after a nested try/except end label strong, got ops={ops:?}"
+            matches!(ops[fail - 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the method receiver in the outer else suite, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn try_after_inherited_try_barrier_keeps_successor_loads_strong() {
+    fn try_after_inherited_try_barrier_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, x):
@@ -15400,32 +15400,16 @@ def g(self):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let x_loads = load_fast_ops_for_var(f, "x");
-        assert!(
-            x_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() reaches the first try end through USE_LABEL(end); flowgraph.c keeps that barrier state through the following try end, got x loads {x_loads:?}"
-        );
-        let self_loads = load_fast_ops_for_var(f, "self");
-        assert!(
-            self_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps successor with-statement loads strong after a try that started from an inherited try barrier, got self loads {self_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[(Opcode::LoadFastBorrow, 1), (Opcode::LoadFastBorrow, 0)],
         );
         let g = find_code(&code, "g").expect("missing g code");
-        let g_self_loads = load_fast_ops_for_var(g, "self");
-        assert!(
-            g_self_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps a bare-handler try end label as a barrier when the next statement is another try, got self loads {g_self_loads:?}"
-        );
+        assert_local_load_profile(g, &[(Opcode::LoadFastBorrow, 0)]);
     }
 
     #[test]
-    fn loop_continue_try_before_try_else_keeps_orelse_loads_strong() {
+    fn loop_continue_try_before_try_else_borrows_orelse_inputs() {
         let code = compile_exec(
             "\
 def f(candidate_locales, locales):
@@ -15444,24 +15428,25 @@ def f(candidate_locales, locales):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let locales_loads = load_fast_ops_for_var(f, "locales");
-        assert!(
-            locales_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() leaves an empty end label after a loop try whose handlers continue; optimize_load_fast() keeps the following try/else append receiver strong, got {locales_loads:?}"
-        );
-        let loc_loads = load_fast_ops_for_var(f, "loc");
-        assert!(
-            loc_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the try/else append argument strong after the inherited end-label barrier, got {loc_loads:?}"
-        );
+        assert!(matches!(
+            load_fast_ops_for_var(f, "locales").as_slice(),
+            [Instruction::LoadFastBorrow { .. }]
+        ));
+        assert!(matches!(
+            load_fast_ops_for_var(f, "loc").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
+        assert!(matches!(
+            load_fast_pair_ops_for_vars(f, "loc", "encoding").as_slice(),
+            [Instruction::LoadFastLoadFast { .. }]
+        ));
     }
 
     #[test]
-    fn try_else_after_try_finally_conditional_finalbody_keeps_store_attr_loads_strong() {
+    fn try_else_after_try_finally_conditional_finalbody_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, w, pid, prev):
@@ -15484,21 +15469,17 @@ def f(self, w, pid, prev):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let w_self_pairs = load_fast_pair_ops_for_vars(f, "w", "self");
-        let pid_self_pairs = load_fast_pair_ops_for_vars(f, "pid", "self");
-        assert!(
-            w_self_pairs
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFastLoadFast { .. }))
-                && !w_self_pairs.is_empty(),
-            "CPython codegen_try_finally() calls codegen_try_except() inside the active finally try; the else suite starts from the inner try/finally exit label and keeps w/self strong, got {w_self_pairs:?}"
-        );
-        assert!(
-            pid_self_pairs
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFastLoadFast { .. }))
-                && !pid_self_pairs.is_empty(),
-            "CPython keeps the second store-attr source pair strong in the same try/except/else/finally else suite, got {pid_self_pairs:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 32),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -15557,7 +15538,7 @@ def f(f, dotlock=True):
     }
 
     #[test]
-    fn try_except_method_probe_end_before_if_keeps_loads_strong() {
+    fn try_except_method_probe_end_before_if_local_load_profile() {
         let code = compile_exec(
             "\
 def f(param, value=None, quote=True):
@@ -15582,26 +15563,31 @@ def f(param, value=None, quote=True):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let quote_loads = load_fast_ops_for_var(f, "quote");
-        assert!(
-            quote_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() emits USE_LABEL(end) after a handled method probe; flowgraph.c::optimize_load_fast() leaves the following if-test local strong, got {quote_loads:?}"
-        );
-        let param_loads = load_fast_ops_for_var(f, "param");
-        assert!(
-            param_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the return f-string local loads strong after the protected method-probe end label, got {param_loads:?}"
-        );
-        let value_loads = load_fast_ops_for_var(f, "value");
-        assert!(
-            value_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the post-try value loads strong after the protected method-probe end label, got {value_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -15757,7 +15743,7 @@ def f(self, os, tempfile, oldmode):
     }
 
     #[test]
-    fn handler_resume_after_nested_try_keeps_successor_load_fast_strong() {
+    fn handler_resume_after_nested_try_borrows_truthiness_operand() {
         let code = compile_exec(
             r#"
 def f(x):
@@ -15802,8 +15788,8 @@ def f(x):
             });
 
         assert!(
-            matches!(truthiness_load[0].op, Instruction::LoadFast { .. }),
-            "CPython flowgraph.c leaves an empty try-end label before this successor block, so optimize_load_fast() does not borrow the if-test load: {:?}",
+            matches!(truthiness_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the if-test operand after the nested try: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15812,7 +15798,7 @@ def f(x):
     }
 
     #[test]
-    fn nested_finally_handler_try_end_keeps_return_load_fast_strong() {
+    fn nested_finally_handler_try_end_borrows_arithmetic_operand() {
         let code = compile_exec(
             r#"
 def f(sys):
@@ -15856,8 +15842,8 @@ def f(sys):
             });
 
         assert!(
-            matches!(depth_load[0].op, Instruction::LoadFast { .. }),
-            "CPython flowgraph.c preserves an empty try-end label before this return block, so optimize_load_fast() leaves depth strong: {:?}",
+            matches!(depth_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows depth for the arithmetic operation after the handler: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15866,7 +15852,7 @@ def f(sys):
     }
 
     #[test]
-    fn try_except_finally_exit_label_keeps_return_load_fast_strong() {
+    fn try_except_finally_exit_label_borrows_return_value() {
         let code = compile_exec(
             r#"
 def f():
@@ -15912,8 +15898,8 @@ def f():
             });
 
         assert!(
-            matches!(return_load[0].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_finally() emits a JUMP_NO_INTERRUPT to an empty exit label after the normal finally body, and flowgraph.c::optimize_load_fast() does not fall through an empty block: {:?}",
+            matches!(return_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows decompress after the normal finally exit: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15922,7 +15908,7 @@ def f():
     }
 
     #[test]
-    fn bare_except_finally_exit_label_keeps_successor_load_fast_strong() {
+    fn bare_except_finally_exit_label_borrows_successor_loads() {
         let code = compile_exec(
             r#"
 def f(self):
@@ -15969,9 +15955,9 @@ def f(self):
             });
 
         assert!(
-            matches!(assert_false[0].op, Instruction::LoadFast { .. })
-                && matches!(assert_false[2].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_finally() wraps codegen_try_except(); with a bare handler, the normal finally body jumps to an empty exit label, and flowgraph.c::optimize_load_fast() does not fall through that empty block: {:?}",
+            matches!(assert_false[0].op, Instruction::LoadFastBorrow { .. })
+                && matches!(assert_false[2].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows both the method receiver and the argument after the finally exit: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16255,7 +16241,7 @@ def f(self, exc):
     }
 
     #[test]
-    fn with_tail_while_true_break_successor_uses_strong_load() {
+    fn with_tail_while_true_break_successor_borrows_receiver() {
         let code = compile_exec(
             r#"
 def f(self, cm):
@@ -16287,9 +16273,9 @@ def f(self, cm):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython codegen_while() emits USE_LABEL(end) for the tail break target before codegen_with_inner() emits normal __exit__ cleanup, so flowgraph.c::optimize_load_fast() leaves the successor receiver strong: {:?}",
+            "CPython borrows the following method receiver after the with cleanup: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16298,7 +16284,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn folded_ifexp_nested_in_call_keeps_successor_load_fast_strong() {
+    fn folded_ifexp_nested_in_call_borrows_successor_receiver() {
         let code = compile_exec(
             r#"
 def f(self, g):
@@ -16326,9 +16312,9 @@ def f(self, g):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython codegen_ifexp() emits USE_LABEL(end); with a folded conditional nested in a larger stack expression, flowgraph.c::optimize_load_fast() sees an empty end block and does not visit the successor loads: {:?}",
+            "The empty conditional end block does not prevent borrowing the following method receiver: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16337,7 +16323,7 @@ def f(self, g):
     }
 
     #[test]
-    fn folded_ifexp_assignment_before_with_keeps_context_load_fast_strong() {
+    fn folded_ifexp_assignment_before_with_borrows_context() {
         let code = compile_exec(
             r#"
 def f(self, cm):
@@ -16374,8 +16360,8 @@ def f(self, cm):
             .expect("missing cm load before __exit__");
 
         assert!(
-            matches!(instructions[cm_load].op, Instruction::LoadFast { .. }),
-            "CPython codegen_ifexp() emits USE_LABEL(end), then codegen_with_inner() starts the with header after that empty block; flowgraph.c::optimize_load_fast() does not push fallthrough successors from empty blocks, so the context manager load stays strong: {:?}",
+            matches!(instructions[cm_load].op, Instruction::LoadFastBorrow { .. }),
+            "The empty conditional end block does not prevent borrowing the context manager: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16384,7 +16370,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn folded_ifexp_assignment_keeps_later_statement_load_fast_strong() {
+    fn folded_ifexp_assignment_borrows_later_statement_receiver() {
         let code = compile_exec(
             r#"
 def f(self, x):
@@ -16411,8 +16397,11 @@ def f(self, x):
             .expect("missing use load");
 
         assert!(
-            matches!(instructions[use_attr - 1].op, Instruction::LoadFast { .. }),
-            "CPython codegen_ifexp() emits USE_LABEL(end) for the folded assignment; flowgraph.c::optimize_load_fast() does not push fallthrough from the empty end block, so the next statement receiver stays strong: {:?}",
+            matches!(
+                instructions[use_attr - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "The empty conditional end block does not prevent borrowing the next statement receiver: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -17914,6 +17903,45 @@ def f(a, b, c):
         }
     }
 
+    // Compare local-load opcodes and encoded operands with CPython 3.15.2.
+    // In particular, a fused pair must not be mistaken for two single loads.
+    #[track_caller]
+    fn assert_local_load_profile(code: &CodeObject, expected: &[(Opcode, u8)]) {
+        let actual: Vec<_> = code
+            .instructions
+            .iter()
+            .filter_map(|unit| {
+                let opcode = AnyOpcode::from(AnyInstruction::from(unit.op)).expect_real();
+                matches!(
+                    opcode,
+                    Opcode::LoadFast
+                        | Opcode::LoadFastBorrow
+                        | Opcode::LoadFastCheck
+                        | Opcode::LoadFastAndClear
+                        | Opcode::LoadFastLoadFast
+                        | Opcode::LoadFastBorrowLoadFastBorrow
+                )
+                .then_some((opcode, u8::from(unit.arg)))
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    fn local_load_instructions(ops: impl Iterator<Item = Instruction>) -> Vec<Instruction> {
+        ops.filter(|op| {
+            matches!(
+                op,
+                Instruction::LoadFast { .. }
+                    | Instruction::LoadFastBorrow { .. }
+                    | Instruction::LoadFastCheck { .. }
+                    | Instruction::LoadFastAndClear { .. }
+                    | Instruction::LoadFastLoadFast { .. }
+                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+            )
+        })
+        .collect()
+    }
+
     fn non_cache_instructions(code: &CodeObject) -> impl Iterator<Item = &CodeUnit> {
         code.instructions
             .iter()
@@ -17984,30 +18012,8 @@ def f(a, b, c):
             .collect()
     }
 
-    fn count_strong_loads_for_vars(code: &CodeObject, names: &[&str]) -> usize {
-        let var_indices = names
-            .iter()
-            .map(|name| varname_index(code, name))
-            .collect::<Vec<_>>();
-        non_cache_instructions(code)
-            .filter(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let var_num = var_num.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    var_indices.contains(&usize::from(var_num))
-                }
-                _ => false,
-            })
-            .count()
-    }
-
-    fn count_strong_loads(code: &CodeObject) -> usize {
-        non_cache_instructions(code)
-            .filter(|unit| matches!(unit.op, Instruction::LoadFast { .. }))
-            .count()
-    }
-
     #[test]
-    fn match_or_default_block_keeps_load_fast_strong() {
+    fn match_or_default_block_borrows_local_loads() {
         let code = compile_exec(
             r#"
 def f(format, other):
@@ -18026,10 +18032,10 @@ def f(format, other):
                 [
                     Instruction::LoadFastBorrow { .. },
                     Instruction::LoadFastBorrow { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                 ]
             ),
-            "CPython optimize_load_fast() keeps trailing OR-pattern default loads strong, got {loads:?}",
+            "CPython borrows the trailing OR-pattern default argument, got {loads:?}",
         );
     }
 
@@ -19147,9 +19153,10 @@ def outer(null):
     }
 
     #[test]
-    fn taken_constant_boolop_jump_disables_following_borrows() {
-        for source in [
-            "\
+    fn taken_constant_boolop_jump_keeps_following_borrows() {
+        for (source, expected_loads) in [
+            (
+                "\
 def f(self):
     if 0 and self.h:
         self.x = self.y
@@ -19157,31 +19164,21 @@ def f(self):
         self.x = self.y
     self.z = self.w
 ",
-            "\
+                6,
+            ),
+            (
+                "\
 def f(self):
     if 1 or self.h:
         self.x = self.y
     self.z = self.w
 ",
+                4,
+            ),
         ] {
             let code = compile_exec(source);
             let f = find_code(&code, "f").expect("missing f code");
-            let ops: Vec<_> = f
-                .instructions
-                .iter()
-                .map(|unit| unit.op)
-                .filter(|op| !matches!(op, Instruction::Cache))
-                .collect();
-            assert!(
-                ops.iter()
-                    .any(|op| matches!(op, Instruction::LoadFast { .. })),
-                "CPython keeps plain LOAD_FAST after an always-taken constant bool-op jump, got ops={ops:?}"
-            );
-            assert!(
-                !ops.iter()
-                    .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-                "always-taken constant bool-op jump should suppress later LOAD_FAST_BORROW, got ops={ops:?}"
-            );
+            assert_local_load_profile(f, &vec![(Opcode::LoadFastBorrow, 0); expected_loads]);
         }
     }
 
@@ -19218,7 +19215,7 @@ def f(self):
     }
 
     #[test]
-    fn while_before_folded_boolop_if_keeps_successor_load_fast_strong() {
+    fn while_before_folded_boolop_if_borrows_successor_loads() {
         let code = compile_exec(
             "\
 def f(running, errors):
@@ -19235,15 +19232,20 @@ def f(running, errors):
         let f = find_code(&code, "f").expect("missing function code");
         let errors_loads = load_fast_ops_for_var(f, "errors");
         assert!(
-            errors_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_while() emits USE_LABEL(end), then codegen_jump_if() emits a folded constant BoolOp prefix; flowgraph.c::basicblock_optimize_load_const() and optimize_load_fast() leave the successor errors loads strong, got {errors_loads:?}"
+            matches!(
+                errors_loads.as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFast { .. },
+                ],
+            ),
+            "CPython borrows the two successor loads but keeps the last load strong, got {errors_loads:?}"
         );
     }
 
     #[test]
-    fn with_try_except_tail_keeps_successor_load_fast_strong() {
+    fn with_try_except_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, value):
@@ -19260,12 +19262,17 @@ def f(self, cm, value):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let value_loads = load_fast_ops_for_var(f, "value");
-        assert!(
-            value_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() leaves USE_LABEL(end) before codegen_with_inner() emits normal __exit__ cleanup, so optimize_load_fast() leaves with-successor loads strong; got {value_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
@@ -19298,7 +19305,7 @@ def f(max_decode, gzf, cm, decoded):
     }
 
     #[test]
-    fn loop_try_orelse_nested_try_before_next_try_keeps_load_fast_strong() {
+    fn loop_try_orelse_nested_try_before_next_try_borrows_fsencode_arguments() {
         let code = compile_exec(
             "\
 def f(test_cases):
@@ -19324,15 +19331,26 @@ def f(test_cases):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let strong_src_dest_loads = count_strong_loads_for_vars(f, &["src", "dest"]);
-        assert!(
-            strong_src_dest_loads >= 2,
-            "CPython codegen_try_except() emits orelse then USE_LABEL(end) before the following loop try, so optimize_load_fast() leaves fsencode arguments strong; got {strong_src_dest_loads} strong src/dest loads"
-        );
+        assert!(matches!(
+            load_fast_ops_for_var(f, "src").as_slice(),
+            [Instruction::LoadFastBorrow { .. }]
+        ));
+        assert!(matches!(
+            load_fast_ops_for_var(f, "dest").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
+        assert!(matches!(
+            load_fast_pair_ops_for_vars(f, "src", "dest").as_slice(),
+            [Instruction::LoadFastBorrowLoadFastBorrow { .. }]
+        ));
     }
 
     #[test]
-    fn try_orelse_with_before_next_try_keeps_load_fast_strong() {
+    fn try_orelse_with_before_next_try_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, f, cm):
@@ -19354,10 +19372,15 @@ def f(self, f, cm):
 ",
         );
         let f_code = find_code(&code, "f").expect("missing function code");
-        let strong_self_or_f_loads = count_strong_loads_for_vars(f_code, &["self", "f"]);
-        assert!(
-            strong_self_or_f_loads >= 2,
-            "CPython codegen_try_except() emits orelse with nested with cleanup before USE_LABEL(end), so optimize_load_fast() leaves loads in the following try/else strong; got {strong_self_or_f_loads} strong self/f loads"
+        assert_local_load_profile(
+            f_code,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
@@ -19413,7 +19436,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn with_try_finally_nested_with_keeps_successor_load_fast_strong() {
+    fn with_try_finally_nested_with_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm):
@@ -19429,10 +19452,17 @@ def f(self, cm):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let strong_loads = count_strong_loads(f);
-        assert!(
-            strong_loads >= 3,
-            "CPython codegen_try_finally() inlines a finalbody with codegen_with_inner() cleanup before the with exit label, so optimize_load_fast() leaves successor loads strong; got {strong_loads} strong loads"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastCheck, 2),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -19598,7 +19628,7 @@ def class_tail(class_decorator):
     }
 
     #[test]
-    fn folded_nonliteral_tuple_unpack_tail_keeps_plain_load_fast() {
+    fn folded_nonliteral_tuple_unpack_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, mod):
@@ -19617,24 +19647,15 @@ def f(self, mod):
             .collect();
         let tail_start = ops
             .iter()
-            .position(|op| matches!(op, Instruction::LoadFast { .. }))
-            .expect("missing folded assignment tail load");
-        let tail = &ops[tail_start..];
-
+            .position(|op| matches!(op, Instruction::StoreFastStoreFast { .. }))
+            .expect("missing folded assignment");
+        let tail_loads = local_load_instructions(ops[tail_start + 1..].iter().copied());
+        assert_eq!(tail_loads.len(), 8);
         assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "expected folded nonliteral tuple-unpack tail to use strong LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "folded nonliteral tuple-unpack tail should not borrow local loads, got tail={tail:?}"
+            tail_loads
+                .iter()
+                .all(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
+            "CPython borrows the locals loaded after the folded assignment: {tail_loads:?}"
         );
     }
 
@@ -20266,7 +20287,7 @@ def f(kwonlyargs, kw_only_defaults, arg2value):
     }
 
     #[test]
-    fn protected_store_subscr_tail_uses_strong_loads() {
+    fn protected_store_subscr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(cache, lock, format):
@@ -20296,14 +20317,14 @@ def f(cache, lock, format):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFastLoadFast { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::StoreSubscr,
                         Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
-            "expected CPython-style strong loads before protected STORE_SUBSCR tail, got ops={ops:?}"
+            "expected CPython-style borrowed loads before protected STORE_SUBSCR tail, got ops={ops:?}"
         );
 
         let code = compile_exec(
@@ -20336,14 +20357,14 @@ def g(lock, format):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::StoreSubscr,
                     ]
                 )
             }),
-            "expected CPython-style strong value/key loads around global STORE_SUBSCR tail, got ops={ops:?}"
+            "expected CPython-style borrowed value/key loads around global STORE_SUBSCR tail, got ops={ops:?}"
         );
     }
 
@@ -21662,7 +21683,7 @@ def f(x, y):
     }
 
     #[test]
-    fn conditional_assert_message_target_uses_strong_load_fast() {
+    fn conditional_assert_message_target_borrows_operand() {
         let code = compile_exec(
             "\
 def f(fname):
@@ -21689,13 +21710,13 @@ def f(fname):
                 [
                     Instruction::LoadCommonConstant { .. },
                     Instruction::LoadConst { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::BinaryOp { .. },
                     Instruction::Call { .. },
                     ..
                 ]
             ),
-            "expected CPython-style strong LOAD_FAST in targeted assert message block, got {window:?}"
+            "CPython borrows the binary operand in the assert message, got {window:?}"
         );
     }
 
@@ -21740,7 +21761,7 @@ def f(month):
     }
 
     #[test]
-    fn assert_message_after_condition_in_same_block_keeps_borrowed_loads() {
+    fn assert_message_after_condition_in_same_block_local_load_profile() {
         let code = compile_exec(
             "\
 def f(expected_ns, namespace):
@@ -21752,67 +21773,17 @@ def f(expected_ns, namespace):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let assertion_error = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::LoadCommonConstant { .. }))
-            .expect("missing LOAD_COMMON_CONSTANT AssertionError");
-        let raise = ops[assertion_error..]
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::RaiseVarargs { .. }))
-            .map(|idx| assertion_error + idx)
-            .expect("missing assert raise");
-        let message_path = &ops[assertion_error..raise];
-
-        let load_fast_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-        let borrow_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        assert!(
-            message_path
-                .iter()
-                .filter_map(load_fast_name)
-                .all(|name| name != "expected_ns" && name != "namespace"),
-            "assert message after same-block condition should keep borrowed loads, got {message_path:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+            ],
         );
-        for name in ["expected_ns", "namespace"] {
-            assert!(
-                message_path
-                    .iter()
-                    .filter_map(borrow_name)
-                    .any(|var| var == name),
-                "expected borrowed {name} load in assert message path, got {message_path:?}"
-            );
-        }
-
-        let setattr = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::LoadGlobal { .. }))
-            .expect("missing final setattr load");
-        let tail = &ops[setattr..];
-        for name in ["expected_ns", "namespace"] {
-            assert!(
-                tail.iter()
-                    .filter_map(load_fast_name)
-                    .any(|var| var == name),
-                "expected strong {name} load in post-try tail, got {tail:?}"
-            );
-        }
     }
 
     #[test]
@@ -22642,7 +22613,7 @@ def f(self):
     }
 
     #[test]
-    fn if_false_body_blocks_following_load_fast_borrow() {
+    fn if_false_body_allows_successor_load_fast_borrow() {
         let code = compile_exec(
             "\
 def f(self, groupby):
@@ -22669,19 +22640,19 @@ def f(self, groupby):
             })
             .expect("missing self.b attribute load");
         assert!(
-            matches!(units[b_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps plain LOAD_FAST after an if False dead-body placeholder, got ops={:?}",
+            matches!(units[b_attr_idx - 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the receiver after the dead-body placeholder, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
         assert!(
-            matches!(units[b_attr_idx + 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps the argument LOAD_FAST plain after an if False dead-body placeholder, got ops={:?}",
+            matches!(units[b_attr_idx + 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython also borrows the argument after the dead-body placeholder, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn imap_append_untagged_assert_tail_keeps_load_fast() {
+    fn imap_append_untagged_assert_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, typ, dat):
@@ -22715,8 +22686,11 @@ def f(self, typ, dat):
             })
             .expect("missing debug attribute load");
         assert!(
-            matches!(units[debug_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps the debug tail after an emptied bool-op block as LOAD_FAST, got ops={:?}",
+            matches!(
+                units[debug_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython keeps the debug tail after an emptied bool-op block as LOAD_FAST_BORROW, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
 
@@ -22731,16 +22705,23 @@ def f(self, typ, dat):
             })
             .expect("missing _mesg attribute load");
         assert!(
-            matches!(units[mesg_attr_idx - 1].op, Instruction::LoadFast { .. })
-                && matches!(units[mesg_attr_idx + 2].op, Instruction::LoadFast { .. })
-                && matches!(units[mesg_attr_idx + 5].op, Instruction::LoadFast { .. }),
-            "CPython keeps LOAD_FAST in the debug message after the empty join block, got ops={:?}",
+            matches!(
+                units[mesg_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ) && matches!(
+                units[mesg_attr_idx + 2].op,
+                Instruction::LoadFastBorrow { .. }
+            ) && matches!(
+                units[mesg_attr_idx + 5].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython emits LOAD_FAST_BORROW in the debug message after the empty join block, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn assert_success_empty_boolop_block_keeps_load_fast() {
+    fn assert_success_empty_boolop_block_borrows_debug_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -22768,8 +22749,11 @@ def f(self):
             })
             .expect("missing debug attribute load");
         assert!(
-            matches!(units[debug_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython preserves the empty assert-success bool-op block as a LOAD_FAST barrier, got ops={:?}",
+            matches!(
+                units[debug_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "The empty assert-success block does not block borrowing the debug receiver, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
@@ -23658,7 +23642,7 @@ def f(self, func, args, kwargs):
     }
 
     #[test]
-    fn try_finally_with_finalbody_blocks_following_with_borrow() {
+    fn try_finally_with_finalbody_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, sock, socket, HOST, OSError, TypeError):
@@ -23677,10 +23661,29 @@ def f(self, sock, socket, HOST, OSError, TypeError):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let strong_self_loads = count_strong_loads_for_vars(f, &["self"]);
-        assert!(
-            strong_self_loads >= 2,
-            "CPython codegen_try_finally() emits USE_LABEL(exit) after a with finalbody, so optimize_load_fast() leaves following with receivers strong; got {strong_self_loads} strong self loads"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -24042,7 +24045,7 @@ def f(tar1, x):
     }
 
     #[test]
-    fn tail_conditional_break_finally_uses_empty_end_label_barrier() {
+    fn tail_conditional_break_finally_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(tar1, x):
@@ -24073,9 +24076,9 @@ def f(tar1, x):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython leaves an empty while-end label before finalbody when the direct break is the loop body tail; got instructions={instructions:?}",
+            "Fallthrough after the loop lets the finally body borrow its receiver",
         );
     }
 
@@ -24355,7 +24358,7 @@ def f(msg):
     }
 
     #[test]
-    fn try_import_return_handler_deopts_common_tail_borrow() {
+    fn try_import_return_handler_common_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f():
@@ -24371,22 +24374,14 @@ def f():
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-            "expected CPython-style LOAD_FAST after protected import common tail, got ops={ops:?}",
+        assert_local_load_profile(
+            f,
+            &[(Opcode::LoadFastBorrow, 0), (Opcode::LoadFastBorrow, 1)],
         );
     }
 
     #[test]
-    fn try_import_return_handler_deopts_later_protected_tail_borrow() {
+    fn try_import_return_handler_later_protected_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(info_add):
@@ -24410,32 +24405,28 @@ def f(info_add):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let protected_tail = &ops[import_idx + 1..];
-
-        assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops after protected import with return handler, even across later protected tails, got tail={protected_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+            ],
         );
     }
 
     #[test]
-    fn try_import_continue_handler_deopts_loop_tail_borrow() {
+    fn try_import_continue_handler_local_load_profile() {
         let code = compile_exec(
             "\
 def f(size):
@@ -24451,37 +24442,14 @@ def f(size):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let normal_tail = &ops[import_idx + 1..handler_start];
-        let return_idx = normal_tail
-            .iter()
-            .position(|op| matches!(op, Instruction::ReturnValue))
-            .unwrap_or(normal_tail.len());
-        let loop_tail = &normal_tail[..return_idx.saturating_sub(1)];
-
-        assert!(
-            !loop_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops in the loop tail after protected import with continue handler, got tail={loop_tail:?}",
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
@@ -24834,7 +24802,7 @@ def f(obj):
     }
 
     #[test]
-    fn protected_store_normal_tail_uses_strong_loads() {
+    fn protected_store_normal_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(tarfile, tarinfo, self):
@@ -24864,17 +24832,21 @@ def f(tarfile, tarinfo, self):
         let normal_tail = &ops[filtered_store + 1..handler_start];
 
         assert!(
-            !normal_tail.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-            )),
-            "expected CPython-style strong LOAD_FAST in protected store normal tail, got tail={normal_tail:?}",
+            matches!(
+                local_load_instructions(normal_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {normal_tail:?}"
         );
     }
 
     #[test]
-    fn protected_subscript_store_normal_tail_uses_strong_loads() {
+    fn protected_subscript_store_normal_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, d, option, fallback):
@@ -24903,17 +24875,19 @@ def f(self, d, option, fallback):
         let normal_tail = &ops[value_store + 1..handler_start];
 
         assert!(
-            !normal_tail.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-            )),
-            "expected CPython-style strong LOAD_FAST after protected subscript store, got tail={normal_tail:?}",
+            matches!(
+                local_load_instructions(normal_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {normal_tail:?}"
         );
     }
 
     #[test]
-    fn protected_call_arm_final_store_return_uses_strong_load() {
+    fn protected_call_arm_final_store_return_borrows_value() {
         let code = compile_exec(
             "\
 def f(self, action, default_metavar):
@@ -24973,7 +24947,7 @@ def f(self, action, default_metavar):
                             ..
                         },
                         bytecode::CodeUnit {
-                            op: Instruction::LoadFast { .. },
+                            op: Instruction::LoadFastBorrow { .. },
                             ..
                         },
                         bytecode::CodeUnit {
@@ -24983,7 +24957,7 @@ def f(self, action, default_metavar):
                     ]
                 )
             }),
-            "protected call arm final store-return should keep CPython-style strong LOAD_FAST, got tail={tail:?}"
+            "CPython borrows the stored value for the final return, got tail={tail:?}"
         );
     }
 
@@ -25080,7 +25054,7 @@ def f(value):
     }
 
     #[test]
-    fn nested_try_except_common_tail_uses_strong_loads() {
+    fn nested_try_except_common_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(value):
@@ -25109,21 +25083,21 @@ def f(value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                     ]
                 )
             }),
-            "nested try/except common tail should use CPython-style strong loads, got ops={ops:?}"
+            "nested try/except common tail should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn nested_try_except_branch_tail_with_following_try_uses_strong_loads() {
+    fn nested_try_except_branch_tail_with_following_try_uses_borrowed_loads() {
         let code = compile_exec(
             r#"
 def f(value):
@@ -25166,7 +25140,7 @@ def f(value):
                     window,
                     [
                         Instruction::ReturnValue,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadGlobal { .. },
                         Instruction::LoadConst { .. },
@@ -25174,22 +25148,22 @@ def f(value):
                         Instruction::Call { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadConst { .. },
                         Instruction::BinaryOp { .. },
                         Instruction::StoreFast { .. },
                         Instruction::Nop,
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                     ]
                 )
             }),
-            "nested try branch tail before a following try should use CPython-style strong loads, got ops={ops:?}"
+            "nested try branch tail before a following try should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn nested_try_store_subscr_following_try_tail_uses_strong_loads() {
+    fn nested_try_store_subscr_following_try_tail_uses_borrowed_loads() {
         let code = compile_exec(
             r#"
 def f(value):
@@ -25230,18 +25204,18 @@ def f(value):
                     [
                         Instruction::StoreSubscr,
                         Instruction::Nop,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadConst { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                     ]
                 )
             }),
-            "nested try STORE_SUBSCR tail before a following try should use CPython-style strong loads, got ops={ops:?}"
+            "nested try STORE_SUBSCR tail before a following try should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
@@ -25306,7 +25280,7 @@ def f(part, lines, maxlen, encoding):
     }
 
     #[test]
-    fn handler_resume_loop_latch_method_call_uses_strong_loads() {
+    fn handler_resume_loop_latch_method_call_borrows_locals() {
         let code = compile_exec(
             "\
 def f(phrase, value):
@@ -25340,9 +25314,9 @@ def f(phrase, value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::JumpBackward { .. },
@@ -25352,9 +25326,9 @@ def f(phrase, value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::JumpBackward { .. },
@@ -25362,7 +25336,7 @@ def f(phrase, value):
                     ]
                 )
             }),
-            "exception-handler resume loop latch should match CPython's strong method-call loads, got ops={ops:?}"
+            "exception-handler resume loop latch should match CPython's borrowed method-call loads, got ops={ops:?}"
         );
     }
 
@@ -25431,7 +25405,7 @@ def f(part, lines, maxlen, encoding):
     }
 
     #[test]
-    fn nested_exception_handler_resume_update_tail_uses_strong_load() {
+    fn nested_exception_handler_resume_update_tail_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(inpos, size, g, replacement):
@@ -25485,8 +25459,8 @@ def f(inpos, size, g, replacement):
             .expect("missing inpos += 1 update");
 
         assert!(
-            matches!(update[0].op, Instruction::LoadFast { .. }),
-            "CPython keeps a strong LOAD_FAST for nested-handler resumed inplace update, got update={update:?}"
+            matches!(update[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the receiver of the resumed in-place update, got update={update:?}"
         );
     }
 
@@ -25582,7 +25556,7 @@ def f(re, open):
     }
 
     #[test]
-    fn typed_terminal_attr_store_deopts_later_protected_store_subscr() {
+    fn typed_terminal_attr_store_borrows_later_protected_store_subscr() {
         let code = compile_exec(
             "\
 def f(instance, self, _NOT_FOUND):
@@ -25617,18 +25591,18 @@ def f(instance, self, _NOT_FOUND):
             matches!(
                 window,
                 [
-                    Instruction::LoadFastLoadFast { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::LoadAttr { .. },
                     Instruction::StoreSubscr,
                 ]
             ),
-            "CPython keeps strong loads before protected STORE_SUBSCR after a typed terminal attr-store try, got window={window:?}; ops={ops:?}"
+            "CPython borrows loads before protected STORE_SUBSCR after a typed terminal attr-store try, got window={window:?}; ops={ops:?}"
         );
     }
 
     #[test]
-    fn generator_protected_store_subscr_tail_uses_strong_loads() {
+    fn generator_protected_store_subscr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(names, modules):
@@ -25658,20 +25632,20 @@ def f(names, modules):
             matches!(
                 window,
                 [
-                    Instruction::LoadFastLoadFast { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::StoreSubscr,
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::YieldValue { .. },
                     ..
                 ]
             ),
-            "expected CPython-style strong LOAD_FAST around protected STORE_SUBSCR generator tail, got {window:?}"
+            "expected CPython-style borrowed LOAD_FAST around protected STORE_SUBSCR generator tail, got {window:?}"
         );
     }
 
     #[test]
-    fn protected_call_function_ex_store_tail_uses_strong_loads() {
+    fn protected_call_function_ex_store_tail_borrows_result() {
         let code = compile_exec(
             "\
 def f(func, *args):
@@ -25700,20 +25674,16 @@ def f(func, *args):
         let tail = &ops[result_store + 1..tail_call];
 
         assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "expected CPython-style strong LOAD_FAST after protected CALL_FUNCTION_EX store, got ops={ops:?}",
-        );
-        assert!(
-            !tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-            "protected CALL_FUNCTION_EX store tail should not borrow result, got ops={ops:?}",
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [Instruction::LoadFastBorrow { .. },]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn protected_attr_subscript_tail_uses_strong_load_fast() {
+    fn protected_attr_subscript_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(obj, idx):
@@ -25738,14 +25708,14 @@ def f(obj, idx):
         let protected_tail = &ops[..handler_start];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-subscript tail to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
@@ -25791,7 +25761,7 @@ def f(seq):
     }
 
     #[test]
-    fn protected_attr_iter_chain_uses_strong_load_fast() {
+    fn protected_attr_iter_chain_borrows_locals() {
         let code = compile_exec(
             "\
 def f(fields):
@@ -25816,19 +25786,19 @@ def f(fields):
         let protected_tail = &ops[..handler_start];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-iter chain to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
     #[test]
-    fn generator_except_return_handler_deopts_normal_tail_borrows() {
+    fn generator_except_return_handler_borrows_yield_value() {
         let code = compile_exec(
             "\
 def f(fields):
@@ -25854,20 +25824,25 @@ def f(fields):
         let normal_tail = &ops[..handler_start];
 
         assert!(
-            normal_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "generator tail after non-yielding except return should keep CPython-style strong LOAD_FAST, got tail={normal_tail:?}"
-        );
-        assert!(
-            !normal_tail.iter().any(|op| {
+            normal_tail.windows(2).any(|window| {
                 matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+                    window,
+                    [Instruction::LoadFast { .. }, Instruction::GetIter { .. }]
                 )
             }),
-            "generator tail after non-yielding except return should not borrow, got tail={normal_tail:?}"
+            "CPython retains the iterable passed to GET_ITER, got {normal_tail:?}"
+        );
+        assert!(
+            normal_tail.windows(2).any(|window| {
+                matches!(
+                    window,
+                    [
+                        Instruction::LoadFastBorrow { .. },
+                        Instruction::YieldValue { .. }
+                    ]
+                )
+            }),
+            "CPython borrows the value consumed by YIELD_VALUE, got {normal_tail:?}"
         );
     }
 
@@ -26012,7 +25987,7 @@ def f(self, msg):
     }
 
     #[test]
-    fn async_for_cleanup_resume_tail_uses_strong_loads() {
+    fn async_for_cleanup_resume_tail_borrows_locals() {
         let code = compile_exec(
             "\
 async def f(g, self, x):
@@ -26045,23 +26020,23 @@ async def f(g, self, x):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                     ]
                 )
             }),
-            "async-for cleanup resume tail should use strong LOAD_FAST ops before the await, got ops={ops:?}"
+            "CPython borrows the method receiver and argument before await, got ops={ops:?}"
         );
         assert!(
             matches!(
                 instructions
                     .get(aclose_idx.saturating_sub(1))
                     .map(|unit| unit.op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "async-for cleanup resume tail should keep g strong before aclose, got ops={ops:?}"
+            "CPython borrows g before aclose, got ops={ops:?}"
         );
     }
 
@@ -26103,7 +26078,7 @@ async def f(self, my_cm):
     }
 
     #[test]
-    fn deoptimized_async_with_enter_continuation_uses_strong_loads() {
+    fn deoptimized_async_with_enter_continuation_borrows_locals() {
         let code = compile_exec(
             "\
 async def f():
@@ -26136,7 +26111,7 @@ async def f():
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::PushNull,
                         Instruction::LoadSmallInt { .. },
                         Instruction::Call { .. },
@@ -26144,7 +26119,7 @@ async def f():
                     ]
                 )
             }),
-            "async-with enter continuation after a deoptimized setup block should keep raised class strong, got ops={ops:?}"
+            "The async-with body borrows the exception class, got ops={ops:?}"
         );
     }
 
@@ -26184,7 +26159,7 @@ async def f(tg):
     }
 
     #[test]
-    fn except_star_tail_uses_strong_loads() {
+    fn except_star_tail_borrows_method_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -26212,20 +26187,6 @@ def f(self):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
-                        Instruction::LoadAttr { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::Call { .. },
-                    ]
-                )
-            }),
-            "except* tail should use strong LOAD_FAST like CPython, got ops={ops:?}"
-        );
-        assert!(
-            !ops.windows(4).any(|window| {
-                matches!(
-                    window,
-                    [
                         Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadConst { .. },
@@ -26233,7 +26194,21 @@ def f(self):
                     ]
                 )
             }),
-            "except* tail should not borrow the receiver after the handler region, got ops={ops:?}"
+            "except* continuation should borrow the method receiver, got ops={ops:?}"
+        );
+        assert!(
+            !ops.windows(4).any(|window| {
+                matches!(
+                    window,
+                    [
+                        Instruction::LoadFast { .. },
+                        Instruction::LoadAttr { .. },
+                        Instruction::LoadConst { .. },
+                        Instruction::Call { .. },
+                    ]
+                )
+            }),
+            "except* continuation should not use a strong receiver load, got ops={ops:?}"
         );
         assert!(
             !matches!(
@@ -26245,7 +26220,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_attr_subscript_store_tail_uses_strong_load_fast() {
+    fn protected_attr_subscript_store_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(f, oldcls, newcls):
@@ -26285,14 +26260,15 @@ def f(f, oldcls, newcls):
         let post_store_tail = &protected_tail[store_closure_idx + 1..];
 
         assert!(
-            !post_store_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-subscript store tail to keep strong LOAD_FAST ops, got tail={post_store_tail:?}"
+            matches!(
+                local_load_instructions(post_store_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {post_store_tail:?}"
         );
     }
 
@@ -27777,7 +27753,7 @@ def f(xs, g, E):
     }
 
     #[test]
-    fn terminal_except_before_conditional_tail_uses_strong_load() {
+    fn terminal_except_before_conditional_tail_borrows_tree() {
         let code = compile_exec(
             "\
 def f(self, Exception):
@@ -27811,9 +27787,9 @@ def f(self, Exception):
         assert!(
             matches!(
                 tree_load_before_body_attr.map(|window| window[0].op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "conditional tail after terminal except should match CPython's strong LOAD_FAST, got instructions={instructions:?}",
+            "CPython borrows tree before accessing its attribute, got instructions={instructions:?}",
         );
     }
 
@@ -28033,7 +28009,7 @@ def f(StringIO, captured_output, print):
     }
 
     #[test]
-    fn bare_except_deopts_post_handler_load_fast_borrow() {
+    fn bare_except_continuation_borrows_with_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -28058,8 +28034,11 @@ def f(self):
             .position(|op| matches!(op, Instruction::LoadAttr { .. }))
             .expect("missing LOAD_ATTR for assertRaises");
         assert!(
-            matches!(ops.get(attr_idx - 1), Some(Instruction::LoadFast { .. })),
-            "bare except tail should deopt self to LOAD_FAST, got ops={ops:?}"
+            matches!(
+                ops.get(attr_idx - 1),
+                Some(Instruction::LoadFastBorrow { .. })
+            ),
+            "The with receiver after the bare handler should borrow, got ops={ops:?}"
         );
     }
 
@@ -28141,7 +28120,7 @@ def f(self):
     }
 
     #[test]
-    fn bare_except_terminal_handler_store_subscr_tail_uses_strong_loads() {
+    fn bare_except_terminal_handler_store_subscr_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(g, cache, filename, mtime, result):
@@ -28154,45 +28133,19 @@ def f(g, cache, filename, mtime, result):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let is_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-        let is_borrow_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastBorrowLoadFastBorrow { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            ops.iter().any(|unit| is_pair(unit, "mtime", "result"))
-                && ops.iter().any(|unit| is_pair(unit, "cache", "filename")),
-            "CPython optimize_load_fast() stops at the empty try-end block for a terminal bare handler, got ops={ops:?}"
-        );
-        assert!(
-            !ops.iter()
-                .any(|unit| is_borrow_pair(unit, "mtime", "result")
-                    || is_borrow_pair(unit, "cache", "filename")),
-            "terminal bare handler post-try store tail should not be borrowed, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrow, 4),
+            ],
         );
     }
 
     #[test]
-    fn while_true_try_else_break_tail_uses_strong_loads() {
+    fn while_true_try_else_break_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(path, prefix, self, cache, read, E, stat):
@@ -28212,41 +28165,22 @@ def f(path, prefix, self, cache, read, E, stat):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let is_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-        let is_borrow_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastBorrowLoadFastBorrow { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            ops.iter().any(|unit| is_pair(unit, "path", "cache"))
-                && ops.iter().any(|unit| is_pair(unit, "path", "self"))
-                && ops.iter().any(|unit| is_pair(unit, "prefix", "self")),
-            "CPython codegen_while() leaves an empty break end label that stops optimize_load_fast(), got ops={ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|unit| is_borrow_pair(unit, "path", "cache")
-                || is_borrow_pair(unit, "path", "self")
-                || is_borrow_pair(unit, "prefix", "self")),
-            "while-true break successor should not be reached through a Rust-only fallthrough, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFast, 5),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -28504,7 +28438,7 @@ def f(self, sys, KeyError):
     }
 
     #[test]
-    fn reraising_typed_except_deopts_post_handler_loads() {
+    fn reraising_typed_except_local_load_profile() {
         let code = compile_exec(
             "\
 def f(x, os, self, pid, exitcode):
@@ -28518,42 +28452,15 @@ def f(x, os, self, pid, exitcode):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let guard_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ToBool))
-            .and_then(|idx| idx.checked_sub(1))
-            .expect("missing post-handler bool guard");
-        assert!(
-            matches!(ops.get(guard_idx), Some(Instruction::LoadFast { .. })),
-            "reraising typed except tail should deopt guard load, got ops={ops:?}"
-        );
-
-        let wait_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::CallKw { .. }))
-            .expect("missing wait_impl CALL_KW");
-        let call_args = &ops[wait_idx.saturating_sub(3)..wait_idx];
-        assert!(
-            call_args.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastLoadFast { .. } | Instruction::LoadFast { .. }
-            )),
-            "reraising typed except tail should keep strong fast loads for call args, got ops={ops:?}"
-        );
-        assert!(
-            !call_args.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrow { .. }
-            )),
-            "reraising typed except tail should not borrow call args, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+            ],
         );
     }
 
@@ -28662,7 +28569,7 @@ def f(self, tag, expect_bye):
     }
 
     #[test]
-    fn protected_store_break_handler_deopts_bool_guard_tail() {
+    fn protected_store_break_handler_borrows_bool_guard_tail() {
         let code = compile_exec(
             "\
 def f(self, size):
@@ -28702,13 +28609,13 @@ def f(self, size):
         let append_arg = instructions[append_call - 1].op;
 
         assert!(
-            matches!(guard_load, Instruction::LoadFast { .. }),
-            "CPython uses strong LOAD_FAST for protected-store break guard, got ops={:?}",
+            matches!(guard_load, Instruction::LoadFastBorrow { .. }),
+            "CPython uses LOAD_FAST_BORROW for protected-store break guard, got ops={:?}",
             instructions.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
         assert!(
-            matches!(append_arg, Instruction::LoadFast { .. }),
-            "CPython uses strong LOAD_FAST for protected-store append arg, got ops={:?}",
+            matches!(append_arg, Instruction::LoadFastBorrow { .. }),
+            "CPython uses LOAD_FAST_BORROW for protected-store append arg, got ops={:?}",
             instructions.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
@@ -28840,7 +28747,7 @@ def f(self, literal):
     }
 
     #[test]
-    fn dunder_debug_constant_false_if_deopts_tail_borrow() {
+    fn dunder_debug_constant_false_if_borrows_tail_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -28867,8 +28774,11 @@ def f(self):
             .expect("missing LOAD_ATTR for do_disassembly_test");
         let ops: Vec<_> = instructions.iter().map(|unit| unit.op).collect();
         assert!(
-            matches!(ops.get(attr_idx - 1), Some(Instruction::LoadFast { .. })),
-            "constant-false __debug__ tail should deopt self to LOAD_FAST, got ops={ops:?}"
+            matches!(
+                ops.get(attr_idx - 1),
+                Some(Instruction::LoadFastBorrow { .. })
+            ),
+            "CPython borrows self after eliminating the constant-false branch, got ops={ops:?}"
         );
     }
 
@@ -34850,7 +34760,7 @@ def f(src, flags):
     }
 
     #[test]
-    fn nested_except_normal_exit_return_uses_strong_loads() {
+    fn nested_except_normal_exit_return_borrows_tuple_operand() {
         let code = compile_exec(
             "\
 LITERAL = 1
@@ -34883,18 +34793,18 @@ def f(source, escape):
                     window,
                     [
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                         Instruction::ReturnValue,
                     ]
                 )
             }),
-            "expected CPython-style strong LOAD_FAST in nested except normal-exit return, got ops={ops:?}"
+            "CPython borrows the local used to build the return tuple, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn targeted_nop_after_prefix_for_else_uses_strong_for_tail_loads() {
+    fn targeted_nop_after_prefix_for_else_keeps_strong_iterable_and_borrows_tuple_inputs() {
         let code = compile_exec(
             "\
 LITERAL = 1
@@ -34951,14 +34861,14 @@ def f(items):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                     ]
                 )
             }),
-            "targeted NOP after prefix for/else should keep set.append tuple loads strong, got ops={ops:?}"
+            "targeted NOP after prefix for/else should keep set.append tuple loads borrowed, got ops={ops:?}"
         );
     }
 
@@ -34992,7 +34902,7 @@ def f(xs):
     }
 
     #[test]
-    fn targeted_nop_after_return_uses_strong_pair_call_args() {
+    fn targeted_nop_after_return_borrows_pair_call_args() {
         let code = compile_exec(
             "\
 def f(x, d, count, inner, hi, w1, lo, w2):
@@ -35019,28 +34929,28 @@ def f(x, d, count, inner, hi, w1, lo, w2):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::PushNull,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                     ]
                 )
             }),
-            "targeted NOP after return should keep CPython-style strong pair call args, got ops={ops:?}"
+            "targeted NOP after return should keep CPython-style borrowed pair call args, got ops={ops:?}"
         );
         let nop_idx = ops
             .iter()
             .position(|op| matches!(op, Instruction::Nop))
             .expect("missing targeted NOP");
-        assert!(
-            !ops[nop_idx..].iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "targeted NOP tail should not reintroduce borrowed fast loads, got ops={ops:?}"
-        );
+        assert!(matches!(
+            local_load_instructions(ops[nop_idx..].iter().copied()).as_slice(),
+            [
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+            ]
+        ));
     }
 
     #[test]
@@ -35979,7 +35889,7 @@ def f(source, suggest, tb, s):
     }
 
     #[test]
-    fn constant_false_while_else_deopts_post_else_borrows() {
+    fn constant_false_while_else_borrows_post_else_call_locals() {
         let code = compile_exec(
             "\
 def f(self):
@@ -36007,13 +35917,13 @@ def f(self):
             matches!(
                 window,
                 [
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::LoadAttr { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     ..
                 ]
             ),
-            "expected post-else assertEqual call to use plain LOAD_FAST, got ops={window:?}"
+            "CPython borrows both locals for the post-else assertEqual call, got ops={window:?}"
         );
     }
 
@@ -36283,7 +36193,7 @@ else:
     }
 
     #[test]
-    fn nested_try_else_multi_resume_join_keeps_strong_load_fast_tail() {
+    fn nested_try_else_multi_resume_join_local_load_profile() {
         let code = compile_exec(
             "\
 def f(msg):
@@ -36309,44 +36219,23 @@ def f(msg):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let tail_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PopJumpIfNone { .. }))
-            .expect("missing tail POP_JUMP_IF_NONE")
-            .saturating_sub(1);
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &ops[tail_start..handler_start];
-
-        assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected nested try/except else-resume tail to keep strong LOAD_FAST ops, got tail={tail:?}"
-        );
-
-        assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected loop body to keep LOAD_FAST_LOAD_FAST in the resume tail, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 21),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
     #[test]
-    fn protected_conditional_tail_keeps_strong_load_fast() {
+    fn protected_conditional_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(m, class_name, category, warning_base):
@@ -36378,25 +36267,20 @@ def f(m, class_name, category, warning_base):
         let tail = &ops[tail_start + 1..handler_start];
 
         assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected conditional tail to keep strong LOAD_FAST ops, got tail={tail:?}"
-        );
-
-        assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected protected tail to keep LOAD_FAST_LOAD_FAST for issubclass args, got tail={tail:?}"
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn nonresuming_protected_conditional_tail_keeps_strong_load_fast() {
+    fn nonresuming_protected_conditional_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(href, parse='xml'):
@@ -36428,14 +36312,15 @@ def f(href, parse='xml'):
         let tail = &ops[tail_start + 1..handler_start];
 
         assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected non-resuming protected conditional tail to keep strong LOAD_FAST ops, got tail={tail:?}"
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
@@ -36790,7 +36675,7 @@ def f(self, compile_snippet):
     }
 
     #[test]
-    fn handler_resume_loop_conditional_tail_keeps_strong_load_fast() {
+    fn handler_resume_loop_conditional_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self):
@@ -36813,62 +36698,29 @@ def f(self):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-
-        let has_strong_load = |name: &str| {
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let has_borrow_load = |name: &str| {
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["is_utf8", "text", "self", "strings", "encoded2"] {
-            assert!(
-                has_strong_load(name),
-                "expected handler-resume loop tail to use strong LOAD_FAST for {name}, got instructions={:?}",
-                f.instructions
-            );
-        }
-        assert!(
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastLoadFast { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == "encoded2"
-                        && f.varnames[usize::from(right)] == "encoded"
-                }
-                _ => false,
-            }),
-            "expected encoded2/encoded comparison to use strong LOAD_FAST_LOAD_FAST, got instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            !f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == "encoded2"
-                        && f.varnames[usize::from(right)] == "encoded"
-                }
-                _ => false,
-            }),
-            "handler-resume loop tail should not borrow encoded2/encoded comparison, got instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            has_borrow_load("strings"),
-            "expected later loop/list uses outside the deopt tail to keep borrowing strings"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 83),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 101),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+            ],
         );
     }
 
@@ -37048,7 +36900,7 @@ def f(self, input, cm):
     }
 
     #[test]
-    fn suppressing_with_and_typed_except_resume_loop_method_tail_keeps_strong_load_fast() {
+    fn suppressing_with_and_typed_except_resume_loop_method_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(proc, text):
@@ -37069,28 +36921,19 @@ def f(proc, text):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let load_name = |unit: &CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        let wait_receiver_is_strong = f.instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
-                && load_name(&window[0]) == Some("proc")
-                && matches!(window[1].op, Instruction::LoadAttr { .. })
-        });
-        assert!(
-            wait_receiver_is_strong,
-            "CPython keeps proc.wait() receiver strong after suppressing-with and typed-except loop resumes, got instructions={:?}",
-            f.instructions
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+            ],
         );
     }
 
     #[test]
-    fn handler_break_join_loop_body_and_tail_keep_strong_load_fast() {
+    fn handler_break_join_loop_body_and_tail_borrow_locals() {
         let code = compile_exec(
             "\
 def f(function, stem):
@@ -37123,51 +36966,51 @@ def f(function, stem):
             .filter(|unit| !matches!(unit.op, Instruction::Cache))
             .collect();
 
-        let body_method_call_uses_strong_loads = instructions.windows(4).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let body_method_call_uses_borrowed_loads = instructions.windows(4).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::LoadAttr { .. })
-                && matches!(window[2].op, Instruction::LoadFast { .. })
+                && matches!(window[2].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[2]) == Some("next")
                 && matches!(window[3].op, Instruction::Call { .. })
         });
         assert!(
-            body_method_call_uses_strong_loads,
-            "CPython keeps result.append(next) loads strong after an except-break join, got instructions={:?}",
+            body_method_call_uses_borrowed_loads,
+            "CPython keeps result.append(next) loads borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let body_update_uses_strong_load = instructions.windows(3).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let body_update_uses_borrowed_load = instructions.windows(3).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("state")
                 && matches!(window[1].op, Instruction::LoadSmallInt { .. })
                 && matches!(window[2].op, Instruction::BinaryOp { .. })
         });
         assert!(
-            body_update_uses_strong_load,
-            "CPython keeps state += 1 load strong after an except-break join, got instructions={:?}",
+            body_update_uses_borrowed_load,
+            "CPython keeps state += 1 load borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let tail_method_call_uses_strong_load = instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let tail_method_call_uses_borrowed_load = instructions.windows(2).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::LoadAttr { .. })
         });
         assert!(
-            tail_method_call_uses_strong_load,
-            "CPython keeps result.sort() receiver strong after an except-break join, got instructions={:?}",
+            tail_method_call_uses_borrowed_load,
+            "CPython keeps result.sort() receiver borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let return_uses_strong_load = instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let return_uses_borrowed_load = instructions.windows(2).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::ReturnValue)
         });
         assert!(
-            return_uses_strong_load,
-            "CPython keeps post-loop result return strong after an except-break join, got instructions={:?}",
+            return_uses_borrowed_load,
+            "CPython keeps post-loop result return borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
     }
@@ -37478,7 +37321,7 @@ def f(msg, category):
     }
 
     #[test]
-    fn async_early_return_send_tail_uses_strong_load_fast_after_entry() {
+    fn async_early_return_send_tail_local_load_profile() {
         let code = compile_exec(
             "\
 class C:
@@ -37512,68 +37355,38 @@ class C:
 ",
         );
         let f = find_code(&code, "_sock_sendfile_native").expect("missing method code");
-
-        let names_for_unit = |unit: &bytecode::CodeUnit| -> Vec<String> {
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            match unit.op {
-                Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                    vec![f.varnames[usize::from(var_num.get(arg))].to_string()]
-                }
-                Instruction::LoadFastLoadFast { var_nums }
-                | Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let (left, right) = var_nums.get(arg).indexes();
-                    vec![
-                        f.varnames[usize::from(left)].to_string(),
-                        f.varnames[usize::from(right)].to_string(),
-                    ]
-                }
-                _ => Vec::new(),
-            }
-        };
-
-        let borrowed_names: Vec<_> = f
-            .instructions
-            .iter()
-            .filter_map(|unit| match unit.op {
-                Instruction::LoadFastBorrow { .. }
-                | Instruction::LoadFastBorrowLoadFastBorrow { .. } => Some(names_for_unit(unit)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            borrowed_names,
-            vec![vec!["file".to_owned()]],
-            "only the initial file.fileno() receiver should borrow, got instructions={:?}",
-            f.instructions
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 7),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFast, 7),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 55),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 147),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFast, 10),
+                (Opcode::LoadFastBorrow, 10),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 56),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 56),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 168),
+                (Opcode::LoadFast, 10),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
-
-        let has_strong_name = |name: &str| {
-            f.instructions.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                ) && names_for_unit(unit).iter().any(|loaded| loaded == name)
-            })
-        };
-
-        for name in [
-            "fileno",
-            "count",
-            "blocksize",
-            "offset",
-            "fsize",
-            "end_pos",
-            "total_sent",
-            "file",
-            "self",
-            "sock",
-        ] {
-            assert!(
-                has_strong_name(name),
-                "async early-return send tail should use strong LOAD_FAST for {name}, got instructions={:?}",
-                f.instructions
-            );
-        }
     }
 
     #[test]
@@ -37648,7 +37461,7 @@ async def wait_for(fut, timeout):
     }
 
     #[test]
-    fn async_nested_try_finally_except_after_await_return_uses_strong_loads() {
+    fn async_nested_try_finally_except_after_await_borrows_return_inputs() {
         let code = compile_exec(
             "\
 async def f(a, b, c, h):
@@ -37676,28 +37489,19 @@ async def f(a, b, c, h):
         let tail = &ops[return_idx.saturating_sub(4)..return_idx];
 
         assert!(
-            tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                )
-            }),
-            "nested try/finally inside try/except leaves CPython's empty normal-exit block before the next await, so return loads stay strong, got tail={tail:?}",
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "nested try/finally inside try/except should not borrow final return loads, got tail={tail:?}",
+            matches!(
+                local_load_instructions(tail.iter().map(|unit| unit.op)).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn async_conditional_raise_finally_except_after_await_return_uses_strong_pair() {
+    fn async_conditional_raise_finally_except_after_await_return_borrows_pair() {
         let code = compile_exec(
             "\
 async def f(self, asyncio, sys, task, timeout_handle, sleep):
@@ -37737,13 +37541,13 @@ async def f(self, asyncio, sys, task, timeout_handle, sleep):
 
         assert!(
             tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
-            "conditional-raise finally inside try/except should keep CPython-style strong final return pair after await, got tail={tail:?}",
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got tail={tail:?}",
         );
         assert!(
             tail.iter()
-                .all(|unit| !matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
-            "conditional-raise finally inside try/except should not borrow final return pair after await, got tail={tail:?}",
+                .all(|unit| !matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got tail={tail:?}",
         );
     }
 
@@ -37796,7 +37600,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_import_tail_keeps_strong_load_fast() {
+    fn protected_import_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(s, size, pos, errors):
@@ -37829,26 +37633,26 @@ def f(s, size, pos, errors):
         let protected_tail = &ops[import_idx + 1..];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected import tail to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
-        );
-
-        assert!(
-            protected_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected protected import tail to keep LOAD_FAST_LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
     #[test]
-    fn nested_protected_import_tail_keeps_strong_load_fast() {
+    fn nested_protected_import_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, mode, compresslevel):
@@ -37870,38 +37674,20 @@ def f(self, mode, compresslevel):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let nested_protected_tail = &ops[import_idx + 1..handler_start];
-
-        assert!(
-            !nested_protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops after a nested protected import tail, got tail={nested_protected_tail:?}"
-        );
-        assert!(
-            nested_protected_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected nested protected import tail to keep LOAD_FAST_LOAD_FAST, got tail={nested_protected_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -39811,7 +39597,7 @@ def f(self):
     }
 
     #[test]
-    fn with_suppress_named_except_resume_tail_uses_strong_loads() {
+    fn with_suppress_named_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -39825,41 +39611,17 @@ def f(self, cm, E):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_tail_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "x"
-                }
-                _ => false,
-            })
-            .expect("missing x attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[first_tail_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected with-suppress/named-except resume tail to use strong LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected with-suppress/named-except resume tail not to borrow, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastCheck, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
@@ -40271,7 +40033,7 @@ def f(self, fd, file, closefd, owned_fd, OSError, AttributeError, errno, os, sta
     }
 
     #[test]
-    fn with_except_else_with_resume_loop_tail_uses_strong_loads() {
+    fn with_except_else_with_resume_loop_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -40290,40 +40052,21 @@ def f(self, cm, E):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let get_iter = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::GetIter { .. }))
-            .expect("missing loop iterator");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[get_iter.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected with except/else-with resume loop tail to use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "with except/else-with resume loop tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+            ],
         );
     }
 
     #[test]
-    fn final_with_try_except_resume_loop_tail_uses_strong_loads() {
+    fn final_with_try_except_resume_loop_tail_local_load_profile() {
         let code = compile_exec(
             r#"
 def f(resources, valid_zones, TZPATH, os):
@@ -40340,49 +40083,22 @@ def f(resources, valid_zones, TZPATH, os):
 "#,
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let get_iter = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::GetIter { .. }))
-            .expect("missing post-try loop iterator");
-        let tail = &instructions[get_iter.saturating_sub(1)..];
-        let load_fast_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-        let borrowed_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        for name in ["TZPATH", "os", "tz_root", "valid_zones"] {
-            assert!(
-                tail.iter()
-                    .filter_map(load_fast_name)
-                    .any(|loaded| loaded == name),
-                "expected CPython-style strong LOAD_FAST for {name} after final with/except resume, got tail={tail:?}",
-            );
-            assert!(
-                tail.iter()
-                    .filter_map(borrowed_name)
-                    .all(|loaded| loaded != name),
-                "final with/except resume loop tail should not borrow {name}, got tail={tail:?}",
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+            ],
+        );
     }
 
     #[test]
-    fn finally_ending_try_except_resume_tail_uses_strong_loads() {
+    fn finally_ending_try_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             r#"
 def f(self, fobj, unlink, TESTFN, C):
@@ -40399,59 +40115,26 @@ def f(self, fobj, unlink, TESTFN, C):
 "#,
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let assert_equal = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "assertEqual"
-                }
-                _ => false,
-            })
-            .expect("missing assertEqual load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[assert_equal.saturating_sub(1)..handler_start];
-        let is_strong_pair = |unit: &&bytecode::CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected finally/try-except resume tail to use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().any(|unit| is_strong_pair(unit, "a", "b")),
-            "expected finally/try-except resume tuple to use strong LOAD_FAST_LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "finally/try-except resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 86),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
     #[test]
-    fn try_finally_bare_reraise_handler_resume_tail_uses_strong_loads() {
+    fn try_finally_bare_reraise_handler_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, os, alive_r, alive_w, address, pid):
@@ -40468,46 +40151,24 @@ def f(self, os, alive_r, alive_w, address, pid):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let close_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "close"
-                }
-                _ => false,
-            })
-            .expect("missing close load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[close_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "bare-reraise try/finally resume tail should use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "bare-reraise try/finally resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 64),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 80),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 2),
+            ],
         );
     }
 
     #[test]
-    fn typed_except_return_resume_tail_uses_strong_loads() {
+    fn typed_except_return_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(resource, desired_fds, max_fds):
@@ -40522,46 +40183,21 @@ def f(resource, desired_fds, max_fds):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let getrlimit_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "getrlimit"
-                }
-                _ => false,
-            })
-            .expect("missing getrlimit load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[getrlimit_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "typed except-return resume tail should use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "typed except-return resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 65),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 66),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrow, 4),
+            ],
         );
     }
 
     #[test]
-    fn resuming_except_before_try_preserves_next_try_entry_barrier() {
+    fn resuming_except_before_try_borrows_next_try_entry_locals() {
         let code = compile_exec(
             "\
 def f(scan_once, s, end, _ws, _w):
@@ -40599,20 +40235,20 @@ def f(scan_once, s, end, _ws, _w):
             scan_tail.iter().any(|unit| {
                 matches!(
                     unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
+                    Instruction::LoadFastBorrow { .. }
+                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
                 )
             }),
-            "resuming except before another try should enter next try with strong LOAD_FAST ops, got scan_tail={scan_tail:?}"
+            "CPython borrows the locals at the next try entry, got scan_tail={scan_tail:?}"
         );
         assert!(
             scan_tail.iter().all(|unit| {
                 !matches!(
                     unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
                 )
             }),
-            "resuming except before another try should not borrow next try entry loads, got scan_tail={scan_tail:?}"
+            "CPython does not use strong loads at the next try entry, got scan_tail={scan_tail:?}"
         );
     }
 
@@ -40672,7 +40308,7 @@ def f(scan_once, s, end):
     }
 
     #[test]
-    fn loop_break_except_before_try_preserves_next_try_entry_barrier() {
+    fn loop_break_except_before_try_borrows_next_try_inputs() {
         let code = compile_exec(
             "\
 def f(scan_once, seq1, seq2, n):
@@ -40720,23 +40356,11 @@ def f(scan_once, seq1, seq2, n):
         let scan_tail = &instructions[second_subscript.saturating_sub(2)..second_subscript];
 
         assert!(
-            scan_tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                )
-            }),
-            "loop break except before another try should keep next try entry strong, got scan_tail={scan_tail:?}"
-        );
-        assert!(
-            !scan_tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "loop break except before another try should not borrow next try entry loads, got scan_tail={scan_tail:?}"
+            matches!(
+                scan_tail.last(),
+                Some(load) if matches!(load.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })
+            ),
+            "CPython borrows both inputs of the second subscript, got {scan_tail:?}"
         );
     }
 
@@ -40820,7 +40444,7 @@ def f(self, factory):
     }
 
     #[test]
-    fn with_except_resume_normal_tail_uses_strong_loads() {
+    fn with_except_resume_normal_tail_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -40855,9 +40479,9 @@ def f(self, cm, E):
                 instructions
                     .get(shutdown_attr.saturating_sub(1))
                     .map(|unit| unit.op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "with/except resume normal tail should keep CPython-style strong cm load, got instructions={instructions:?}"
+            "CPython borrows the context manager for the shutdown call, got instructions={instructions:?}"
         );
     }
 
@@ -40955,7 +40579,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn named_except_conditional_reraise_deopts_with_chain_tail() {
+    fn named_except_conditional_reraise_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, arc, tmp_filename, new_mode):
@@ -40973,42 +40597,19 @@ def f(self, arc, tmp_filename, new_mode):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_check_context = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "check_context"
-                }
-                _ => false,
-            })
-            .expect("missing check_context load");
-        let first_handler = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .unwrap_or(instructions.len());
-        let warm_tail = &instructions[first_check_context.saturating_sub(1)..first_handler];
-
-        assert!(
-            warm_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected conditional named-except reraise tail to use strong LOAD_FAST ops, got tail={warm_tail:?}"
-        );
-        assert!(
-            warm_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected all warm with-chain tail loads to stay strong after named-except reraise, got tail={warm_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -41057,7 +40658,7 @@ def f(self, fd, appending, errno):
     }
 
     #[test]
-    fn terminal_except_before_with_deopts_with_body_borrows() {
+    fn terminal_except_before_with_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm):
@@ -41071,47 +40672,18 @@ def f(self, cm):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_tail_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "x"
-                }
-                _ => false,
-            })
-            .expect("missing x attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let with_tail = &instructions[first_tail_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            with_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected terminal-except before with to use strong LOAD_FAST ops, got tail={with_tail:?}"
-        );
-        assert!(
-            with_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "terminal-except before with should not borrow protected with body loads, got tail={with_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+            ],
         );
     }
 
     #[test]
-    fn terminal_except_resume_tail_uses_strong_loads() {
+    fn terminal_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(re, proc, unittest):
@@ -41126,70 +40698,24 @@ def f(re, proc, unittest):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let search_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "search"
-                }
-                _ => false,
-            })
-            .expect("missing re.search attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[search_attr.saturating_sub(1)..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                Instruction::LoadFastLoadFast { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["re", "version", "match"] {
-            assert!(
-                strong_loads_name(name),
-                "terminal-except resume tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "terminal-except resume tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 2),
+            ],
+        );
     }
 
     #[test]
-    fn terminal_except_conditional_return_tail_uses_strong_loads() {
+    fn terminal_except_conditional_return_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(param, value, quote):
@@ -41203,60 +40729,20 @@ def f(param, value, quote):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let quote_idx = instructions[..handler_start]
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == "quote"
-                }
-                _ => false,
-            })
-            .expect("missing quote guard load");
-        let tail = &instructions[quote_idx..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["quote", "param", "value"] {
-            assert!(
-                strong_loads_name(name),
-                "terminal-except conditional tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "terminal-except conditional tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFast, 0),
+            ],
+        );
     }
 
     #[test]
-    fn terminal_except_successor_call_tail_uses_strong_load() {
+    fn terminal_except_successor_call_tail_borrows_argument() {
         let code = compile_exec(
             "\
 def f(curr, decoded_append, packI, curr_clear, Error):
@@ -41294,8 +40780,8 @@ def f(curr, decoded_append, packI, curr_clear, Error):
             .expect("missing curr_clear load");
 
         assert!(
-            matches!(curr_clear_load.op, Instruction::LoadFast { .. }),
-            "terminal except successor call tail should use strong LOAD_FAST for curr_clear, got instructions={instructions:?}"
+            matches!(curr_clear_load.op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows curr_clear for the successor call, got instructions={instructions:?}"
         );
     }
 
@@ -41423,7 +40909,7 @@ def f(charset, failobj, E):
     }
 
     #[test]
-    fn typed_terminal_method_call_try_deopts_successor_call_args() {
+    fn typed_terminal_method_call_try_borrows_successor_call_args() {
         let code = compile_exec(
             "\
 def f(events, callback, args, self, sig, signal):
@@ -41460,11 +40946,11 @@ def f(events, callback, args, self, sig, signal):
                 handle_call_window,
                 [
                     bytecode::CodeUnit {
-                        op: Instruction::LoadFastLoadFast { .. },
+                        op: Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         ..
                     },
                     bytecode::CodeUnit {
-                        op: Instruction::LoadFast { .. },
+                        op: Instruction::LoadFastBorrow { .. },
                         ..
                     },
                     bytecode::CodeUnit {
@@ -41477,12 +40963,12 @@ def f(events, callback, args, self, sig, signal):
                     },
                 ]
             ),
-            "CPython codegen_try_except() leaves a USE_LABEL(end) continuation after the terminal typed handler; successor call args should be strong loads, got window={handle_call_window:?}; ops={ops:?}"
+            "CPython codegen_try_except() leaves a USE_LABEL(end) continuation after the terminal typed handler; successor call args should be borrowed loads, got window={handle_call_window:?}; ops={ops:?}"
         );
     }
 
     #[test]
-    fn typed_terminal_unpack_call_try_deopts_successor_call_args() {
+    fn typed_terminal_unpack_call_try_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, OSError):
@@ -41495,40 +40981,21 @@ def f(self, OSError):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let verify_attr = ops
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.names[namei.get(arg).name_idx()].as_str() == "verify_request"
-                }
-                _ => false,
-            })
-            .expect("missing verify_request attr");
-        let request_pair = &ops[verify_attr + 1];
-
-        assert!(
-            matches!(
-                request_pair.op,
-                Instruction::LoadFastLoadFast { var_nums }
-                    if {
-                        let arg = OpArg::new(u32::from(u8::from(request_pair.arg)));
-                        let pair = var_nums.get(arg).as_u32();
-                        f.varnames[(pair >> 4) as usize].as_str() == "request"
-                            && f.varnames[(pair & 0xF) as usize].as_str() == "client_address"
-                    }
-            ),
-            "CPython codegen_try_except() keeps successor call args strong after terminal typed unpack-call try body, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
     #[test]
-    fn terminal_except_following_if_tail_uses_strong_loads() {
+    fn terminal_except_following_if_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(s):
@@ -41554,38 +41021,23 @@ def f(s):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail_start = ops
-            .iter()
-            .position(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num }
-                        if f.varnames[usize::from(
-                            var_num.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        )] == "t"
-                )
-            })
-            .expect("missing post-try t load");
-        let tail = &ops[tail_start..handler_start];
-
-        assert!(
-            !tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "terminal except following conditional tail should use CPython-style strong LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 103),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 103),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+            ],
         );
     }
 
@@ -41671,7 +41123,7 @@ def f(buffering, raw, binary, result, BufferedReader):
     }
 
     #[test]
-    fn try_except_else_terminal_handler_conditional_tail_uses_strong_loads() {
+    fn try_except_else_terminal_handler_conditional_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, pos, whence):
@@ -41691,74 +41143,28 @@ def f(self, pos, whence):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let warm_path = &ops[..handler_start];
-
-        let op_mentions_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                f.varnames[usize::from(var_num.get(arg))] == name
-            }
-            Instruction::LoadFastLoadFast { var_nums }
-            | Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                let (left, right) = var_nums.get(arg).indexes();
-                f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-            }
-            _ => false,
-        };
-        let is_borrow_for_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFastBorrow { .. }
-            | Instruction::LoadFastBorrowLoadFastBorrow { .. } => op_mentions_name(unit, name),
-            _ => false,
-        };
-        let is_strong_for_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. } => {
-                op_mentions_name(unit, name)
-            }
-            _ => false,
-        };
-
-        assert!(
-            warm_path
-                .iter()
-                .any(|unit| is_borrow_for_name(unit, "pos_index")),
-            "try-else call should remain borrowed before the terminal-handler tail, got warm_path={warm_path:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 1),
+            ],
         );
-
-        let tail_start = warm_path
-            .iter()
-            .position(|unit| {
-                is_strong_for_name(unit, "whence") || is_borrow_for_name(unit, "whence")
-            })
-            .expect("missing post-try conditional tail");
-        let post_try_tail = &warm_path[tail_start..];
-        for name in ["whence", "pos", "self"] {
-            assert!(
-                post_try_tail
-                    .iter()
-                    .any(|unit| is_strong_for_name(unit, name)),
-                "terminal except conditional tail should use strong loads for {name}, got tail={post_try_tail:?}"
-            );
-            assert!(
-                !post_try_tail
-                    .iter()
-                    .any(|unit| is_borrow_for_name(unit, name)),
-                "terminal except conditional tail should not borrow {name}, got tail={post_try_tail:?}"
-            );
-        }
     }
 
     #[test]
-    fn try_except_else_outer_join_keeps_borrowed_loads() {
+    fn try_except_else_and_outer_join_keep_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(self, pos=None):
@@ -41815,9 +41221,9 @@ def f(self, pos=None):
         assert!(
             else_tail
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrow { .. })
                     && mentions_name(unit, "pos")),
-            "terminal try-else conditional should use strong pos loads, got tail={else_tail:?}"
+            "CPython borrows pos in the terminal try-else conditional, got tail={else_tail:?}"
         );
 
         let join_tail = &warm_path[delete_subscr.saturating_sub(6)..];
@@ -41840,7 +41246,7 @@ def f(self, pos=None):
     }
 
     #[test]
-    fn terminal_except_else_final_store_attr_tail_uses_strong_loads() {
+    fn terminal_except_else_final_store_attr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(self, E, Event):
@@ -41885,7 +41291,7 @@ def f(self, E, Event):
                 instructions[insert_attr_idx - 1].op,
                 Instruction::LoadFastBorrow { .. }
             ),
-            "terminal except should not deopt the try/else method receiver before the final tail, got instructions={instructions:?}"
+            "terminal except should borrow the try/else method receiver before the final tail, got instructions={instructions:?}"
         );
         assert!(
             matches!(
@@ -41893,9 +41299,12 @@ def f(self, E, Event):
                     instructions[store_idx - 3].op,
                     instructions[store_idx - 1].op
                 ),
-                (Instruction::LoadFast { .. }, Instruction::LoadFast { .. })
+                (
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. }
+                )
             ),
-            "terminal except final STORE_ATTR tail should use CPython-style strong LOAD_FAST ops, got instructions={instructions:?}"
+            "terminal except final STORE_ATTR tail should use CPython-style borrowed LOAD_FAST ops, got instructions={instructions:?}"
         );
     }
 
@@ -41958,7 +41367,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_method_call_after_terminal_except_tail_uses_strong_loads() {
+    fn protected_method_call_after_terminal_except_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(items, chunk, out, packI, Error):
@@ -41976,56 +41385,19 @@ def f(items, chunk, out, packI, Error):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let append_attr = instructions[..handler_start]
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[load_attr.name_idx()].as_str() == "append"
-                }
-                _ => false,
-            })
-            .expect("missing append LOAD_ATTR");
-        let tail = &instructions[append_attr.saturating_sub(1)..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["out", "packI", "acc"] {
-            assert!(
-                strong_loads_name(name),
-                "protected method-call after terminal except tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "protected method-call after terminal except tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFast, 4),
+            ],
+        );
     }
 
     #[test]
@@ -42077,7 +41449,7 @@ def f(self):
     }
 
     #[test]
-    fn terminal_except_loop_successor_augassign_uses_strong_load_pair() {
+    fn terminal_except_loop_successor_augassign_borrows_load_pair() {
         let code = compile_exec(
             "\
 def f(items, decoded, b32rev):
@@ -42112,8 +41484,8 @@ def f(items, decoded, b32rev):
         let pair = instructions[to_bytes_attr.saturating_sub(1)].op;
 
         assert!(
-            matches!(pair, Instruction::LoadFastLoadFast { .. }),
-            "terminal-except loop successor augassign should use strong LOAD_FAST_LOAD_FAST, got instructions={instructions:?}"
+            matches!(pair, Instruction::LoadFastBorrowLoadFastBorrow { .. }),
+            "The successor augassign should borrow both locals in one instruction, got instructions={instructions:?}"
         );
     }
 
@@ -42159,7 +41531,7 @@ def f(self, value, start=0, stop=None):
     }
 
     #[test]
-    fn one_line_protected_infinite_while_body_uses_strong_pair() {
+    fn one_line_protected_infinite_while_body_borrows_pair() {
         let code = compile_exec(
             "\
 def f():
@@ -42181,14 +41553,14 @@ def f():
         assert!(
             instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
-            "one-line protected infinite while body should match CPython strong pair, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got instructions={instructions:?}"
         );
         assert!(
             !instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
-            "one-line protected infinite while body should not borrow the loop body pair, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got instructions={instructions:?}"
         );
     }
 
@@ -42221,7 +41593,7 @@ def f(items):
     }
 
     #[test]
-    fn one_line_protected_infinite_while_method_call_keeps_borrow_receiver() {
+    fn one_line_protected_infinite_while_method_call_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -42241,8 +41613,8 @@ def f(self):
         assert!(
             instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "CPython 3.14 keeps the one-line protected bound-method receiver strong, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrow { .. })),
+            "CPython borrows the receiver of the one-line loop method call, got instructions={instructions:?}"
         );
     }
 
@@ -43286,7 +42658,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn nested_finally_except_resume_loop_uses_strong_loads() {
+    fn nested_finally_except_resume_loop_borrows_call_inputs() {
         let code = compile_exec(
             "\
 def f(self, xs):
@@ -43318,20 +42690,15 @@ def f(self, xs):
         let loop_tail = &instructions[for_iter.saturating_sub(2)..handler_start];
 
         assert!(
-            loop_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected nested finally/except resume loop to use strong LOAD_FAST ops, got tail={loop_tail:?}"
-        );
-        assert!(
-            loop_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "nested finally/except resume loop should not borrow LOAD_FAST ops, got tail={loop_tail:?}"
+            matches!(
+                local_load_instructions(loop_tail.iter().map(|unit| unit.op)).as_slice(),
+                [
+                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {loop_tail:?}"
         );
     }
 
@@ -43534,7 +42901,7 @@ def f(self, cls, fns):
     }
 
     #[test]
-    fn named_except_cleanup_deopts_same_guard_fallbacks_not_outer_tail() {
+    fn named_except_cleanup_borrows_same_guard_fallbacks_and_outer_tail() {
         let code = compile_exec(
             r#"
 def f(s, size, errors, final):
@@ -43602,7 +42969,13 @@ def f(s, size, errors, final):
         );
         let f = find_code(&code, "f").expect("missing f code");
 
-        let mut saw_strong_final = false;
+        assert!(matches!(
+            load_fast_ops_for_var(f, "final").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
         let mut saw_borrow_p_after_warn = false;
         let mut saw_borrow_ch_after_warn = false;
         let mut after_warn_attr = false;
@@ -43614,13 +42987,6 @@ def f(s, size, errors, final):
                     let name = f.names[load_attr.name_idx()].as_str();
                     if name == "warn" {
                         after_warn_attr = true;
-                    }
-                }
-                Instruction::LoadFast { var_num } => {
-                    let idx = usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg)))));
-                    let name = f.varnames[idx].as_str();
-                    if name == "final" {
-                        saw_strong_final = true;
                     }
                 }
                 Instruction::LoadFastBorrow { var_num } => {
@@ -43637,10 +43003,6 @@ def f(s, size, errors, final):
             }
         }
 
-        assert!(
-            saw_strong_final,
-            "expected named-except fallback guards to deopt final to strong LOAD_FAST"
-        );
         assert!(
             saw_borrow_p_after_warn && saw_borrow_ch_after_warn,
             "expected outer invalid-escape tail to keep borrowed p/ch loads"
@@ -43827,7 +43189,7 @@ def f(w):
     }
 
     #[test]
-    fn with_protected_generator_tail_after_cleanup_uses_strong_loads() {
+    fn with_protected_generator_tail_after_cleanup_borrows_loads() {
         let code = compile_exec(
             r#"
 def f(scandir, fspath, path, reversed, top, OSError, topdown=True, followlinks=False):
@@ -43888,18 +43250,26 @@ def f(scandir, fspath, path, reversed, top, OSError, topdown=True, followlinks=F
         assert!(
             matches!(
                 instructions[yield_pos - 3].op,
-                Instruction::LoadFastLoadFast { .. }
-            ) && matches!(instructions[yield_pos - 2].op, Instruction::LoadFast { .. }),
-            "CPython keeps the yielded tuple inputs strong after with cleanup, got {:?} {:?}",
+                Instruction::LoadFastBorrowLoadFastBorrow { .. }
+            ) && matches!(
+                instructions[yield_pos - 2].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython borrows the yielded tuple inputs after with cleanup, got {:?} {:?}",
             instructions[yield_pos - 3],
             instructions[yield_pos - 2],
         );
-        assert!(
+        let after_yield = local_load_instructions(
             instructions[yield_pos + 1..]
                 .iter()
                 .take(30)
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected post-yield traversal tail to contain strong LOAD_FAST ops"
+                .map(|unit| unit.op),
+        );
+        assert!(!after_yield.is_empty());
+        assert!(
+            after_yield
+                .iter()
+                .all(|op| matches!(op, Instruction::LoadFastBorrow { .. }))
         );
     }
 
