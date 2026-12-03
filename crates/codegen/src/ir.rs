@@ -2578,13 +2578,8 @@ impl Blocks {
             }
 
             let fallthrough = self[block_idx].next;
-            let term = self[block_idx].basicblock_last_instr().copied();
-            if let Some(term) = term
-                && fallthrough != BlockIdx::NULL
-                && !term.instr.is_unconditional_jump()
-                && !term.instr.is_scope_exit()
-            {
-                debug_assert!(self[block_idx].bb_has_fallthrough());
+            // CPython's BB_HAS_FALLTHROUGH also accepts empty blocks.
+            if fallthrough != BlockIdx::NULL && self[block_idx].bb_has_fallthrough() {
                 load_fast_push_block(&mut worklist, self, fallthrough, refs.size);
             }
 
@@ -3011,9 +3006,7 @@ impl Blocks {
     /// empty unreachable placeholders left by remove_unreachable; they stay in
     /// their original chain position (e.g. between entry and the post-try
     /// continuation for a nested try/except whose inner_end was emptied by
-    /// optimize_cfg). This is necessary for
-    /// optimize_load_fast to terminate fall-through at those placeholders.
-    /// flowgraph.c mark_warm
+    /// optimize_cfg). Later passes can still traverse their fall-through edges.
     fn mark_warm(&mut self) -> crate::InternalResult<()> {
         let mut stack = self.make_cfg_traversal_stack()?;
         stack.push(BlockIdx(0));
@@ -8187,6 +8180,33 @@ mod tests {
         assert!(matches!(
             code.blocks[0].instructions[3].instr.real(),
             Some(Instruction::ToBool)
+        ));
+    }
+
+    #[test]
+    fn optimize_load_fast_traverses_empty_fallthrough_blocks() {
+        let mut tail = Block::default();
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 10));
+        test_block_push(&mut tail, test_instr(Instruction::PopTop, 10));
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 11));
+        test_block_push(&mut tail, test_instr(Opcode::StoreFast.into(), 11));
+
+        let mut blocks = Blocks::from([Block::default(), Block::default(), tail]);
+        blocks[0].next = BlockIdx(1);
+        blocks[1].next = BlockIdx(2);
+        blocks[1].start_depth = 0;
+        blocks[2].start_depth = 0;
+        blocks
+            .optimize_load_fast()
+            .expect("optimize_load_fast succeeds");
+
+        assert!(matches!(
+            blocks[2].instructions[0].instr.real(),
+            Some(Instruction::LoadFastBorrow { .. })
+        ));
+        assert!(matches!(
+            blocks[2].instructions[2].instr.real(),
+            Some(Instruction::LoadFast { .. })
         ));
     }
 
