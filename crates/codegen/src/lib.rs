@@ -99,10 +99,11 @@ pub(crate) fn ast_constant_value_to_constant_data(value: ast::ConstantValue) -> 
     }
 }
 
-/// The range a decorated definition covers from its `def`/`class` keyword on.
+/// The range a decorated definition covers from its initial keyword on.
 ///
 /// The parser hands over a statement that starts at the first decorator, while a
-/// definition is located at the keyword that introduces it.
+/// definition is located at the keyword that introduces it. Only the first word
+/// of `keyword` is used (for example, `async def ` starts with `async`).
 #[must_use]
 pub fn decorated_definition_range(
     source_file: &SourceFile,
@@ -113,16 +114,48 @@ pub fn decorated_definition_range(
     let Some(last_decorator) = decorator_list.last() else {
         return statement_range;
     };
-    let search_start = last_decorator.expression.range().end();
-    if search_start >= statement_range.end() {
+    let search_start = last_decorator.range().end();
+    if search_start < statement_range.start() || search_start >= statement_range.end() {
         return statement_range;
     }
-    let search_range = TextRange::new(search_start, statement_range.end());
-    let source = source_file.source_text().slice(search_range);
-    let Some(keyword_offset) = source.find(keyword) else {
+    let Some(keyword) = keyword.split_ascii_whitespace().next() else {
         return statement_range;
     };
-    let Ok(keyword_offset) = u32::try_from(keyword_offset) else {
+    let Some(source) = source_file
+        .source_text()
+        .get(usize::from(search_start)..usize::from(statement_range.end()))
+    else {
+        return statement_range;
+    };
+    let mut rest = source;
+    // Ruff includes decorators in the statement range, but the final
+    // Decorator range already includes any closing parentheses. Only trivia
+    // can precede this parsed definition's initial keyword from here.
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\x0c', '\n', '\r']);
+        if rest.starts_with('#') {
+            let Some(end) = rest.find(['\n', '\r']) else {
+                return statement_range;
+            };
+            rest = &rest[end..];
+        } else if let Some(after_join) = rest
+            .strip_prefix("\\\r\n")
+            .or_else(|| rest.strip_prefix("\\\n"))
+            .or_else(|| rest.strip_prefix("\\\r"))
+        {
+            rest = after_join;
+        } else {
+            break;
+        }
+    }
+    if !rest
+        .strip_prefix(keyword)
+        .is_some_and(|tail| tail.starts_with([' ', '\t', '\x0c', '\\']))
+    {
+        // An AST supplied at runtime can carry coordinates without source.
+        return statement_range;
+    }
+    let Ok(keyword_offset) = u32::try_from(source.len() - rest.len()) else {
         return statement_range;
     };
     TextRange::new(

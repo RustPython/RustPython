@@ -1741,8 +1741,6 @@ impl SymbolTableBuilder {
                     is_async,
                     ..
                 }) => {
-                    self.register_name(name.id(), SymbolUsage::Assigned, *range)?;
-
                     let def_range = crate::decorated_definition_range(
                         &self.source_file,
                         *range,
@@ -1750,6 +1748,7 @@ impl SymbolTableBuilder {
                         if *is_async { "async def " } else { "def " },
                     );
 
+                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
                     self.scan_parameter_defaults(parameters)?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
@@ -1800,8 +1799,6 @@ impl SymbolTableBuilder {
                     ..
                 }) => {
                     let prev_class = self.class_name.clone();
-                    self.register_name(name.id(), SymbolUsage::Assigned, *range)?;
-
                     let def_range = crate::decorated_definition_range(
                         &self.source_file,
                         *range,
@@ -1809,6 +1806,7 @@ impl SymbolTableBuilder {
                         "class ",
                     );
 
+                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
                     if let Some(type_params) = type_params {
@@ -4071,6 +4069,49 @@ def f(x=(lambda: 1)()):
             1,
             "CPython reports LOCATION(s) for FunctionDef, at 'def'"
         );
+    }
+
+    #[test]
+    fn decorated_definition_positions_start_at_the_header_like_cpython() {
+        for (source, line, column) in [
+            ("@d # def is not a header\ndef \tNAME(): pass", 2, 1),
+            ("@d\n# class is not a header\nclass\tNAME: pass", 3, 1),
+            ("@(d\n  # def is not a header\n)\ndef NAME(): pass", 4, 1),
+            ("@d\nasync\tdef NAME(): pass", 2, 1),
+            ("@d\nasync \\\n def NAME(): pass", 2, 1),
+            ("def outer():\n    @d\n    def NAME(): pass", 3, 5),
+        ] {
+            let table = scan_source(&source.replace("NAME", "named"));
+            let owner = if source.starts_with("def outer") {
+                table
+                    .sub_tables
+                    .iter()
+                    .find(|table| table.name == "outer" && table.typ == CompilerScope::Function)
+                    .unwrap()
+            } else {
+                &table
+            };
+            let scope = owner
+                .sub_tables
+                .iter()
+                .find(|table| {
+                    table.name == "named"
+                        && matches!(
+                            table.typ,
+                            CompilerScope::Function
+                                | CompilerScope::AsyncFunction
+                                | CompilerScope::Class
+                        )
+                })
+                .unwrap();
+            assert_eq!(scope.line_number, line, "{source:?}");
+
+            let err = scan_source_result(&source.replace("NAME", "__debug__")).unwrap_err();
+            assert_eq!(err.error, "cannot assign to __debug__", "{source:?}");
+            let location = err.location.unwrap();
+            assert_eq!(location.line.get(), line as usize, "{source:?}");
+            assert_eq!(location.character_offset.get(), column, "{source:?}");
+        }
     }
 
     #[test]
