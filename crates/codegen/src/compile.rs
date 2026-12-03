@@ -477,7 +477,16 @@ fn lower_ast<'a>(
             handler(warning_location(&source_file, span), message)
         })?;
     }
-    let location_error = if matches!(mode, Mode::Single)
+    let location_error = if locations.is_none() && opts.optimize >= 2 {
+        preprocess::preprocess_parser_input_with_generated_locations(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            matches!(mode, Mode::Single),
+            locations.insert(AstLocations::default()),
+        )
+    } else if matches!(mode, Mode::Single)
         && let ruff_python_ast::Mod::Module(module) = &mut ast
     {
         if let Some(locations) = &mut locations {
@@ -17051,6 +17060,48 @@ def continues(xs):
             "CPython codegen_class_body() emits one explicit RETURN_VALUE before OptimizeAndAssemble(addNone=1), got instructions={:?}",
             class_code.instructions
         );
+    }
+
+    #[test]
+    fn optimized_docstring_only_body_keeps_pass_columns() {
+        for (header, name) in [
+            ("class C:", "C"),
+            ("def f():", "f"),
+            ("async def f():", "f"),
+        ] {
+            for (body, expected_body) in [
+                (" 'd'", " pass"),
+                (" ''\n", " pass\n"),
+                (" '\u{e9}'\n", " pass\n"),
+                ("\n    \"\"\"\n    doc\n    \"\"\"\n", "\n    pass\n"),
+                ("\n    ('a'\n     'b')\n", "\n    pass\n"),
+            ] {
+                for mode in [Mode::Exec, Mode::Single] {
+                    let compile = |body| {
+                        let source_file =
+                            SourceFileBuilder::new("test", format!("{header}{body}")).finish();
+                        let ast = ruff_python_parser::parse(
+                            source_file.source_text(),
+                            ruff_python_parser::Mode::Module.into(),
+                        )
+                        .unwrap()
+                        .into_syntax();
+                        let opts = CompileOpts {
+                            optimize: 2,
+                            ..CompileOpts::default()
+                        };
+                        compile_top(ast, source_file, mode, opts).unwrap()
+                    };
+                    let code = compile(body);
+                    let expected = compile(expected_body);
+                    let inner = find_code(&code, name).unwrap();
+                    let expected = find_code(&expected, name).unwrap();
+                    // CPython gives the generated Pass its start line and four
+                    // columns, regardless of where the removed literal ended.
+                    assert_eq!(inner.linetable, expected.linetable, "{header}{body}");
+                }
+            }
+        }
     }
 
     #[test]

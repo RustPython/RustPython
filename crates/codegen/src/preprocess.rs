@@ -299,6 +299,7 @@ pub fn preprocess_statements(
         constant_folding: !syntax_check_only,
         locations: None,
         location_error: None,
+        generated_location_source: None,
     };
     for stmt in body {
         preprocessor.visit_stmt(stmt);
@@ -319,6 +320,7 @@ pub fn preprocess_mod(
         constant_folding: !syntax_check_only,
         locations: None,
         location_error: None,
+        generated_location_source: None,
     };
     match module {
         ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
@@ -345,6 +347,7 @@ pub fn preprocess_mod_with_locations(
         constant_folding: !syntax_check_only,
         locations: Some(&table),
         location_error: Some(&error),
+        generated_location_source: None,
     };
     match module {
         ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
@@ -371,9 +374,43 @@ pub fn preprocess_statements_with_locations(
         constant_folding: !syntax_check_only,
         locations: Some(&table),
         location_error: Some(&error),
+        generated_location_source: None,
     };
     for stmt in body {
         preprocessor.visit_stmt(stmt);
+    }
+    *locations = table.into_inner();
+    error.get().map_or(Ok(()), Err)
+}
+
+/// Lower parsed input while saving semantic coordinates for generated statements.
+pub(crate) fn preprocess_parser_input_with_generated_locations(
+    module: &mut ast::Mod,
+    source: &rustpython_compiler_core::SourceFile,
+    optimize: u8,
+    future_annotations: bool,
+    single: bool,
+    locations: &mut AstLocations,
+) -> Result<(), AstLocationError> {
+    let table = RefCell::new(core::mem::take(locations));
+    let error = Cell::new(None);
+    let preprocessor = AstPreprocessor {
+        optimize,
+        future_annotations,
+        constant_folding: true,
+        source_file: source,
+        locations: Some(&table),
+        location_error: Some(&error),
+        generated_location_source: Some(source),
+    };
+    match module {
+        ast::Mod::Module(module) if single => {
+            for stmt in &mut module.body {
+                preprocessor.visit_stmt(stmt);
+            }
+        }
+        ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
+        ast::Mod::Expression(expr) => preprocessor.visit_expr(&mut expr.body),
     }
     *locations = table.into_inner();
     error.get().map_or(Ok(()), Err)
@@ -387,9 +424,15 @@ struct AstPreprocessor<'a> {
     constant_folding: bool,
     locations: Option<&'a RefCell<AstLocations>>,
     location_error: Option<&'a Cell<Option<AstLocationError>>>,
+    // A sparse table on parser input only records synthesized locations.
+    generated_location_source: Option<&'a rustpython_compiler_core::SourceFile>,
 }
 
 impl AstPreprocessor<'_> {
+    fn has_explicit_locations(&self) -> bool {
+        self.locations.is_some() && self.generated_location_source.is_none()
+    }
+
     fn record_location_error(&self, error: AstLocationError) {
         if let Some(slot) = self.location_error
             && slot.get().is_none()
@@ -416,7 +459,7 @@ impl AstPreprocessor<'_> {
     }
 
     fn artificial_elements(&self, elements: &mut InterpolatedStringElements) {
-        if self.locations.is_none() {
+        if !self.has_explicit_locations() {
             return;
         }
         let artificial = SourceLocationRange {
@@ -471,7 +514,7 @@ impl AstPreprocessor<'_> {
         }
 
         if !docstring && body_starts_with_docstring(body) {
-            wrap_first_docstring_as_fstring(body, self.locations.is_some());
+            wrap_first_docstring_as_fstring(body, self.has_explicit_locations());
         }
     }
 }
@@ -919,7 +962,26 @@ fn remove_docstring_from_body(body: &mut ast::Suite, preprocessor: &AstPreproces
             return;
         }
         let start = range.start();
-        let pass_range = TextRange::new(start, start + ruff_text_size::TextSize::from(4));
+        let statement_location = statement_location.or_else(|| {
+            let source = preprocessor.generated_location_source?;
+            let start = source
+                .to_source_code()
+                .source_location(start, rustpython_compiler_core::PositionEncoding::Utf8);
+            let line = i32::try_from(start.line.get()).ok();
+            let col = i32::try_from(start.character_offset.to_zero_indexed()).ok();
+            match (line, col) {
+                (Some(line), Some(col)) => Some(SourceLocationRange {
+                    line,
+                    end_line: line,
+                    col,
+                    end_col: col,
+                }),
+                _ => {
+                    preprocessor.record_location_error(AstLocationError::CoordinateOverflow);
+                    None
+                }
+            }
+        });
         let node_index = statement_location.map_or(AtomicNodeIndex::NONE, |location| {
             let Some(end_col) = location.col.checked_add(4) else {
                 preprocessor.record_location_error(AstLocationError::CoordinateOverflow);
@@ -931,6 +993,12 @@ fn remove_docstring_from_body(body: &mut ast::Suite, preprocessor: &AstPreproces
                 ..location
             })
         });
+        // The four semantic columns can extend beyond the physical line (or even EOF).
+        let pass_range = if preprocessor.generated_location_source.is_some() {
+            TextRange::empty(start)
+        } else {
+            TextRange::new(start, start + ruff_text_size::TextSize::from(4))
+        };
         body.push(ast::Stmt::Pass(ast::StmtPass {
             node_index,
             range: pass_range,
@@ -1223,6 +1291,7 @@ mod tests {
                 constant_folding: true,
                 locations: Some(&locations),
                 location_error: Some(&error),
+                generated_location_source: None,
             };
 
             if first_error == AstLocationError::ExhaustedNodeIdentities {
