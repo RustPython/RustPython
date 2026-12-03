@@ -8864,8 +8864,16 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn ast_constant_value(&self, expr: &ast::Expr) -> Option<ConstantData> {
-        expr.as_constant_expr()
-            .map(|expr| ast_constant_value_to_constant_data(expr.value.clone()))
+        let expr = expr.as_constant_expr()?;
+        let original = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(expr.node_index.load().as_u32()?));
+        Some(
+            original
+                .cloned()
+                .unwrap_or_else(|| ast_constant_value_to_constant_data(expr.value.clone())),
+        )
     }
 
     fn single_runtime_interpolation(

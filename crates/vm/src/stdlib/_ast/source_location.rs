@@ -73,6 +73,23 @@ impl AstSourceContext {
             .set_non_reflexive_constant_origin(node, origin);
     }
 
+    pub(super) fn needs_wtf8_constants(&self) -> bool {
+        self.constant_origins.is_some() || self.roundtrip_constants.is_some()
+    }
+
+    pub(super) fn record_wtf8_constant(
+        &self,
+        range: AstNodeRange,
+        value: rustpython_compiler_core::bytecode::ConstantData,
+    ) {
+        if let Some(node) = range.index.as_u32() {
+            self.locations
+                .borrow_mut()
+                .get_or_insert_default()
+                .set_wtf8_constant(node, value);
+        }
+    }
+
     pub(super) fn for_parser_output(source_file: SourceFile) -> Self {
         Self {
             parser_output: true,

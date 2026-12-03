@@ -697,7 +697,7 @@ impl Transformer for AstPreprocessor<'_> {
         }
         widen_implicit_call_generator_range(expr);
         if self.constant_folding {
-            if let Some(mut optimized) = optimize_format(expr, self.source_file) {
+            if let Some(mut optimized) = optimize_format(expr, self.source_file, self.locations) {
                 if let Expr::FString(fstring) = &mut optimized {
                     for part in &mut fstring.value {
                         if let ast::FStringPartMut::FString(part) = part {
@@ -746,7 +746,11 @@ fn fold_debug_constant(expr: &Expr, optimize: u8) -> Option<Expr> {
     }))
 }
 
-fn optimize_format(expr: &Expr, source_file: &SourceFile) -> Option<Expr> {
+fn optimize_format(
+    expr: &Expr,
+    source_file: &SourceFile,
+    locations: Option<&RefCell<AstLocations>>,
+) -> Option<Expr> {
     let Expr::BinOp(binop) = expr else {
         return None;
     };
@@ -754,6 +758,14 @@ fn optimize_format(expr: &Expr, source_file: &SourceFile) -> Option<Expr> {
         return None;
     }
     let (format, _) = string_literal_expr_value(&binop.left)?;
+    // Keep the original modulo operation instead of folding lossy AST text.
+    if matches!(binop.left.as_ref(), Expr::Constant(_))
+        && binop.left.node_index().load().as_u32().is_some_and(|id| {
+            locations.is_some_and(|locations| locations.borrow().wtf8_constant(id).is_some())
+        })
+    {
+        return None;
+    }
     let Expr::Tuple(tuple) = binop.right.as_ref() else {
         return None;
     };

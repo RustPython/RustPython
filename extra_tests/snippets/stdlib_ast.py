@@ -323,6 +323,35 @@ for mode in ("eval", "exec", "single"):
     plain = compile(source, "<format>", mode, ast.PyCF_ONLY_AST, optimize=0)
     assert isinstance(plain.body if mode == "eval" else plain.body[0].value, ast.BinOp)
 
+# CPython retains the original Unicode value of an AST Constant. The Ruff
+# representation must not make a lone surrogate equal to U+FFFD.
+for surrogate_value in (
+    "\ud800",
+    ("\ud800", "\ufffd"),
+    frozenset(("\udfff", "\ufffd")),
+    (frozenset(("\ud800", "\ufffd")),),
+):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(surrogate_value)))
+    for optimization in (0, 1, 2):
+        assert (
+            eval(compile(tree, "<surrogate>", "eval", optimize=optimization))
+            == surrogate_value
+        )
+
+surrogate_format = ast.parse(r"'\ud800%s' % ('tail',)", mode="eval")
+assert (
+    eval(compile(surrogate_format, "<surrogate>", "eval", optimize=1)) == "\ud800tail"
+)
+
+mapping_tree = ast.parse("match subject:\n    case {'a': x, 'b': y}: result = x, y")
+mapping = mapping_tree.body[0].cases[0].pattern
+mapping.keys[0].value = "\ud800"
+mapping.keys[1].value = "\ufffd"
+namespace = {"subject": {"\ud800": 3, "\ufffd": 5}}
+exec(compile(mapping_tree, "<surrogate>", "exec"), namespace)
+assert namespace["result"] == (3, 5)
+
+
 usual = compile('f"a" f"b{value:>8}"', "<format>", "eval", flags, optimize=0).body
 assert [type(item) for item in usual.values] == [ast.Constant, ast.FormattedValue]
 assert usual.values[0].value == "ab"
