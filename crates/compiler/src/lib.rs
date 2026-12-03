@@ -2699,7 +2699,7 @@ pub fn interactive_input(
         return Err(error);
     }
     let future_features = codegen::preprocess::checked_future_features_in_body(&module.body)
-        .map_err(|error| future_feature_error(error, &source_file))?;
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     Ok(Some(InteractiveInput {
         future_features,
         empty: module.body.is_empty(),
@@ -2769,7 +2769,7 @@ fn symtable_preprocess_module(
     source_file: &SourceFile,
 ) -> Result<(), CompileError> {
     let future_features = codegen::preprocess::checked_future_features_in_body(&module.body)
-        .map_err(|error| future_feature_error(error, source_file))?;
+        .map_err(|error| error.into_codegen_error(source_file))?;
     let future_annotations =
         future_features.contains(core::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
     // Constant folding is left out; the symbol table is built from the parsed
@@ -2782,30 +2782,6 @@ fn symtable_preprocess_module(
         true,
     );
     Ok(())
-}
-
-fn future_feature_error(
-    error: codegen::preprocess::FutureFeatureError,
-    source_file: &SourceFile,
-) -> CompileError {
-    let source_code = source_file.to_source_code();
-    let location = source_code.source_location(error.range.start(), PositionEncoding::Utf8);
-    let end_location = source_code.source_location(error.range.end(), PositionEncoding::Utf8);
-    let error = match error.kind {
-        codegen::preprocess::FutureFeatureErrorKind::InvalidFeature(feature) => {
-            codegen::error::CodegenErrorType::InvalidFutureFeature(feature)
-        }
-        codegen::preprocess::FutureFeatureErrorKind::InvalidBraces => {
-            codegen::error::CodegenErrorType::InvalidFutureBraces
-        }
-    };
-    codegen::error::CodegenError {
-        location: Some(location),
-        end_location: Some(end_location),
-        error,
-        source_path: source_file.name().to_owned(),
-    }
-    .into()
 }
 
 pub fn _compile_symtable(

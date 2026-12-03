@@ -155,26 +155,7 @@ fn checked_future_features(
     ast: &ruff_python_ast::Mod,
     source_file: &SourceFile,
 ) -> CompileResult<bytecode::CodeFlags> {
-    preprocess::checked_future_features(ast).map_err(|err| {
-        let source_code = source_file.to_source_code();
-        let location = source_code.source_location(err.range.start(), PositionEncoding::Utf8);
-        let end_location = source_code.source_location(err.range.end(), PositionEncoding::Utf8);
-        CodegenError {
-            location: Some(location),
-            end_location: Some(end_location),
-            error: future_feature_error_type(err.kind),
-            source_path: source_file.name().to_owned(),
-        }
-    })
-}
-
-fn future_feature_error_type(kind: preprocess::FutureFeatureErrorKind) -> CodegenErrorType {
-    match kind {
-        preprocess::FutureFeatureErrorKind::InvalidFeature(feature) => {
-            CodegenErrorType::InvalidFutureFeature(feature)
-        }
-        preprocess::FutureFeatureErrorKind::InvalidBraces => CodegenErrorType::InvalidFutureBraces,
-    }
+    preprocess::checked_future_features(ast).map_err(|err| err.into_codegen_error(source_file))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -11451,9 +11432,8 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_future_features(&mut self, features: &[ast::Alias]) -> Result<(), CodegenError> {
         for feature in features {
-            let flags = preprocess::future_alias_flags(feature.name.as_str()).map_err(|kind| {
-                self.error_ranged(future_feature_error_type(kind), feature.range)
-            })?;
+            let flags = preprocess::future_alias_flags(feature.name.as_str())
+                .map_err(|kind| self.error_ranged(kind.into(), feature.range))?;
             if flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS) {
                 self.future_annotations = true;
             }

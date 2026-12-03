@@ -67,6 +67,41 @@ exec(
 assert ns["inherited"].co_flags & 0x1000000
 assert not (ns["not_inherited"].co_flags & 0x1000000)
 
+
+# future_check_features uses a UTF-8 byte limit for the diagnostic
+# text, not for the source range. Exercise source and AST entry points.
+def check_future_error_precision():
+    prefix = "from __future__ import "
+    cases = (
+        ("a" * 100, "a" * 100),
+        ("a" * 101, "a" * 100),
+        ("é" * 51, "é" * 50),
+        ("a" * 99 + "é", "a" * 99),
+        ("ａ" * 101, "a" * 100),
+    )
+    for name, shown in cases:
+        source = prefix + name
+        tree = ast.parse(prefix + "annotations")
+        alias = tree.body[0].names[0]
+        alias.name = "a" * len(name) if name.startswith("ａ") else name
+        alias.end_col_offset = len(source.encode())
+        for input_value in (source, tree):
+            for flags in (0, ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+                try:
+                    compile(input_value, "<future>", "exec", flags=flags)
+                except SyntaxError as exc:
+                    assert exc.msg == f"future feature {shown} is not defined"
+                    assert (exc.lineno, exc.offset) == (1, len(prefix) + 1)
+                    assert (exc.end_lineno, exc.end_offset) == (
+                        1,
+                        len(source.encode()) + 1,
+                    )
+                else:
+                    raise AssertionError("expected an invalid future feature")
+
+
+check_future_error_precision()
+
 barry_flag = __future__.barry_as_FLUFL.compiler_flag
 barry_code = compile("x = 1", "<test>", "exec", flags=barry_flag)
 compile("from __future__ import barry_as_FLUFL\nx = 1\n", "<test>", "exec")

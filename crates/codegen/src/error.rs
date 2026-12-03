@@ -154,6 +154,8 @@ impl fmt::Display for CodegenErrorType {
                 "from __future__ imports must occur at the beginning of the file"
             ),
             Self::InvalidFutureFeature(feat) => {
+                // Match future.c's %.100s without splitting a UTF-8 code point.
+                let feat = &feat[..feat.floor_char_boundary(100)];
                 write!(f, "future feature {feat} is not defined")
             }
             Self::InvalidFutureBraces => write!(f, "not a chance"),
