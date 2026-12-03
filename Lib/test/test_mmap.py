@@ -919,7 +919,6 @@ class MmapTests(unittest.TestCase):
                 self.assertEqual(m[:start_size], data)
                 self.assertEqual(m[start_size:], b'\0' * (new_size - start_size))
 
-    @unittest.expectedFailureIfWindows("TODO: RUSTPYTHON")
     @unittest.skipUnless(os.name == 'posix', 'requires Posix')
     @unittest.skipUnless(hasattr(mmap.mmap, 'resize'), 'requires mmap.resize')
     def test_resize_up_private_anonymous_mapping(self):
