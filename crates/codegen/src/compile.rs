@@ -30447,18 +30447,64 @@ z = 1e300 * 1e300 * 0\n",
 
     #[test]
     fn float_power_overflow_constant_does_not_fold() {
-        let code = compile_exec("x = 1e300 ** 2\n");
+        for source in ["1e300 ** 2", "0.0 ** -1.0", "(-1e300) ** 1.5"] {
+            let code = compile_exec(&format!("x = {source}\n"));
 
-        assert!(
-            code.instructions.iter().any(|unit| matches!(
-                unit.op,
-                Instruction::BinaryOp { op }
-                    if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        == oparg::BinaryOperator::Power
-            )),
-            "overflowing float power should stay runtime like CPython, got instructions={:?}",
-            code.instructions
-        );
+            assert!(
+                code.instructions.iter().any(|unit| matches!(
+                    unit.op,
+                    Instruction::BinaryOp { op }
+                        if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == oparg::BinaryOperator::Power
+                )),
+                "overflowing float power should stay runtime like CPython, got instructions={:?}",
+                code.instructions
+            );
+        }
+    }
+
+    #[test]
+    fn float_power_folds_fractional_and_special_values() {
+        for source in ["(-4.0) ** 0.5", "(-4) ** 0.5"] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source}"
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant, ConstantData::Complex { value }
+                        if value.re.abs() < 1e-15 && value.im == 2.0
+                )),
+                "{source}"
+            );
+        }
+        for (source, expected) in [
+            ("1e999 ** 2.0", f64::INFINITY),
+            ("(-1e999) ** 3", f64::NEG_INFINITY),
+            ("(-1e999) ** 0.5", f64::INFINITY),
+            ("(-1e999) ** -3.0", -0.0),
+            ("(-0.5) ** (-1e999)", f64::INFINITY),
+            ("(-1.0) ** 1e999", 1.0),
+            ("(1e999 - 1e999) ** 2.0", f64::NAN),
+            ("(1e999 - 1e999) ** 0.0", 1.0),
+        ] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source}"
+            );
+            assert!(code.constants.iter().any(|constant| matches!(
+                constant, ConstantData::Float { value }
+                    if value.to_bits() == expected.to_bits() || (value.is_nan() && expected.is_nan())
+            )), "{source}");
+        }
     }
 
     #[test]
