@@ -291,7 +291,8 @@ impl Node for ast::Expr {
                 string::template_str_to_expr(vm, template)?
             }
             ExprKind::Constant => {
-                constant::constant_from_object_with_range(vm, &object, range)?.into_expr()
+                constant::constant_from_object_with_range(vm, source_file, &object, range)?
+                    .into_expr()
             }
             ExprKind::Attribute => Self::Attribute(expr_attribute_from_object_with_range(
                 vm,

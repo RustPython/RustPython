@@ -2805,7 +2805,7 @@ pub(crate) fn rust_mod_from_object(
     }
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text).finish();
-    let ast_context = AstSourceContext::new(source_file.clone());
+    let ast_context = AstSourceContext::for_compiler_input(source_file.clone());
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let ast = match ast {
@@ -2841,7 +2841,7 @@ pub(crate) fn compile(
     let _ = module;
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text.clone()).finish();
-    let ast_context = AstSourceContext::new(source_file);
+    let ast_context = AstSourceContext::for_compiler_input(source_file);
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let ast = match ast {

@@ -1,7 +1,7 @@
 //! Per-conversion coordinates for Python AST input and output.
 
-use crate::{PyResult, VirtualMachine};
-use alloc::collections::BTreeSet;
+use crate::{AsObject, PyObjectRef, PyResult, VirtualMachine};
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::{cell::RefCell, ops::Deref};
 use ruff_python_ast::{AtomicNodeIndex, NodeIndex};
 use ruff_text_size::TextRange;
@@ -14,6 +14,7 @@ pub(super) struct AstSourceContext {
     parser_output: bool,
     locations: RefCell<Option<AstLocations>>,
     formatted_values: RefCell<BTreeSet<u32>>,
+    constant_origins: Option<RefCell<BTreeMap<usize, (u32, PyObjectRef)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +38,36 @@ impl AstSourceContext {
             parser_output: false,
             locations: RefCell::new(None),
             formatted_values: RefCell::new(BTreeSet::new()),
+            constant_origins: None,
         }
+    }
+
+    #[cfg(feature = "codegen")]
+    pub(super) fn for_compiler_input(source_file: SourceFile) -> Self {
+        Self {
+            constant_origins: Some(RefCell::default()),
+            ..Self::new(source_file)
+        }
+    }
+
+    pub(super) fn mark_non_reflexive_constant(&self, range: AstNodeRange, object: PyObjectRef) {
+        let Some(origins) = &self.constant_origins else {
+            return;
+        };
+        let Some(node) = range.index.as_u32() else {
+            return;
+        };
+        // Keep the object alive across AST getters, which may create new values.
+        // Only the first node's ordinal, not its object's address, reaches codegen.
+        let origin = origins
+            .borrow_mut()
+            .entry(object.get_id())
+            .or_insert_with(|| (node, object.clone()))
+            .0;
+        self.locations
+            .borrow_mut()
+            .get_or_insert_default()
+            .set_non_reflexive_constant_origin(node, origin);
     }
 
     pub(super) fn for_parser_output(source_file: SourceFile) -> Self {

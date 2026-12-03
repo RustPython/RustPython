@@ -449,6 +449,7 @@ fn constant_data_to_object(vm: &VirtualMachine, constant: ConstantData) -> PyObj
 // constructor
 pub(super) fn constant_from_object_with_range(
     vm: &VirtualMachine,
+    source_file: &AstSourceContext,
     object: &PyObject,
     range: AstNodeRange,
 ) -> PyResult<Constant> {
@@ -468,6 +469,14 @@ pub(super) fn constant_from_object_with_range(
             Ok(object.try_to_value::<String>(vm)?.into_boxed_str())
         })
         .transpose()?;
+
+    if match &value {
+        ConstantLiteral::Float(value) => value.is_nan(),
+        ConstantLiteral::Complex { real, imag } => real.is_nan() || imag.is_nan(),
+        _ => false,
+    } {
+        source_file.mark_non_reflexive_constant(range, value_object);
+    }
 
     Ok(Constant {
         node_index: range.node_index(),
@@ -507,7 +516,7 @@ impl Node for Constant {
         object: PyObjectRef,
     ) -> PyResult<Self> {
         let range = range_from_object(vm, source_file, &object, "Constant")?;
-        constant_from_object_with_range(vm, &object, range)
+        constant_from_object_with_range(vm, source_file, &object, range)
     }
 }
 
