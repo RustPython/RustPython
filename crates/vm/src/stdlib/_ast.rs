@@ -2702,7 +2702,7 @@ pub(crate) fn preprocess_ast_object(
     let original_object = object.clone();
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text).finish();
-    let ast_context = AstSourceContext::new(source_file.clone());
+    let ast_context = AstSourceContext::for_ast_roundtrip(source_file.clone());
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let syntax_check_only = !optimized_ast;

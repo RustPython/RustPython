@@ -1,4 +1,4 @@
-//! Per-conversion coordinates for Python AST input and output.
+//! Per-conversion metadata for Python AST input and output.
 
 use crate::{AsObject, PyObjectRef, PyResult, VirtualMachine};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -8,6 +8,8 @@ use ruff_text_size::TextRange;
 use rustpython_compiler_core::{AstLocations, SourceFile, SourceLocationRange};
 
 pub(super) struct AstSourceContext {
+    // Only AST-to-AST compilation needs original input objects on output.
+    roundtrip_constants: Option<RefCell<alloc::collections::BTreeMap<u32, crate::PyObjectRef>>>,
     source_file: SourceFile,
     // Parser output normalizes Ruff string parts even if preprocessing
     // attached exact coordinates to generated nodes.
@@ -34,6 +36,7 @@ impl AstNodeRange {
 impl AstSourceContext {
     pub(super) fn new(source_file: SourceFile) -> Self {
         Self {
+            roundtrip_constants: None,
             source_file,
             parser_output: false,
             locations: RefCell::new(None),
@@ -126,6 +129,36 @@ impl AstSourceContext {
 
     pub(super) fn has_ast_object_locations(&self) -> bool {
         !self.parser_output && self.locations.borrow().is_some()
+    }
+
+    #[cfg(feature = "codegen")]
+    pub(super) fn for_ast_roundtrip(source_file: SourceFile) -> Self {
+        Self {
+            roundtrip_constants: Some(RefCell::default()),
+            ..Self::new(source_file)
+        }
+    }
+
+    pub(super) fn record_roundtrip_constant(
+        &self,
+        range: AstNodeRange,
+        value: &crate::PyObjectRef,
+    ) {
+        if let Some(values) = &self.roundtrip_constants
+            && let Some(index) = range.index.as_u32()
+        {
+            // Node IDs, unlike locations, uniquely identify the input Constant.
+            values.borrow_mut().insert(index, value.clone());
+        }
+    }
+
+    pub(super) fn roundtrip_constant(&self, index: NodeIndex) -> Option<crate::PyObjectRef> {
+        let index = index.as_u32()?;
+        self.roundtrip_constants
+            .as_ref()?
+            .borrow()
+            .get(&index)
+            .cloned()
     }
 
     pub(super) fn take_locations(&self) -> Option<AstLocations> {

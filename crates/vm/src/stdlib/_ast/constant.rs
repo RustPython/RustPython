@@ -174,13 +174,17 @@ pub(super) fn expr_constant_to_object(
         kind,
         invalid_type: _,
     } = expr;
-    let constant = ast_constant_value_to_constant_data(value);
+    // CPython's ast2obj_constant takes another reference to the original
+    // object. A newly folded Constant has a non-Constant input node ID and
+    // therefore takes the ordinary value conversion path.
+    let constant = source_file
+        .roundtrip_constant(node_index.load())
+        .unwrap_or_else(|| constant_data_to_object(vm, ast_constant_value_to_constant_data(value)));
     let node = NodeAst
         .into_ref_with_type(vm, pyast::NodeExprConstant::static_type().to_owned())
         .unwrap();
     let dict = node.as_object().dict().unwrap();
-    dict.set_item("value", constant_data_to_object(vm, constant), vm)
-        .unwrap();
+    dict.set_item("value", constant, vm).unwrap();
     let kind = kind.map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
     dict.set_item("kind", kind, vm).unwrap();
     node_add_location_for_node(&dict, range, vm, source_file, node_index.load());
@@ -455,7 +459,10 @@ pub(super) fn constant_from_object_with_range(
 ) -> PyResult<Constant> {
     let value_object = get_node_field(vm, object, "value", "Constant")?;
     let (value, invalid_type) = match ConstantLiteral::from_object(vm, value_object.clone()) {
-        Ok(value) => (value, None),
+        Ok(value) => {
+            source_file.record_roundtrip_constant(range, &value_object);
+            (value, None)
+        }
         Err(_) => (
             ConstantLiteral::None,
             Some(first_invalid_constant_type(vm, &value_object)?),
@@ -502,7 +509,9 @@ impl Node for Constant {
         let kind = kind
             .or_else(|| constant_literal_kind(&value))
             .map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
-        let value = value.into_object(vm);
+        let value = source_file
+            .roundtrip_constant(node_index.load())
+            .unwrap_or_else(|| value.into_object(vm));
         let dict = node.as_object().dict().unwrap();
         dict.set_item("value", value, vm).unwrap();
         dict.set_item("kind", kind, vm).unwrap();
