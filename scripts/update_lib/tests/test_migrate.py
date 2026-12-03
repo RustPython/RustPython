@@ -944,6 +944,38 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertEqual(result, old)
 
+    def test_explicit_expected_success_retirement_restores_inherited_test(self):
+        decorator = "    @unittest.expectedSuccess  # TODO: RUSTPYTHON\n"
+        canonical = OVERRIDE_CLEAN + "\nclass Child(Example):\n    pass\n"
+        old = OVERRIDE_OLD + (
+            "\nclass Child(Example):\n" + decorator + "    def test_known(self):\n"
+            "        return super().test_known()\n"
+        )
+
+        def remove_wrapper(document):
+            del document["patches"]["Child"]
+
+        def authorize(document):
+            remove_wrapper(document)
+            document["retire_conditional"] = [
+                {
+                    "class": "Child",
+                    "method": "test_known",
+                    "decorator": decorator,
+                }
+            ]
+
+        with (
+            patch(__name__ + ".OVERRIDE_CLEAN", canonical),
+            patch(__name__ + ".OVERRIDE_OLD", old),
+        ):
+            self.assertEqual(MarkerOverrideTests().invoke(remove_wrapper), (1, old))
+            status, result = MarkerOverrideTests().invoke(authorize)
+        self.assertEqual(status, 0)
+        self.assertIn('unittest.skip("TODO: RUSTPYTHON; retained guard")', result)
+        self.assertTrue(result.endswith("\nclass Child(Example):\n    pass\n"))
+        self.assertNotIn("expectedSuccess", result)
+
     def test_skip_retirement_fails_closed(self):
         self.decorator = '    @unittest.skip("TODO: RUSTPYTHON; known limitation")\n'
         for change in (

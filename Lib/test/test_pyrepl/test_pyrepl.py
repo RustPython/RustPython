@@ -54,8 +54,6 @@ from _pyrepl.readline import (
 )
 from _pyrepl.readline import multiline_input as readline_multiline_input
 
-import unittest  # XXX: RUSTPYTHON; importing to be able to skip tests
-
 try:
     import pty
 except ImportError:

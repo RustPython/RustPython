@@ -1106,10 +1106,6 @@ class Unicode_3_2_0_FunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
                         if quicktest else
                         '68cd01e2c680b851c1fcab012efb5635b2229c2b')
 
-    @unittest.expectedSuccess  # TODO: RUSTPYTHON
-    def test_combining(self):
-        return super().test_combining()
-
 
 class UnicodeMiscTest(unittest.TestCase):
     db = unicodedata
