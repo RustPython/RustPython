@@ -11,7 +11,6 @@ pub(super) struct Constant {
     pub(super) node_index: ast::AtomicNodeIndex,
     pub(super) range: TextRange,
     pub(super) value: ConstantLiteral,
-    kind: Option<Box<str>>,
     invalid_type: Option<String>,
 }
 
@@ -26,7 +25,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Str { value, prefix },
-            kind: None,
             invalid_type: None,
         }
     }
@@ -36,7 +34,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Int(ruff_int_to_bigint(&value).unwrap()),
-            kind: None,
             invalid_type: None,
         }
     }
@@ -46,7 +43,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Float(value),
-            kind: None,
             invalid_type: None,
         }
     }
@@ -56,7 +52,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Complex { real, imag },
-            kind: None,
             invalid_type: None,
         }
     }
@@ -66,7 +61,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Bytes(value),
-            kind: None,
             invalid_type: None,
         }
     }
@@ -76,7 +70,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Bool(value),
-            kind: None,
             invalid_type: None,
         }
     }
@@ -86,7 +79,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::None,
-            kind: None,
             invalid_type: None,
         }
     }
@@ -96,7 +88,6 @@ impl Constant {
             node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Ellipsis,
-            kind: None,
             invalid_type: None,
         }
     }
@@ -106,10 +97,9 @@ impl Constant {
             node_index,
             range,
             value,
-            kind,
             invalid_type,
         } = self;
-        let kind = kind.or_else(|| constant_literal_kind(&value));
+        let kind = constant_literal_kind(&value);
         ast::Expr::Constant(ast::ExprConstant {
             node_index,
             range,
@@ -177,15 +167,18 @@ pub(super) fn expr_constant_to_object(
     // CPython's ast2obj_constant takes another reference to the original
     // object. A newly folded Constant has a non-Constant input node ID and
     // therefore takes the ordinary value conversion path.
-    let constant = source_file
-        .roundtrip_constant(node_index.load())
-        .unwrap_or_else(|| constant_data_to_object(vm, ast_constant_value_to_constant_data(value)));
+    let (constant, kind) = match source_file.roundtrip_constant(node_index.load()) {
+        Some(input) => (input.value, input.kind.unwrap_or_else(|| vm.ctx.none())),
+        None => (
+            constant_data_to_object(vm, ast_constant_value_to_constant_data(value)),
+            kind.map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into()),
+        ),
+    };
     let node = NodeAst
         .into_ref_with_type(vm, pyast::NodeExprConstant::static_type().to_owned())
         .unwrap();
     let dict = node.as_object().dict().unwrap();
     dict.set_item("value", constant, vm).unwrap();
-    let kind = kind.map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
     dict.set_item("kind", kind, vm).unwrap();
     node_add_location_for_node(&dict, range, vm, source_file, node_index.load());
     node.into()
@@ -459,23 +452,18 @@ pub(super) fn constant_from_object_with_range(
 ) -> PyResult<Constant> {
     let value_object = get_node_field(vm, object, "value", "Constant")?;
     let (value, invalid_type) = match ConstantLiteral::from_object(vm, value_object.clone()) {
-        Ok(value) => {
-            source_file.record_roundtrip_constant(range, &value_object);
-            (value, None)
-        }
+        Ok(value) => (value, None),
         Err(_) => (
             ConstantLiteral::None,
             Some(first_invalid_constant_type(vm, &value_object)?),
         ),
     };
-    let kind = get_node_field_opt(vm, object, "kind")?
-        .map(|object| {
-            if !object.class().is(vm.ctx.types.str_type) {
-                return Err(vm.new_type_error("AST string must be of type str"));
-            }
-            Ok(object.try_to_value::<String>(vm)?.into_boxed_str())
-        })
-        .transpose()?;
+    // CPython treats this as an optional ASDL string, but only its AST
+    // output uses the original object. It does not affect bytecode.
+    let kind = get_ast_string_field_opt(vm, object, "kind")?;
+    if invalid_type.is_none() {
+        source_file.record_roundtrip_constant(range, &value_object, kind);
+    }
 
     if match &value {
         ConstantLiteral::Float(value) => value.is_nan(),
@@ -489,7 +477,6 @@ pub(super) fn constant_from_object_with_range(
         node_index: range.node_index(),
         range: range.range,
         value,
-        kind,
         invalid_type,
     })
 }
@@ -500,18 +487,19 @@ impl Node for Constant {
             node_index,
             range,
             value,
-            kind,
             invalid_type: _,
         } = self;
         let node = NodeAst
             .into_ref_with_type(vm, pyast::NodeExprConstant::static_type().to_owned())
             .unwrap();
-        let kind = kind
-            .or_else(|| constant_literal_kind(&value))
-            .map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
-        let value = source_file
-            .roundtrip_constant(node_index.load())
-            .unwrap_or_else(|| value.into_object(vm));
+        let (value, kind) = match source_file.roundtrip_constant(node_index.load()) {
+            Some(input) => (input.value, input.kind.unwrap_or_else(|| vm.ctx.none())),
+            None => {
+                let kind = constant_literal_kind(&value)
+                    .map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
+                (value.into_object(vm), kind)
+            }
+        };
         let dict = node.as_object().dict().unwrap();
         dict.set_item("value", value, vm).unwrap();
         dict.set_item("kind", kind, vm).unwrap();
