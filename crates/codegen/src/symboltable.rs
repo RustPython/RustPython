@@ -1715,7 +1715,9 @@ impl SymbolTableBuilder {
         let result = (|| {
             use ast::*;
             self.validate_lazy_import(statement)?;
-            self.track_future_statement(statement)?;
+            if !matches!(statement, Stmt::ImportFrom(_)) {
+                self.track_future_statement(statement)?;
+            }
             match &statement {
                 Stmt::Global(StmtGlobal { names, .. }) => {
                     for name in names {
@@ -1919,33 +1921,30 @@ impl SymbolTableBuilder {
                 }
                 Stmt::Import(StmtImport { names, .. })
                 | Stmt::ImportFrom(StmtImportFrom { names, .. }) => {
-                    for name in names {
-                        if let Some(alias) = &name.asname {
-                            // `import my_module as my_alias`
-                            self.register_name(alias.id(), SymbolUsage::Imported, name.name.range)?;
-                        } else if name.name.as_str() == "*" {
-                            // Star imports are only allowed at module level
+                    for alias in names {
+                        // symtable_visit_alias reports LOCATION(a), including
+                        // the complete "as name" suffix when present.
+                        let imported_name = if let Some(asname) = &alias.asname {
+                            Cow::Borrowed(asname.id())
+                        } else if alias.name.as_str() == "*" {
                             if self.tables.last().unwrap().typ != CompilerScope::Module {
                                 return Err(self.error_ranged(
-                                    "import * only allowed at module level".to_string(),
-                                    name.name.range,
+                                    "import * only allowed at module level".to_owned(),
+                                    alias.range,
                                 ));
                             }
-                            // Don't register star imports as symbols
+                            continue;
                         } else {
-                            // `import module` or `from x import name`
-                            let imported_name = name.name.split('.').next().unwrap().into();
-                            self.check_name(
-                                &imported_name,
-                                ExpressionContext::Store,
-                                name.name.range,
-                            )?;
-                            self.register_name(
-                                &imported_name,
-                                SymbolUsage::Imported,
-                                name.name.range,
-                            )?;
-                        }
+                            match alias.name.split_once('.') {
+                                Some((head, _)) => Cow::Owned(head.into()),
+                                None => Cow::Borrowed(alias.name.id()),
+                            }
+                        };
+                        self.register_name(&imported_name, SymbolUsage::Imported, alias.range)?;
+                    }
+                    // symtable_visit_stmt checks placement after visiting aliases.
+                    if matches!(statement, Stmt::ImportFrom(_)) {
+                        self.track_future_statement(statement)?;
                     }
                 }
                 Stmt::Return(StmtReturn { value, .. }) => {
@@ -4022,17 +4021,41 @@ def f(x=(lambda: 1)()):
 
     #[test]
     fn import_as_error_location_uses_alias_location_like_cpython() {
-        let source = "import module as __debug__\n";
-        let err = scan_source_result(source).unwrap_err();
-
-        assert_eq!(err.error, "cannot assign to __debug__");
-        let location = err.location.unwrap();
-        assert_eq!(location.line.get(), 1);
-        assert_eq!(
-            location.character_offset.get(),
-            8,
-            "CPython reports LOCATION(a) for import aliases, at the imported name"
-        );
+        for (source, line, start, end) in [
+            ("import module as __debug__\n", 1, 8, 27),
+            ("import thing.more as __debug__", 1, 8, 31),
+            ("from thing import other as __debug__", 1, 19, 37),
+            ("from thing import (\n other as __debug__,\n)", 2, 2, 20),
+            ("from __future__ import division as __debug__", 1, 24, 45),
+            ("lazy import thing as __debug__", 1, 13, 31),
+            (
+                "pass\nfrom __future__ import division as __debug__",
+                2,
+                24,
+                45,
+            ),
+            (
+                "pass; from __future__ import division as __debug__",
+                1,
+                30,
+                51,
+            ),
+            (
+                "def f():\n from __future__ import division as __debug__",
+                2,
+                25,
+                46,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, "cannot assign to __debug__", "{source:?}");
+            let location = err.location.unwrap();
+            let end_location = err.end_location.unwrap();
+            assert_eq!(location.line.get(), line, "{source:?}");
+            assert_eq!(end_location.line.get(), line, "{source:?}");
+            assert_eq!(location.character_offset.get(), start, "{source:?}");
+            assert_eq!(end_location.character_offset.get(), end, "{source:?}");
+        }
     }
 
     #[test]
