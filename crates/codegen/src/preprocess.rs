@@ -14,9 +14,14 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::compile::{FutureFeature, ruff_int_to_bigint};
+use crate::{
+    compile::{FutureFeature, ruff_int_to_bigint},
+    string_literal_value,
+};
 use core::cell::{Cell, RefCell};
-use rustpython_compiler_core::{AstLocationError, AstLocations, SourceLocationRange, bytecode};
+use rustpython_compiler_core::{
+    AstLocationError, AstLocations, SourceFile, SourceLocationRange, bytecode,
+};
 
 use rustpython_literal::float::bigint_to_finite_float;
 
@@ -282,11 +287,13 @@ pub fn checked_future_features_in_body(
 
 pub fn preprocess_statements(
     body: &mut [ast::Stmt],
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
 ) {
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
@@ -300,11 +307,13 @@ pub fn preprocess_statements(
 
 pub fn preprocess_mod(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
 ) {
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
@@ -321,6 +330,7 @@ pub fn preprocess_mod(
 /// The table is borrowed only inside native transformations, never across Python calls.
 pub fn preprocess_mod_with_locations(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
@@ -329,6 +339,7 @@ pub fn preprocess_mod_with_locations(
     let table = RefCell::new(core::mem::take(locations));
     let error = Cell::new(None);
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
@@ -345,6 +356,7 @@ pub fn preprocess_mod_with_locations(
 
 pub fn preprocess_statements_with_locations(
     body: &mut [ast::Stmt],
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
@@ -353,6 +365,7 @@ pub fn preprocess_statements_with_locations(
     let table = RefCell::new(core::mem::take(locations));
     let error = Cell::new(None);
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
@@ -368,6 +381,7 @@ pub fn preprocess_statements_with_locations(
 
 #[derive(Clone, Copy)]
 struct AstPreprocessor<'a> {
+    source_file: &'a SourceFile,
     optimize: u8,
     future_annotations: bool,
     constant_folding: bool,
@@ -640,7 +654,7 @@ impl Transformer for AstPreprocessor<'_> {
         }
         widen_implicit_call_generator_range(expr);
         if self.constant_folding {
-            if let Some(mut optimized) = optimize_format(expr) {
+            if let Some(mut optimized) = optimize_format(expr, self.source_file) {
                 if let Expr::FString(fstring) = &mut optimized {
                     for part in &mut fstring.value {
                         if let ast::FStringPartMut::FString(part) = part {
@@ -689,7 +703,7 @@ fn fold_debug_constant(expr: &Expr, optimize: u8) -> Option<Expr> {
     }))
 }
 
-fn optimize_format(expr: &Expr) -> Option<Expr> {
+fn optimize_format(expr: &Expr, source_file: &SourceFile) -> Option<Expr> {
     let Expr::BinOp(binop) = expr else {
         return None;
     };
@@ -707,6 +721,19 @@ fn optimize_format(expr: &Expr) -> Option<Expr> {
     {
         return None;
     }
+
+    // Ruff uses U+FFFD for a lone surrogate. Resolve that ambiguity before
+    // creating literals with no source span. If the decoded value cannot fit
+    // in Ruff's UTF-8 string fields, preserve the original modulo expression.
+    let decoded;
+    let format = if format.contains(char::REPLACEMENT_CHARACTER)
+        && let Expr::StringLiteral(literal) = binop.left.as_ref()
+    {
+        decoded = string_literal_value(source_file, &literal.value);
+        decoded.as_str().ok()?
+    } else {
+        format
+    };
 
     let elements = parse_format(format, &tuple.elts)?;
     Some(Expr::FString(ExprFString {
@@ -1097,6 +1124,7 @@ fn fold_match_number_binop(left: &Expr, op: Operator, right: &Expr) -> Option<Ma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustpython_compiler_core::SourceFileBuilder;
 
     #[test]
     fn replacement_pass_uses_the_statement_start() {
@@ -1126,8 +1154,15 @@ mod tests {
             ruff_python_parser::parse(source, ruff_python_parser::Mode::Expression.into())
                 .unwrap()
                 .into_syntax();
-        preprocess_mod_with_locations(&mut tree, 0, false, false, &mut AstLocations::default())
-            .unwrap();
+        preprocess_mod_with_locations(
+            &mut tree,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            false,
+            false,
+            &mut AstLocations::default(),
+        )
+        .unwrap();
         let ast::Mod::Expression(expression) = tree else {
             panic!("expected expression");
         };
@@ -1180,7 +1215,9 @@ mod tests {
                 .set(ast::NodeIndex::from(AstLocations::MAX_ID));
             let locations = RefCell::new(locations);
             let error = Cell::new(None);
+            let source_file = SourceFileBuilder::new("<test>", "\"doc\"").finish();
             let preprocessor = AstPreprocessor {
+                source_file: &source_file,
                 optimize: 2,
                 future_annotations: false,
                 constant_folding: true,
@@ -1204,7 +1241,13 @@ mod tests {
             .into_syntax();
         let mut module = parsed;
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, 0, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            future_annotations,
+            false,
+        );
         let ast::Mod::Module(module) = module else {
             panic!("expected module");
         };
@@ -1222,7 +1265,13 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, 0, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            future_annotations,
+            false,
+        );
         module
     }
 
@@ -1231,7 +1280,13 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, optimize, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            optimize,
+            future_annotations,
+            false,
+        );
         module
     }
 
@@ -1240,7 +1295,13 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, optimize, future_annotations, true);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            optimize,
+            future_annotations,
+            true,
+        );
         module
     }
 

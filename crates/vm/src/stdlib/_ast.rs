@@ -2117,6 +2117,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             if interactive && let ast::Mod::Module(module) = &mut top {
                 codegen::preprocess::preprocess_statements_with_locations(
                     &mut module.body,
+                    &source_file,
                     optimize,
                     future_annotations,
                     !optimized_ast,
@@ -2125,6 +2126,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             } else {
                 codegen::preprocess::preprocess_mod_with_locations(
                     &mut top,
+                    &source_file,
                     optimize,
                     future_annotations,
                     !optimized_ast,
@@ -2718,6 +2720,7 @@ pub(crate) fn preprocess_ast_object(
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_mod_with_locations(
                         &mut ast,
+                        &source_file,
                         optimize,
                         future_annotations,
                         syntax_check_only,
@@ -2744,6 +2747,7 @@ pub(crate) fn preprocess_ast_object(
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_statements_with_locations(
                         &mut interactive.body,
+                        &source_file,
                         optimize,
                         future_annotations,
                         syntax_check_only,
@@ -2759,6 +2763,7 @@ pub(crate) fn preprocess_ast_object(
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_mod_with_locations(
                         &mut ast,
+                        &source_file,
                         optimize,
                         explicit_future_annotations,
                         syntax_check_only,

@@ -2774,7 +2774,13 @@ fn symtable_preprocess_module(
         future_features.contains(core::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
     // Constant folding is left out; the symbol table is built from the parsed
     // program as written.
-    codegen::preprocess::preprocess_statements(&mut module.body, 0, future_annotations, true);
+    codegen::preprocess::preprocess_statements(
+        &mut module.body,
+        source_file,
+        0,
+        future_annotations,
+        true,
+    );
     Ok(())
 }
 
@@ -2888,7 +2894,7 @@ fn compile_symtable_source(
                 return Err(error);
             }
             let mut ast = ast;
-            codegen::preprocess::preprocess_mod(&mut ast, 0, false, true);
+            codegen::preprocess::preprocess_mod(&mut ast, &source_file, 0, false, true);
             symboltable::SymbolTable::scan_expr(&ast.expect_expression(), source_file.clone())
         }
     };
