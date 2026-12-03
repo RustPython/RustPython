@@ -312,6 +312,15 @@ for ending in ("\r", "\r\n", "\n\r", "\r\r\n"):
 assert eval(r'"a\rb"') == "a\rb"
 assert eval(r'r"a\rb"') == r"a\rb"
 
+# Compiled docstrings strip ASCII indentation, not other whitespace.
+for leading in ("\u2003", "\xa0", "\r", "\v"):
+    doc = f"  {leading}first\n    second\n      third"
+    code = f"def f():\n    {doc!r}"
+    for compile_input in (code, ast.parse(code)):
+        namespace = {}
+        exec(compile(compile_input, "<docstring>", "exec"), namespace)
+        assert namespace["f"].__doc__ == f"{leading}first\nsecond\n  third"
+
 # Warnings and SyntaxError text must use the same source as the parser.
 import warnings
 
