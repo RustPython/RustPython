@@ -952,7 +952,6 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
             "retained",
             "duplicate_source",
             "skipIf",
-            "skipUnless",
         ):
             old, current, document = self.fixture()
             if change == "text":
@@ -973,6 +972,63 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
                 document["retire_conditional"][0]["decorator"] = replacement
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.select(old, current, document)
+
+    def test_cli_exact_class_and_method_retirement(self):
+        class_guard = '@unittest.skip("TODO: RUSTPYTHON; class guard")\n'
+        method_guard = (
+            '    @unittest.skipUnless(available, "TODO: RUSTPYTHON; method guard")\n'
+        )
+        old = OVERRIDE_OLD.replace("class Example(", class_guard + "class Example(")
+        old = old.replace(
+            "    @unittest.expectedFailure  # TODO: RUSTPYTHON; old failure\n",
+            method_guard,
+        )
+
+        def authorize(document):
+            del document["patches"]["Example"]["__self__"]
+            document["retire_conditional"] = [
+                {"class": "Example", "method": "__self__", "decorator": class_guard},
+                {"class": "Example", "method": "test_known", "decorator": method_guard},
+            ]
+
+        with patch(__name__ + ".OVERRIDE_OLD", old):
+            status, result = MarkerOverrideTests().invoke(override=False)
+            self.assertEqual(status, 0)
+            self.assertIn(class_guard, result)
+            self.assertIn(method_guard, result)
+            status, result = MarkerOverrideTests().invoke(authorize)
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                result,
+                OVERRIDE_CLEAN.replace(
+                    "    def test_guarded",
+                    '    @unittest.skip("TODO: RUSTPYTHON; retained guard")\n'
+                    "    def test_guarded",
+                ),
+            )
+            status, result = MarkerOverrideTests().invoke()
+            self.assertEqual((status, result), (1, old))
+
+    def test_class_retirement_fails_closed_on_ambiguity_or_wrong_target(self):
+        guard = '@unittest.skip("TODO: RUSTPYTHON; class guard")\n'
+        old = OVERRIDE_CLEAN.replace("class Example(", guard + "class Example(")
+        document = {
+            "target": "Lib/test/test_example.py",
+            "patches": {},
+            "retire_conditional": [
+                {"class": "Example", "method": "__self__", "decorator": guard}
+            ],
+        }
+        for ambiguous in (
+            old.replace(guard, guard * 2),
+            old + "\nclass Example: pass\n",
+            old + "\n    def __self__(self): pass\n",
+        ):
+            with self.subTest(source=ambiguous), self.assertRaises(ValueError):
+                self.select(ambiguous, extract_patches(ambiguous), document)
+        document["retire_conditional"][0]["method"] = "test_known"
+        with self.assertRaises(ValueError):
+            self.select(old, extract_patches(old), document)
 
     def test_cli_conditional_retirement_preserves_remaining_markers(self):
         old = OVERRIDE_OLD.replace(
