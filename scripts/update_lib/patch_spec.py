@@ -601,17 +601,31 @@ def _conditional_retirements(document, old_content):
             raise ValueError(
                 "Original conditional decorator does not match exactly once"
             )
-        marker = PatchSpec.try_from_ast_node(matches[0], old_content.splitlines())
+        decorator = matches[0]
+        marker = PatchSpec.try_from_ast_node(decorator, old_content.splitlines())
         if marker is None or marker.ut_method not in (
             UtMethod.ExpectedFailureIf,
+            UtMethod.ExpectedFailureIfWindows,
             UtMethod.ExpectedSuccess,
             UtMethod.Skip,
+            UtMethod.SkipIf,
             UtMethod.SkipUnless,
         ):
-            raise ValueError(
-                "Only explicit expectedFailureIf, expectedSuccess, skip, and skipUnless "
-                "retirements are supported"
-            )
+            raise ValueError("Unsupported explicit retirement decorator")
+        if marker.ut_method in (UtMethod.SkipIf, UtMethod.ExpectedFailureIfWindows):
+            # The extraction path also handles legacy spellings; retirement
+            # needs an exact positional call with a local reason string.
+            count = 2 if marker.ut_method == UtMethod.SkipIf else 1
+            if (
+                not isinstance(decorator, ast.Call)
+                or decorator.keywords
+                or len(decorator.args) != count
+                or any(isinstance(arg, ast.Starred) for arg in decorator.args)
+                or not isinstance(reason := decorator.args[-1], ast.Constant)
+                or not isinstance(reason.value, str)
+                or not reason.value.startswith(COMMENT)
+            ):
+                raise ValueError("Invalid platform guard retirement decorator")
         result[key] = marker
     return result
 
