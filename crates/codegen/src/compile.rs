@@ -30929,6 +30929,47 @@ values = [2.0**53, -0.5, -2.0**-54]
     }
 
     #[test]
+    fn zero_integer_powers_fold_without_converting_the_exponent() {
+        let code = compile_exec(
+            "\
+value = (0 ** 0, 0 ** 1, False ** True,
+         0 ** 18446744073709551616, False ** 18446744073709551616,
+         0 ** (1 << 80))
+",
+        );
+        assert!(
+            !code
+                .instructions
+                .iter()
+                .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. }))
+        );
+        assert!(code.constants.iter().any(|constant| matches!(
+            constant,
+            ConstantData::Tuple { elements }
+                if elements.len() == 6
+                    && elements.iter().zip([1u8, 0, 0, 0, 0, 0]).all(|(element, expected)| {
+                        matches!(element, ConstantData::Integer { value } if *value == BigInt::from(expected))
+                    })
+        )));
+
+        let runtime = compile_exec(
+            "\
+bad = 0 ** -1
+oversize = 1 ** 18446744073709551616
+",
+        );
+        assert_eq!(
+            runtime
+                .instructions
+                .iter()
+                .filter(|unit| matches!(unit.op, Instruction::BinaryOp { .. }))
+                .count(),
+            2,
+            "leave the exception and the nonzero-base guard to runtime",
+        );
+    }
+
+    #[test]
     fn negative_integer_power_folds_to_float_constant() {
         let code = compile_exec("value = -3.0 * 2**(-333)\n");
 
