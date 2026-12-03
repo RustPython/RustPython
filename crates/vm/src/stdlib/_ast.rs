@@ -2867,41 +2867,13 @@ pub(crate) fn compile(
     };
     #[cfg(feature = "parser")]
     let code = {
-        let source_path = filename.to_owned();
-        // A warning the filter escalates to an exception is stashed here so a
-        // non-SyntaxWarning category propagates unchanged, matching
-        // PyErr_ExceptionMatches(SyntaxWarning) in compiler_warn.
-        let escalated: core::cell::Cell<Option<crate::builtins::PyBaseExceptionRef>> =
-            core::cell::Cell::new(None);
-        let mut syntax_warning_handler = |location: SourceLocation, message: String| {
-            let fname = vm.ctx.new_str(source_path.as_str());
-            let message = vm.ctx.new_str(message);
-            crate::warn::warn_explicit(
-                Some(vm.ctx.exceptions.syntax_warning.to_owned()),
-                message.into(),
-                fname,
-                location.line.get(),
-                module.map(|module| module.to_owned().into()),
-                vm.ctx.none(),
-                None,
-                None,
-                vm,
-            )
-            .map_err(|exception| {
-                let message = exception.as_object().str(vm).map_or_else(
-                    |_| "compiler warning raised as an exception".to_owned(),
-                    |message| message.as_wtf8().to_string(),
-                );
-                let marker = codegen::error::CodegenError {
-                    location: Some(location),
-                    end_location: None,
-                    error: codegen::error::CodegenErrorType::SyntaxError(message),
-                    source_path: source_path.clone(),
-                };
-                escalated.set(Some(exception));
-                marker
-            })
-        };
+        let escalated = core::cell::Cell::new(None);
+        let filename = vm.ctx.new_str(filename);
+        let mut syntax_warning_handler = vm.codegen_syntax_warning_handler(
+            &filename,
+            module.map(AsObject::as_object),
+            &escalated,
+        );
         let result = codegen::compile::compile_ast_with_syntax_warning_handler(
             input,
             mode,
@@ -2909,9 +2881,7 @@ pub(crate) fn compile(
             Some(&mut syntax_warning_handler),
         );
         match escalated.take() {
-            Some(exception) if !exception.fast_isinstance(vm.ctx.exceptions.syntax_warning) => {
-                return Err(exception);
-            }
+            Some(exception) => return Err(exception),
             _ => result,
         }
     };

@@ -39,14 +39,14 @@ struct ControlFlowInFinallyContext {
 /// ast_preprocess.c before_return
 fn before_return<E>(
     contexts: &[ControlFlowInFinallyContext],
-    range: TextRange,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    stmt: &ast::Stmt,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     if let Some(ctx) = contexts.last()
         && ctx.in_finally
         && !ctx.in_funcdef
     {
-        warn(range, "'return' in a 'finally' block".to_owned())?;
+        warn(stmt, "'return' in a 'finally' block".to_owned())?;
     }
     Ok(())
 }
@@ -54,15 +54,15 @@ fn before_return<E>(
 /// ast_preprocess.c before_loop_exit
 fn before_loop_exit<E>(
     contexts: &[ControlFlowInFinallyContext],
-    range: TextRange,
+    stmt: &ast::Stmt,
     kw: &str,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     if let Some(ctx) = contexts.last()
         && ctx.in_finally
         && !ctx.in_loop
     {
-        warn(range, format!("'{kw}' in a 'finally' block"))?;
+        warn(stmt, format!("'{kw}' in a 'finally' block"))?;
     }
     Ok(())
 }
@@ -70,7 +70,7 @@ fn before_loop_exit<E>(
 fn visit_body_with_control_flow_context<E>(
     body: &[ast::Stmt],
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
     in_finally: bool,
     in_funcdef: bool,
     in_loop: bool,
@@ -88,7 +88,7 @@ fn visit_body_with_control_flow_context<E>(
 fn visit_body_for_control_flow_in_finally<E>(
     body: &[ast::Stmt],
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     for stmt in body {
         visit_stmt_for_control_flow_in_finally(stmt, contexts, warn)?;
@@ -100,7 +100,7 @@ fn visit_body_for_control_flow_in_finally<E>(
 fn visit_stmt_for_control_flow_in_finally<E>(
     stmt: &ast::Stmt,
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     match stmt {
         ast::Stmt::FunctionDef(function) => {
@@ -116,8 +116,8 @@ fn visit_stmt_for_control_flow_in_finally<E>(
         ast::Stmt::ClassDef(class) => {
             visit_body_for_control_flow_in_finally(&class.body, contexts, warn)?;
         }
-        ast::Stmt::Return(return_stmt) => {
-            before_return(contexts, return_stmt.range, warn)?;
+        ast::Stmt::Return(_) => {
+            before_return(contexts, stmt, warn)?;
         }
         ast::Stmt::For(for_stmt) => {
             visit_body_with_control_flow_context(
@@ -174,11 +174,11 @@ fn visit_stmt_for_control_flow_in_finally<E>(
                 visit_body_for_control_flow_in_finally(&case.body, contexts, warn)?;
             }
         }
-        ast::Stmt::Break(break_stmt) => {
-            before_loop_exit(contexts, break_stmt.range, "break", warn)?;
+        ast::Stmt::Break(_) => {
+            before_loop_exit(contexts, stmt, "break", warn)?;
         }
-        ast::Stmt::Continue(continue_stmt) => {
-            before_loop_exit(contexts, continue_stmt.range, "continue", warn)?;
+        ast::Stmt::Continue(_) => {
+            before_loop_exit(contexts, stmt, "continue", warn)?;
         }
         _ => {}
     }
@@ -188,7 +188,7 @@ fn visit_stmt_for_control_flow_in_finally<E>(
 /// ast_preprocess.c control_flow_in_finally_warning
 pub fn warn_control_flow_in_finally<E>(
     module: &ast::Mod,
-    mut warn: impl FnMut(TextRange, String) -> Result<(), E>,
+    mut warn: impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut contexts = Vec::new();
     match module {

@@ -133,18 +133,22 @@ pub struct FBlockInfo {
 pub(crate) type InternalResult<T> = Result<T, InternalError>;
 type CompileResult<T> = Result<T, CodegenError>;
 pub type SyntaxWarningHandler<'a> =
-    dyn FnMut(SourceLocation, String) -> Result<(), CodegenError> + 'a;
+    dyn FnMut(SourceLocationRange, String) -> Result<(), CodegenError> + 'a;
 
-fn warn_ast_preprocess_syntax(
-    source_file: &SourceFile,
-    handler: &mut SyntaxWarningHandler<'_>,
-    range: TextRange,
-    message: String,
-) -> CompileResult<()> {
-    let location = source_file
-        .to_source_code()
-        .source_location(range.start(), PositionEncoding::Utf8);
-    handler(location, message)
+fn warning_location(source_file: &SourceFile, span: CompilerSourceSpan) -> SourceLocationRange {
+    if let Some(location) = span.location {
+        return location;
+    }
+    let source = source_file.to_source_code();
+    let start = source.source_location(span.range.start(), PositionEncoding::Utf8);
+    let end = source.source_location(span.range.end(), PositionEncoding::Utf8);
+    let signed = |coordinate: OneIndexed| coordinate.get().to_i32().unwrap_or(i32::MAX);
+    SourceLocationRange {
+        line: signed(start.line),
+        end_line: signed(end.line),
+        col: signed(start.character_offset) - 1,
+        end_col: signed(end.character_offset) - 1,
+    }
 }
 
 fn checked_future_features(
@@ -463,8 +467,14 @@ fn lower_ast<'a>(
         .future_features
         .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
     if let Some(handler) = syntax_warning_handler.as_deref_mut() {
-        preprocess::warn_control_flow_in_finally(&ast, |range, message| {
-            warn_ast_preprocess_syntax(&source_file, handler, range, message)
+        preprocess::warn_control_flow_in_finally(&ast, |stmt, message| {
+            let span = CompilerSourceSpan {
+                range: stmt.range(),
+                location: locations
+                    .as_ref()
+                    .and_then(|locations| node_location(locations, stmt)),
+            };
+            handler(warning_location(&source_file, span), message)
         })?;
     }
     let location_error = if matches!(mode, Mode::Single)
@@ -1030,18 +1040,14 @@ impl<'warnings> Compiler<'warnings> {
         )
     }
 
-    fn warn_syntax(&mut self, range: TextRange, message: String) -> CompileResult<()> {
+    fn warn_syntax(&mut self, span: CompilerSourceSpan, message: String) -> CompileResult<()> {
         if self.disable_warning > 0 {
             return Ok(());
         }
         let Some(handler) = self.syntax_warning_handler.as_deref_mut() else {
             return Ok(());
         };
-        let location = self
-            .source_file
-            .to_source_code()
-            .source_location(range.start(), PositionEncoding::Utf8);
-        handler(location, message)
+        handler(warning_location(&self.source_file, span), message)
     }
 
     fn check_caller(&mut self, func: &ast::Expr) -> CompileResult<()> {
@@ -1067,7 +1073,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(inferred) = self.infer_type(func) {
             self.warn_syntax(
-                func.range(),
+                self.node_span(func),
                 format!(
                     "'{}' object is not callable; perhaps you missed a comma?",
                     inferred.name()
@@ -1079,7 +1085,7 @@ impl<'warnings> Compiler<'warnings> {
 
     fn check_compare(
         &mut self,
-        range: TextRange,
+        span: CompilerSourceSpan,
         left: &ast::Expr,
         ops: &[ast::CmpOp],
         comparators: &[ast::Expr],
@@ -1095,7 +1101,7 @@ impl<'warnings> Compiler<'warnings> {
                     let op = if is_op { "\"is\"" } else { "\"is not\"" };
                     let replacement = if is_op { "==" } else { "!=" };
                     self.warn_syntax(
-                        range,
+                        span,
                         format!(
                             "{op} with '{}' literal. Did you mean \"{replacement}\"?",
                             inferred.name()
@@ -1141,7 +1147,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(inferred) = self.infer_type(value) {
             self.warn_syntax(
-                value.range(),
+                self.node_span(value),
                 format!(
                     "'{}' object is not subscriptable; perhaps you missed a comma?",
                     inferred.name()
@@ -1177,7 +1183,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(value_type) = self.infer_type(value) {
             self.warn_syntax(
-                value.range(),
+                self.node_span(value),
                 format!(
                     "{} indices must be integers or slices, not {}; perhaps you missed a comma?",
                     value_type.name(),
@@ -1198,7 +1204,7 @@ impl<'warnings> Compiler<'warnings> {
         };
         if warns {
             self.warn_syntax(
-                assert_stmt.range,
+                self.node_span(assert_stmt),
                 "assertion is always true, perhaps remove parentheses?".to_owned(),
             )?;
         }
@@ -8038,8 +8044,7 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // Save the full Compare expression range for COMPARE_OP positions
         let compare_range_span = self.current_source_span;
-        let compare_range = compare_range_span.range;
-        self.check_compare(compare_range, left, ops, comparators)?;
+        self.check_compare(compare_range_span, left, ops, comparators)?;
         let (last_op, mid_ops) = ops.split_last().unwrap();
         let (last_comparator, mid_comparators) = comparators.split_last().unwrap();
 
@@ -8100,8 +8105,7 @@ impl<'warnings> Compiler<'warnings> {
         target_block: BlockIdx,
     ) -> CompileResult<()> {
         let compare_range_span = self.current_source_span;
-        let compare_range = compare_range_span.range;
-        self.check_compare(compare_range, left, ops, comparators)?;
+        self.check_compare(compare_range_span, left, ops, comparators)?;
         let (last_op, mid_ops) = ops.split_last().unwrap();
         let (last_comparator, mid_comparators) = comparators.split_last().unwrap();
 
@@ -14068,10 +14072,10 @@ mod tests {
             body: Box::new(expr),
         });
         let mut warning = None;
-        let mut handler = |location, message: String| {
+        let mut handler = |_, message: String| {
             warning = Some(message.clone());
             Err(CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: CodegenErrorType::SyntaxError(message),
                 source_path: "source_path".to_owned(),
@@ -14098,10 +14102,10 @@ mod tests {
         .unwrap()
         .into_syntax();
         let mut warning = None;
-        let mut handler = |location, message: String| {
+        let mut handler = |_, message: String| {
             warning = Some(message.clone());
             Err(CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: CodegenErrorType::SyntaxError(message),
                 source_path: "source_path".to_owned(),
@@ -14116,6 +14120,49 @@ mod tests {
         )
         .expect_err("expected SyntaxWarning handler to stop compilation");
         warning.expect("expected warning message")
+    }
+
+    #[test]
+    fn syntax_warnings_carry_cpython_utf8_ranges() {
+        for (source, expected) in [
+            (
+                "é; x is (\n    3\n)",
+                SourceLocationRange {
+                    line: 1,
+                    col: 4,
+                    end_line: 3,
+                    end_col: 1,
+                },
+            ),
+            (
+                "def f():\n    try:\n        pass\n    finally:\n        return 234\n",
+                SourceLocationRange {
+                    line: 5,
+                    col: 8,
+                    end_line: 5,
+                    end_col: 18,
+                },
+            ),
+        ] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+                .unwrap()
+                .into_syntax();
+            let mut seen = vec![];
+            let mut handler = |location, _: String| {
+                seen.push(location);
+                Ok(())
+            };
+            compile_top_with_syntax_warning_handler(
+                parsed,
+                source_file,
+                Mode::Exec,
+                CompileOpts::default(),
+                Some(&mut handler),
+            )
+            .unwrap();
+            assert_eq!(seen, [expected]);
+        }
     }
 
     fn frozenset_call_expr() -> ast::Expr {
