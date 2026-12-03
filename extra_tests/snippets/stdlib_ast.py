@@ -207,6 +207,38 @@ second.targets[0].col_offset = second.targets[0].end_col_offset = -1
 assert store_positions(tree) == [(2, 2, 0, 0), (2, 2, None, None)]
 
 
+def check_ast_string_field_diagnostic():
+    class Text(str):
+        pass
+
+    class Data(bytes):
+        pass
+
+    sources = (
+        ("x = 1", lambda tree: tree.body[0], "type_comment"),
+        ("def f(x): pass", lambda tree: tree.body[0].args.args[0], "type_comment"),
+        ("pass # type: ignore[tag]", lambda tree: tree.type_ignores[0], "tag"),
+    )
+    for source, get_node, field in sources:
+        tree = ast.parse(source, type_comments=True)
+        value = bytes((0xFC, 0xFD))
+        setattr(get_node(tree), field, value)
+        out = compile(tree, "<ast-string-field>", "exec", ast.PyCF_ONLY_AST)
+        assert getattr(get_node(out), field) is value
+        for value in (Text("tag"), Data(b"tag"), 42):
+            tree = ast.parse(source, type_comments=True)
+            setattr(get_node(tree), field, value)
+            try:
+                compile(tree, "<ast-string-field>", "exec", ast.PyCF_ONLY_AST)
+            except TypeError as exc:
+                assert str(exc) == "AST string must be of type str"
+            else:
+                raise AssertionError("expected a TypeError for the AST string field")
+
+
+check_ast_string_field_diagnostic()
+
+
 def set_location(node, line, col, end_col):
     node.lineno = node.end_lineno = line
     node.col_offset = col

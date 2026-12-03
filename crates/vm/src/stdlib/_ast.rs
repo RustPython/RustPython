@@ -310,7 +310,7 @@ pub(super) fn node_object_to_ast_string(
     if cls.is(vm.ctx.types.str_type) || cls.is(vm.ctx.types.bytes_type) {
         Ok(obj)
     } else {
-        Err(vm.new_type_error("AST string must be of type str or bytes"))
+        Err(vm.new_type_error("AST string must be of type str"))
     }
 }
 
