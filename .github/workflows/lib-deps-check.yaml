@@ -1,48 +1,41 @@
 name: Lib Dependencies Check
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - "Lib/**"
+      - ".github/workflows/lib-deps-check.yaml"
 
-permissions: {}
+permissions:
+  contents: read
 
 env:
   # Keep aligned with the upgrade-pylib and update-libs-status source baseline.
   PYTHON_VERSION: "3.15.2"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   check_deps:
-    permissions:
-      pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout base branch
+      - name: Checkout trusted base scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Use base branch for scripts (security: don't run PR code with elevated permissions)
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch PR head
+      - name: Fetch PR and load only its Lib files
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch origin "$PR_HEAD_SHA"
-
-      - name: Checkout PR Lib files
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # Checkout only Lib/ directory from PR head for accurate comparison
-          git checkout "$PR_HEAD_SHA" -- Lib/
+          git fetch --no-tags origin "$PR_HEAD_SHA"
+          git checkout --no-overlay "$PR_HEAD_SHA" -- Lib/
 
       - name: Checkout CPython
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,141 +46,81 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Get changed Lib files
-        id: all-changed-files
+      - name: Set up Python for dependency analysis
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Find changed Lib modules
+        id: changed-files
+        shell: python
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          # Get the list of changed files under Lib/
-          {
-            echo 'changed<<EOF'
+          from os import environ, fsdecode
+          import subprocess
 
-            git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA" -- 'Lib/*.py' 'Lib/**/*.py'
-
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Parse changed files
-        id: changed-files
-        run: |
-          from os import environ
-
-          files = environ["FILES"]
+          span = environ["PR_BASE_SHA"] + "..." + environ["PR_HEAD_SHA"]
+          paths = subprocess.check_output([
+              "git", "diff", "--name-only", "--no-renames", "-z", span,
+              "--", "Lib/*.py", "Lib/**/*.py",
+          ])
           modules = set()
-          for file in files.splitlines():
-            file = file.strip()
+          for path in paths.split(b"\0"):
+              if not path:
+                  continue
+              parts = fsdecode(path).split("/")
+              if parts[1] == "test":
+                  component = parts[2].removesuffix(".py")
+                  if not component.startswith("test_"):
+                      continue
+              else:
+                  component = parts[1].removesuffix(".py")
+              if component.isidentifier():
+                  modules.add(component)
 
-            if file.startswith("Lib/test/"):
-              # Test files:
-              # Lib/test/test_pydoc.py -> test_pydoc
-              # Lib/test/test_pydoc/foo.py -> test_pydoc
-              module = file.removeprefix("Lib/test/").split("/")[0]
-              if not module.startswith("test_"):
-                continue
-            else:
-              # Lib files:
-              # Lib/foo.py -> foo
-              # Lib/foo/__init__.py -> foo
-              module = file.removeprefix("Lib/").split("/")[0]
-            
-            module = module.split(".")[0]
-            modules.add(module)
+          with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("modules=" + " ".join(sorted(modules)), file=output)
 
-          print(f"{modules=}")
-          output = " ".join(sorted(modules))
-          output_file = environ["GITHUB_OUTPUT"]
-          with open(output_file, mode="a", encoding="utf-8") as fd:
-            fd.write(f"modules={output}\n")
-        env:
-          FILES: ${{ steps.all-changed-files.outputs.changed }}
-        shell: python
-
-      - name: Setup Python
+      - name: Generate dependency report
         if: steps.changed-files.outputs.modules != ''
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-
-      - name: Run deps check
-        if: steps.changed-files.outputs.modules != ''
-        run: |
-          # Run deps for all modules at once
-          python scripts/update_lib deps "${MODULES}" --depth 2 > "$RUNNER_TEMP/lib-deps-report.md" 2>&1 || true
         env:
           MODULES: ${{ steps.changed-files.outputs.modules }}
+        run: |
+          {
+            printf '## Library Dependencies\n\n'
+            python scripts/update_lib deps "$MODULES" --depth 2
+            printf '\n**Legend:** `[+]` exists in CPython; `[x]` is up to date.\n'
+          } > "$RUNNER_TEMP/lib-deps-report.md"
 
-      - name: Prepare dependency report
+      - name: Publish dependency summary
+        id: report
         if: steps.changed-files.outputs.modules != ''
-        id: deps-comment
         shell: python
         run: |
           from os import environ
           from pathlib import Path
 
-          report_path = Path(environ["RUNNER_TEMP"]) / "lib-deps-report.md"
-          report = report_path.read_text(encoding="utf-8")
-          if report:
-              heading = "## 📦 Library Dependencies\n\n"
-              body = (
-                  heading
-                  + "The following Lib/ modules were modified. Here are their dependencies:\n\n"
-                  + report
-                  + "\n\n**Legend:**\n"
-                  + "- `[+]` path exists in CPython\n"
-                  + "- `[x]` up-to-date, `[ ]` outdated\n"
+          report = Path(environ["RUNNER_TEMP"]) / "lib-deps-report.md"
+          oversized = report.stat().st_size > 1024 * 1024
+          if oversized:
+              summary = (
+                  "## Library Dependencies\n\n"
+                  "The full report exceeds the summary limit. "
+                  "Download the run's `lib-deps-report` artifact.\n"
               )
-              report_path.write_text(body, encoding="utf-8")
-              body_size = len(body.encode("utf-8"))
-              run_url = (
-                  f"{environ['GITHUB_SERVER_URL']}/{environ['GITHUB_REPOSITORY']}"
-                  f"/actions/runs/{environ['GITHUB_RUN_ID']}"
-              )
-
-              # Job summaries have a 1 MiB limit; keep larger reports as artifacts.
-              needs_artifact = body_size > 1024 * 1024
-              summary = body
-              if needs_artifact:
-                  summary = (
-                      heading
-                      + "The dependency report exceeds the job summary limit. "
-                      + "Download the full report from this run's `lib-deps-report` artifact.\n"
-                  )
-              with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fd:
-                  fd.write(summary)
-
-              # Leave room for the action's marker, counting UTF-8 bytes, not characters.
-              comment = body
-              if body_size >= 60000:
-                  comment = (
-                      heading
-                      + "The dependency report is too large for a pull request comment. "
-                      + f"[View the full report in the workflow run]({run_url}#summary).\n"
-                  )
-              comment_path = Path(environ["RUNNER_TEMP"]) / "lib-deps-comment.md"
-              comment_path.write_text(comment, encoding="utf-8")
-              with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fd:
-                  fd.write("has_report=true\n")
-                  fd.write(f"needs_artifact={str(needs_artifact).lower()}\n")
+          else:
+              summary = report.read_text(encoding="utf-8")
+          with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write(summary)
+          with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"oversized={str(oversized).lower()}", file=out)
 
       - name: Upload oversized dependency report
-        if: steps.deps-comment.outputs.needs_artifact == 'true'
+        if: steps.report.outputs.oversized == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lib-deps-report
           path: ${{ runner.temp }}/lib-deps-report.md
           if-no-files-found: error
-
-      - name: Post comment
-        if: steps.deps-comment.outputs.has_report == 'true'
-        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
-        with:
-          header: lib-deps-check
-          number: ${{ github.event.pull_request.number }}
-          path: ${{ runner.temp }}/lib-deps-comment.md
-
-      - name: Remove comment if no Lib changes
-        if: steps.changed-files.outputs.modules == ''
-        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
-        with:
-          header: lib-deps-check
-          number: ${{ github.event.pull_request.number }}
-          delete: true
