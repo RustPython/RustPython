@@ -15,7 +15,7 @@ mod _json {
     };
     use core::cell::RefCell;
     use core::str::FromStr;
-    use malachite_bigint::BigInt;
+    use rustpython_bigint::BigInt;
     use rustpython_common::{
         json,
         wtf8::{Wtf8, Wtf8Buf},

@@ -1,7 +1,7 @@
 use super::*;
 use crate::builtins::{PyComplex, PyFrozenSet, PyIntRef, PyTuple};
 use ast::str_prefix::StringLiteralPrefix;
-use malachite_bigint::BigInt;
+use rustpython_bigint::BigInt;
 use rustpython_codegen::compile::ruff_int_to_bigint;
 use rustpython_common::wtf8::Wtf8Buf;
 use rustpython_compiler_core::bytecode::ConstantData;

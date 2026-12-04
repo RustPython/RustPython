@@ -10,8 +10,13 @@ license.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 default = ["compiler", "host_env", "doc", "ucd_3_2_0"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-common/malachite-bigint", "rustpython-derive/malachite-bigint", "rustpython-vm/malachite-bigint", "pymath/malachite-bigint", "rustpython-pylib/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint", "rustpython-common/num-bigint", "rustpython-derive/num-bigint", "rustpython-vm/num-bigint", "pymath/num-bigint", "rustpython-pylib/num-bigint"]
 ucd_3_2_0 = ["rustpython-unicode/ucd_3_2_0"]
 doc = ["rustpython-vm/doc"]
 host_env = ["rustpython-vm/host_env", "dep:uuid"]
@@ -32,7 +37,7 @@ __ssl-rustls = ["ssl", "rustpython-host_env/ssl", "rustpython-host_env/rustls", 
 # rustpython crates
 rustpython-derive = { workspace = true }
 rustpython-vm = { workspace = true, default-features = false, features = ["compiler"]}
-rustpython-common = { workspace = true, features = ["binascii", "bz2", "cjk-codecs", "hashlib", "inet", "json", "lzma", "zlib"] }
+rustpython-common = { workspace = true, features = ["std", "binascii", "bz2", "cjk-codecs", "hashlib", "inet", "json", "lzma", "zlib"] }
 rustpython-host_env = { workspace = true }
 rustpython-unicode = { workspace = true }
 
@@ -51,7 +56,7 @@ itertools = { workspace = true }
 indexmap = { workspace = true }
 libc = { workspace = true }
 num-complex = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }

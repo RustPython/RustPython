@@ -22,11 +22,11 @@ use crate::{
 };
 use alloc::borrow::Cow;
 use core::{mem, slice};
-use malachite_bigint::BigInt;
 use num_complex::Complex;
 use num_traits::{Num, ToPrimitive, Zero};
 use ruff_python_ast::{self as ast, HasNodeIndex, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
+use rustpython_bigint::BigInt;
 use rustpython_compiler_core::{
     AstLocations, Mode, OneIndexed, PositionEncoding, SourceFile, SourceLocation,
     SourceLocationRange,

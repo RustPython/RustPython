@@ -1,9 +1,9 @@
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 
 use crate::{IndexMap, IndexSet, error::InternalError};
-use malachite_bigint::BigInt;
 use num_complex::Complex;
 use num_traits::{Signed, ToPrimitive, Zero};
+use rustpython_bigint::BigInt;
 use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
 

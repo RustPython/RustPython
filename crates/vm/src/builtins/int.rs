@@ -22,9 +22,9 @@ use alloc::fmt;
 use core::cell::Cell;
 use core::ops::{Neg, Not};
 use core::ptr::NonNull;
-use malachite_bigint::{BigInt, BigUint, Sign};
 use num_integer::{ExtendedGcd, Integer};
 use num_traits::{One, Pow, PrimInt, Signed, ToPrimitive, Zero};
+use rustpython_bigint::{BigInt, BigUint, Sign};
 use rustpython_common::wtf8::wtf8_concat;
 
 #[pyclass(module = false, name = "int")]

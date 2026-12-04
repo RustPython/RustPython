@@ -8,8 +8,13 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
 default = ["std"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint", "rustpython-compiler-core/malachite-bigint", "rustpython-literal/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint", "rustpython-compiler-core/num-bigint", "rustpython-literal/num-bigint"]
 std = ["thiserror/std", "itertools/use_std"]
 
 [dependencies]
@@ -27,7 +32,7 @@ log = { workspace = true }
 num-complex = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 memchr = { workspace = true }
 rapidhash = { workspace = true }
 

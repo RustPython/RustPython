@@ -46,8 +46,8 @@ use core::ptr::NonNull;
 use core::sync::atomic;
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
+use rustpython_bigint::BigInt;
 use rustpython_common::atomic::{PyAtomic, Radium};
 use rustpython_common::{
     lock::{OnceCell, PyMutex},

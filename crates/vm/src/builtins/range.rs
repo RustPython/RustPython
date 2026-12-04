@@ -19,9 +19,9 @@ use core::cell::Cell;
 use core::ffi::c_long;
 use core::ptr::NonNull;
 use crossbeam_utils::atomic::AtomicCell;
-use malachite_bigint::{BigInt, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use rustpython_bigint::{BigInt, Sign};
 
 #[pyclass(module = false, name = "range")]
 #[derive(Debug, Clone)]

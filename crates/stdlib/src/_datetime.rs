@@ -27,8 +27,8 @@ mod _datetime {
         types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
     };
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::{BigInt, ToBigInt};
     use num_traits::{Signed, ToPrimitive, Zero};
+    use rustpython_bigint::{BigInt, ToBigInt};
 
     #[pyattr]
     const MINYEAR: i32 = 1;
