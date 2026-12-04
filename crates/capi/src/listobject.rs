@@ -37,7 +37,7 @@ pub unsafe extern "C" fn PyList_GetItemRef(obj: *mut PyObject, index: isize) -> 
             .try_into()
             .ok()
             .and_then(|index: usize| list.borrow_vec().get(index).map(ToOwned::to_owned))
-            .ok_or_else(|| vm.new_index_error(format!("list index out of range: {index}")))
+            .ok_or_else(|| vm.new_index_error("list index out of range"))
     })
 }
 
