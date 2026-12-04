@@ -908,8 +908,7 @@ impl Py<PyBaseException> {
                 notes
             }
         };
-        notes.append(note.into());
-        Ok(())
+        notes.append(note.into(), vm)
     }
 
     fn reduce_with_state(&self, state: Option<PyDictRef>, vm: &VirtualMachine) -> PyTupleRef {

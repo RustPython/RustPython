@@ -198,8 +198,21 @@ struct PopArgs {
 }
 
 impl PyList {
-    pub(crate) fn append(&self, object: PyObjectRef) {
-        self.borrow_vec_mut().push(object);
+    /// Lock the list and reserve before recording a mutation. On failure the
+    /// guard is released before the caller drops the item being inserted.
+    #[inline]
+    fn try_grow(
+        &self,
+        additional: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRwLockWriteGuard<'_, Vec<PyObjectRef>>> {
+        let mut elements = self.elements.write();
+        if elements.try_reserve(additional).is_err() {
+            drop(elements);
+            return Err(vm.no_memory_error());
+        }
+        self.mutation_counter.fetch_add(1, Ordering::Relaxed);
+        Ok(elements)
     }
 
     pub(crate) fn sort(&self, options: SortOptions, vm: &VirtualMachine) -> PyResult<()> {
@@ -424,8 +437,10 @@ impl PyList {
 )]
 impl Py<PyList> {
     #[pymethod]
-    pub(crate) fn append(&self, object: PyObjectRef) {
-        self.payload.append(object)
+    pub(crate) fn append(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let mut elements = self.payload.try_grow(1, vm)?;
+        elements.push(object);
+        Ok(())
     }
 
     #[pymethod]
@@ -494,10 +509,16 @@ impl Py<PyList> {
     }
 
     #[pymethod]
-    pub(crate) fn insert(&self, index: PySsize, object: PyObjectRef) {
-        let mut elements = self.borrow_vec_mut();
+    pub(crate) fn insert(
+        &self,
+        index: PySsize,
+        object: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let mut elements = self.payload.try_grow(1, vm)?;
         let index = elements.saturate_index(index);
         elements.insert(index, object);
+        Ok(())
     }
 
     #[pymethod]
@@ -1251,4 +1272,28 @@ pub(crate) fn init(context: &'static Context) {
 
     PyListIterator::extend_class(context, context.types.list_iterator_type);
     PyListReverseIterator::extend_class(context, context.types.list_reverseiterator_type);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_reserve_failure_keeps_contents_and_mutation_counter() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let value: PyObjectRef = vm.ctx.new_int(1).into();
+            let list = PyList::from(vec![value.clone()]);
+            let before = list.mutation_counter.load(Ordering::Relaxed);
+            // This overflows the Vec capacity calculation without requesting memory.
+            let err = match list.try_grow(usize::MAX, vm) {
+                Ok(_) => panic!("overflowing capacity was accepted"),
+                Err(err) => err,
+            };
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(list.mutation_counter.load(Ordering::Relaxed), before);
+            let elements = list.borrow_vec();
+            assert_eq!(elements.len(), 1);
+            assert!(elements[0].is(&value));
+        });
+    }
 }
