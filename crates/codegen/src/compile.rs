@@ -7091,23 +7091,16 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    /// Validates that keyword attributes in a class pattern are allowed
-    /// and not duplicated.
-    fn validate_kwd_attrs(
-        &mut self,
-        attrs: &[ast::Identifier],
-        patterns: &[ast::Pattern],
-    ) -> CompileResult<()> {
-        let n_attrs = attrs.len();
-        for i in 0..n_attrs {
-            let attr = attrs[i].as_str();
-            // Check for duplicates: compare with every subsequent attribute.
-            for (j, ident) in attrs.iter().enumerate().take(n_attrs).skip(i + 1) {
-                let other = ident.as_str();
-                if attr == other {
+    /// codegen.c validate_kwd_attrs. Check in pair order so the first
+    /// attribute with any repeat wins, not the first repeated occurrence.
+    fn validate_kwd_attrs(&mut self, keywords: &[ast::PatternKeyword]) -> CompileResult<()> {
+        for (i, keyword) in keywords.iter().enumerate() {
+            let attr = keyword.attr.as_str();
+            for other in &keywords[i + 1..] {
+                if attr == other.attr.as_str() {
                     return Err(self.error_ranged(
                         CodegenErrorType::RepeatedAttributePattern(attr.to_owned()),
-                        patterns[j].range(),
+                        other.pattern.range(),
                     ));
                 }
             }
@@ -7120,30 +7113,12 @@ impl<'warnings> Compiler<'warnings> {
         p: &ast::PatternMatchClass,
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
-        // Extract components from the MatchClass pattern.
-        let match_class = p;
-        let patterns = &match_class.arguments.patterns;
-
-        // Extract keyword attributes and patterns.
-        // Capacity is pre-allocated based on the number of keyword arguments.
-        let mut kwd_attrs = Vec::with_capacity(match_class.arguments.keywords.len());
-        let mut kwd_patterns = Vec::with_capacity(match_class.arguments.keywords.len());
-        for kwd in &match_class.arguments.keywords {
-            kwd_attrs.push(kwd.attr.clone());
-            kwd_patterns.push(kwd.pattern.clone());
-        }
-
+        let patterns = &p.arguments.patterns;
+        // The Ruff AST pairs names and patterns; the AST validator checks
+        // separate kwd_attrs/kwd_patterns lengths when supplied by Python.
+        let keywords = &p.arguments.keywords;
         let nargs = patterns.len();
-        let n_attrs = kwd_attrs.len();
-        let n_kwd_patterns = kwd_patterns.len();
-        if n_attrs != n_kwd_patterns {
-            return Err(self.error_ranged(
-                CodegenErrorType::SyntaxError(format!(
-                    "kwd_attrs ({n_attrs}) / kwd_patterns ({n_kwd_patterns}) length mismatch in class pattern"
-                )),
-                p.range,
-            ));
-        }
+        let n_attrs = keywords.len();
 
         // Check for too many sub-patterns.
         if nargs > i32::MAX as usize
@@ -7152,7 +7127,7 @@ impl<'warnings> Compiler<'warnings> {
             return Err(self.error_ranged(
                 CodegenErrorType::SyntaxError(format!(
                     "too many sub-patterns in class pattern {}",
-                    UnparseExpr::new(&match_class.cls, &self.source_file)
+                    UnparseExpr::new(&p.cls, &self.source_file)
                 )),
                 p.range,
             ));
@@ -7160,21 +7135,20 @@ impl<'warnings> Compiler<'warnings> {
 
         // Validate keyword attributes if any.
         if n_attrs != 0 {
-            self.validate_kwd_attrs(&kwd_attrs, &kwd_patterns)?;
+            self.validate_kwd_attrs(keywords)?;
         }
 
         // Compile the class expression.
-        self.compile_expression(&match_class.cls)?;
+        self.compile_expression(&p.cls)?;
         self.set_source_node(p.range, &p.node_index);
 
-        // Create a new tuple of attribute names.
-        let mut attr_names = vec![];
-        for name in &kwd_attrs {
-            // Py_NewRef(name) is emulated by cloning the name into a PyObject.
-            attr_names.push(ConstantData::Str {
-                value: name.as_str().to_string().into(),
-            });
-        }
+        // Emit the tuple in the original keyword order.
+        let attr_names = keywords
+            .iter()
+            .map(|keyword| ConstantData::Str {
+                value: keyword.attr.as_str().to_string().into(),
+            })
+            .collect();
 
         // Emit instructions:
         // 1. Load the new tuple of attribute names.
@@ -7220,7 +7194,10 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Process each sub-pattern.
-        for subpattern in patterns.iter().chain(kwd_patterns.iter()) {
+        for subpattern in patterns
+            .iter()
+            .chain(keywords.iter().map(|kwd| &kwd.pattern))
+        {
             // Decrement the on_top counter for each sub-pattern
             pc.on_top -= 1;
 
@@ -14537,6 +14514,24 @@ mod tests {
             )),
             "missing folded slice constant for public ast.Constant bound"
         );
+    }
+
+    #[test]
+    fn match_class_duplicate_uses_first_attribute_with_a_repeat() {
+        let error = compile_exec_error(
+            "match subject:\n    case C(\n        first=1,\n        second=2,\n        second=3,\n        first=4,\n    ):\n        pass\n",
+        );
+        assert_eq!(
+            error.error.to_string(),
+            "attribute name repeated in class pattern: first"
+        );
+        let location = error.location.expect("missing error location");
+        let end = error.end_location.expect("missing end location");
+        assert_eq!(
+            (location.line.get(), location.character_offset.get()),
+            (6, 15)
+        );
+        assert_eq!((end.line.get(), end.character_offset.get()), (6, 16));
     }
 
     #[test]
