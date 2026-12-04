@@ -1668,6 +1668,8 @@ impl OSErrorBuilder {
             filename2,
         } = self;
 
+        #[cfg(windows)]
+        let has_winerror = winerror.is_some();
         let args = if let Some(errno) = errno {
             let winerror = cfg_select! {
                 windows => winerror.to_pyobject(vm),
@@ -1685,8 +1687,16 @@ impl OSErrorBuilder {
             vec![strerror.to_pyobject(vm)]
         };
 
-        vm.new_payload_exception::<PyOSError>(exc_type, args.into())
-            .expect("new_os_error usage error")
+        let exc = vm
+            .new_payload_exception::<PyOSError>(exc_type, args.into())
+            .expect("new_os_error usage error");
+        // The builder uses None as an argument placeholder, not an explicit
+        // Python winerror value. Keep the underlying native field unset.
+        #[cfg(windows)]
+        if !has_winerror {
+            exc.clear_winerror(vm);
+        }
+        exc
     }
 }
 
@@ -2831,6 +2841,11 @@ pub(super) mod types {
 
     #[pyexception(with(Constructor, Initializer))]
     impl PyOSError {
+        #[cfg(windows)]
+        pub(super) fn clear_winerror(&self, vm: &VirtualMachine) {
+            self.winerror.swap_to_temporary_refs(None, vm);
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             #[allow(deprecated)]

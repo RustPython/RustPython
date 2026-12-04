@@ -388,6 +388,14 @@ assert str(custom_errno).endswith("'first' -> None")
 del custom_errno.filename2
 assert str(custom_errno).endswith("'first'")
 
+# An explicit Python winerror=None differs from a native errno-only error.
+if sys.platform == "win32":
+    marker = FileNotFoundError(2, "missing", "first", None)
+    assert marker.winerror is None
+    assert str(marker) == "[WinError None] missing: 'first'"
+    del marker.winerror
+    assert str(marker) == "[Errno 2] missing: 'first'"
+
 
 class BadWrittenCount:
     def __index__(self):
