@@ -2075,7 +2075,7 @@ impl Blocks {
             };
 
             let nextop = self[block_idx]
-                .instructions
+                .used_instructions()
                 .get(i + 1)
                 .and_then(|next| next.instr.real());
 
@@ -8059,6 +8059,64 @@ mod tests {
             assert_eq!(block.instruction_used, 1);
             assert_eq!(block.instructions[0].except_handler, new_handler);
             assert_eq!(block.instructions[0].target, BlockIdx::NULL);
+        }
+    }
+
+    #[test]
+    fn basicblock_optimizer_looks_ahead_only_to_used_instructions() {
+        // CPython's optimize_basic_block treats the last live instruction as
+        // having no successor inside the block, even if its array is reused.
+        for (first, arg, second, expected) in [
+            (Opcode::LoadGlobal, 0, Opcode::PushNull, Opcode::LoadGlobal),
+            (
+                Opcode::CompareOp,
+                u8::from(oparg::ComparisonOperator::Less).into(),
+                Opcode::ToBool,
+                Opcode::Nop,
+            ),
+            (Opcode::IsOp, 0, Opcode::UnaryNot, Opcode::Nop),
+        ] {
+            let block_idx = BlockIdx::new(0);
+            let setup = [(first, arg), (second, 0)];
+            let mut reused = test_sequence_block(&setup);
+            reused.basicblock_clear();
+            let mut instr = test_instr(first.into(), 1);
+            instr.arg = OpArg::new(arg);
+            test_block_push(&mut reused, instr);
+            assert_eq!(reused.instructions[1].instr.real_opcode(), Some(second));
+
+            let mut info = test_code_info(reused);
+            info.blocks
+                .optimize_basic_block(&mut info.metadata, block_idx)
+                .unwrap();
+            let live = info.blocks[block_idx].used_instructions();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].instr.real_opcode(), Some(first));
+            assert_eq!(u32::from(live[0].arg), arg);
+
+            // With both instructions live, the same peephole still applies.
+            let mut control = test_code_info(test_sequence_block(&setup));
+            control
+                .blocks
+                .optimize_basic_block(&mut control.metadata, block_idx)
+                .unwrap();
+            let live = control.blocks[block_idx].used_instructions();
+            assert_eq!(live[0].instr.real_opcode(), Some(expected));
+            match first {
+                Opcode::LoadGlobal => {
+                    assert_eq!(u32::from(live[0].arg), 1);
+                    assert_eq!(live[1].instr.real_opcode(), Some(Opcode::Nop));
+                }
+                Opcode::CompareOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg | oparg::COMPARE_OP_BOOL_MASK);
+                }
+                Opcode::IsOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg ^ 1);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
