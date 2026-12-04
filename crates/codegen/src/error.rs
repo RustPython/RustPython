@@ -14,6 +14,22 @@ pub struct CodegenError {
     pub source_path: String,
 }
 
+impl CodegenError {
+    /// _PyCompile_Error constructs SyntaxError with a location tuple. The
+    /// symbol table and future-feature scanner add location attributes later.
+    #[must_use]
+    pub const fn uses_location_argument(&self) -> bool {
+        self.location.is_some()
+            && self.end_location.is_some()
+            && !matches!(
+                self.error,
+                CodegenErrorType::SymbolTable(_)
+                    | CodegenErrorType::InvalidFutureFeature(_)
+                    | CodegenErrorType::InvalidFutureBraces
+            )
+    }
+}
+
 impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // TODO:
@@ -61,6 +77,7 @@ pub enum CodegenErrorType {
     /// Invalid delete
     Delete(&'static str),
     SyntaxError(String),
+    SymbolTable(String),
     /// Multiple `*` detected
     MultipleStarArgs,
     MultipleStarredExpressionsInSequencePattern,
@@ -123,7 +140,7 @@ impl fmt::Display for CodegenErrorType {
             },
             Self::Assign(target) => write!(f, "cannot assign to {target}"),
             Self::Delete(target) => write!(f, "cannot delete {target}"),
-            Self::SyntaxError(err) => write!(f, "{}", err.as_str()),
+            Self::SyntaxError(err) | Self::SymbolTable(err) => write!(f, "{}", err.as_str()),
             Self::MultipleStarArgs => {
                 write!(f, "multiple starred expressions in assignment")
             }
