@@ -826,8 +826,10 @@ pub(crate) mod _thread {
                 report_unraisable_thread_exception(exc, &func, vm);
             }
         }
-        cleanup_worker_state(vm);
+        // Match CPython: the callable is released before the count changes,
+        // but thread-state finalizers observe that the worker has stopped.
         vm.state.thread_count.fetch_sub(1);
+        cleanup_worker_state(vm);
     }
 
     fn cleanup_worker_state(vm: &VirtualMachine) {
@@ -2269,8 +2271,8 @@ pub(crate) mod _thread {
                     // Ensure cleanup happens even if the function panics.
                     let vm_state = vm.state.clone();
                     scopeguard::defer! {
-                        cleanup_worker_state(vm);
                         vm_state.thread_count.fetch_sub(1);
+                        cleanup_worker_state(vm);
                     }
 
                     // Increment thread count when thread actually starts executing
