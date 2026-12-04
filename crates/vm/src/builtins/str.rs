@@ -24,7 +24,7 @@ use crate::{
     intern::PyInterned,
     object::{MaybeTraverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
-    sequence::SequenceExt,
+    sequence::repeat_byte_slice,
     sliceable::{SequenceIndex, SliceableSequenceOp},
     types::{
         AsMapping, AsNumber, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
@@ -643,9 +643,7 @@ impl PyStr {
             // This only works for `str` itself, not its subclasses.
             return Ok(zelf);
         }
-        zelf.as_wtf8()
-            .as_bytes()
-            .mul(vm, value)
+        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm)
             .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
     }
 

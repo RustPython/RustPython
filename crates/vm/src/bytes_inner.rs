@@ -17,7 +17,7 @@ use crate::{
     },
     literal::escape::Escape,
     protocol::{BufferFlags, PyBuffer},
-    sequence::SequenceExt,
+    sequence::{SequenceExt, fill_repeated_prefix},
     types::PyComparisonOp,
     vm::MAX_MEMORY_SIZE,
 };
@@ -1291,22 +1291,8 @@ impl PyBytesInner {
             .try_reserve_exact(total)
             .map_err(|_| vm.no_memory_error())?;
         bytes.extend_from_slice(&self.elements);
-        Self::fill_repeated_prefix(&mut bytes, total);
+        fill_repeated_prefix(&mut bytes, total);
         Ok(bytes)
-    }
-
-    #[inline]
-    fn fill_repeated_prefix(bytes: &mut Vec<u8>, total: usize) {
-        if bytes.len() == 1 {
-            bytes.resize(total, bytes[0]);
-        } else {
-            // As in CPython's _PyBytes_Repeat, copy from the entire
-            // initialized prefix instead of copying the seed n - 1 times.
-            while bytes.len() < total {
-                let copied = bytes.len().min(total - bytes.len());
-                bytes.extend_from_within(..copied);
-            }
-        }
     }
 
     pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
@@ -1320,7 +1306,7 @@ impl PyBytesInner {
             bytes
                 .try_reserve_exact(total - len)
                 .map_err(|_| vm.no_memory_error())?;
-            Self::fill_repeated_prefix(bytes, total);
+            fill_repeated_prefix(bytes, total);
         }
         Ok(())
     }

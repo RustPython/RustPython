@@ -121,6 +121,47 @@ where
 
 impl<T: Clone> SequenceExt<T> for [T] {}
 
+/// Repeat immutable bytes, including the encoded representation of str.
+#[inline]
+pub(crate) fn repeat_byte_slice(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    if n >= 16 && (1..=64).contains(&seed.len()) {
+        repeat_short_seed(seed, n, vm)
+    } else {
+        seed.mul(vm, n)
+    }
+}
+
+#[inline(never)]
+fn repeat_short_seed(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let len = seed.len();
+    let n = vm.check_repeat_or_overflow_error(len, n)?;
+    if len >= MAX_MEMORY_SIZE / n {
+        return Err(vm.no_memory_error());
+    }
+    let total = len * n;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(total)
+        .map_err(|_| vm.no_memory_error())?;
+    bytes.extend_from_slice(seed);
+    fill_repeated_prefix(&mut bytes, total);
+    Ok(bytes)
+}
+
+#[inline]
+pub(crate) fn fill_repeated_prefix(bytes: &mut Vec<u8>, total: usize) {
+    if bytes.len() == 1 {
+        bytes.resize(total, bytes[0]);
+    } else {
+        // As in CPython's _PyBytes_Repeat, copy from the entire
+        // initialized prefix instead of copying the seed n - 1 times.
+        while bytes.len() < total {
+            let copied = bytes.len().min(total - bytes.len());
+            bytes.extend_from_within(..copied);
+        }
+    }
+}
+
 pub trait SequenceMutExt<T: Clone>
 where
     Self: AsRef<[T]>,
