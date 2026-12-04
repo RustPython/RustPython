@@ -10,7 +10,10 @@ use crate::common::lock::{
 use crate::object::{Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
-    builtins::{PyFloat, PyInt, PyStr, PyTuple},
+    builtins::{
+        PyDict, PyFloat, PyFrozenSet, PyInt, PySet, PyStr, PyTuple,
+        dict::{PyDictItems, PyDictKeys, PyDictValues},
+    },
     class::{PyClassDef, PyClassImpl},
     convert::ToPyObject,
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
@@ -461,6 +464,48 @@ impl Py<PyList> {
         Ok(())
     }
 
+    /// Snapshot only exact native sources, without invoking their iteration
+    /// protocol or holding a destination lock. Subclasses use the iterator path.
+    fn try_extend_snapshot(
+        iterable: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<Vec<PyObjectRef>>> {
+        let snapshot = if let Some(list) = iterable.downcast_ref_if_exact::<PyList>(vm) {
+            list.payload().try_clone_elements()
+        } else if let Some(set) = iterable.downcast_ref_if_exact::<PySet>(vm) {
+            set.try_elements()
+        } else if let Some(set) = iterable.downcast_ref_if_exact::<PyFrozenSet>(vm) {
+            set.try_elements()
+        } else if let Some(dict) = iterable.downcast_ref_if_exact::<PyDict>(vm) {
+            dict._as_dict_inner().try_keys()
+        } else if let Some(keys) = iterable.downcast_ref_if_exact::<PyDictKeys>(vm) {
+            keys.dict.as_dict()._as_dict_inner().try_keys()
+        } else if let Some(values) = iterable.downcast_ref_if_exact::<PyDictValues>(vm) {
+            values.dict.as_dict()._as_dict_inner().try_values()
+        } else if let Some(items) = iterable.downcast_ref_if_exact::<PyDictItems>(vm) {
+            let items = items
+                .dict
+                .as_dict()
+                ._as_dict_inner()
+                .try_items()
+                .map_err(|_| vm.no_memory_error())?;
+            let mut tuples = Vec::new();
+            tuples
+                .try_reserve_exact(items.len())
+                .map_err(|_| vm.no_memory_error())?;
+            // Build Python objects only after releasing the dictionary lock.
+            tuples.extend(
+                items
+                    .into_iter()
+                    .map(|(key, value)| vm.new_tuple((key, value)).into()),
+            );
+            Ok(tuples)
+        } else {
+            return Ok(None);
+        };
+        snapshot.map(Some).map_err(|_| vm.no_memory_error())
+    }
+
     #[pymethod]
     pub(crate) fn extend(&self, iterable: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         if let Some(list) = iterable.downcast_ref::<PyList>()
@@ -469,44 +514,21 @@ impl Py<PyList> {
             return self.borrow_vec_mut().imul(vm, 2);
         }
         if let Some(tuple) = iterable.downcast_ref_if_exact::<PyTuple>(vm) {
-            let mut elements = self.borrow_vec_mut();
-            elements
-                .try_reserve(tuple.len())
-                .map_err(|_| vm.no_memory_error())?;
-            elements.extend_from_slice(tuple.as_slice());
+            self.payload
+                .try_grow(tuple.len(), vm)?
+                .extend_from_slice(tuple.as_slice());
             return Ok(());
         }
-        let cls = iterable.class();
-        // Snapshot mutable native sources before locking the destination.
-        let snapshot = if let Some(list) = iterable.downcast_ref_if_exact::<PyList>(vm) {
-            Some(
-                list.payload()
-                    .try_clone_elements()
-                    .map_err(|_| vm.no_memory_error())?,
-            )
-        } else if cls.is(vm.ctx.types.set_type)
-            || cls.is(vm.ctx.types.frozenset_type)
-            || cls.is(vm.ctx.types.dict_type)
-            || cls.is(vm.ctx.types.dict_keys_type)
-            || cls.is(vm.ctx.types.dict_values_type)
-            || cls.is(vm.ctx.types.dict_items_type)
-        {
-            Some(vm.extract_elements_sized(&iterable, &|| self.borrow_vec().len(), Ok)?)
-        } else {
-            None
-        };
-        if let Some(mut new_elements) = snapshot {
-            let mut elements = self.borrow_vec_mut();
-            elements
-                .try_reserve(new_elements.len())
-                .map_err(|_| vm.no_memory_error())?;
-            elements.append(&mut new_elements);
+        if let Some(mut new_elements) = Self::try_extend_snapshot(&iterable, vm)? {
+            self.payload
+                .try_grow(new_elements.len(), vm)?
+                .append(&mut new_elements);
             return Ok(());
         }
 
-        let iter = iterable.clone().get_iter(vm)?;
+        let iter = iterable.get_iter(vm)?;
         // Count the destination after the hint: both calls can mutate it.
-        let hint = vm.length_hint_opt(iterable.clone())?.unwrap_or(8);
+        let hint = vm.length_hint_opt_ref(&iterable)?.unwrap_or(8);
         {
             let mut elements = self.borrow_vec_mut();
             if elements.len() <= (isize::MAX as usize) - hint {
