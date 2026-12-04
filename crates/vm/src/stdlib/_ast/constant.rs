@@ -130,6 +130,27 @@ pub(crate) enum ConstantLiteral {
     Ellipsis,
 }
 
+impl Constant {
+    pub(super) fn record_wtf8_value(&self, source_file: &AstSourceContext, range: AstNodeRange) {
+        if source_file.needs_wtf8_constants() && self.value.contains_surrogate() {
+            source_file
+                .record_wtf8_constant(range, constant_literal_to_constant_data(self.value.clone()));
+        }
+    }
+}
+
+impl ConstantLiteral {
+    fn contains_surrogate(&self) -> bool {
+        match self {
+            Self::Str { value, .. } => value.as_str().is_err(),
+            Self::Tuple(values) | Self::FrozenSet(values) => {
+                values.iter().any(Self::contains_surrogate)
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(super) fn invalid_constant_type(expr: &ast::Expr) -> Option<Box<str>> {
     match expr {
         ast::Expr::Constant(expr) => expr.invalid_type.clone(),
