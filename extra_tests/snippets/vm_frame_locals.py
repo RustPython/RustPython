@@ -116,6 +116,33 @@ value = [
 
         self.assertEqual(exercise(), (1, 2, 1))
 
+    def test_proxy_dict_subclass_preserves_comparison_result(self):
+        class ReflectedDict(dict):
+            def __eq__(self, other):
+                return ("eq", other)
+
+            def __ne__(self, other):
+                return ("ne", other)
+
+            def __gt__(self, other):
+                return ("gt", other)
+
+        def make_proxy():
+            x = 1
+            return sys._getframe().f_locals
+
+        proxy = make_proxy()
+        other = ReflectedDict()
+        self.assertEqual(proxy == other, ("eq", {"x": 1}))
+        self.assertEqual(proxy != other, ("ne", {"x": 1}))
+        self.assertEqual(proxy < other, ("gt", {"x": 1}))
+        self.assertEqual(proxy, {"x": 1})
+        self.assertNotEqual(proxy, make_proxy())
+        # The comparison method is free to mutate its snapshot, not the frame.
+        result = proxy == other
+        result[1]["x"] = 42
+        self.assertEqual(proxy["x"], 1)
+
     def test_proxy_hash_comparison_and_union_dispatch(self):
         class Reflected:
             def __ror__(self, other):

@@ -9,7 +9,7 @@ use crate::{
     atomic_func,
     class::{PyClassDef, PyClassImpl},
     frame::FrameObjectRef,
-    function::{FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
@@ -181,14 +181,58 @@ impl FrameLocalsProxy {
     }
 }
 
+impl Comparable for FrameLocalsProxy {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        let zelf = zelf.downcast_ref::<Self>().ok_or_else(|| {
+            vm.new_type_error(format!(
+                "unexpected payload for {}",
+                op.method_name(&vm.ctx).as_str()
+            ))
+        })?;
+        if let Some(other) = other.downcast_ref::<Self>() {
+            return op
+                .eq_only(|| Ok(PyComparisonValue::Implemented(zelf.frame.is(&other.frame))))
+                .map(Either::B);
+        }
+        if other.downcastable::<PyDict>() {
+            // CPython compares a fresh dict to the other operand using the
+            // original operation, preserving any reflected result as-is.
+            let snapshot: PyObjectRef = zelf.snapshot(vm)?.into();
+            return snapshot
+                .rich_compare(other.to_owned(), op, vm)
+                .map(Either::A);
+        }
+        Ok(Either::B(PyComparisonValue::NotImplemented))
+    }
+
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
+    }
+}
+
 #[pyclass(
     with(
         Constructor,
         AsMapping,
         AsSequence,
         AsNumber,
-        Iterable,
         Comparable,
+        Iterable,
         Representable
     ),
     flags(IMMUTABLETYPE)
@@ -341,29 +385,6 @@ impl Iterable for FrameLocalsProxy {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         let keys = vm.ctx.new_list(zelf.keys_vec(vm)?);
         keys.as_object().to_owned().get_iter(vm).map(Into::into)
-    }
-}
-
-impl Comparable for FrameLocalsProxy {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            if let Some(other) = other.downcast_ref::<Self>() {
-                return Ok(PyComparisonValue::Implemented(zelf.frame.is(&other.frame)));
-            }
-            if other.downcast_ref::<PyDict>().is_none() {
-                return Ok(PyComparisonValue::NotImplemented);
-            }
-            let self_dict: PyObjectRef = zelf.snapshot(vm)?.into();
-            let res = self_dict.rich_compare(other.to_owned(), PyComparisonOp::Eq, vm)?;
-            PyArithmeticValue::from_object(vm, res)
-                .map(|o| o.try_to_bool(vm))
-                .transpose()
-        })
     }
 }
 
