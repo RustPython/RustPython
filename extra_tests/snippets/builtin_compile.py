@@ -465,3 +465,55 @@ def test_parser_syntax_error_arguments():
 
 
 test_parser_syntax_error_arguments()
+
+
+def test_codegen_syntax_error_arguments():
+    import ast
+
+    filename = "<codegen-arguments>"
+    cases = (
+        ("break\n", "'break' outside loop", (1, 1, None, 1, 6)),
+        ("é; return 2\n", "'return' outside function", (1, 5, None, 1, 13)),
+        (
+            'match x:\n case f"a": pass\n',
+            "patterns may only match literals and attribute lookups",
+            (2, 7, None, 2, 11),
+        ),
+        (
+            'match x:\n case t"a": pass\n',
+            "patterns may only match literals and attribute lookups",
+            (2, 7, None, 2, 11),
+        ),
+    )
+    for source, message, location in cases:
+        for value in (source, ast.parse(source)):
+            try:
+                compile(value, filename, "exec")
+            except SyntaxError as error:
+                assert error.args == (message, (filename, *location)), error.args
+            else:
+                raise AssertionError(
+                    f"expected code-generator SyntaxError for {source!r}"
+                )
+
+    for source, message in (
+        ("await f()\n", "'await' outside function"),
+        ("def f():\n nonlocal x\n", "no binding for nonlocal 'x' found"),
+        ("from __future__ import braces\n", "not a chance"),
+        (
+            "x = 1\nfrom __future__ import annotations\n",
+            "from __future__ imports must occur at the beginning of the file",
+        ),
+    ):
+        try:
+            compile(source, filename, "exec")
+        except SyntaxError as error:
+            assert error.args == (message,), error.args
+            assert error.filename == filename and error.lineno >= 1
+        else:
+            raise AssertionError(
+                f"expected an earlier compilation failure for {source!r}"
+            )
+
+
+test_codegen_syntax_error_arguments()

@@ -379,7 +379,7 @@ impl SymbolTableError {
         let error = if self.error == RECURSION_ERROR {
             CodegenErrorType::RecursionError
         } else {
-            CodegenErrorType::SyntaxError(self.error)
+            CodegenErrorType::SymbolTable(self.error)
         };
         CodegenError {
             location: self.location,

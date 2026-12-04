@@ -804,13 +804,14 @@ impl VirtualMachine {
         let filename =
             filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
 
-        // Parser/pegen_errors.c passes a six-item location tuple in args.
-        // Keep the existing codegen and symtable exception paths separate:
-        // CPython's symbol-table errors set location attributes but do not
-        // add the tuple to args.
-        let parser_error = matches!(error, crate::compiler::CompileError::Parse(_));
+        // Parser/pegen_errors.c and _PyCompile_Error pass a six-item location
+        // tuple. The symbol table and future-feature scanner only set attrs.
+        let location_argument = match error {
+            crate::compiler::CompileError::Parse(_) => true,
+            crate::compiler::CompileError::Codegen(error) => error.uses_location_argument(),
+        };
         let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
-        if parser_error {
+        if location_argument {
             let (end_lineno, end_offset) = end.clone().map_or_else(
                 || (self.ctx.none(), self.ctx.none()),
                 |(line, col)| (line.into(), col.into()),
@@ -834,7 +835,7 @@ impl VirtualMachine {
             .expect("SyntaxError construction from internal args is infallible")
             .upcast();
 
-        if !parser_error {
+        if !location_argument {
             set_attrs!(
                 syntax_error.as_object(), self, unwrap,
                 "lineno" => lineno,
