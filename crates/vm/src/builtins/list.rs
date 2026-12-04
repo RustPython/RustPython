@@ -477,17 +477,25 @@ impl Py<PyList> {
             return Ok(());
         }
         let cls = iterable.class();
-        if cls.is(vm.ctx.types.list_type)
-            || cls.is(vm.ctx.types.set_type)
+        // Snapshot mutable native sources before locking the destination.
+        let snapshot = if let Some(list) = iterable.downcast_ref_if_exact::<PyList>(vm) {
+            Some(
+                list.payload()
+                    .try_clone_elements()
+                    .map_err(|_| vm.no_memory_error())?,
+            )
+        } else if cls.is(vm.ctx.types.set_type)
             || cls.is(vm.ctx.types.frozenset_type)
             || cls.is(vm.ctx.types.dict_type)
             || cls.is(vm.ctx.types.dict_keys_type)
             || cls.is(vm.ctx.types.dict_values_type)
             || cls.is(vm.ctx.types.dict_items_type)
         {
-            // Snapshot mutable native sources before locking the destination.
-            let mut new_elements =
-                vm.extract_elements_sized(&iterable, &|| self.borrow_vec().len(), Ok)?;
+            Some(vm.extract_elements_sized(&iterable, &|| self.borrow_vec().len(), Ok)?)
+        } else {
+            None
+        };
+        if let Some(mut new_elements) = snapshot {
             let mut elements = self.borrow_vec_mut();
             elements
                 .try_reserve(new_elements.len())
