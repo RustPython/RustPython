@@ -16,6 +16,7 @@ pub(super) struct AstSourceContext {
     parser_output: bool,
     locations: RefCell<Option<AstLocations>>,
     formatted_values: RefCell<BTreeSet<u32>>,
+    interpolation_strings: Option<RefCell<BTreeMap<u32, PyObjectRef>>>,
     constant_origins: Option<RefCell<BTreeMap<usize, (u32, PyObjectRef)>>>,
 }
 
@@ -47,6 +48,7 @@ impl AstSourceContext {
             parser_output: false,
             locations: RefCell::new(None),
             formatted_values: RefCell::new(BTreeSet::new()),
+            interpolation_strings: None,
             constant_origins: None,
         }
     }
@@ -101,6 +103,26 @@ impl AstSourceContext {
             parser_output: true,
             ..Self::new(source_file)
         }
+    }
+
+    pub(super) fn retain_interpolation_string(
+        &self,
+        index: NodeIndex,
+        value: &PyObjectRef,
+    ) -> bool {
+        let (Some(strings), Some(id)) = (&self.interpolation_strings, index.as_u32()) else {
+            return false;
+        };
+        strings.borrow_mut().insert(id, value.clone());
+        true
+    }
+
+    pub(super) fn interpolation_string(&self, index: NodeIndex) -> Option<PyObjectRef> {
+        self.interpolation_strings
+            .as_ref()?
+            .borrow()
+            .get(&index.as_u32()?)
+            .cloned()
     }
 
     /// Coordinates have already been read and validated by the caller. The
@@ -158,6 +180,7 @@ impl AstSourceContext {
     pub(super) fn for_ast_roundtrip(source_file: SourceFile) -> Self {
         Self {
             roundtrip_constants: Some(RefCell::default()),
+            interpolation_strings: Some(RefCell::default()),
             ..Self::new(source_file)
         }
     }

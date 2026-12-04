@@ -279,7 +279,7 @@ impl Node for ast::Expr {
                     &object,
                     range,
                 )?;
-                string::interpolation_to_expr(vm, interpolation)?
+                string::interpolation_to_expr(vm, source_file, interpolation)?
             }
             ExprKind::JoinedStr => {
                 string::joined_str_from_object_with_range(vm, source_file, &object, range)?
@@ -288,7 +288,7 @@ impl Node for ast::Expr {
             ExprKind::TemplateStr => {
                 let template =
                     string::template_str_from_object_with_range(vm, source_file, &object, range)?;
-                string::template_str_to_expr(vm, template)?
+                string::template_str_to_expr(vm, source_file, template)?
             }
             ExprKind::Constant => {
                 let constant =
