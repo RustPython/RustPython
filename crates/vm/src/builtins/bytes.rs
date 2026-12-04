@@ -202,9 +202,7 @@ impl PyRef<PyBytes> {
             // This only works for `bytes` itself, not its subclasses.
             return Ok(self);
         }
-        self.payload
-            .inner
-            .mul(count, vm)
+        crate::sequence::repeat_byte_slice(self.as_bytes(), count, vm)
             .map(|x| PyBytes::from(x).into_ref(&vm.ctx))
     }
 }
