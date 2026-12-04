@@ -84,6 +84,7 @@ pub enum CodegenErrorType {
     InvalidFutureFeature(String),
     InvalidFutureBraces,
     RecursionError,
+    DocstringContainsSurrogate(rustpython_wtf8::Wtf8Buf),
     AstLocation(rustpython_compiler_core::AstLocationError),
     /// A partial internal AST location map reached a span operation.
     MixedAstLocationProvenance,
@@ -159,6 +160,9 @@ impl fmt::Display for CodegenErrorType {
                 write!(f, "future feature {feat} is not defined")
             }
             Self::InvalidFutureBraces => write!(f, "not a chance"),
+            Self::DocstringContainsSurrogate(_) => {
+                write!(f, "docstring contains surrogate code points")
+            }
             Self::RecursionError => {
                 write!(f, "maximum recursion depth exceeded during compilation")
             }

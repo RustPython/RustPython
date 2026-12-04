@@ -132,6 +132,11 @@ pub struct FBlockInfo {
 
 pub(crate) type InternalResult<T> = Result<T, InternalError>;
 type CompileResult<T> = Result<T, CodegenError>;
+
+struct Docstring {
+    text: String,
+    range: TextRange,
+}
 pub type SyntaxWarningHandler<'a> =
     dyn FnMut(SourceLocationRange, String) -> Result<(), CodegenError> + 'a;
 
@@ -2968,7 +2973,7 @@ impl<'warnings> Compiler<'warnings> {
         emit!(self, PseudoInstruction::AnnotationsPlaceholder);
 
         let doc_span = self.docstring_span(&body.body);
-        let (doc, statements) = split_doc_with_range(&body.body, &self.opts);
+        let (doc, statements) = self.split_doc_with_range(&body.body)?;
         let module_start_loc = self.module_start_location(&body.body);
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotation bookkeeping before the docstring assignment, as
@@ -2984,7 +2989,7 @@ impl<'warnings> Compiler<'warnings> {
             emit!(self, Instruction::SetupAnnotations);
         }
 
-        if let Some((value, range)) = doc {
+        if let Some(Docstring { text: value, range }) = doc {
             let saved_range = self.current_source_span;
             self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
             self.emit_load_const(ConstantData::Str {
@@ -5173,16 +5178,13 @@ impl<'warnings> Compiler<'warnings> {
         self.set_qualname();
 
         // Handle docstring - store in co_consts[0] if present
-        let (doc_info, body) = split_doc_with_range(body, &self.opts);
-        let doc_str = doc_info.as_ref().map(|(doc, _)| doc);
-        if let Some(doc) = &doc_str {
+        let (doc_info, body) = self.split_doc_with_range(body)?;
+        if let Some(Docstring { text: doc, .. }) = doc_info {
             // Docstring present: store in co_consts[0] and set HAS_DOCSTRING flag
             self.current_code_info()
                 .metadata
                 .consts
-                .insert_full(ConstantData::Str {
-                    value: (*doc).to_string().into(),
-                });
+                .insert_full(ConstantData::Str { value: doc.into() });
             self.current_code_info().flags |= bytecode::CodeFlags::HAS_DOCSTRING;
         }
 
@@ -5999,7 +6001,7 @@ impl<'warnings> Compiler<'warnings> {
 
         // 2. Set up class namespace
         let doc_span = self.docstring_span(body);
-        let (doc_str, body) = split_doc_with_range(body, &self.opts);
+        let (doc_str, body) = self.split_doc_with_range(body)?;
         // The range indexes the source text; firstlineno may come from the location table.
         let class_body_prefix_range = self.source_line_start_range(firstlineno_source_line);
         let class_body_prefix_span = CompilerSourceSpan {
@@ -6056,7 +6058,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Store __doc__ only if there's an explicit docstring.
-        if let Some((doc, range)) = doc_str {
+        if let Some(Docstring { text: doc, range }) = doc_str {
             let saved_range = self.current_source_span;
             self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
             self.emit_load_const(ConstantData::Str { value: doc.into() });
@@ -12564,6 +12566,58 @@ impl<'warnings> Compiler<'warnings> {
         )
     }
 
+    fn split_doc_with_range<'a>(
+        &mut self,
+        body: &'a [ast::Stmt],
+    ) -> CompileResult<(Option<Docstring>, &'a [ast::Stmt])> {
+        let Some((ast::Stmt::Expr(expr), rest)) = body.split_first() else {
+            return Ok((None, body));
+        };
+        let value = expr.value.as_ref();
+        let doc = match value {
+            ast::Expr::StringLiteral(literal) => literal.value.to_str(),
+            ast::Expr::Constant(ast::ExprConstant {
+                value: ast::ConstantValue::Str(string),
+                ..
+            }) => string,
+            _ => return Ok((None, body)),
+        };
+        if self.opts.optimize >= 2 {
+            return Ok((None, rest));
+        }
+        let original = match value {
+            ast::Expr::StringLiteral(literal) if doc.contains(char::REPLACEMENT_CHARACTER) => {
+                Some(string_literal_value(&self.source_file, &literal.value))
+            }
+            ast::Expr::Constant(constant) => self
+                .ast_locations
+                .as_ref()
+                .and_then(|locations| locations.wtf8_constant(constant.node_index.load().as_u32()?))
+                .and_then(|value| match value {
+                    ConstantData::Str { value } => Some(value.clone()),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        // CPython requires UTF-8 after expanding tabs, before removing any
+        // indentation. Carry the original text to the VM to build that error.
+        if let Some(original) = original
+            && original.as_str().is_err()
+        {
+            return Err(self.error_ranged(
+                CodegenErrorType::DocstringContainsSurrogate(original),
+                value.range(),
+            ));
+        }
+        Ok((
+            Some(Docstring {
+                text: clean_doc(doc),
+                range: value.range(),
+            }),
+            rest,
+        ))
+    }
+
     fn docstring_span(&self, body: &[ast::Stmt]) -> Option<CompilerSourceSpan> {
         let ast::Stmt::Expr(statement) = body.first()? else {
             return None;
@@ -13640,38 +13694,6 @@ fn expandtabs(input: &str, tab_size: usize) -> String {
         }
     }
     expanded_str
-}
-
-fn split_doc_with_range<'a>(
-    body: &'a [ast::Stmt],
-    opts: &CompileOpts,
-) -> (Option<(String, TextRange)>, &'a [ast::Stmt]) {
-    if let Some((ast::Stmt::Expr(expr), body_rest)) = body.split_first() {
-        let doc_comment: Option<(&str, TextRange)> = match &*expr.value {
-            ast::Expr::StringLiteral(value) => Some((value.value.to_str(), expr.value.range())),
-            ast::Expr::Constant(ast::ExprConstant {
-                value: ast::ConstantValue::Str(value),
-                ..
-            }) => Some((value.as_ref(), expr.value.range())),
-            // f-strings are not allowed in Python doc comments.
-            ast::Expr::FString(_) => None,
-            _ => None,
-        };
-        if let Some((doc, range)) = doc_comment {
-            return if opts.optimize < 2 {
-                (Some((clean_doc(doc), range)), body_rest)
-            } else {
-                (None, body_rest)
-            };
-        }
-    }
-    (None, body)
-}
-
-#[cfg(test)]
-fn split_doc<'a>(body: &'a [ast::Stmt], opts: &CompileOpts) -> (Option<String>, &'a [ast::Stmt]) {
-    let (doc, body) = split_doc_with_range(body, opts);
-    (doc.map(|(doc, _)| doc), body)
 }
 
 pub fn ruff_int_to_bigint(int: &ast::Int) -> Result<BigInt, CodegenErrorType> {
@@ -15051,7 +15073,7 @@ match x:
             in_async_scope: is_async,
         };
         compiler.set_qualname();
-        let (_, body) = split_doc(body, &compiler.opts);
+        let (_, body) = compiler.split_doc_with_range(body).unwrap();
         let start_label = compiler.use_cpython_function_start_label();
         let is_gen = is_async || compiler.current_symbol_table().is_generator;
         let stop_iteration_block = if is_gen {

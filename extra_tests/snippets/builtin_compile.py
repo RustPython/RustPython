@@ -356,6 +356,26 @@ for leading in ("\u2003", "\xa0", "\r", "\v"):
         exec(compile(compile_input, "<docstring>", "exec"), namespace)
         assert namespace["f"].__doc__ == f"{leading}first\nsecond\n  third"
 
+# Docstrings require UTF-8 after tab expansion, unless optimization strips them.
+invalid_doc = " \t🙂\ud800\udc00"
+for prefix in ("", "class C:\n    ", "def f():\n    "):
+    source = prefix + repr(invalid_doc)
+    for compile_input in (source, ast.parse(source)):
+        for optimization in (0, 1):
+            try:
+                compile(compile_input, "<docstring>", "exec", optimize=optimization)
+            except UnicodeEncodeError as exc:
+                assert (exc.encoding, exc.start, exc.end, exc.reason) == (
+                    "utf-8",
+                    9,
+                    11,
+                    "surrogates not allowed",
+                )
+                assert exc.object == invalid_doc.expandtabs()
+            else:
+                raise AssertionError("invalid docstring was accepted")
+        compile(compile_input, "<docstring>", "exec", optimize=2)
+
 # Warnings and SyntaxError text must use the same source as the parser.
 import warnings
 
