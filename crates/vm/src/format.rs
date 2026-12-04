@@ -51,6 +51,22 @@ pub(crate) fn parse_format_spec(
     FormatSpec::parse(spec).map_err(|err| format_spec_error(err, object, spec, vm))
 }
 
+// CPython's unicode_formatter.c uses %.200s for the type name in
+// malformed format specs and unknown presentation codes.
+fn truncate_format_type_name(name: &str) -> &str {
+    &name[..name.floor_char_boundary(200)]
+}
+
+// Both CPython diagnostic paths print presentation codes 33..=127
+// literally and use a lowercase hexadecimal escape for all others.
+fn render_presentation_code(code: char) -> String {
+    if code > ' ' && code.is_ascii() {
+        code.to_string()
+    } else {
+        format!("\\x{:x}", u32::from(code))
+    }
+}
+
 pub(crate) fn format_spec_error(
     err: FormatSpecError,
     object: &PyObject,
@@ -60,7 +76,7 @@ pub(crate) fn format_spec_error(
     match err {
         FormatSpecError::InvalidFormatSpecifier => vm.new_value_error(format!(
             "Invalid format specifier '{spec}' for object of type '{}'",
-            object.class().name()
+            truncate_format_type_name(&object.class().slot_name())
         )),
         FormatSpecError::DecimalDigitsTooMany => {
             vm.new_value_error("Too many decimal digits in format string")
@@ -69,14 +85,17 @@ pub(crate) fn format_spec_error(
         FormatSpecError::PrecisionMissing => {
             vm.new_value_error("Format specifier missing precision")
         }
-        FormatSpecError::UnspecifiedFormat(c1, c2) => {
-            vm.new_value_error(format!("Cannot specify '{c1}' with '{c2}'."))
-        }
+        FormatSpecError::UnspecifiedFormat(separator, code) => vm.new_value_error(format!(
+            "Cannot specify '{separator}' with '{}'.",
+            render_presentation_code(code)
+        )),
         FormatSpecError::ExclusiveFormat(c1, c2) => {
             vm.new_value_error(format!("Cannot specify both '{c1}' and '{c2}'."))
         }
-        FormatSpecError::UnknownFormatCode(c, s) => vm.new_value_error(format!(
-            "Unknown format code '{c}' for object of type '{s}'"
+        FormatSpecError::UnknownFormatCode(code, _) => vm.new_value_error(format!(
+            "Unknown format code '{}' for object of type '{}'",
+            render_presentation_code(code),
+            truncate_format_type_name(&object.class().slot_name())
         )),
         FormatSpecError::PrecisionNotAllowed => {
             vm.new_value_error("Precision not allowed in integer format specifier")
