@@ -304,7 +304,7 @@ impl PyByteArray {
     }
 
     fn repeat(&self, value: isize, vm: &VirtualMachine) -> PyResult<Self> {
-        self.inner().mul(value, vm).map(|x| x.into())
+        self.inner().mul_bytearray(value, vm).map(|x| x.into())
     }
 
     fn index_out_of_range(vm: &VirtualMachine) -> PyBaseExceptionRef {
