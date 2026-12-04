@@ -368,6 +368,53 @@ assert x.filename == None
 assert x.filename2 == None
 assert str(x) == "('a', 'b', 'c', 'd', 'e', 'f')"
 
+# OSError uses stored fields, including an explicitly assigned None.
+assert str(OSError(None, None)) == "[Errno None] None"
+missing_first = OSError(2, None, None, None, "second")
+assert missing_first.filename2 is None
+assert missing_first.args == (2, None, None, None, "second")
+
+
+class WithCustomErrno(OSError):
+    @property
+    def errno(self):
+        raise AssertionError("OSError.__str__ should not read the property")
+
+
+custom_errno = WithCustomErrno(2, "missing\ud800", "first")
+assert str(custom_errno) == "[Errno 2] missing\ud800: 'first'"
+custom_errno.filename2 = None
+assert str(custom_errno).endswith("'first' -> None")
+del custom_errno.filename2
+assert str(custom_errno).endswith("'first'")
+
+# An explicit Python winerror=None differs from a native errno-only error.
+if sys.platform == "win32":
+    marker = FileNotFoundError(2, "missing", "first", None)
+    assert marker.winerror is None
+    assert str(marker) == "[WinError None] missing: 'first'"
+    del marker.winerror
+    assert str(marker) == "[Errno 2] missing: 'first'"
+
+
+class BadWrittenCount:
+    def __index__(self):
+        raise LookupError("invalid written count")
+
+
+for count, error_type, message in (
+    (1.5, TypeError, "'float' object cannot be interpreted as an integer"),
+    (sys.maxsize + 1, ValueError, "cannot fit 'int' into an index-sized integer"),
+    (BadWrittenCount(), LookupError, "invalid written count"),
+):
+    try:
+        BlockingIOError(11, "wait", count)
+    except error_type as exc:
+        assert str(exc) == message
+    else:
+        raise AssertionError("invalid written count was accepted")
+
+
 # Custom `__new__` and `__init__`:
 assert ImportError.__init__.__qualname__ == "ImportError.__init__"
 assert ImportError(name="a").name == "a"
