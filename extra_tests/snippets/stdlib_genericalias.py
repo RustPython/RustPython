@@ -1,6 +1,43 @@
+import gc
+import weakref
 from types import GenericAlias
 
 from testutils import assert_raises
+
+
+def test_alias_cycles():
+    for make in (
+        lambda cls: list[cls],
+        lambda cls: GenericAlias(cls, int),
+        lambda cls: iter(list[cls]),
+    ):
+
+        class Local:
+            pass
+
+        Local.alias = make(Local)
+        ref = weakref.ref(Local)
+        del Local
+        gc.collect()
+        assert ref() is None
+
+    # The parameter cache can be the only remaining edge back to the class.
+    class Local:
+        pass
+
+    class Argument:
+        __parameters__ = (Local,)
+
+    Local.alias = GenericAlias(list, Argument())
+    assert Local.alias.__parameters__ == (Local,)
+    del Argument.__parameters__
+    ref = weakref.ref(Local)
+    del Local
+    gc.collect()
+    assert ref() is None
+
+
+test_alias_cycles()
 
 
 class Parameter:
