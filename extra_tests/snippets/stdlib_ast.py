@@ -246,6 +246,32 @@ def set_location(node, line, col, end_col):
     return node
 
 
+# Interpolation.str is an ASDL constant even though a parser supplies a string.
+# An AST round trip retains the original objects, including at equal locations.
+def check_interpolation_objects():
+    class StringSubclass(str):
+        pass
+
+    for flags in (ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        tree = ast.parse('t"{a!r:>3}{b}{c!s}"', mode="eval")
+        parts = [n for n in tree.body.values if isinstance(n, ast.Interpolation)]
+        original_objects = (object(), StringSubclass("expression"), None)
+        for part, original in zip(parts, original_objects, strict=True):
+            part.str = original
+            set_location(part, 1, 0, 1)
+        result = compile(tree, "<interpolation>", "eval", flags=flags)
+        output_parts = [
+            n for n in result.body.values if isinstance(n, ast.Interpolation)
+        ]
+        for part, original in zip(output_parts, original_objects, strict=True):
+            assert part.str is original
+        assert output_parts[0].format_spec.values[0].value == ">3"
+        assert [n.conversion for n in output_parts] == [ord("r"), -1, ord("s")]
+
+
+check_interpolation_objects()
+
+
 # Outbound conversion must not merge or drop explicitly supplied literal nodes.
 values = [set_location(ast.Constant(value=s), 1, -1, -1) for s in ("a", "", "b")]
 joined = set_location(ast.JoinedStr(values=values), 1, 0, 8)
