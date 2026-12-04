@@ -9,7 +9,7 @@ use rustpython_compiler_core::{AstLocations, SourceFile, SourceLocationRange};
 
 pub(super) struct AstSourceContext {
     // Only AST-to-AST compilation needs original input objects on output.
-    roundtrip_constants: Option<RefCell<alloc::collections::BTreeMap<u32, crate::PyObjectRef>>>,
+    roundtrip_constants: Option<RefCell<BTreeMap<u32, RoundtripConstant>>>,
     source_file: SourceFile,
     // Parser output normalizes Ruff string parts even if preprocessing
     // attached exact coordinates to generated nodes.
@@ -17,6 +17,12 @@ pub(super) struct AstSourceContext {
     locations: RefCell<Option<AstLocations>>,
     formatted_values: RefCell<BTreeSet<u32>>,
     constant_origins: Option<RefCell<BTreeMap<usize, (u32, PyObjectRef)>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct RoundtripConstant {
+    pub(super) value: PyObjectRef,
+    pub(super) kind: Option<PyObjectRef>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,17 +148,24 @@ impl AstSourceContext {
     pub(super) fn record_roundtrip_constant(
         &self,
         range: AstNodeRange,
-        value: &crate::PyObjectRef,
+        value: &PyObjectRef,
+        kind: Option<PyObjectRef>,
     ) {
         if let Some(values) = &self.roundtrip_constants
             && let Some(index) = range.index.as_u32()
         {
             // Node IDs, unlike locations, uniquely identify the input Constant.
-            values.borrow_mut().insert(index, value.clone());
+            values.borrow_mut().insert(
+                index,
+                RoundtripConstant {
+                    value: value.clone(),
+                    kind,
+                },
+            );
         }
     }
 
-    pub(super) fn roundtrip_constant(&self, index: NodeIndex) -> Option<crate::PyObjectRef> {
+    pub(super) fn roundtrip_constant(&self, index: NodeIndex) -> Option<RoundtripConstant> {
         let index = index.as_u32()?;
         self.roundtrip_constants
             .as_ref()?

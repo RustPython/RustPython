@@ -474,3 +474,48 @@ for fstring_source in ("f'{value}'", "f'{value=}'", "'x' f'{value!r:>8}y'"):
             assert ast.compare(tree, result, compare_attributes=True), ast.dump(result)
     # A real one-element JoinedStr must stay a JoinedStr.
     assert isinstance(original.body, ast.JoinedStr)
+
+
+# Constant.kind is an ASDL string: CPython accepts exact str or bytes, keeps
+# the original object in AST output, and doesn't use it to generate bytecode.
+class ConstantKindText(str):
+    pass
+
+
+class ConstantKindBytes(bytes):
+    pass
+
+
+kind_text = "-".join(("input", "kind"))
+kind_bytes = kind_text.encode()
+for metadata in (kind_text, kind_bytes, b"", None):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(42, kind=metadata)))
+    compile(tree, "<kind>", "eval")
+    for flags in (ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        result = compile(tree, "<kind>", "eval", flags, optimize=1)
+        assert result.body.kind is metadata
+
+for metadata in (17, ConstantKindText(kind_text), ConstantKindBytes(kind_bytes)):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(42, kind=metadata)))
+    for flags in (0, ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        try:
+            compile(tree, "<kind>", "eval", flags, optimize=1)
+        except TypeError as error:
+            assert str(error) == "AST string must be of type str"
+        else:
+            raise AssertionError(metadata)
+
+# Identical source coordinates must not mix up original metadata.
+tree = ast.fix_missing_locations(
+    ast.Expression(
+        ast.Tuple(
+            [ast.Constant(1, kind=kind_bytes), ast.Constant(2, kind=kind_text)],
+            ast.Load(),
+        )
+    )
+)
+# Keep this as a tuple of distinct nodes without optimization folding the tuple.
+result = compile(tree, "<kind>", "eval", ast.PyCF_ONLY_AST)
+assert result.body.elts[0].kind is kind_bytes
+assert result.body.elts[1].kind is kind_text
+assert ast.parse("u'value'", mode="eval").body.kind == "u"
