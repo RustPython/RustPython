@@ -304,15 +304,13 @@ impl VirtualMachine {
             write_traceback(output, &tb, vm)?;
         }
 
-        let varargs = exc.args();
-        let args_repr = vm.exception_args_as_string(&varargs, true);
-
         let exc_class = exc.class();
-
         if exc_class.fast_issubclass(vm.ctx.exceptions.syntax_error) {
-            return self.write_syntaxerror(output, exc, exc_class, &args_repr);
+            return self.write_syntaxerror(output, exc, exc_class);
         }
 
+        let varargs = exc.args();
+        let args_repr = vm.exception_args_as_string(&varargs, true);
         let exc_name = exc_class.name();
         match args_repr.len() {
             0 => write!(output, "{exc_name}"),
@@ -334,15 +332,11 @@ impl VirtualMachine {
 
     /// Format and write a SyntaxError
     /// This logic is derived from TracebackException._format_syntax_error
-    ///
-    /// The logic has support for `end_offset` to highlight a range in the source code,
-    /// but it looks like `end_offset` is not used yet when SyntaxErrors are created.
     fn write_syntaxerror<W: Write>(
         &self,
         output: &mut W,
         exc: &Py<PyBaseException>,
         exc_type: &Py<PyType>,
-        args_repr: &[PyRef<PyStr>],
     ) -> Result<(), W::Error> {
         let vm = self;
         debug_assert!(exc_type.fast_issubclass(vm.ctx.exceptions.syntax_error));
@@ -445,19 +439,19 @@ impl VirtualMachine {
             }
         }
 
+        // SyntaxError.args can contain a location tuple. The traceback-style
+        // display renders msg, not the exception's constructor arguments.
+        let message = getattr("msg")
+            .filter(|msg| msg.try_to_bool(vm).unwrap_or(true))
+            .map_or_else(
+                || vm.ctx.new_str("<no detail available>"),
+                |msg| {
+                    msg.str(vm)
+                        .unwrap_or_else(|_| vm.ctx.new_str("<msg str() failed>"))
+                },
+            );
         let exc_name = exc_type.name();
-
-        match args_repr.len() {
-            0 => write!(output, "{exc_name}{filename_suffix}"),
-            1 => write!(output, "{}: {}{}", exc_name, args_repr[0], filename_suffix),
-            _ => write!(
-                output,
-                "{}: ({}){}",
-                exc_name,
-                args_repr.iter().format(", "),
-                filename_suffix
-            ),
-        }?;
+        write!(output, "{exc_name}: {message}{filename_suffix}")?;
 
         match offer_suggestions(exc, vm) {
             Some(suggestions) => writeln!(output, ". Did you mean: '{suggestions}'?"),
