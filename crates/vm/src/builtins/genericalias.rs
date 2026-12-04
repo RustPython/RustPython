@@ -230,7 +230,7 @@ impl Py<PyGenericAlias> {
         for exc in &ATTR_EXCEPTIONS {
             let exc_obj = (*exc).to_pyobject(vm);
             if !dir.__contains__(&exc_obj, vm)? {
-                dir.append((*exc).to_pyobject(vm));
+                dir.append(exc_obj, vm)?;
             }
         }
         Ok(dir)

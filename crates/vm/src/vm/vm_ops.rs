@@ -111,6 +111,10 @@ impl VirtualMachine {
     }
 
     pub fn length_hint_opt(&self, iter: PyObjectRef) -> PyResult<Option<usize>> {
+        self.length_hint_opt_ref(&iter)
+    }
+
+    pub(crate) fn length_hint_opt_ref(&self, iter: &PyObject) -> PyResult<Option<usize>> {
         // Ask for a length only from something that could have one. `length()`
         // answers a type with no length slot -- every iterator, every
         // generator, which is most of what gets passed here -- by building a

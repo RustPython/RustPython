@@ -17,7 +17,7 @@ use crate::{
     },
     literal::escape::Escape,
     protocol::{BufferFlags, PyBuffer},
-    sequence::{SequenceExt, SequenceMutExt},
+    sequence::SequenceExt,
     types::PyComparisonOp,
 };
 /// How a source object that is neither a size nor a string is turned into
@@ -1273,7 +1273,28 @@ impl PyBytesInner {
     }
 
     pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
-        self.elements.imul(vm, n)
+        let bytes = &mut self.elements;
+        let len = bytes.len();
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if n == 0 {
+            bytes.clear();
+        } else if len != 0 && n > 1 {
+            let total = len * n;
+            bytes
+                .try_reserve_exact(total - len)
+                .map_err(|_| vm.no_memory_error())?;
+            if len == 1 {
+                bytes.resize(total, bytes[0]);
+            } else {
+                // As in CPython's _PyBytes_Repeat, copy from the entire
+                // initialized prefix instead of copying the seed n - 1 times.
+                while bytes.len() < total {
+                    let copied = bytes.len().min(total - bytes.len());
+                    bytes.extend_from_within(..copied);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
@@ -1590,4 +1611,27 @@ pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
         .iter()
         .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
         .collect()
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn fallible_in_place_byte_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                for n in [-1, 0, 1, 2, 3, 7, 16, 17, 64, 65] {
+                    let mut bytes = PyBytesInner::from(seed.clone());
+                    bytes.imul(n, vm).unwrap();
+                    assert_eq!(bytes.as_bytes(), seed.repeat(n.max(0) as usize));
+                }
+            }
+            let mut bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.imul(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
 }

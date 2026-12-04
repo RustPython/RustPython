@@ -91,6 +91,12 @@ impl PySet {
         self.inner.elements()
     }
 
+    pub(crate) fn try_elements(
+        &self,
+    ) -> Result<Vec<PyObjectRef>, alloc::collections::TryReserveError> {
+        self.inner.content.try_keys()
+    }
+
     fn union_multi(
         &self,
         others: impl core::iter::Iterator<Item = PyObjectRef>,
@@ -152,6 +158,12 @@ impl PyFrozenSet {
 
     pub fn elements(&self) -> Vec<PyObjectRef> {
         self.inner.elements()
+    }
+
+    pub(crate) fn try_elements(
+        &self,
+    ) -> Result<Vec<PyObjectRef>, alloc::collections::TryReserveError> {
+        self.inner.content.try_keys()
     }
 
     fn union_multi(

@@ -123,7 +123,9 @@ impl<T: Clone> SliceableSequenceMutOp for Vec<T> {
     }
 
     fn do_set_range(&mut self, range: Range<usize>, items: &[Self::Item]) {
-        self.splice(range, items.to_vec());
+        // The slice iterator has an exact length: splice can reserve the
+        // destination directly without collecting the replacement first.
+        self.splice(range, items.iter().cloned());
     }
 
     fn do_delete_range(&mut self, range: Range<usize>) {

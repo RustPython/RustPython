@@ -902,8 +902,7 @@ impl Py<PyBaseException> {
                 notes
             }
         };
-        notes.append(note.into());
-        Ok(())
+        notes.append(note.into(), vm)
     }
 
     fn reduce_with_state(&self, state: Option<PyDictRef>, vm: &VirtualMachine) -> PyTupleRef {
@@ -1751,6 +1750,13 @@ impl ToPyException for std::io::Error {
 impl IntoPyException for std::io::Error {
     fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
         self.to_pyexception(vm)
+    }
+}
+
+impl IntoPyException for alloc::collections::TryReserveError {
+    #[inline]
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.no_memory_error()
     }
 }
 

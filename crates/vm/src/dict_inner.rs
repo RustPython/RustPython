@@ -16,7 +16,7 @@ use crate::{
     },
     object::{Traverse, TraverseFn},
 };
-use alloc::fmt;
+use alloc::{collections::TryReserveError, fmt};
 use core::mem::size_of;
 use core::ops::ControlFlow;
 use core::sync::atomic::{
@@ -1105,6 +1105,31 @@ impl<T: Clone> Dict<T> {
             .iter()
             .filter_map(|v| v.as_ref().map(|v| v.key.clone()))
             .collect()
+    }
+
+    // Reserve for live entries while holding one read guard. These projections
+    // only clone references, so no Python callback can run under the guard.
+    fn try_snapshot<R>(
+        &self,
+        project: impl Fn(&DictEntry<T>) -> R,
+    ) -> Result<Vec<R>, TryReserveError> {
+        let inner = self.read();
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(inner.used)?;
+        snapshot.extend(inner.entries.iter().flatten().map(project));
+        Ok(snapshot)
+    }
+
+    pub(crate) fn try_keys(&self) -> Result<Vec<PyObjectRef>, TryReserveError> {
+        self.try_snapshot(|entry| entry.key.clone())
+    }
+
+    pub(crate) fn try_values(&self) -> Result<Vec<T>, TryReserveError> {
+        self.try_snapshot(|entry| entry.value.clone())
+    }
+
+    pub(crate) fn try_items(&self) -> Result<Vec<(PyObjectRef, T)>, TryReserveError> {
+        self.try_snapshot(|entry| (entry.key.clone(), entry.value.clone()))
     }
 
     /// All keys paired with the hash stored in their entry, for feeding
@@ -2494,6 +2519,39 @@ mod tests {
             assert_eq!(dict.assign_keys_version(), version);
             assert_eq!(dict.get_index_if_keys_version(version, 0), Some(1));
             assert_eq!(dict.get_index_if_keys_version(version, 1), Some(2));
+        });
+    }
+
+    #[test]
+    fn fallible_snapshots_preserve_live_entry_order() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            for key in 0..16usize {
+                dict.insert(vm, &key, hash_key(vm, &key), key * 10).unwrap();
+            }
+            let deleted = 5usize;
+            dict.delete(vm, &deleted, hash_key(vm, &deleted)).unwrap();
+            dict.insert(vm, &deleted, hash_key(vm, &deleted), 77)
+                .unwrap();
+            let keys = dict.try_keys().unwrap();
+            let values = dict.try_values().unwrap();
+            let items = dict.try_items().unwrap();
+            assert_eq!(keys.len(), 16);
+            assert_eq!(items.len(), 16);
+            assert_eq!(
+                values,
+                (0..16)
+                    .filter(|i| *i != deleted)
+                    .map(|i| i * 10)
+                    .chain([77])
+                    .collect::<Vec<_>>()
+            );
+            for ((k, v), (expected_key, expected_value)) in
+                items.iter().zip(keys.iter().zip(values))
+            {
+                assert!(k.is(expected_key));
+                assert_eq!(*v, expected_value);
+            }
         });
     }
 
