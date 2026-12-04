@@ -430,3 +430,50 @@ def test_unknown_format_code_messages():
 
 
 test_unknown_format_code_messages()
+
+
+def test_malformed_and_grouped_format_messages():
+    def expect_error(formatter, obj, spec, message):
+        try:
+            formatter(obj, spec)
+        except ValueError as exc:
+            assert str(exc) == message, str(exc)
+        else:
+            raise AssertionError(f"unexpected successful format with spec {spec!r}")
+
+    for formatter in (
+        format,
+        lambda value, spec: "{0:{1}}".format(value, spec),
+        lambda value, spec: f"{value:{spec}}",
+    ):
+        for value in (7, 1.0, 1j, "s"):
+            for name, shortened in (
+                ("a" * 199 + "é" + "z", "a" * 199),
+                ("a" * 198 + "é" + "z", "a" * 198 + "é"),
+            ):
+                obj = type(name, (type(value),), {})(value)
+                for spec in ("qq", "éq", "q\0"):
+                    expect_error(
+                        formatter,
+                        obj,
+                        spec,
+                        f"Invalid format specifier '{spec}' for object of type '{shortened}'",
+                    )
+
+        for separator in (",", "_"):
+            for code, rendered in (
+                ("q", "q"),
+                ("\x7f", "\x7f"),
+                ("\t", r"\x9"),
+                ("é", r"\xe9"),
+                ("🙂", r"\x1f642"),
+            ):
+                expect_error(
+                    formatter,
+                    1.5,
+                    separator + code,
+                    f"Cannot specify '{separator}' with '{rendered}'.",
+                )
+
+
+test_malformed_and_grouped_format_messages()
