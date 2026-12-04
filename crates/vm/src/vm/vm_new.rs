@@ -748,14 +748,6 @@ impl VirtualMachine {
             _ => false,
         };
 
-        let syntax_error: PyBaseExceptionRef = self
-            .new_payload_exception::<PySyntaxError>(
-                syntax_error_type,
-                vec![self.ctx.new_str(msg).into()].into(),
-            )
-            .expect("SyntaxError construction from internal args is infallible")
-            .upcast();
-
         let incomplete_eof = eof_token.filter(|_| incomplete);
         let (lineno_raw, offset_raw) = incomplete_eof.map_or_else(
             || error.python_location(),
@@ -763,14 +755,9 @@ impl VirtualMachine {
         );
         let lineno = self.ctx.new_int(lineno_raw);
         let offset = self.ctx.new_int(offset_raw);
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "lineno" => lineno,
-            "offset" => offset,
-        );
 
         // Set end_lineno and end_offset if available
-        if let Some((end_lineno, end_offset)) = error.python_end_location() {
+        let end = error.python_end_location().map(|(end_lineno, end_offset)| {
             // EOF errors have no source span in CPython.
             let standalone_case_suite = cfg_select! {
                 feature = "parser" => {
@@ -811,22 +798,58 @@ impl VirtualMachine {
             } else {
                 (end_lineno, end_offset as isize)
             };
-            let end_lineno = self.ctx.new_int(end_lineno);
-            let end_offset = self.ctx.new_int(end_offset);
-            set_attrs!(
-                syntax_error.as_object(), self, unwrap,
-                "end_lineno" => end_lineno,
-                "end_offset" => end_offset,
+            (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
+        });
+        let text = statement.to_pyobject(self);
+        let filename =
+            filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
+
+        // Parser/pegen_errors.c passes a six-item location tuple in args.
+        // Keep the existing codegen and symtable exception paths separate:
+        // CPython's symbol-table errors set location attributes but do not
+        // add the tuple to args.
+        let parser_error = matches!(error, crate::compiler::CompileError::Parse(_));
+        let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
+        if parser_error {
+            let (end_lineno, end_offset) = end.clone().map_or_else(
+                || (self.ctx.none(), self.ctx.none()),
+                |(line, col)| (line.into(), col.into()),
+            );
+            args.push(
+                self.ctx
+                    .new_tuple(vec![
+                        filename.clone().into(),
+                        lineno.clone().into(),
+                        offset.clone().into(),
+                        text.clone(),
+                        end_lineno,
+                        end_offset,
+                    ])
+                    .into(),
             );
         }
 
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "text" => statement.to_pyobject(self),
-            "filename" => filename.map_or_else(
-                || self.ctx.new_str(error.source_path()), ToOwned::to_owned,
-            )
-        );
+        let syntax_error: PyBaseExceptionRef = self
+            .new_payload_exception::<PySyntaxError>(syntax_error_type, args.into())
+            .expect("SyntaxError construction from internal args is infallible")
+            .upcast();
+
+        if !parser_error {
+            set_attrs!(
+                syntax_error.as_object(), self, unwrap,
+                "lineno" => lineno,
+                "offset" => offset,
+                "text" => text,
+                "filename" => filename,
+            );
+            if let Some((end_lineno, end_offset)) = end {
+                set_attrs!(
+                    syntax_error.as_object(), self, unwrap,
+                    "end_lineno" => end_lineno,
+                    "end_offset" => end_offset,
+                );
+            }
+        }
 
         // Set _metadata for keyword typo suggestions in traceback module.
         // Format: (start_line, col_offset, source_code)
