@@ -196,6 +196,54 @@ value = [
 
         self.assertEqual(exercise(), (42, False, 2, 3))
 
+    def test_update_collects_keys_before_writing_frame_locals(self):
+        class Source(dict):
+            def keys(self):
+                for name in ("x", "y"):
+                    events.append(("key", name))
+                    yield name
+
+            def __getitem__(self, name):
+                events.append(("value", name))
+                return {"x": 5, "y": 6}[name]
+
+        def apply(source, inplace):
+            x = y = 1
+            proxy = sys._getframe().f_locals
+            if inplace:
+                proxy |= source
+            else:
+                proxy.update(source)
+            return x, y, "late" in proxy
+
+        for inplace in (False, True):
+            events = []
+            self.assertEqual(apply(Source(), inplace), (5, 6, False))
+            self.assertEqual(
+                events,
+                [
+                    ("key", "x"),
+                    ("key", "y"),
+                    ("value", "x"),
+                    ("value", "y"),
+                ],
+            )
+
+            class MutatingKey:
+                armed = False
+
+                def __hash__(self):
+                    if self.armed:
+                        self.armed = False
+                        mapping["late"] = 99
+                    return 842
+
+            key = MutatingKey()
+            mapping = {key: 1, "x": 5, "y": 6}
+            key.armed = True
+            self.assertEqual(apply(mapping, inplace), (5, 6, False))
+            self.assertIn("late", mapping)
+
     def test_clear_releases_values_without_finalizer_reentrancy_deadlock(self):
         events = []
 
