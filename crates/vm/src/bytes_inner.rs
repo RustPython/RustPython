@@ -19,6 +19,7 @@ use crate::{
     protocol::{BufferFlags, PyBuffer},
     sequence::SequenceExt,
     types::PyComparisonOp,
+    vm::MAX_MEMORY_SIZE,
 };
 /// How a source object that is neither a size nor a string is turned into
 /// bytes: [`crate::byte::bytes_from_object`] or
@@ -1272,6 +1273,42 @@ impl PyBytesInner {
         self.elements.mul(vm, n)
     }
 
+    pub(crate) fn mul_bytearray(&self, n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let len = self.elements.len();
+        // Bulk copying helps when many copies of a short seed are needed.
+        // Keep the existing path for other sizes and for immutable bytes.
+        if n < 16 || !(1..=64).contains(&len) {
+            return self.mul(n, vm);
+        }
+
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if len >= MAX_MEMORY_SIZE / n {
+            return Err(vm.no_memory_error());
+        }
+        let total = len * n;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| vm.no_memory_error())?;
+        bytes.extend_from_slice(&self.elements);
+        Self::fill_repeated_prefix(&mut bytes, total);
+        Ok(bytes)
+    }
+
+    #[inline]
+    fn fill_repeated_prefix(bytes: &mut Vec<u8>, total: usize) {
+        if bytes.len() == 1 {
+            bytes.resize(total, bytes[0]);
+        } else {
+            // As in CPython's _PyBytes_Repeat, copy from the entire
+            // initialized prefix instead of copying the seed n - 1 times.
+            while bytes.len() < total {
+                let copied = bytes.len().min(total - bytes.len());
+                bytes.extend_from_within(..copied);
+            }
+        }
+    }
+
     pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
         let bytes = &mut self.elements;
         let len = bytes.len();
@@ -1283,16 +1320,7 @@ impl PyBytesInner {
             bytes
                 .try_reserve_exact(total - len)
                 .map_err(|_| vm.no_memory_error())?;
-            if len == 1 {
-                bytes.resize(total, bytes[0]);
-            } else {
-                // As in CPython's _PyBytes_Repeat, copy from the entire
-                // initialized prefix instead of copying the seed n - 1 times.
-                while bytes.len() < total {
-                    let copied = bytes.len().min(total - bytes.len());
-                    bytes.extend_from_within(..copied);
-                }
-            }
+            Self::fill_repeated_prefix(bytes, total);
         }
         Ok(())
     }
@@ -1616,6 +1644,25 @@ pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod repeat_tests {
     use super::*;
+
+    #[test]
+    fn fallible_out_of_place_bytearray_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 64, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                let bytes = PyBytesInner::from(seed.clone());
+                for n in [-1, 0, 1, 2, 7, 15, 16, 17, 64, 65, 257] {
+                    let repeated = bytes.mul_bytearray(n, vm).unwrap();
+                    assert_eq!(repeated, seed.repeat(n.max(0) as usize));
+                    assert_eq!(bytes.as_bytes(), seed);
+                }
+            }
+            let bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.mul_bytearray(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
 
     #[test]
     fn fallible_in_place_byte_repetition() {
