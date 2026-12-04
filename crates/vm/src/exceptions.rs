@@ -1749,6 +1749,13 @@ impl IntoPyException for std::io::Error {
     }
 }
 
+impl IntoPyException for alloc::collections::TryReserveError {
+    #[inline]
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.no_memory_error()
+    }
+}
+
 #[cfg(unix)]
 impl ToPyException for rustpython_host_env::fcntl::LockfError {
     fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {

@@ -15,7 +15,7 @@ use crate::{
         dict::{PyDictItems, PyDictKeys, PyDictValues},
     },
     class::{PyClassDef, PyClassImpl},
-    convert::ToPyObject,
+    convert::{IntoPyException, ToPyObject},
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
     protocol::{PyIterReturn, PyMappingMethods, PySequenceMethods},
     recursion::ReprGuard,
@@ -210,9 +210,9 @@ impl PyList {
         vm: &VirtualMachine,
     ) -> PyResult<PyRwLockWriteGuard<'_, Vec<PyObjectRef>>> {
         let mut elements = self.elements.write();
-        if elements.try_reserve(additional).is_err() {
+        if let Err(err) = elements.try_reserve(additional) {
             drop(elements);
-            return Err(vm.no_memory_error());
+            return Err(err.into_pyexception(vm));
         }
         self.mutation_counter.fetch_add(1, Ordering::Relaxed);
         Ok(elements)
@@ -264,7 +264,7 @@ impl PyList {
         })?;
         let mut elements = self
             .try_clone_elements()
-            .map_err(|_| vm.no_memory_error())?;
+            .map_err(|err| err.into_pyexception(vm))?;
         {
             // Preserve the separate snapshots: no second list lock is held
             // while copying self, including when the operands are identical.
@@ -273,7 +273,7 @@ impl PyList {
                 elements.extend_from_slice(&source);
             })
         }
-        .map_err(|_| vm.no_memory_error())?;
+        .map_err(|err| err.into_pyexception(vm))?;
         Ok(Self::from(elements).into_ref(&vm.ctx))
     }
 
@@ -488,11 +488,11 @@ impl Py<PyList> {
                 .as_dict()
                 ._as_dict_inner()
                 .try_items()
-                .map_err(|_| vm.no_memory_error())?;
+                .map_err(|err| err.into_pyexception(vm))?;
             let mut tuples = Vec::new();
             tuples
                 .try_reserve_exact(items.len())
-                .map_err(|_| vm.no_memory_error())?;
+                .map_err(|err| err.into_pyexception(vm))?;
             // Build Python objects only after releasing the dictionary lock.
             tuples.extend(
                 items
@@ -503,7 +503,7 @@ impl Py<PyList> {
         } else {
             return Ok(None);
         };
-        snapshot.map(Some).map_err(|_| vm.no_memory_error())
+        snapshot.map(Some).map_err(|err| err.into_pyexception(vm))
     }
 
     #[pymethod]
@@ -580,7 +580,7 @@ impl Py<PyList> {
         let elements = self
             .payload
             .try_clone_elements()
-            .map_err(|_| vm.no_memory_error())?;
+            .map_err(|err| err.into_pyexception(vm))?;
         Ok(PyList::from(elements).into_ref(&vm.ctx))
     }
 
