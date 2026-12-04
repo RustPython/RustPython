@@ -139,7 +139,7 @@ pub(crate) mod typevar {
 
     #[pyattr]
     #[pyclass(name = "TypeVar", module = "typing", traverse = "manual")]
-    #[derive(Debug, PyPayload)]
+    #[derive(Debug)]
     pub struct TypeVar {
         #[pymember(name = "__name__")]
         name: PyObjectRef, // TODO PyStrRef?
@@ -155,6 +155,16 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for TypeVar {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
     }
 
     // SAFETY: visit each owned reference once without cloning it.
@@ -466,7 +476,7 @@ pub(crate) mod typevar {
 
     #[pyattr]
     #[pyclass(name = "ParamSpec", module = "typing", traverse = "manual")]
-    #[derive(Debug, PyPayload)]
+    #[derive(Debug)]
     pub struct ParamSpec {
         #[pymember(name = "__name__")]
         name: PyObjectRef,
@@ -480,6 +490,16 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for ParamSpec {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
     }
 
     // SAFETY: visit each owned reference once without cloning it.
@@ -672,7 +692,7 @@ pub(crate) mod typevar {
 
     #[pyattr]
     #[pyclass(name = "TypeVarTuple", module = "typing", traverse = "manual")]
-    #[derive(Debug, PyPayload)]
+    #[derive(Debug)]
     pub struct TypeVarTuple {
         #[pymember(name = "__name__")]
         name: PyObjectRef,
@@ -686,6 +706,16 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for TypeVarTuple {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
     }
 
     // SAFETY: visit each owned reference once without cloning it.

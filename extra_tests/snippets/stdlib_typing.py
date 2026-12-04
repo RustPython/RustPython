@@ -525,3 +525,34 @@ def test_recursive_alias_clears_payload():
 
 test_typing_cycles()
 test_recursive_alias_clears_payload()
+
+
+def test_typing_field_destruction_order():
+    from typing import TypeAliasType, TypeVarTuple
+
+    events = []
+
+    class Name(str):
+        def __del__(self):
+            events.append("name")
+
+    class Value:
+        def __init__(self, label):
+            self.label = label
+
+        def __del__(self):
+            events.append(self.label)
+
+    for kind in (TypeVar, ParamSpec, TypeVarTuple):
+        parameter = kind(Name("T"), bound=Value("bound"), default=Value("default"))
+        del parameter
+        assert events == ["name", "bound", "default"], (kind, events)
+        events.clear()
+
+    alias = TypeAliasType(Name("A"), Value("value"))
+    alias.__module__ = Value("module")
+    del alias
+    assert events == ["name", "value", "module"], events
+
+
+test_typing_field_destruction_order()

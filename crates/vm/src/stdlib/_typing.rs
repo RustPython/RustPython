@@ -222,7 +222,7 @@ pub(crate) mod decl {
 
     #[pyattr]
     #[pyclass(name, module = "typing", traverse = "manual")]
-    #[derive(Debug, PyPayload)]
+    #[derive(Debug)]
     pub(crate) struct TypeAliasType {
         #[pymember(name = "__name__")]
         name: PyStrRef,
@@ -233,6 +233,16 @@ pub(crate) mod decl {
         cached_value: crate::common::lock::PyMutex<Option<PyObjectRef>>,
         module: crate::common::lock::PyMutex<Option<PyObjectRef>>,
         is_lazy: bool,
+    }
+
+    impl PyPayload for TypeAliasType {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &crate::Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
     }
 
     // SAFETY: visit each owned reference once without cloning it.
