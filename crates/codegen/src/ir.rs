@@ -8468,7 +8468,7 @@ mod tests {
             (-&numerator, large.clone(), -&large - 1, &large - 1),
             (numerator.clone(), -&large, -&large - 1, 1 - &large),
             (-&numerator, -&large, large.clone(), BigInt::from(-1)),
-            (-&large, large.clone(), BigInt::from(-1), BigInt::from(0)),
+            (-&large, large, BigInt::from(-1), BigInt::from(0)),
         ] {
             let (left, right) = (integer(left), integer(right));
             for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
