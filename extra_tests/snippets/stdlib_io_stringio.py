@@ -97,6 +97,32 @@ def test_07():
     assert StringIO(None, "\r").getvalue() == ""
 
 
+def test_uninitialized_stringio():
+    f = StringIO.__new__(StringIO)
+    with assert_raises(ValueError) as cm:
+        f.getvalue()
+    assert str(cm.exception) == "I/O operation on uninitialized object"
+    assert_raises(ValueError, getattr, f, "closed")
+    assert_raises(ValueError, getattr, f, "line_buffering")
+
+    assert f.flush() is None
+    f.close()
+    assert f.flush() is None
+    assert_raises(ValueError, getattr, f, "closed")
+    f.__init__("hi")
+    assert f.getvalue() == "hi"
+    assert f.line_buffering is False
+    f.close()
+    assert f.closed
+    assert f.flush() is None
+    assert_raises(ValueError, getattr, f, "line_buffering")
+
+    raw = StringIO.__new__(StringIO)
+    raw.__setstate__(("saved", None, 2, None))
+    assert raw.getvalue() == "saved"
+    assert raw.tell() == 2
+
+
 if __name__ == "__main__":
     test_01()
     test_02()
@@ -105,3 +131,4 @@ if __name__ == "__main__":
     test_05()
     test_06()
     test_07()
+    test_uninitialized_stringio()
