@@ -7299,7 +7299,7 @@ impl<'warnings> Compiler<'warnings> {
         let size = size.to_u32();
 
         // Step 2: Validate and compile all keys.
-        let mut seen = Vec::new();
+        let mut seen = IndexSet::default();
         let mut non_reflexive_origins = IndexSet::default();
         for key in keys {
             self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p.range, key)?;
@@ -7414,7 +7414,7 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_pattern_mapping_key(
         &mut self,
-        seen: &mut Vec<ConstantData>,
+        seen: &mut IndexSet<ConstantData>,
         non_reflexive_origins: &mut IndexSet<u32>,
         pattern_range: TextRange,
         key: &ast::Expr,
@@ -7456,12 +7456,23 @@ impl<'warnings> Compiler<'warnings> {
                             .non_reflexive_constant_origin(id)
                     })
                     .is_some_and(|origin| !non_reflexive_origins.insert(origin));
-            if repeated_origin
-                || seen
-                    .iter()
-                    .any(|seen| Self::match_mapping_keys_equal(seen, &constant))
-            {
-                let key_repr = Self::match_mapping_key_repr(&constant);
+            let duplicate_repr = if repeated_origin {
+                Some(Self::match_mapping_key_repr(&constant))
+            } else {
+                match crate::constants::mapping_pattern_key(&constant) {
+                    // Unchanged keys have identical typed values and representations.
+                    // Recover the previous key without a separate lookup.
+                    Some(Cow::Borrowed(_)) => seen
+                        .replace(constant)
+                        .as_ref()
+                        .map(Self::match_mapping_key_repr),
+                    Some(Cow::Owned(key)) => {
+                        (!seen.insert(key)).then(|| Self::match_mapping_key_repr(&constant))
+                    }
+                    None => None,
+                }
+            };
+            if let Some(key_repr) = duplicate_repr {
                 return Err(self.error_ranged(
                     CodegenErrorType::SyntaxError(format!(
                         "mapping pattern checks duplicate key ({key_repr})"
@@ -7469,7 +7480,6 @@ impl<'warnings> Compiler<'warnings> {
                     pattern_range,
                 ));
             }
-            seen.push(constant);
         }
 
         self.compile_match_pattern_expr(key)
@@ -7493,21 +7503,6 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(Some(constant));
         }
         self.try_compile_match_pattern_direct_literal(value)
-    }
-
-    fn match_mapping_keys_equal(left: &ConstantData, right: &ConstantData) -> bool {
-        use ConstantData::{Bytes, Ellipsis, None, Str};
-
-        if crate::constants::numeric_eq(left, right).unwrap_or(false) {
-            return true;
-        }
-
-        match (left, right) {
-            (Str { value: left }, Str { value: right }) => left == right,
-            (Bytes { value: left }, Bytes { value: right }) => left == right,
-            (None, None) | (Ellipsis, Ellipsis) => true,
-            _ => false,
-        }
     }
 
     fn match_mapping_key_repr(key: &ConstantData) -> String {
