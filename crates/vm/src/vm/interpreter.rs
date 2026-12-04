@@ -991,6 +991,15 @@ fn core_frozen_inits() -> impl Iterator<Item = (&'static str, FrozenModule)> {
         crate_name = "rustpython_compiler_core"
     );
 
+    // Open the package directory directly so py_freeze can handle Git
+    // checkouts that materialize the directory symlink as a plain file.
+    ext_modules!(
+        iter,
+        dir = "../../Lib/python_packages/__phello__",
+        module_name = "__phello__",
+        crate_name = "rustpython_compiler_core"
+    );
+
     // Collect frozen module entries
     let mut entries: Vec<_> = iter.collect();
 
