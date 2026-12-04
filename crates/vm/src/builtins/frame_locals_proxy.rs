@@ -9,12 +9,13 @@ use crate::{
     atomic_func,
     class::{PyClassDef, PyClassImpl},
     frame::FrameObjectRef,
-    function::{Either, FuncArgs, OptionalArg, PyComparisonValue},
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
     types::{
-        AsMapping, AsNumber, AsSequence, Constructor, Iterable, PyComparisonOp, Representable,
+        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp,
+        Representable,
     },
 };
 use rustpython_common::lock::LazyLock;
@@ -171,25 +172,20 @@ impl FrameLocalsProxy {
     }
 }
 
-#[pyclass(
-    with(Constructor, AsMapping, AsSequence, AsNumber, Iterable, Representable),
-    flags(IMMUTABLETYPE)
-)]
-impl Py<FrameLocalsProxy> {
-    #[pyslot]
+impl Comparable for FrameLocalsProxy {
     fn slot_richcompare(
         zelf: &PyObject,
         other: &PyObject,
         op: PyComparisonOp,
         vm: &VirtualMachine,
     ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
-        let zelf = zelf.downcast_ref::<FrameLocalsProxy>().ok_or_else(|| {
+        let zelf = zelf.downcast_ref::<Self>().ok_or_else(|| {
             vm.new_type_error(format!(
                 "unexpected payload for {}",
                 op.method_name(&vm.ctx).as_str()
             ))
         })?;
-        if let Some(other) = other.downcast_ref::<FrameLocalsProxy>() {
+        if let Some(other) = other.downcast_ref::<Self>() {
             return op
                 .eq_only(|| Ok(PyComparisonValue::Implemented(zelf.frame.is(&other.frame))))
                 .map(Either::B);
@@ -205,6 +201,34 @@ impl Py<FrameLocalsProxy> {
         Ok(Either::B(PyComparisonValue::NotImplemented))
     }
 
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
+    }
+}
+
+#[pyclass(
+    with(
+        Constructor,
+        AsMapping,
+        AsSequence,
+        AsNumber,
+        Comparable,
+        Iterable,
+        Representable
+    ),
+    flags(IMMUTABLETYPE)
+)]
+impl Py<FrameLocalsProxy> {
     #[pymethod]
     fn keys(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         Ok(vm.ctx.new_list(self.keys_vec(vm)?).into())
