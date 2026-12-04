@@ -3367,7 +3367,6 @@ impl VirtualMachine {
             future_features: crate::bytecode::CodeFlags::empty(),
             dont_imply_dedent: false,
             recursion_limit: self.recursion_limit.get(),
-            build_list_from_arg: false,
         }
     }
 
