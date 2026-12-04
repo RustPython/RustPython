@@ -126,15 +126,24 @@ impl FrameLocalsProxy {
                 vm.new_type_error("update() argument must be dict or another FrameLocalsProxy")
             );
         }
-        // CPython deliberately uses the mapping protocol here, including
-        // overridden keys()/__getitem__ on dict subclasses.
-        let keys = other
-            .get_attr(vm.ctx.intern_str("keys"), vm)?
-            .call((), vm)?
-            .get_iter(vm)?;
+        let set = |key: &PyObject| {
+            let value = other.get_item(key, vm)?;
+            self.frame.framelocalsproxy_setitem(key, value, vm)
+        };
+        // PyMapping_Keys returns a snapshot of the keys of an exact dict.
+        // Keep those keys alive until all lookups and frame writes finish.
+        if let Some(dict) = other.downcast_ref_if_exact::<PyDict>(vm) {
+            let keys = dict.keys_vec();
+            for key in &keys {
+                set(key)?;
+            }
+            return Ok(());
+        }
+        // Materialize a subclass's keys() output before fetching values.
+        // The generic mapping helper retains an exact list as-is.
+        let keys = other.mapping_unchecked().keys(vm)?.get_iter(vm)?;
         while let PyIterReturn::Return(key) = keys.next(vm)? {
-            let value = other.get_item(&*key, vm)?;
-            self.frame.framelocalsproxy_setitem(&key, value, vm)?;
+            set(&key)?;
         }
         Ok(())
     }
