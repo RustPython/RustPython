@@ -3107,7 +3107,7 @@ dependencies = [
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "spki 0.8.0",
 ]
 
@@ -3946,7 +3946,7 @@ dependencies = [
  "rustpython-wtf8",
  "scrypt",
  "sha1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sha3",
  "shake",
  "siphasher",
@@ -4046,7 +4046,7 @@ dependencies = [
  "rustpython-wtf8",
  "rustyline",
  "schannel",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "socket2",
  "system-configuration",
  "termios",
@@ -4095,7 +4095,7 @@ dependencies = [
  "glob",
  "rustpython-compiler-core",
  "rustpython-derive",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4446,7 +4446,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4579,9 +4579,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
