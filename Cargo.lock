@@ -3904,6 +3904,7 @@ dependencies = [
  "malachite-bigint",
  "memchr",
  "num-complex",
+ "num-integer",
  "num-traits",
  "rapidhash",
  "rustpython-compiler-core",

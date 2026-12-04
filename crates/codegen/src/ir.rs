@@ -3,6 +3,7 @@ use core::ops::{Deref, DerefMut, Index, IndexMut};
 use crate::{IndexMap, IndexSet, error::InternalError};
 use malachite_bigint::BigInt;
 use num_complex::Complex;
+use num_integer::Integer;
 use num_traits::{Signed, ToPrimitive, Zero};
 use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
@@ -4893,13 +4894,9 @@ fn const_folding_safe_mod(left: &ConstantData, right: &ConstantData) -> Option<C
             if r.is_zero() {
                 return None;
             }
-            let rem = l.clone() % r.clone();
-            let value = if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                rem + r
-            } else {
-                rem
-            };
-            Some(ConstantData::Integer { value })
+            Some(ConstantData::Integer {
+                value: l.mod_floor(r),
+            })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
             let (_, modulo) = rustpython_literal::float::divmod(*l, *r)?;
@@ -5309,13 +5306,9 @@ fn eval_const_binop(
                     if r.is_zero() {
                         return None;
                     }
-                    // Python floor division: round towards negative infinity
-                    let (q, rem) = (l.clone() / r.clone(), l.clone() % r.clone());
-                    if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                        q - 1
-                    } else {
-                        q
-                    }
+                    // As in the VM's int floor division, let the backend
+                    // compute the floored quotient without a second division.
+                    l.div_floor(r)
                 }
                 BinOp::Remainder => return const_folding_safe_mod(left, right),
                 BinOp::Power => return const_folding_safe_power(left, right),
@@ -8454,6 +8447,42 @@ mod tests {
                     other => panic!("expected float, got {other:?}"),
                 }),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn integer_floor_operations_fold_with_divisor_sign() {
+        use oparg::BinaryOperator::{FloorDivide, Remainder};
+
+        let large = BigInt::from(1_u8) << 256usize;
+        let numerator = &large * &large + BigInt::from(1_u8);
+        let integer = |value| ConstantData::Integer { value };
+        for (left, right, quotient, remainder) in [
+            (
+                numerator.clone(),
+                large.clone(),
+                large.clone(),
+                BigInt::from(1),
+            ),
+            (-&numerator, large.clone(), -&large - 1, &large - 1),
+            (numerator.clone(), -&large, -&large - 1, 1 - &large),
+            (-&numerator, -&large, large.clone(), BigInt::from(-1)),
+            (-&large, large.clone(), BigInt::from(-1), BigInt::from(0)),
+        ] {
+            let (left, right) = (integer(left), integer(right));
+            for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
+                let Some(ConstantData::Integer { value }) = eval_const_binop(&left, &right, op)
+                else {
+                    panic!("expected folded {op:?}");
+                };
+                assert_eq!(value, expected);
+            }
+        }
+        for op in [FloorDivide, Remainder] {
+            assert!(
+                eval_const_binop(&integer(numerator.clone()), &integer(BigInt::from(0)), op)
+                    .is_none()
             );
         }
     }
