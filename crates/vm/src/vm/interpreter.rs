@@ -2161,6 +2161,56 @@ for _ in range(40):
         worker.join().expect("nested worker panicked");
     }
 
+    #[cfg(feature = "threading")]
+    #[test]
+    fn nested_enter_restores_detached_state() {
+        use super::super::thread::{ThreadState, current_thread_slot};
+        use alloc::sync::Arc;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::{catch_unwind, resume_unwind};
+
+        let main = Interpreter::without_stdlib(Default::default());
+        main.enter(|vm| {
+            let parent_slot = current_thread_slot().unwrap();
+            let sub = vm.allow_threads(|| {
+                let sub = main.create_subinterpreter();
+                assert_ne!(
+                    parent_slot.state.load(Ordering::Acquire),
+                    ThreadState::Attached as i32,
+                );
+                sub
+            });
+            for nested in [&main, &sub] {
+                for unwind in [false, true] {
+                    vm.allow_threads(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            nested.enter(|_| {
+                                assert_eq!(
+                                    current_thread_slot().unwrap().state.load(Ordering::Acquire),
+                                    ThreadState::Attached as i32,
+                                );
+                                if unwind {
+                                    resume_unwind(Box::new(()));
+                                }
+                            });
+                        }));
+                        assert_eq!(result.is_err(), unwind);
+                        assert!(Arc::ptr_eq(&current_thread_slot().unwrap(), &parent_slot));
+                        // A concurrent collector may have suspended the detached slot.
+                        assert_ne!(
+                            parent_slot.state.load(Ordering::Acquire),
+                            ThreadState::Attached as i32,
+                        );
+                    });
+                    assert_eq!(
+                        parent_slot.state.load(Ordering::Acquire),
+                        ThreadState::Attached as i32,
+                    );
+                }
+            }
+        });
+    }
+
     /// A thread blocked on a detaching lock must not stall stop-the-world.
     ///
     /// Blocking on a lock reaches no safepoint, so an interpreter thread that
