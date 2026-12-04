@@ -510,6 +510,29 @@ impl VirtualMachine {
             return self.new_recursion_error(error.to_string());
         }
 
+        if let crate::compiler::CompileError::Codegen(
+            crate::compiler::codegen::error::CodegenError {
+                error:
+                    crate::compiler::codegen::error::CodegenErrorType::DocstringContainsSurrogate(text),
+                ..
+            },
+        ) = error
+        {
+            let expanded = rustpython_common::str::expandtabs(text, 8);
+            let mut points = expanded.code_points();
+            let start = points
+                .position(|point| point.to_char().is_none())
+                .expect("the compiler reported a surrogate");
+            let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+            return self.new_unicode_encode_error(
+                identifier!(self, utf_8).to_owned(),
+                self.ctx.new_str(expanded),
+                start,
+                end,
+                self.ctx.new_str("surrogates not allowed"),
+            );
+        }
+
         let source = source.map(crate::compiler::core::normalize_newlines);
         let source = source.as_deref();
 
