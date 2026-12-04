@@ -2885,63 +2885,39 @@ pub(super) mod types {
 
         #[pymethod]
         fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyTupleRef {
-            let base: &Py<PyBaseException> = zelf
-                .as_object()
-                .downcast_ref()
-                .expect("OSError is a BaseException");
+            let obj = zelf.as_object();
+            let base: &Py<PyBaseException> =
+                obj.downcast_ref().expect("OSError is a BaseException");
             let args = base.args();
-            let obj = zelf.as_object().to_owned();
-            let mut result: Vec<PyObjectRef> = vec![obj.class().to_owned().into()];
-
-            if args.as_slice().len() >= 2 && args.as_slice().len() <= 5 {
-                // SAFETY: len() == 2 is checked so get_arg 1 or 2 won't panic
-                let errno = base.get_arg(0).expect("args len checked");
-                let msg = base.get_arg(1).expect("args len checked");
-
-                if let Ok(filename) = obj.get_attr("filename", vm) {
-                    if !vm.is_none(&filename) {
-                        let mut args_reduced: Vec<PyObjectRef> = vec![errno, msg, filename];
-
-                        let filename2 = obj
-                            .get_attr("filename2", vm)
-                            .ok()
-                            .filter(|f| !vm.is_none(f));
-
-                        let winerror: Option<PyObjectRef> = cfg_select! {
-                            windows => {
-                                obj.get_attr("winerror", vm).ok().filter(|w| !vm.is_none(w))
-                            }
-                            _ => None,
-                        };
-
-                        if let Some(filename2) = filename2 {
-                            #[allow(clippy::unnecessary_literal_unwrap)]
-                            let winerror = winerror.unwrap_or_else(|| vm.ctx.none());
-                            args_reduced.extend([winerror, filename2]);
-                        } else {
-                            // Diverges from CPython: include winerror even without
-                            // filename2 so it survives pickle round-trips.
-                            if let Some(winerror) = winerror {
-                                args_reduced.push(winerror);
-                            }
-                        }
-                        result.push(args_reduced.into_pytuple(vm).into());
-                    } else {
-                        // filename is None - use original args as-is
-                        // (may contain winerror at position 3)
-                        result.push(args.into());
-                    }
+            // Only the two-argument constructor form omits the stored location.
+            // Do not run Python attribute access or reread args while reducing it.
+            let args = if let [errno, message] = args.as_slice()
+                && let Some(filename) = zelf.filename.load_owned()
+            {
+                let mut restored = vec![errno.clone(), message.clone(), filename];
+                let filename2 = zelf.filename2.load_owned();
+                #[cfg(windows)]
+                let winerror = zelf.winerror.load_owned().filter(|code| !vm.is_none(code));
+                if let Some(filename2) = filename2 {
+                    #[cfg(windows)]
+                    let code = winerror.unwrap_or_else(|| vm.ctx.none());
+                    #[cfg(not(windows))]
+                    let code = vm.ctx.none();
+                    restored.extend([code, filename2]);
                 } else {
-                    result.push(args.into());
+                    // Preserve the existing RustPython Windows pickle behavior.
+                    #[cfg(windows)]
+                    restored.extend(winerror);
                 }
+                restored.into_pytuple(vm)
             } else {
-                result.push(args.into());
+                args
+            };
+            let class = obj.class().to_owned();
+            match obj.dict() {
+                Some(state) => vm.new_tuple((class, args, state)),
+                None => vm.new_tuple((class, args)),
             }
-
-            if let Some(dict) = obj.dict().filter(|x| !x.is_empty()) {
-                result.push(dict.into());
-            }
-            result.into_pytuple(vm)
         }
 
         #[pygetset]

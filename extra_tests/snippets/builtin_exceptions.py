@@ -476,3 +476,37 @@ def check_oserror_type_identity():
 
 
 check_oserror_type_identity()
+
+
+def check_oserror_reduce_state():
+    class Override(OSError):
+        @property
+        def filename(self):
+            raise AssertionError("reduction must not read Python attributes")
+
+        @property
+        def filename2(self):
+            raise AssertionError("reduction must not read Python attributes")
+
+    exc = Override(0, "msg", "first", None, "second")
+    assert exc.__reduce__() == (Override, (0, "msg", "first", None, "second"))
+    exc.args = (0, "changed", "marker")
+    cls, args = exc.__reduce__()
+    assert cls is Override and args is exc.args
+
+    exc = OSError(0, "msg")
+    exc.filename = None
+    cls, args = exc.__reduce__()
+    assert cls is OSError and args == (0, "msg", None)
+    state = exc.__dict__
+    assert exc.__reduce__()[2] is state
+
+    exc = OSError(0, "msg", "first", None, "second")
+    exc.flag = True
+    restored = pickle.loads(pickle.dumps(exc))
+    assert restored.args == (0, "msg")
+    assert (restored.filename, restored.filename2) == ("first", "second")
+    assert restored.flag is True
+
+
+check_oserror_reduce_state()
