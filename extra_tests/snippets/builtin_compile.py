@@ -370,3 +370,54 @@ def record_newline_compile(event, args):
 sys.addaudithook(record_newline_compile)
 assert eval(newline_audit_source) == "audit\nsource"
 assert newline_audit_events == [newline_audit_source.encode()]
+
+
+def test_parser_syntax_error_arguments():
+    import ast
+    import pickle
+
+    cases = (
+        ("def f(: pass", SyntaxError, ("invalid syntax", 1, 7, "def f(: pass\n", 1, 8)),
+        ("x = (", SyntaxError, ("'(' was never closed", 1, 5, "x = (\n", 1, 0)),
+        ("  x", IndentationError, ("unexpected indent", 1, 2, "  x\n", 1, -1)),
+        (
+            "if x:\n\tpass\n        pass\n",
+            TabError,
+            (
+                "inconsistent use of tabs and spaces in indentation",
+                3,
+                1,
+                "        pass\n",
+                3,
+                0,
+            ),
+        ),
+    )
+    filename = "<syntax-arguments>"
+    for source, error_type, (message, *location) in cases:
+        for flags in (0, ast.PyCF_ONLY_AST):
+            try:
+                compile(source, filename, "exec", flags=flags)
+            except error_type as error:
+                assert type(error) is error_type
+                assert error.args == (message, (filename, *location)), error.args
+                copy = pickle.loads(pickle.dumps(error))
+                assert copy.args == error.args
+                assert (
+                    copy.lineno == error.lineno and copy.end_offset == error.end_offset
+                )
+            else:
+                raise AssertionError(f"expected {error_type.__name__} for {source!r}")
+
+    # In CPython the symbol table attaches attributes to an existing exception
+    # without changing its arguments. A location tuple is parser-specific here.
+    try:
+        compile("def f(a, a): pass", filename, "exec")
+    except SyntaxError as error:
+        assert error.args == ("duplicate parameter 'a' in function definition",)
+        assert error.filename == filename and error.lineno == 1
+    else:
+        raise AssertionError("expected a duplicate-parameter error")
+
+
+test_parser_syntax_error_arguments()
