@@ -5705,6 +5705,13 @@ fn is_swappable(instr: AnyInstruction) -> bool {
     )
 }
 
+fn loaded_const(metadata: &CodeUnitMetadata, instr: InstructionInfo) -> Option<&ConstantData> {
+    let Some(Instruction::LoadConst { consti }) = instr.instr.real() else {
+        return None;
+    };
+    metadata.consts.get_index(consti.get(instr.arg).as_usize())
+}
+
 /// flowgraph.c basicblock_optimize_load_const
 fn basicblock_optimize_load_const(
     metadata: &mut CodeUnitMetadata,
@@ -5714,12 +5721,8 @@ fn basicblock_optimize_load_const(
     let mut effective_oparg = OpArg::new(0);
     for i in 0..block.instruction_used {
         'instruction: {
-            if matches!(
-                block.instructions[i].instr.real(),
-                Some(Instruction::LoadConst { .. })
-            ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-            {
-                block.instructions[i].maybe_instr_make_load_smallint(&constant);
+            if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+                block.instructions[i].maybe_instr_make_load_smallint(constant);
             }
 
             let curr = block.instructions[i];
@@ -5850,12 +5853,8 @@ fn basicblock_optimize_load_const(
                 break 'instruction;
             }
         }
-        if matches!(
-            block.instructions[i].instr.real_opcode(),
-            Some(Opcode::LoadConst)
-        ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-        {
-            block.instructions[i].maybe_instr_make_load_common_const(&constant);
+        if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+            block.instructions[i].maybe_instr_make_load_common_const(constant);
         }
     }
     Ok(())
