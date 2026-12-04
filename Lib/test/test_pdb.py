@@ -1291,7 +1291,7 @@ def test_post_mortem_chained():
     ...     except Exception as e:
     ...         pdb._post_mortem(e, instance)
 
-    >>> with PdbTestInput([  # TODO: RUSTPYTHON # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
+    >>> with PdbTestInput([  # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
     ...     'exceptions',
     ...     'exceptions 0',
     ...     '$_exception',
@@ -5406,13 +5406,11 @@ def load_tests(loader, tests, pattern):
         # could stop at __del__ of the object which would fail the test.
         gc.collect()
 
-    from test.support.rustpython import DocTestChecker  # TODO: RUSTPYTHON
     tests.addTest(
         doctest.DocTestSuite(
             test_pdb,
             setUp=setUpPdbBackend('monitoring'),
             tearDown=tearDown,
-            checker=DocTestChecker(),  # TODO: RUSTPYTHON
         )
     )
     tests.addTest(
@@ -5420,7 +5418,6 @@ def load_tests(loader, tests, pattern):
             test_pdb,
             setUp=setUpPdbBackend('settrace'),
             tearDown=tearDown,
-            checker=DocTestChecker(),  # TODO: RUSTPYTHON
         )
     )
     return tests
