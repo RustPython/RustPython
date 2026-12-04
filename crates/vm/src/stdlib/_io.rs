@@ -598,8 +598,12 @@ mod _io {
 
         #[pymethod]
         fn flush(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            // just check if this is closed; if it isn't, do nothing
-            check_closed(&zelf, vm)
+            // The base flush checks the private flag set by base close, not
+            // the virtual closed property supplied by subclasses.
+            if Self::closed(zelf, vm)?.is_true(vm)? {
+                return Err(vm.new_value_error("I/O operation on closed file."));
+            }
+            Ok(())
         }
 
         #[pymethod]
@@ -5206,7 +5210,39 @@ mod _io {
         buffer: PyRwLock<StringIOBuffer>,
         newline: AtomicCell<Newlines>,
         seennl: AtomicCell<SeenNewline>,
-        closed: AtomicCell<bool>,
+        state: AtomicCell<StringIOState>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StringIOState {
+        Uninitialized,
+        UninitializedClosed,
+        Open,
+        Closed,
+    }
+
+    impl StringIOState {
+        fn check_initialized(self, vm: &VirtualMachine) -> PyResult<()> {
+            match self {
+                Self::Uninitialized | Self::UninitializedClosed => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn is_closed(self) -> bool {
+            matches!(self, Self::UninitializedClosed | Self::Closed)
+        }
+
+        fn check_open(self, vm: &VirtualMachine) -> PyResult<()> {
+            self.check_initialized(vm)?;
+            if self.is_closed() {
+                Err(io_closed_error(vm))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -5374,7 +5410,7 @@ mod _io {
                 buffer: PyRwLock::new(StringIOBuffer::new(Vec::new())),
                 newline: AtomicCell::new(Newlines::Lf),
                 seennl: AtomicCell::new(SeenNewline::empty()),
-                closed: AtomicCell::new(false),
+                state: AtomicCell::new(StringIOState::Uninitialized),
             })
         }
     }
@@ -5405,7 +5441,7 @@ mod _io {
             if let Some(initial_value) = initial_value {
                 zelf.observe_newlines(initial_value.as_wtf8(), newline);
             }
-            zelf.closed.store(false);
+            zelf.state.store(StringIOState::Open);
             Ok(())
         }
     }
@@ -5428,11 +5464,17 @@ mod _io {
 
         fn buffer(&self, vm: &VirtualMachine) -> PyResult<PyRwLockWriteGuard<'_, StringIOBuffer>> {
             let buffer = self.buffer.write();
-            if !self.closed.load() {
-                Ok(buffer)
-            } else {
-                drop(buffer);
-                Err(io_closed_error(vm))
+            let state = self.state.load();
+            match state {
+                StringIOState::Open => Ok(buffer),
+                StringIOState::Closed => {
+                    drop(buffer);
+                    Err(io_closed_error(vm))
+                }
+                StringIOState::Uninitialized | StringIOState::UninitializedClosed => {
+                    drop(buffer);
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
             }
         }
 
@@ -5476,11 +5518,8 @@ mod _io {
     impl Py<StringIO> {
         #[pymethod]
         fn readable(&self, vm: &VirtualMachine) -> PyResult<bool> {
-            if self.closed.load() {
-                Err(io_closed_error(vm))
-            } else {
-                Ok(true)
-            }
+            self.state.load().check_open(vm)?;
+            Ok(true)
         }
 
         #[pymethod]
@@ -5494,23 +5533,28 @@ mod _io {
         }
 
         #[pygetset]
-        fn closed(&self) -> bool {
-            self.closed.load()
+        fn closed(&self, vm: &VirtualMachine) -> PyResult<bool> {
+            let state = self.state.load();
+            state.check_initialized(vm)?;
+            Ok(state.is_closed())
         }
 
         #[pygetset]
         fn newlines(&self, vm: &VirtualMachine) -> PyResult {
-            if self.closed.load() {
-                Err(io_closed_error(vm))
-            } else {
-                Ok(self.seennl.load().to_pyobject(vm))
-            }
+            self.state.load().check_open(vm)?;
+            Ok(self.seennl.load().to_pyobject(vm))
         }
 
         #[pymethod]
         fn close(&self) {
             let mut buffer = self.buffer.write();
-            self.closed.store(true);
+            let closed = match self.state.load() {
+                StringIOState::Uninitialized | StringIOState::UninitializedClosed => {
+                    StringIOState::UninitializedClosed
+                }
+                _ => StringIOState::Closed,
+            };
+            self.state.store(closed);
             *buffer = StringIOBuffer::new(Vec::new());
         }
 
@@ -5607,8 +5651,9 @@ mod _io {
         }
 
         #[pygetset]
-        const fn line_buffering(&self) -> bool {
-            false
+        fn line_buffering(&self, vm: &VirtualMachine) -> PyResult<bool> {
+            self.state.load().check_open(vm)?;
+            Ok(false)
         }
 
         #[pymethod]
@@ -5645,7 +5690,7 @@ mod _io {
             state: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            if zelf.closed.load() {
+            if zelf.state.load().is_closed() {
                 return Err(io_closed_error(vm));
             }
             let state = state
@@ -5664,7 +5709,11 @@ mod _io {
 
             let StringIONewline(newline) = StringIONewline::try_from_object(vm, newline.clone())?;
             let text = StringIO::initial_text(Some(text), vm)?;
-            let mut buffer = zelf.buffer(vm)?;
+            let mut buffer = zelf.buffer.write();
+            if zelf.state.load().is_closed() {
+                drop(buffer);
+                return Err(io_closed_error(vm));
+            }
             // The saved text is already translated. Initialize newline
             // observation from it without translating the restored buffer.
             *buffer = StringIOBuffer::new(text.map_or_else(Vec::new, |s| s.as_bytes().to_vec()));
@@ -5673,6 +5722,9 @@ mod _io {
             if let Some(text) = text {
                 zelf.observe_newlines(text.as_wtf8(), newline);
             }
+            // CPython __setstate__ initializes even a raw __new__ object
+            // before validating the position and instance dictionary.
+            zelf.state.store(StringIOState::Open);
 
             let position = position
                 .downcast_ref::<crate::builtins::PyInt>()
