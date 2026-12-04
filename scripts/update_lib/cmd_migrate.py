@@ -11,8 +11,8 @@ Remaining metadata names the exact repository-relative target and its existing
 decorator patches. Optional "retire_conditional" entries name a "class", a
 "method" ("__self__" for the class itself), and the exact original "decorator"
 including indentation and line endings. Each named expectedFailureIf,
-expectedSuccess, skip, or skipUnless must be omitted from "patches" and
-removed exactly once.
+expectedFailureIfWindows, expectedSuccess, skip, skipIf, or skipUnless
+must be omitted from "patches" and removed exactly once.
 An optional "doctests" object selects existing guarded inputs
 by exact source text, mapping each to a single-line reason. Guarded doctests need
 this explicit selection; an empty object retires all their guards. Canonical

@@ -843,9 +843,11 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
         '    @unittest.expectedFailureIf(not support.is_android, "TODO: RUSTPYTHON")\n'
     )
 
-    def fixture(self):
+    def fixture(self, decorator=None):
+        if decorator is None:
+            decorator = self.decorator
         old = OVERRIDE_CLEAN.replace(
-            "    def test_known", self.decorator + "    def test_known"
+            "    def test_known", decorator + "    def test_known"
         )
         current = extract_patches(old)
         document = {
@@ -855,7 +857,7 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
                 {
                     "class": "Example",
                     "method": "test_known",
-                    "decorator": self.decorator,
+                    "decorator": decorator,
                 }
             ],
         }
@@ -908,18 +910,42 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
                     current = extract_patches(old)
                 self.select(old, current, document)
 
-    def test_other_guards_and_original_source_required(self):
-        for replacement in ("skipIf", "expectedFailureIfWindows"):
-            old, current, document = self.fixture()
-            old = old.replace("expectedFailureIf", replacement)
-            document["retire_conditional"][0]["decorator"] = self.decorator.replace(
-                "expectedFailureIf", replacement
-            )
-            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
-                self.select(old, extract_patches(old), document)
-        old, current, document = self.fixture()
+    def test_original_source_required(self):
+        _, current, document = self.fixture()
         with self.assertRaises(ValueError):
             self.select(None, current, document)
+
+    def test_platform_guards_require_exact_authorization(self):
+        for guard in (
+            '    @unittest.skipIf(not available, "TODO: RUSTPYTHON; local guard")\n',
+            '    @unittest.expectedFailureIfWindows("TODO: RUSTPYTHON")\n',
+        ):
+            old, current, document = self.fixture(guard)
+            with self.subTest(decorator=guard):
+                self.assertEqual(self.select(old, current, document), {})
+                for change in ("wrong_text", "missing", "retained"):
+                    old, current, document = self.fixture(guard)
+                    if change == "wrong_text":
+                        document["retire_conditional"][0]["decorator"] = guard.replace(
+                            '"', "'"
+                        )
+                    elif change == "missing":
+                        del document["retire_conditional"]
+                    else:
+                        document["patches"] = patches_to_json(current)
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        self.select(old, current, document)
+
+    def test_platform_guard_retirement_rejects_malformed_calls(self):
+        for guard in (
+            '    @unittest.skipIf("TODO: RUSTPYTHON")\n',
+            '    @unittest.skipIf("TODO: RUSTPYTHON", some_reason)\n',
+            '    @unittest.expectedFailureIfWindows(available, "TODO: RUSTPYTHON")\n',
+            '    @unittest.expectedFailureIfWindows(*("TODO: RUSTPYTHON",))\n',
+        ):
+            old, current, document = self.fixture(guard)
+            with self.subTest(decorator=guard), self.assertRaises(ValueError):
+                self.select(old, current, document)
 
     def test_explicit_skip_retirement_preserves_other_markers(self):
         decorator = '    @unittest.skip("TODO: RUSTPYTHON; known limitation")\n'
@@ -985,7 +1011,6 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
             "duplicate",
             "retained",
             "duplicate_source",
-            "skipIf",
         ):
             old, current, document = self.fixture()
             if change == "text":
@@ -999,11 +1024,6 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
             elif change == "duplicate_source":
                 old = old.replace(self.decorator, self.decorator * 2)
                 current = extract_patches(old)
-            else:
-                replacement = self.decorator.replace("skip(", change + "(True, ")
-                old = old.replace(self.decorator, replacement)
-                current = extract_patches(old)
-                document["retire_conditional"][0]["decorator"] = replacement
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.select(old, current, document)
 
