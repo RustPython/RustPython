@@ -999,31 +999,6 @@ fn type_comment_parse_error(
     .into()
 }
 
-#[cfg(feature = "codegen")]
-fn future_feature_compile_error(
-    source_file: &SourceFile,
-    error: codegen::preprocess::FutureFeatureError,
-) -> CompileError {
-    let source_code = source_file.to_source_code();
-    let location = source_code.source_location(error.range.start(), PositionEncoding::Utf8);
-    let end_location = source_code.source_location(error.range.end(), PositionEncoding::Utf8);
-    let error = match error.kind {
-        codegen::preprocess::FutureFeatureErrorKind::InvalidFeature(feature) => {
-            codegen::error::CodegenErrorType::InvalidFutureFeature(feature)
-        }
-        codegen::preprocess::FutureFeatureErrorKind::InvalidBraces => {
-            codegen::error::CodegenErrorType::InvalidFutureBraces
-        }
-    };
-    codegen::error::CodegenError {
-        location: Some(location),
-        end_location: Some(end_location),
-        error,
-        source_path: source_file.name().to_owned(),
-    }
-    .into()
-}
-
 fn trimmed_line_end(line: &str) -> usize {
     line.trim_end_matches(['\n', '\r']).len()
 }
@@ -2089,7 +2064,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     }
     #[cfg(feature = "codegen")]
     let future_features = codegen::preprocess::checked_future_features(&top)
-        .map_err(|err| future_feature_compile_error(&source_file, err))?;
+        .map_err(|err| CompileError::from(err.into_codegen_error(&source_file)))?;
     // Keep original literal spans: preprocessing can fold multiple source
     // literals into one node, but each has its own lexical diagnostic.
     match &top {
@@ -2710,7 +2685,7 @@ pub(crate) fn preprocess_ast_object(
             let mut ast = ast::Mod::Module(module.module);
             let future_features =
                 codegen::preprocess::checked_future_features(&ast).map_err(|err| {
-                    vm.new_syntax_error(&future_feature_compile_error(&source_file, err), None)
+                    vm.new_syntax_error(&err.into_codegen_error(&source_file).into(), None)
                 })?;
             let future_annotations = explicit_future_annotations
                 || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
@@ -2733,12 +2708,10 @@ pub(crate) fn preprocess_ast_object(
             Mod::Module(module)
         }
         Mod::Interactive(mut interactive) => {
-            let future_features = codegen::preprocess::checked_future_features_in_body(
-                &interactive.body,
-            )
-            .map_err(|err| {
-                vm.new_syntax_error(&future_feature_compile_error(&source_file, err), None)
-            })?;
+            let future_features =
+                codegen::preprocess::checked_future_features_in_body(&interactive.body).map_err(
+                    |err| vm.new_syntax_error(&err.into_codegen_error(&source_file).into(), None),
+                )?;
             let future_annotations = explicit_future_annotations
                 || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
             ast_context

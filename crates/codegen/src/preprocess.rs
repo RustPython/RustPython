@@ -16,11 +16,12 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::{
     compile::{FutureFeature, ruff_int_to_bigint},
+    error::{CodegenError, CodegenErrorType},
     string_literal_value,
 };
 use core::cell::{Cell, RefCell};
 use rustpython_compiler_core::{
-    AstLocationError, AstLocations, SourceFile, SourceLocationRange, bytecode,
+    AstLocationError, AstLocations, PositionEncoding, SourceFile, SourceLocationRange, bytecode,
 };
 
 use rustpython_literal::float::bigint_to_finite_float;
@@ -214,9 +215,33 @@ pub struct FutureFeatureError {
     pub kind: FutureFeatureErrorKind,
 }
 
+impl FutureFeatureError {
+    #[must_use]
+    pub fn into_codegen_error(self, source_file: &SourceFile) -> CodegenError {
+        let source_code = source_file.to_source_code();
+        CodegenError {
+            location: Some(source_code.source_location(self.range.start(), PositionEncoding::Utf8)),
+            end_location: Some(
+                source_code.source_location(self.range.end(), PositionEncoding::Utf8),
+            ),
+            error: self.kind.into(),
+            source_path: source_file.name().to_owned(),
+        }
+    }
+}
+
 pub enum FutureFeatureErrorKind {
     InvalidFeature(String),
     InvalidBraces,
+}
+
+impl From<FutureFeatureErrorKind> for CodegenErrorType {
+    fn from(kind: FutureFeatureErrorKind) -> Self {
+        match kind {
+            FutureFeatureErrorKind::InvalidFeature(feature) => Self::InvalidFutureFeature(feature),
+            FutureFeatureErrorKind::InvalidBraces => Self::InvalidFutureBraces,
+        }
+    }
 }
 
 /// Classify one imported name like CPython's future_check_features.
