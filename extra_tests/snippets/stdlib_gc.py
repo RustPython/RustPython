@@ -39,6 +39,7 @@ def collects(wrap):
 
 # containers keeping their items in a field of their own
 assert collects(deque)
+assert collects(lambda c: c.__repr__)
 assert collects(lambda c: defaultdict(int, {"k": c}))
 assert collects(lambda c: classmethod(lambda cls: c))
 
@@ -134,6 +135,52 @@ def collects_function_annotate():
 
 
 assert collects_function_annotate()
+
+
+def test_slot_descriptor_owner():
+    class Owner:
+        __slots__ = ("value",)
+
+    ref = weakref.ref(Owner)
+    descriptor = Owner.value
+    del Owner
+    gc.collect()
+    assert ref() is descriptor.__objclass__
+    del descriptor
+    gc.collect()
+    assert ref() is None
+
+
+def test_dead_subclass_refs():
+    class Base:
+        pass
+
+    class First(Base):
+        pass
+
+    def batch():
+        return [type("Temp", (Base,), {}) for _ in range(32)]
+
+    first_batch = batch()
+    refs = [weakref.ref(cls) for cls in first_batch]
+    del first_batch
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+    class Last(Base):
+        pass
+
+    for _ in range(4):
+        batch()
+        gc.collect()
+    # __subclasses__() itself prunes dead entries.
+    old_refs = {id(ref) for ref in refs}
+    assert not old_refs.intersection(map(id, gc.get_referents(Base)))
+    assert Base.__subclasses__() == [First, Last]
+
+
+test_slot_descriptor_owner()
+test_dead_subclass_refs()
 
 
 def full_collection_promotes_survivors():

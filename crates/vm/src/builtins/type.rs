@@ -959,6 +959,17 @@ impl PyType {
         table[i].typ = Some(typ);
     }
 
+    // Entries are exact, callback-free weakrefs; checking death must not
+    // upgrade a referent and release its last strong reference under the lock.
+    fn push_subclass(subclasses: &mut Vec<PyRef<PyWeak>>, weak: PyRef<PyWeak>) {
+        if subclasses.len() == subclasses.capacity() {
+            subclasses.retain(|entry| !entry.is_dead());
+            // Leave room for more registrations even if only one entry was dead.
+            subclasses.reserve(subclasses.len() / 2 + 1);
+        }
+        subclasses.push(weak);
+    }
+
     fn register_heap_subclass_of_static(index: u32, weak: PyRef<PyWeak>) {
         debug_assert!(index != 0);
         let i = (index - 1) as usize;
@@ -966,7 +977,7 @@ impl PyType {
         if table.len() <= i {
             table.resize_with(i + 1, ManagedStaticRecord::default);
         }
-        table[i].heap_subclasses.push(weak);
+        Self::push_subclass(&mut table[i].heap_subclasses, weak);
     }
 
     /// Heap types: `self.subclasses`. Static types: this interpreter's list.
@@ -1090,13 +1101,16 @@ impl PyType {
             // `ready` is set only here, so this interpreter has not registered
             // `typ` on its bases yet.
             for base in typ.bases.read().as_slice() {
-                base.subclass_list(vm).write().push(weak.clone());
+                Self::push_subclass(&mut base.subclass_list(vm).write(), weak.clone());
             }
             let heap_subs = {
-                let table = managed_static_runtime().types.lock();
+                let mut table = managed_static_runtime().types.lock();
                 table
-                    .get((index - 1) as usize)
-                    .map_or_default(|record| record.heap_subclasses.clone())
+                    .get_mut((index - 1) as usize)
+                    .map_or_default(|record| {
+                        record.heap_subclasses.retain(|weak| !weak.is_dead());
+                        record.heap_subclasses.clone()
+                    })
             };
             if !heap_subs.is_empty() {
                 typ.subclass_list(vm).write().extend(heap_subs);
@@ -1532,7 +1546,7 @@ impl PyType {
                     .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
                     .unwrap();
                 if crate::vm::thread::try_with_current_vm(|vm| {
-                    base.subclass_list(vm).write().push(weak.clone());
+                    Self::push_subclass(&mut base.subclass_list(vm).write(), weak.clone());
                 })
                 .is_some()
                 {
@@ -1543,7 +1557,7 @@ impl PyType {
                 // interpreter attaches them in `ensure_static_type_state`.
                 let index = base.static_type_index.load(Ordering::Relaxed);
                 if index == 0 {
-                    base.subclasses.write().push(weak);
+                    Self::push_subclass(&mut base.subclasses.write(), weak);
                 } else {
                     Self::register_heap_subclass_of_static(index, weak);
                 }
@@ -2921,7 +2935,7 @@ impl Constructor for PyType {
                     // A reentrant __bases__ assignment may have registered
                     // this type already. Callback-free weakrefs are cached.
                     if !subclasses.iter().any(|existing| existing.is(&weak)) {
-                        subclasses.push(weak.clone());
+                        Self::push_subclass(&mut subclasses, weak.clone());
                     }
                 }
             });
@@ -3283,7 +3297,8 @@ impl Py<PyType> {
         let add_as_subclass = |bases: &[PyTypeRef]| {
             let weakref_type = super::PyWeak::static_type();
             for base in bases {
-                base.subclass_list(vm).write().push(
+                PyType::push_subclass(
+                    &mut base.subclass_list(vm).write(),
                     zelf.as_object()
                         .downgrade_with_weakref_typ_opt(None, weakref_type.to_owned())
                         .unwrap(),

@@ -735,7 +735,7 @@ impl PyMemberSpec {
 }
 
 // = PyMemberDescrObject
-#[pyclass(name = "member_descriptor", module = false)]
+#[pyclass(name = "member_descriptor", module = false, traverse = "manual")]
 #[derive(Debug)]
 pub struct PyMemberDescriptor {
     #[pymember(name = "__objclass__", path = "typ")]
@@ -743,6 +743,14 @@ pub struct PyMemberDescriptor {
     pub common: PyDescriptorOwned,
     pub member: PyMemberDef,
     pub access: MemberAccess,
+}
+
+// SAFETY: common.typ is the only owned Python reference in this payload.
+// It is visited once; the name is interned and the remaining fields are native.
+unsafe impl crate::object::Traverse for PyMemberDescriptor {
+    fn traverse(&self, tracer_fn: &mut crate::object::TraverseFn<'_>) {
+        self.common.typ.traverse(tracer_fn);
+    }
 }
 
 impl PyMemberDescriptor {
@@ -2127,7 +2135,6 @@ impl Representable for PyWrapper {
 pub(crate) struct PyMethodWrapper {
     pub wrapper: PyRef<PyWrapper>,
     #[pymember(name = "__self__")]
-    #[pytraverse(skip)]
     pub obj: PyObjectRef,
 }
 
