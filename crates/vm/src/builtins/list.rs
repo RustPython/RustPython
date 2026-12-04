@@ -27,7 +27,7 @@ use crate::{
 };
 use rustpython_common::wtf8::Wtf8Buf;
 
-use alloc::fmt;
+use alloc::{collections::TryReserveError, fmt};
 use core::cell::Cell;
 use core::ops::DerefMut;
 use core::ptr::NonNull;
@@ -243,6 +243,14 @@ impl PyList {
         result
     }
 
+    fn try_clone_elements(&self) -> Result<Vec<PyObjectRef>, TryReserveError> {
+        let source = self.borrow_vec();
+        let mut elements = Vec::new();
+        elements.try_reserve_exact(source.len())?;
+        elements.extend_from_slice(&source);
+        Ok(elements)
+    }
+
     fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
         let other = other.downcast_ref::<Self>().ok_or_else(|| {
             vm.new_type_error(format!(
@@ -251,8 +259,18 @@ impl PyList {
                 other.class().name()
             ))
         })?;
-        let mut elements = self.borrow_vec().to_vec();
-        elements.extend(other.borrow_vec().iter().cloned());
+        let mut elements = self
+            .try_clone_elements()
+            .map_err(|_| vm.no_memory_error())?;
+        {
+            // Preserve the separate snapshots: no second list lock is held
+            // while copying self, including when the operands are identical.
+            let source = other.borrow_vec();
+            elements.try_reserve_exact(source.len()).map(|()| {
+                elements.extend_from_slice(&source);
+            })
+        }
+        .map_err(|_| vm.no_memory_error())?;
         Ok(Self::from(elements).into_ref(&vm.ctx))
     }
 
@@ -528,8 +546,12 @@ impl Py<PyList> {
     }
 
     #[pymethod]
-    fn copy(&self, vm: &VirtualMachine) -> PyRef<PyList> {
-        PyList::from(self.borrow_vec().to_vec()).into_ref(&vm.ctx)
+    fn copy(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyList>> {
+        let elements = self
+            .payload
+            .try_clone_elements()
+            .map_err(|_| vm.no_memory_error())?;
+        Ok(PyList::from(elements).into_ref(&vm.ctx))
     }
 
     #[pymethod]
