@@ -469,3 +469,59 @@ def test_typevartuple_bound_and_variance():
 
 test_type_alias_metadata()
 test_typevartuple_bound_and_variance()
+
+
+def test_typing_cycles():
+    import gc
+    import weakref
+    from typing import ParamSpec, TypeAliasType, TypeVarTuple
+
+    def lazy_alias(cls):
+        type Alias = cls
+        return Alias
+
+    for make in (
+        lambda cls: TypeVar("T", bound=cls),
+        lambda cls: ParamSpec("P", bound=cls).args,
+        lambda cls: ParamSpec("P", bound=cls).kwargs,
+        lambda cls: TypeVarTuple("Ts", default=cls),
+        lambda cls: TypeAliasType("Alias", cls),
+        lambda cls: TypeAliasType("Alias", cls).evaluate_value,
+        lazy_alias,
+    ):
+
+        class Local:
+            pass
+
+        Local.parameter = make(Local)
+        ref = weakref.ref(Local)
+        del Local
+        gc.collect()
+        assert ref() is None
+
+
+def test_recursive_alias_clears_payload():
+    import gc
+    import io
+    import weakref
+    from typing import TypeAliasType
+
+    def make(module_cycle):
+        value = io.BytesIO()
+        if module_cycle:
+            alias = TypeAliasType("Alias", value)
+            alias.__module__ = alias
+        else:
+            type alias = alias
+            assert alias.__value__ is alias
+            alias.__module__ = value
+        return weakref.ref(value)
+
+    for module_cycle in (False, True):
+        ref = make(module_cycle)
+        gc.collect()
+        assert ref() is None
+
+
+test_typing_cycles()
+test_recursive_alias_clears_payload()
