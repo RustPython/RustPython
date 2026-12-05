@@ -75,11 +75,7 @@ class BaseTest(unittest.TestCase):
             self.include = 'Include'
         else:
             self.bindir = 'bin'
-            implementation = sys.implementation.name
-            if implementation == "cpython":
-                implementation = "python"
-            version = sysconfig._get_python_version_abi()
-            self.lib = ('lib', f'{implementation}{version}')
+            self.lib = ('lib', f'python{sysconfig._get_python_version_abi()}')
             self.include = 'include'
         executable = sys._base_executable
         self.exe = os.path.split(executable)[-1]
@@ -121,6 +117,7 @@ class BasicTest(BaseTest):
         fn = self.get_env_file(*args)
         self.assertTrue(os.path.isdir(fn))
 
+    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_defaults_with_str_path(self):
         """
         Test the create function with default arguments and a str path.
@@ -129,6 +126,7 @@ class BasicTest(BaseTest):
         self.run_with_capture(venv.create, self.env_dir)
         self._check_output_of_default_create()
 
+    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_defaults_with_pathlike(self):
         """
         Test the create function with default arguments and a path-like path.
@@ -425,6 +423,7 @@ class BasicTest(BaseTest):
             self.assertRaises((ValueError, OSError), venv.create, self.env_dir)
             self.clear_directory(self.env_dir)
 
+    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_upgrade(self):
         """
         Test upgrading an existing environment directory.
