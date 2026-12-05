@@ -5079,7 +5079,7 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// Compile default arguments
-    // = compiler_default_arguments
+    // = codegen_default_arguments
     fn compile_default_arguments(
         &mut self,
         parameters: &ast::Parameters,
@@ -9062,58 +9062,8 @@ impl<'warnings> Compiler<'warnings> {
                 let prev_ctx = self.ctx;
                 let name = "<lambda>".to_owned();
 
-                // Prepare defaults before entering function
-                let defaults: Vec<_> = core::iter::empty()
-                    .chain(&params.posonlyargs)
-                    .chain(&params.args)
-                    .filter_map(|x| x.default.as_deref())
-                    .collect();
-                let have_defaults = !defaults.is_empty();
-
-                if have_defaults {
-                    let size = defaults.len().to_u32();
-                    for element in &defaults {
-                        self.compile_expression(element)?;
-                    }
-                    self.restore_source_span(expression_span);
-                    emit!(self, Instruction::BuildTuple { count: size });
-                }
-
-                // Prepare keyword-only defaults
-                let mut kw_with_defaults = vec![];
-                for kwonlyarg in &params.kwonlyargs {
-                    if let Some(default) = &kwonlyarg.default {
-                        kw_with_defaults.push((&kwonlyarg.parameter, default));
-                    }
-                }
-
-                let have_kwdefaults = !kw_with_defaults.is_empty();
-                if have_kwdefaults {
-                    let default_kw_count = kw_with_defaults.len();
-                    for (arg, default) in &kw_with_defaults {
-                        self.restore_source_span(expression_span);
-                        self.emit_load_const(ConstantData::Str {
-                            value: self.mangle(arg.name().id()).as_str().into(),
-                        });
-                        self.compile_expression(default)?;
-                    }
-                    self.restore_source_span(expression_span);
-                    emit!(
-                        self,
-                        Instruction::BuildMap {
-                            count: default_kw_count.to_u32(),
-                        }
-                    );
-                }
-
+                let func_flags = self.compile_default_arguments(params, expression_span)?;
                 self.enter_function(&name, params)?;
-                let mut func_flags = bytecode::MakeFunctionFlags::new();
-                if have_defaults {
-                    func_flags.insert(bytecode::MakeFunctionFlag::Defaults);
-                }
-                if have_kwdefaults {
-                    func_flags.insert(bytecode::MakeFunctionFlag::KwOnlyDefaults);
-                }
 
                 // Set qualname for lambda
                 self.set_qualname();
