@@ -3,6 +3,7 @@ import itertools
 import pickle
 import platform
 import sys
+from errno import EACCES, ENOENT
 
 
 def exceptions_eq(e1, e2):
@@ -367,6 +368,44 @@ assert x.strerror == None
 assert x.filename == None
 assert x.filename2 == None
 assert str(x) == "('a', 'b', 'c', 'd', 'e', 'f')"
+
+# An errno int subclass is looked up using its original hash and equality.
+errno_events = []
+
+
+class RedirectErrno(int):
+    def __hash__(self):
+        errno_events.append("hash")
+        return EACCES
+
+    def __eq__(self, other):
+        errno_events.append(("eq", other))
+        return other == EACCES
+
+
+source_errno = RedirectErrno(ENOENT)
+err = OSError(source_errno, "message")
+assert type(err) is PermissionError and err.errno is source_errno
+assert errno_events == ["hash", ("eq", EACCES)]
+
+# An explicitly chosen OSError subtype never does the errno lookup.
+errno_events.clear()
+assert type(FileNotFoundError(source_errno, "message")) is FileNotFoundError
+assert not errno_events
+
+
+class HashFailureErrno(int):
+    def __hash__(self):
+        raise ValueError("errno hash")
+
+
+try:
+    OSError(HashFailureErrno(ENOENT), "message")
+except ValueError as err:
+    assert str(err) == "errno hash"
+else:
+    raise AssertionError("OSError dropped the errno hashing error")
+
 
 # OSError uses stored fields, including an explicitly assigned None.
 assert str(OSError(None, None)) == "[Errno None] None"

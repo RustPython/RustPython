@@ -2724,17 +2724,12 @@ pub(super) mod types {
             if cls.is(vm.ctx.exceptions.os_error) {
                 let args_vec = args.args.to_vec();
                 let len = args_vec.len();
-                if (2..=5).contains(&len) {
-                    let errno = &args_vec[0];
-                    if let Some(typ) = errno
-                        .downcast_ref::<PyInt>()
-                        .and_then(|errno| errno.try_to_primitive::<i32>(vm).ok())
-                        .and_then(|errno| super::errno_to_exc_type(errno, vm))
-                    {
-                        return vm
-                            .new_payload_exception::<Self>(typ.to_owned(), args_vec.into())?
-                            .to_pyresult(vm);
-                    }
+                if (2..=5).contains(&len)
+                    && let Some(typ) = oserror_type_for_errno(&args_vec[0], vm)?
+                {
+                    return vm
+                        .new_payload_exception::<Self>(typ.to_owned(), args_vec.into())?
+                        .to_pyresult(vm);
                 }
             }
             let payload = Self::py_new(&cls, args.clone(), vm)?;
@@ -2752,6 +2747,35 @@ pub(super) mod types {
         let slot_new: fn(PyTypeRef, FuncArgs, &VirtualMachine) -> PyResult = PyOSError::slot_new;
         !matches!(init, Some(f) if core::ptr::fn_addr_eq(f, slot_init))
             && matches!(new, Some(f) if core::ptr::fn_addr_eq(f, slot_new))
+    }
+
+    fn oserror_type_for_errno(
+        errno: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<&'static Py<PyType>>> {
+        let Some(int) = errno.downcast_ref::<PyInt>() else {
+            return Ok(None);
+        };
+        if errno.class().is(vm.ctx.types.int_type) {
+            return Ok(int
+                .try_to_primitive::<i32>(vm)
+                .ok()
+                .and_then(|errno| super::errno_to_exc_type(errno, vm)));
+        }
+
+        // CPython looks up the original int subclass in a dict of exact int
+        // keys. Positive errno keys are small enough for hash(key) == key,
+        // so the native table selects the one possible key without allocating
+        // a dictionary or skipping the original key's Python callbacks.
+        let hash = crate::builtins::PyDict::hash_or_unhashable(errno, vm)?;
+        let Ok(key) = i32::try_from(hash) else {
+            return Ok(None);
+        };
+        let Some(typ) = super::errno_to_exc_type(key, vm) else {
+            return Ok(None);
+        };
+        let stored = vm.ctx.new_int(key);
+        Ok(vm.bool_eq(stored.as_object(), errno)?.then_some(typ))
     }
 
     fn oserror_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
