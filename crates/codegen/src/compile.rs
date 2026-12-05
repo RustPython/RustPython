@@ -283,6 +283,23 @@ enum ComprehensionSymbolSource {
     Inlined,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct DeferredAnnotationKey {
+    range: TextRange,
+    node_index: Option<u32>,
+}
+
+impl From<&ast::StmtAnnAssign> for DeferredAnnotationKey {
+    fn from(stmt: &ast::StmtAnnAssign) -> Self {
+        // Parsed statements have distinct ranges. Python AST input may put
+        // different statements at the same location, but has distinct IDs.
+        Self {
+            range: stmt.range,
+            node_index: stmt.node_index.load().as_u32(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SymbolTableCursors {
     sub_table: usize,
@@ -1245,6 +1262,7 @@ impl<'warnings> Compiler<'warnings> {
             nparams: 0,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
         };
         Self {
             code_stack: vec![module_code],
@@ -2172,6 +2190,7 @@ impl<'warnings> Compiler<'warnings> {
             nparams,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
         };
 
         // Push the old compiler unit on the stack (like PyCapsule)
@@ -3933,23 +3952,11 @@ impl<'warnings> Compiler<'warnings> {
             ast::Stmt::AugAssign(ast::StmtAugAssign {
                 target, op, value, ..
             }) => self.compile_augassign(target, *op, value)?,
-            ast::Stmt::AnnAssign(ast::StmtAnnAssign {
-                target,
-                annotation,
-                value,
-                simple,
-                ..
-            }) => {
-                self.compile_annotated_assign(
-                    target,
-                    annotation,
-                    value.as_deref(),
-                    *simple,
-                    self.node_span(statement),
-                )?;
+            ast::Stmt::AnnAssign(stmt) => {
+                self.compile_annotated_assign(stmt, self.node_span(statement))?;
                 // Bare annotations in function scope emit no code; restore
                 // source range so subsequent instructions keep the correct line.
-                if value.is_none() && self.ctx.in_func() {
+                if stmt.value.is_none() && self.ctx.in_func() {
                     self.restore_source_span(prev_source_range);
                 }
             }
@@ -5337,38 +5344,30 @@ impl<'warnings> Compiler<'warnings> {
     /// (including nested conditional blocks). This preserves the same walk
     /// order as symbol-table construction so the annotation scope's
     /// `sub_tables` cursor stays aligned.
-    fn collect_annotations(
-        body: &[ast::Stmt],
-        parent_scope_type: CompilerScope,
-    ) -> Vec<(&ast::StmtAnnAssign, bool)> {
-        fn walk<'a>(
-            stmts: &'a [ast::Stmt],
-            out: &mut Vec<(&'a ast::StmtAnnAssign, bool)>,
-            in_conditional_block: bool,
-            module_scope: bool,
-        ) {
+    fn collect_annotations(body: &[ast::Stmt]) -> Vec<&ast::StmtAnnAssign> {
+        fn walk<'a>(stmts: &'a [ast::Stmt], out: &mut Vec<&'a ast::StmtAnnAssign>) {
             for stmt in stmts {
                 match stmt {
                     ast::Stmt::AnnAssign(stmt) => {
-                        out.push((stmt, module_scope || in_conditional_block));
+                        out.push(stmt);
                     }
                     ast::Stmt::If(ast::StmtIf {
                         body,
                         elif_else_clauses,
                         ..
                     }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                         for clause in elif_else_clauses {
-                            walk(&clause.body, out, true, module_scope);
+                            walk(&clause.body, out);
                         }
                     }
                     ast::Stmt::For(ast::StmtFor { body, orelse, .. })
                     | ast::Stmt::While(ast::StmtWhile { body, orelse, .. }) => {
-                        walk(body, out, true, module_scope);
-                        walk(orelse, out, true, module_scope);
+                        walk(body, out);
+                        walk(orelse, out);
                     }
                     ast::Stmt::With(ast::StmtWith { body, .. }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                     }
                     ast::Stmt::Try(ast::StmtTry {
                         body,
@@ -5377,19 +5376,19 @@ impl<'warnings> Compiler<'warnings> {
                         finalbody,
                         ..
                     }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                         for handler in handlers {
                             let ast::ExceptHandler::ExceptHandler(
                                 ast::ExceptHandlerExceptHandler { body, .. },
                             ) = handler;
-                            walk(body, out, true, module_scope);
+                            walk(body, out);
                         }
-                        walk(orelse, out, true, module_scope);
-                        walk(finalbody, out, true, module_scope);
+                        walk(orelse, out);
+                        walk(finalbody, out);
                     }
                     ast::Stmt::Match(ast::StmtMatch { cases, .. }) => {
                         for case in cases {
-                            walk(&case.body, out, true, module_scope);
+                            walk(&case.body, out);
                         }
                     }
                     _ => {}
@@ -5397,20 +5396,8 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
         let mut annotations = Vec::new();
-        walk(
-            body,
-            &mut annotations,
-            false,
-            parent_scope_type == CompilerScope::Module,
-        );
+        walk(body, &mut annotations);
         annotations
-    }
-
-    fn compile_annotation_for_symbol_cursor_only(
-        &mut self,
-        annotation: &ast::Expr,
-    ) -> CompileResult<()> {
-        self.consume_skipped_nested_scopes_in_expr(annotation)
     }
 
     /// Compile module-level __annotate__ function (PEP 649)
@@ -5423,18 +5410,10 @@ impl<'warnings> Compiler<'warnings> {
         let loc = loc.unwrap_or(self.current_source_span);
         // Get parent scope type BEFORE pushing annotation symbol table.
         let parent_scope_type = self.current_symbol_table().typ;
-        let annotations = Self::collect_annotations(body, parent_scope_type);
-        let simple_annotation_count = annotations
-            .iter()
-            .filter(|(stmt, _)| stmt.simple && matches!(stmt.target.as_ref(), ast::Expr::Name(_)))
-            .count();
-
-        if simple_annotation_count == 0 {
+        let deferred = mem::take(&mut self.current_code_info().deferred_annotations);
+        if deferred.is_empty() {
             return Ok(false);
         }
-
-        // Check if we have conditional annotations
-        let has_conditional = self.current_symbol_table().has_conditional_annotations;
 
         // Try to push annotation symbol table from current scope
         if !self.push_current_annotation_symbol_table() {
@@ -5470,41 +5449,35 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(loc);
         emit!(self, Instruction::BuildMap { count: 0 });
 
-        let mut conditional_idx = 0usize;
-        for (stmt, is_conditional) in annotations {
-            let ast::StmtAnnAssign {
-                target,
-                annotation,
-                simple,
-                ..
-            } = stmt;
-            let simple_name = if *simple {
-                match target.as_ref() {
-                    ast::Expr::Name(ast::ExprName { id, .. }) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            if simple_name.is_none() {
-                if !self.future_annotations {
-                    self.compile_annotation_for_symbol_cursor_only(annotation)?;
-                }
-                continue;
+        // Symbol-table children were collected in lexical AST order, but
+        // codegen visits else/except in a different order and can revisit
+        // finally suites. Keep each expression's own lexical cursor snapshot.
+        let mut lexical_annotations = IndexMap::default();
+        for stmt in Self::collect_annotations(body) {
+            if stmt.simple
+                && let ast::Expr::Name(ast::ExprName { id, .. }) = stmt.target.as_ref()
+            {
+                lexical_annotations.insert(
+                    DeferredAnnotationKey::from(stmt),
+                    (stmt, id, self.current_symbol_table_cursors()),
+                );
             }
+            self.consume_skipped_nested_scopes_in_expr(&stmt.annotation)?;
+        }
 
-            let not_set_block = (has_conditional && is_conditional).then(|| self.new_block());
-            let not_set_label = (!has_conditional || !is_conditional)
+        for (key, conditional_index) in deferred {
+            let (stmt, name, cursors) = lexical_annotations[&key];
+            self.set_symbol_table_cursors(cursors);
+            let not_set_block = conditional_index.map(|_| self.new_block());
+            let not_set_label = conditional_index
+                .is_none()
                 .then(|| self.current_code_info().new_instr_sequence_label());
-            let name = simple_name.expect("missing simple annotation name");
 
-            if let Some(not_set_block) = not_set_block {
+            if let Some((not_set_block, index)) = not_set_block.zip(conditional_index) {
                 self.set_source_node(stmt.range, &stmt.node_index);
                 self.emit_load_const(ConstantData::Integer {
-                    value: conditional_idx.into(),
+                    value: index.into(),
                 });
-                conditional_idx += 1;
                 if parent_scope_type == CompilerScope::Class {
                     let idx = self.get_free_var_index("__conditional_annotations__");
                     emit!(self, Instruction::LoadDeref { i: idx });
@@ -5526,7 +5499,7 @@ impl<'warnings> Compiler<'warnings> {
                 );
             }
 
-            self.compile_annotation(annotation)?;
+            self.compile_annotation(&stmt.annotation)?;
             self.set_source_node(stmt.range, &stmt.node_index);
             emit!(self, Instruction::Copy { i: 2 });
             self.emit_load_const(ConstantData::Str {
@@ -8218,12 +8191,12 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_annotated_assign(
         &mut self,
-        target: &ast::Expr,
-        annotation: &ast::Expr,
-        value: Option<&ast::Expr>,
-        simple: bool,
+        stmt: &ast::StmtAnnAssign,
         loc: CompilerSourceSpan,
     ) -> CompileResult<()> {
+        let target = stmt.target.as_ref();
+        let annotation = stmt.annotation.as_ref();
+        let value = stmt.value.as_deref();
         // Perform the actual assignment first
         if let Some(value) = value {
             self.compile_expression(value)?;
@@ -8231,7 +8204,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // If we have a simple name in module or class scope, store annotation
-        if simple
+        if stmt.simple
             && !self.ctx.in_func()
             && let ast::Expr::Name(ast::ExprName { id, .. }) = target
         {
@@ -8257,32 +8230,33 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(loc);
                 emit!(self, Instruction::StoreSubscr);
             } else {
-                // PEP 649: Handle conditional annotations
-                if self.current_symbol_table().has_conditional_annotations {
-                    let scope_type = self.current_symbol_table().typ;
-                    let in_conditional_block = self.current_code_info().in_conditional_block > 0;
-                    let is_conditional =
-                        matches!(scope_type, CompilerScope::Module) || in_conditional_block;
+                let scope_type = self.current_symbol_table().typ;
+                let conditional = self.current_symbol_table().has_conditional_annotations
+                    && (scope_type == CompilerScope::Module
+                        || self.current_code_info().in_conditional_block > 0);
+                let code = self.current_code_info();
+                let conditional_index = conditional.then(|| {
+                    let index = code.next_conditional_annotation_index;
+                    code.next_conditional_annotation_index += 1;
+                    index
+                });
+                code.deferred_annotations
+                    .push((DeferredAnnotationKey::from(stmt), conditional_index));
 
-                    if is_conditional {
-                        let code_info = self.current_code_info();
-                        let annotation_index = code_info.next_conditional_annotation_index;
-                        code_info.next_conditional_annotation_index += 1;
-
-                        self.restore_source_span(loc);
-                        if matches!(scope_type, CompilerScope::Class) {
-                            let i = self.get_cell_var_index("__conditional_annotations__");
-                            emit!(self, Instruction::LoadDeref { i });
-                        } else {
-                            let namei = self.name("__conditional_annotations__");
-                            emit!(self, Instruction::LoadName { namei });
-                        }
-                        self.emit_load_const(ConstantData::Integer {
-                            value: annotation_index.into(),
-                        });
-                        emit!(self, Instruction::SetAdd { i: 1 });
-                        emit!(self, Instruction::PopTop);
+                if let Some(index) = conditional_index {
+                    self.restore_source_span(loc);
+                    if scope_type == CompilerScope::Class {
+                        let i = self.get_cell_var_index("__conditional_annotations__");
+                        emit!(self, Instruction::LoadDeref { i });
+                    } else {
+                        let namei = self.name("__conditional_annotations__");
+                        emit!(self, Instruction::LoadName { namei });
                     }
+                    self.emit_load_const(ConstantData::Integer {
+                        value: index.into(),
+                    });
+                    emit!(self, Instruction::SetAdd { i: 1 });
+                    emit!(self, Instruction::PopTop);
                 }
             }
         }
@@ -31020,6 +30994,56 @@ class C:
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>(),
             vec!["int"]
+        );
+    }
+
+    #[test]
+    fn deferred_try_annotations_follow_emission_order_like_cpython() {
+        let code = compile_exec(
+            "\
+try:
+    if flag: raise ValueError()
+    a: 'body'
+except ValueError:
+    b: 'handler'
+else:
+    c: 'otherwise'
+finally:
+    d: 'cleanup'
+e: 'after'
+",
+        );
+        let annotate = find_code(&code, "__annotate__").expect("missing annotation helper");
+        let emitted = annotate
+            .instructions
+            .iter()
+            .filter_map(|unit| match unit.op {
+                Instruction::LoadConst { consti } => {
+                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
+                    match &annotate.constants[consti.get(arg)] {
+                        ConstantData::Str { value } => value.as_str().ok(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            emitted,
+            [
+                "body",
+                "a",
+                "otherwise",
+                "c",
+                "handler",
+                "b",
+                "cleanup",
+                "d",
+                "cleanup",
+                "d",
+                "after",
+                "e"
+            ],
         );
     }
 
