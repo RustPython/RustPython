@@ -3581,17 +3581,20 @@ impl<'warnings> Compiler<'warnings> {
                     );
                     emit!(self, Instruction::ImportName { namei });
                     if let Some(alias) = &name.asname {
-                        let parts: Vec<&str> = name.name.split('.').skip(1).collect();
-                        for (i, part) in parts.iter().enumerate() {
-                            let namei = self.name(part);
+                        let mut parts = name.name.split('.').skip(1).peekable();
+                        let dotted = parts.peek().is_some();
+                        while let Some(part) = parts.next() {
+                            // codegen_import_as uses ADDOP_N for the raw module
+                            // attribute. Only the local binding is mangled.
+                            let namei = self.get_global_name_index(part);
                             emit!(self, Instruction::ImportFrom { namei });
-                            if i < parts.len() - 1 {
+                            if parts.peek().is_some() {
                                 emit!(self, Instruction::Swap { i: 2 });
                                 emit!(self, Instruction::PopTop);
                             }
                         }
                         self.store_name(alias.id())?;
-                        if !parts.is_empty() {
+                        if dotted {
                             emit!(self, Instruction::PopTop);
                         }
                     } else {
@@ -19008,6 +19011,27 @@ def f(close):
             Some(ir::NO_LOCATION_OVERRIDE),
             "CPython codegen_stmt_expr() emits interactive PRINT cleanup POP_TOP at NO_LOCATION"
         );
+    }
+
+    #[test]
+    fn dotted_import_alias_mangles_the_binding_but_not_module_attributes() {
+        let code =
+            compile_exec("class C:\n    import a.__b.__c as __d\n    from a import __b as __e\n");
+        let class_code = find_code(&code, "C").expect("missing class code");
+        let attrs = class_code
+            .instructions
+            .iter()
+            .filter_map(|unit| {
+                let Instruction::ImportFrom { namei } = unit.op else {
+                    return None;
+                };
+                let index = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                Some(class_code.names[index].as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attrs, ["__b", "__c", "_C__b"]);
+        assert!(class_code.names.iter().any(|name| name.as_str() == "_C__d"));
+        assert!(class_code.names.iter().any(|name| name.as_str() == "_C__e"));
     }
 
     #[test]
