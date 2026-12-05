@@ -717,7 +717,7 @@ pub(crate) fn reset_weakref_locks_after_fork() {
 // === WeakRefList: inline on every object (tp_weaklist) ===
 
 #[repr(C)]
-pub(super) struct WeakRefList {
+pub(crate) struct WeakRefList {
     /// Head of the intrusive doubly-linked list of weakrefs.
     head: PyAtomic<*mut Py<PyWeak>>,
     /// Cached generic weakref (no callback, exact weakref type).
@@ -779,7 +779,7 @@ impl WeakRefList {
     }
 
     /// get_or_create_weakref
-    fn add(
+    pub(crate) fn add(
         &self,
         obj: &PyObject,
         cls: PyTypeRef,
@@ -812,6 +812,7 @@ impl WeakRefList {
         let weak_payload = PyWeak {
             pointers: Pointers::new(),
             wr_object: Radium::new(ptr::null_mut()),
+            list: NonNull::from(self),
             weakrefs_lock: weakref_lock::select(obj as *const PyObject as usize),
             callback: UnsafeCell::new(callback),
             hash: Radium::new(crate::common::hash::SENTINEL),
@@ -1009,6 +1010,22 @@ impl WeakRefList {
         callbacks
     }
 
+    /// `_PyStaticType_ClearWeakRefs` / `_PyWeakref_ClearRef`: unlink every
+    /// node and null `wr_object` without taking or running callbacks.
+    pub(crate) fn clear_refs_no_callbacks(&self) {
+        self.generic.store(ptr::null_mut(), Ordering::Relaxed);
+        let mut current = NonNull::new(self.head.load(Ordering::Relaxed));
+        while let Some(node) = current {
+            let next = unsafe { WeakLink::pointers(node).as_ref().get_next() };
+            let wr = unsafe { node.as_ref() };
+            unsafe { unlink_weakref(self, node) };
+            wr.payload
+                .wr_object
+                .store(ptr::null_mut(), Ordering::Release);
+            current = next;
+        }
+    }
+
     /// Unlink remaining weakrefs without invoking or releasing callbacks.
     fn clear_for_gc(&self, obj: &PyObject) {
         let _lock = weakref_lock::lock(obj as *const PyObject as usize);
@@ -1092,6 +1109,11 @@ pub struct PyWeak {
     /// Direct pointer to the referent object, null when dead.
     /// Equivalent to wr_object in PyWeakReference.
     wr_object: PyAtomic<*mut PyObject>,
+    /// List this node was inserted into: the referent header, or
+    /// `&slot.weaklist` for a static type. Drop may run with a different
+    /// current interpreter, or none, so unlinking must not re-look up the
+    /// list from the referent.
+    list: NonNull<WeakRefList>,
     /// Handle to the original static referent stripe, like CPython's
     /// weakrefs_lock. The same stripe protects the callback even after
     /// wr_object becomes null and the referent is freed.
@@ -1176,9 +1198,7 @@ impl PyWeak {
             return;
         }
 
-        let obj = unsafe { &*obj_ptr };
-        // Safety: if a weakref exists pointing to this object, weakref prefix must be present
-        let wrl = obj.0.weakref_list_ref().unwrap();
+        let wrl = unsafe { self.list.as_ref() };
 
         // Compute our Py<PyWeak> node pointer from payload address
         let node_ptr = unsafe { NonNull::new_unchecked(Py::from_payload_ptr(self).cast_mut()) };
@@ -1753,12 +1773,43 @@ impl PyObjectRef {
     }
 }
 
+/// This interpreter's `managed_static_type_state.tp_weaklist`.
+/// No current VM and a static type: no list (never the object header).
+fn static_type_weaklist(index: u32, vm: Option<&VirtualMachine>) -> Option<&WeakRefList> {
+    if let Some(vm) = vm {
+        return Some(&vm.state.types.slot(index).weaklist);
+    }
+    let ptr = crate::vm::thread::try_with_current_vm(|vm| {
+        core::ptr::from_ref(&vm.state.types.slot(index).weaklist)
+    })?;
+    // SAFETY: buckets are never moved or freed until `StaticTypesState` drops.
+    // A successful current-VM lookup means this thread is attached to that
+    // interpreter for the rest of the caller.
+    Some(unsafe { &*ptr })
+}
+
 impl PyObject {
-    /// Returns the WeakRefList if the type supports weakrefs (HAS_WEAKREF).
-    /// The WeakRefList is stored as a separate prefix before Py,
-    /// independent from ObjExt (dict/slots).
-    #[inline(always)]
+    /// `_PyObject_GET_WEAKREFS_LISTPTR`: static types use this interpreter's
+    /// `slot.weaklist`; everything else uses the object header.
+    #[inline]
     fn weak_ref_list(&self) -> Option<&WeakRefList> {
+        self.weak_ref_list_for(None)
+    }
+
+    /// Same as `weak_ref_list`, using `vm.state.types` instead of TLS.
+    #[inline]
+    fn weak_ref_list_vm<'a>(&'a self, vm: &'a VirtualMachine) -> Option<&'a WeakRefList> {
+        self.weak_ref_list_for(Some(vm))
+    }
+
+    #[inline]
+    fn weak_ref_list_for<'a>(&'a self, vm: Option<&'a VirtualMachine>) -> Option<&'a WeakRefList> {
+        if let Some(typ) = PyType::check(self) {
+            let index = typ.static_type_index.load(Ordering::Relaxed);
+            if index != 0 {
+                return static_type_weaklist(index, vm);
+            }
+        }
         self.0.weakref_list_ref()
     }
 
@@ -1819,7 +1870,7 @@ impl PyObject {
         let cls_is_weakref = typ.is(vm.ctx.types.weakref_type);
         let cls_is_weakproxy =
             typ.is(vm.ctx.types.weakproxy_type) || typ.is(vm.ctx.types.weakcallableproxy_type);
-        let wrl = self.weak_ref_list().ok_or_else(|| {
+        let wrl = self.weak_ref_list_vm(vm).ok_or_else(|| {
             vm.new_type_error(format!(
                 "cannot create weak reference to '{}' object",
                 self.class().name()
@@ -2245,7 +2296,12 @@ impl PyObject {
         // GC clears callback-bearing weakrefs before finalizers and the rest later,
         // but for direct deallocation (drop_slow_inner), we need to allow the finalizer
         // to run without triggering use-after-free from WeakRefList operations.
-        if let Some(wrl) = self.weak_ref_list() {
+        // `_PyObject_GET_WEAKREFS_LISTPTR_FROM_OFFSET`: static types are immortal.
+        debug_assert!(
+            PyType::check(self)
+                .is_none_or(|typ| typ.static_type_index.load(Ordering::Relaxed) == 0)
+        );
+        if let Some(wrl) = self.0.weakref_list_ref() {
             wrl.clear(self);
         }
 
@@ -2385,7 +2441,12 @@ impl PyObject {
         &self,
         is_unreachable: &impl Fn(&Self) -> bool,
     ) -> Vec<(PyRef<PyWeak>, PyObjectRef)> {
-        if let Some(wrl) = self.weak_ref_list() {
+        // `_PyObject_GET_WEAKREFS_LISTPTR_FROM_OFFSET`: static types are untracked.
+        debug_assert!(
+            PyType::check(self)
+                .is_none_or(|typ| typ.static_type_index.load(Ordering::Relaxed) == 0)
+        );
+        if let Some(wrl) = self.0.weakref_list_ref() {
             wrl.clear_for_gc_collect_callbacks(self, is_unreachable)
         } else {
             vec![]
@@ -2398,7 +2459,12 @@ impl PyObject {
         if let Some(weakref) = self.downcast_ref::<PyWeak>() {
             weakref.clear_ref();
         }
-        if let Some(wrl) = self.weak_ref_list() {
+        // `_PyObject_GET_WEAKREFS_LISTPTR_FROM_OFFSET`: static types are untracked.
+        debug_assert!(
+            PyType::check(self)
+                .is_none_or(|typ| typ.static_type_index.load(Ordering::Relaxed) == 0)
+        );
+        if let Some(wrl) = self.0.weakref_list_ref() {
             wrl.clear_for_gc(self);
         }
     }
@@ -3778,6 +3844,7 @@ mod tests {
                     PyWeak {
                         pointers: Pointers::new(),
                         wr_object: Radium::new(ptr::null_mut()),
+                        list: NonNull::dangling(),
                         weakrefs_lock: weakref_lock::select(
                             target.as_object() as *const PyObject as usize
                         ),

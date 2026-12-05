@@ -925,6 +925,7 @@ impl VirtualMachine {
         vm.state.types.clear_subclasses();
         vm.state.types.cache.clear();
         vm.state.types.clear_attributes();
+        vm.state.types.clear_weakrefs();
 
         flush_status
     }
