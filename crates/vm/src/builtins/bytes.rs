@@ -597,7 +597,10 @@ impl PyRef<PyBytes> {
     #[pymethod]
     fn replace(self, options: ByteInnerReplaceOptions, vm: &VirtualMachine) -> PyResult<Self> {
         Ok(match self.inner.replace(options, vm)? {
-            alloc::borrow::Cow::Borrowed(result) => self.result_from_slice(result, vm),
+            alloc::borrow::Cow::Borrowed(_) if self.class().is(vm.ctx.types.bytes_type) => self,
+            alloc::borrow::Cow::Borrowed(result) => vm
+                .ctx
+                .new_bytes(crate::bytes_inner::copy_replace_output(result, vm)?),
             alloc::borrow::Cow::Owned(result) => vm.ctx.new_bytes(result),
         })
     }
