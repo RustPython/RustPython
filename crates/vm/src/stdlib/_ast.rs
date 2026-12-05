@@ -1932,7 +1932,11 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
                 CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
             );
         }
-        if let Some(error) = rustpython_compiler::normalize_starred_slice_parse_error(&parsed) {
+        if let Some(error) = rustpython_compiler::normalize_starred_slice_parse_error(&parsed)
+            .or_else(|| {
+                rustpython_compiler::normalize_starred_named_assignment_parse_error(&parsed)
+            })
+        {
             let compile_mode = match mode {
                 parser::Mode::Expression => rustpython_compiler::Mode::Eval,
                 _ if interactive => rustpython_compiler::Mode::Single,

@@ -1436,12 +1436,43 @@ fn first_parse_error(
     })
     .or_else(|| normalize_raise_parse_error(&parsed))
     .or_else(|| normalize_starred_slice_parse_error(&parsed))
+    .or_else(|| normalize_starred_named_assignment_parse_error(&parsed))
     .unwrap_or_else(|| first.clone());
     let mut error = CompileError::from_ruff_parse_error(normalized, source_file, mode);
     if after_syntax_error && let CompileError::Parse(error) = &mut error {
         error.is_unclosed_string = false;
     }
     Err(error)
+}
+
+/// Preserve CPython's location for a walrus following a starred operand.
+pub fn normalize_starred_named_assignment_parse_error(
+    parsed: &parser::Parsed<ast::Mod>,
+) -> Option<parser::ParseError> {
+    let [error] = parsed.errors() else {
+        return None;
+    };
+    if !matches!(
+        error.error,
+        ParseErrorType::InvalidNamedAssignmentTarget(parser::ExpressionKind::Starred)
+    ) || !parsed.unsupported_syntax_errors().is_empty()
+    {
+        return None;
+    }
+    // CPython's star_named_expression accepts a bitwise-or operand. The
+    // enclosing production rejects the following := before attempting to
+    // compile an assignment to the recovery node that Ruff builds.
+    let walrus = parsed.tokens().iter().find(|token| {
+        token.start() >= error.location.end()
+            && !matches!(
+                token.kind(),
+                TokenKind::Comment | TokenKind::NonLogicalNewline
+            )
+    })?;
+    (walrus.kind() == TokenKind::ColonEqual).then(|| parser::ParseError {
+        error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+        location: walrus.range(),
+    })
 }
 
 /// Recover CPython's invalid_starred_expression diagnostic when a grouped
@@ -3745,6 +3776,31 @@ a = 0xFFFFFFFFFFFFFFFFFFFFFFFF
 "#;
         let compiled = compile(code, Mode::Exec, "<>", CompileOpts::default());
         dbg!(compiled.expect("compile error"));
+    }
+
+    #[test]
+    fn starred_named_assignment_points_at_walrus() {
+        for source in [
+            "[*target := value]",
+            "(0, *target := value,)",
+            "{*(target) := value}",
+            "f(*target.attr := value)",
+            "x[*target := value]",
+            "[*target := value for value in iterable]",
+        ] {
+            let err = compile(source, Mode::Exec, "<test>", CompileOpts::default())
+                .expect_err("invalid starred assignment target");
+            let CompileError::Parse(err) = err else {
+                panic!("expected a parser error: {err:?}");
+            };
+            let start = TextSize::from(u32::try_from(source.find(":=").unwrap()).unwrap());
+            assert_eq!(err.error.to_string(), "invalid syntax", "{source}");
+            assert_eq!(
+                err.raw_location,
+                ruff_text_size::TextRange::at(start, TextSize::from(2)),
+                "{source}"
+            );
+        }
     }
 
     #[test]
