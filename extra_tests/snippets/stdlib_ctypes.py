@@ -1981,3 +1981,223 @@ if _sys.platform == "win32":
         assert ctypes.get_last_error() == -(1 << 31)
     finally:
         ctypes.set_last_error(original)
+
+
+# Tests for argtypes validation and custom converters (Issue #8341)
+@ctypes.CFUNCTYPE(None, ctypes.c_uint)
+def test_cfunc(val):
+    pass
+
+
+class ValidConverter:
+    called = 0
+
+    @classmethod
+    def from_param(cls, val):
+        cls.called += 1
+        return int(val)
+
+
+class InvalidConverter:
+    pass
+
+
+class Adapter:
+    def __init__(self):
+        self.called = 0
+
+    def from_param(self, val):
+        self.called += 1
+        return int(val)
+
+
+class FailingConverter:
+    @classmethod
+    def from_param(cls, val):
+        raise ValueError("failing conversion")
+
+
+# 1. Assignment validation: sequence item lacking from_param
+try:
+    test_cfunc.argtypes = [InvalidConverter]
+except TypeError as e:
+    assert "item 1 in _argtypes_ has no from_param method" in str(e)
+else:
+    raise AssertionError("expected TypeError for item without from_param")
+
+# 2. Custom converter class in argtypes
+test_cfunc.argtypes = [ValidConverter]
+test_cfunc(10)
+assert ValidConverter.called == 1
+
+# 3. Custom converter instance in argtypes
+adapter = Adapter()
+test_cfunc.argtypes = [adapter]
+test_cfunc(20)
+assert adapter.called == 1
+
+# 4. Conversion failure wraps in ArgumentError without chaining __cause__
+test_cfunc.argtypes = [FailingConverter]
+try:
+    test_cfunc(30)
+except Exception as e:
+    assert type(e).__name__ == "ArgumentError"
+    assert "argument 1: ValueError: failing conversion" in str(e)
+    assert e.__cause__ is None
+else:
+    raise AssertionError("expected ArgumentError from failing converter")
+
+
+# 5. Cached converter resolved at assignment (mutating from_param afterwards does not affect calls)
+class MutatingConverter:
+    @classmethod
+    def from_param(cls, val):
+        return int(val)
+
+
+test_cfunc.argtypes = [MutatingConverter]
+MutatingConverter.from_param = None
+test_cfunc(40)
+
+# 6. In-place mutation of assigned argtypes list does not affect converters
+assigned_list = [ctypes.c_uint]
+test_cfunc.argtypes = assigned_list
+assigned_list.append(ctypes.c_int)
+# Function call uses converters resolved at assignment (1 argument);
+# getter returns the original list object
+test_cfunc(50)
+assert test_cfunc.argtypes == assigned_list
+assert test_cfunc.argtypes is assigned_list
+
+
+# 7. Callback construction accepts any object and does not query from_param
+class CallbackArgType(ctypes.c_int):
+    @classmethod
+    def from_param(cls, val):
+        raise RuntimeError("should not be called during callback construction")
+
+
+CB = ctypes.CFUNCTYPE(None, CallbackArgType)
+cb_inst = CB(lambda x: None)
+
+
+class AnyArg:
+    def from_param(self, val):
+        return val
+
+
+CB_any = ctypes.CFUNCTYPE(None, AnyArg())
+cb_any = CB_any(lambda x: None)
+
+
+# 8. Prototype with class-level _argtypes_ resolves converters when prototype type is created
+class ProtoConverter:
+    called = 0
+
+    @classmethod
+    def from_param(cls, val):
+        cls.called += 1
+        return int(val)
+
+
+Proto = ctypes.CFUNCTYPE(None, ProtoConverter)
+# Invalidate from_param before any instance is constructed
+ProtoConverter.from_param = None
+
+# Case A: constructed from function address
+proto_func = Proto(ctypes.cast(test_cfunc, ctypes.c_void_p).value)
+proto_func(60)
+assert ProtoConverter.called == 1
+
+# Case B: constructed via ctypes.cast (into_view / from_cdata path)
+proto_cast = ctypes.cast(test_cfunc, Proto)
+proto_cast(70)
+assert ProtoConverter.called == 2
+
+# 9. Reset argtypes
+test_cfunc.argtypes = [ctypes.c_uint]
+test_cfunc(0)
+
+# 10. Windows-specific test for Issue #8341: custom converter returning a Structure
+if _sys.platform == "win32":
+    from ctypes import wintypes
+
+    class WindowsCoordinates(tuple):
+        col: int
+        row: int
+
+        @classmethod
+        def from_param(cls, value):
+            return wintypes._COORD(value[0], value[1])
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    fill_char = kernel32.FillConsoleOutputCharacterW
+    fill_char.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_wchar,
+        wintypes.DWORD,
+        WindowsCoordinates,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    fill_char.restype = wintypes.BOOL
+
+    # Call with dummy handle; should fail with 0 (invalid handle) rather than
+    # crashing with "TypeError: Unsupported argument type".
+    written = wintypes.DWORD()
+    ret = fill_char(
+        wintypes.HANDLE(0),
+        " ",
+        1,
+        WindowsCoordinates((0, 0)),
+        ctypes.byref(written),
+    )
+    assert ret == 0
+
+
+# 11. Passing a larger Structure/Union subclass preserves the declared base layout
+class _AggregateBase(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_int)]
+
+
+class _AggregateSub(_AggregateBase):
+    _fields_ = [("b", ctypes.c_longlong), ("c", ctypes.c_longlong)]
+
+
+class _UnionBase(ctypes.Union):
+    _fields_ = [("a", ctypes.c_int)]
+
+
+class _UnionSub(_UnionBase):
+    _fields_ = [("b", ctypes.c_longlong * 4)]
+
+
+_agg_sub = _AggregateSub(10, 20, 30)
+assert _AggregateBase.from_param(_agg_sub) is _agg_sub
+_union_sub = _UnionSub()
+_union_sub.a = 7
+assert _UnionBase.from_param(_union_sub) is _union_sub
+
+if _sys.implementation.name == "rustpython":
+    # CPython passes the subclass's ffi_type, which mismatches the base layout on x64.
+    class _AggregateBox:
+        def __init__(self, obj):
+            self._as_parameter_ = obj
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, _AggregateBase, ctypes.c_int)
+    def _agg_cb(base_val, x):
+        return base_val.a * 100 + x
+
+    assert _agg_cb(_agg_sub, 42) == 1042
+    assert _agg_cb(_AggregateBox(_agg_sub), 42) == 1042
+
+    _agg_func = ctypes.CFUNCTYPE(ctypes.c_int)(
+        ctypes.cast(_agg_cb, ctypes.c_void_p).value
+    )
+    _agg_func.argtypes = [_AggregateBase, ctypes.c_int]
+    assert _agg_func(_agg_sub, 42) == 1042
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, _UnionBase, ctypes.c_int)
+    def _union_cb(base_val, x):
+        return base_val.a * 100 + x
+
+    assert _union_cb(_union_sub, 99) == 799
