@@ -1,4 +1,8 @@
-use core::ops::{Deref, DerefMut, Index, IndexMut};
+use core::{
+    fmt,
+    num::NonZeroU32,
+    ops::{Deref, DerefMut, Index, IndexMut},
+};
 
 use crate::{IndexMap, IndexSet, error::InternalError};
 use malachite_bigint::BigInt;
@@ -267,8 +271,13 @@ pub struct CodeUnitMetadata {
 }
 // use rustpython_parser_core::source_code::{LineNumber, SourceLocation};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct BlockIdx(u32);
+/// Index of a [`Block`] in [`Blocks`].
+///
+/// Stored as `index + 1` so that `Option<BlockIdx>` has the same size as `BlockIdx`.
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct BlockIdx(NonZeroU32);
+
+const _: () = assert!(size_of::<Option<BlockIdx>>() == size_of::<u32>());
 
 impl BlockIdx {
     /// The first block, which is also the CFG entry block.
@@ -276,26 +285,36 @@ impl BlockIdx {
 
     /// Creates a new instance of [`BlockIdx`] from a [`u32`].
     #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is [`u32::MAX`].
     pub const fn new(value: u32) -> Self {
-        Self(value)
+        Self(NonZeroU32::new(value.wrapping_add(1)).expect("BlockIdx overflow"))
     }
 
     /// Returns the inner [`u32`] value.
     #[must_use]
     pub const fn as_u32(self) -> u32 {
-        self.0
+        self.0.get() - 1
     }
 
     /// Returns the inner value as a [`usize`].
     #[must_use]
     pub const fn as_usize(self) -> usize {
-        self.0 as usize
+        self.as_u32() as usize
     }
 
     /// Returns the inner value as a [`usize`].
     #[must_use]
     pub const fn idx(self) -> usize {
         self.as_usize()
+    }
+}
+
+impl fmt::Debug for BlockIdx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BlockIdx").field(&self.as_u32()).finish()
     }
 }
 
@@ -3586,7 +3605,7 @@ impl Blocks {
     fn blocks_new_block(&mut self) -> crate::InternalResult<BlockIdx> {
         self.try_reserve(1)
             .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        let block_idx = BlockIdx(
+        let block_idx = BlockIdx::new(
             self.len()
                 .to_u32()
                 .ok_or(InternalError::MalformedControlFlowGraph)?,
@@ -3820,7 +3839,7 @@ fn instruction_sequence_label_map_push_unmapped_label(
     let label = instruction_sequence_new_label(seq);
     debug_assert_eq!(label.0, seq.next_free_label);
     instruction_sequence_label_map_register_label(map, label)?;
-    let block = BlockIdx(
+    let block = BlockIdx::new(
         map.block_labels
             .len()
             .to_u32()
