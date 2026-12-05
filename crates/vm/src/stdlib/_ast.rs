@@ -310,7 +310,7 @@ pub(super) fn node_object_to_ast_string(
     if cls.is(vm.ctx.types.str_type) || cls.is(vm.ctx.types.bytes_type) {
         Ok(obj)
     } else {
-        Err(vm.new_type_error("AST string must be of type str or bytes"))
+        Err(vm.new_type_error("AST string must be of type str"))
     }
 }
 
@@ -461,10 +461,6 @@ fn copy_ast_passthrough_fields(
             &["type_comment"]
         } else if is_node_instance(vm, target, pyast::NodeComprehension::static_type())? {
             &["is_async"]
-        } else if is_node_instance(vm, target, pyast::NodeExprConstant::static_type())? {
-            &["kind"]
-        } else if is_node_instance(vm, target, pyast::NodeExprInterpolation::static_type())? {
-            &["str"]
         } else if is_node_instance(vm, target, pyast::NodeStmtImport::static_type())?
             || is_node_instance(vm, target, pyast::NodeStmtImportFrom::static_type())?
         {
@@ -997,31 +993,6 @@ fn type_comment_parse_error(
         is_unclosed_bracket: false,
         is_unclosed_string: false,
         eof_token: None,
-    }
-    .into()
-}
-
-#[cfg(feature = "codegen")]
-fn future_feature_compile_error(
-    source_file: &SourceFile,
-    error: codegen::preprocess::FutureFeatureError,
-) -> CompileError {
-    let source_code = source_file.to_source_code();
-    let location = source_code.source_location(error.range.start(), PositionEncoding::Utf8);
-    let end_location = source_code.source_location(error.range.end(), PositionEncoding::Utf8);
-    let error = match error.kind {
-        codegen::preprocess::FutureFeatureErrorKind::InvalidFeature(feature) => {
-            codegen::error::CodegenErrorType::InvalidFutureFeature(feature)
-        }
-        codegen::preprocess::FutureFeatureErrorKind::InvalidBraces => {
-            codegen::error::CodegenErrorType::InvalidFutureBraces
-        }
-    };
-    codegen::error::CodegenError {
-        location: Some(location),
-        end_location: Some(end_location),
-        error,
-        source_path: source_file.name().to_owned(),
     }
     .into()
 }
@@ -1870,6 +1841,7 @@ fn empty_arguments_object(vm: &VirtualMachine) -> PyObjectRef {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptionRef>>(
     vm: &VirtualMachine,
+    runtime: Option<&crate::unicode_names::ParserUnicodeNames<'_>>,
     source: &str,
     filename: &str,
     mode: parser::Mode,
@@ -1884,7 +1856,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     mut emit_warning: impl FnMut(usize, char) -> Result<(), E>,
 ) -> Result<PyObjectRef, E> {
     let source_file = SourceFileBuilder::new(filename.to_owned(), source.to_owned()).finish();
-    let mut options = parser::ParseOptions::from(mode);
+    let mut options = parser::ParseOptions::from(if interactive {
+        parser::Mode::Single
+    } else {
+        mode
+    })
+    .with_dont_imply_dedent(dont_imply_dedent);
     let target_version = target_version.unwrap_or(ast::PythonVersion::PY315);
     if let Some(error) = feature_version_syntax_error(source, &source_file, target_version) {
         return Err(error.into());
@@ -1896,7 +1873,11 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         explicit_future_features.contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
     );
     rustpython_compiler::pre_parse_source_error(&source_file)?;
-    let parsed = parser::parse_unchecked(barry_source.source(), options);
+    let parsed = rustpython_compiler::parse_guarded(
+        barry_source.source(),
+        options,
+        runtime.map(|runtime| runtime as &dyn parser::ParseRuntime),
+    );
     let type_comment_source =
         type_comments.then(|| TypeCommentSource::new(source, parsed.tokens()));
     let mut type_comment_error = type_comment_source
@@ -1938,9 +1919,64 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         {
             return Err(error.into());
         }
-        let parse_error = errors[0].clone();
-        if let Some(error) = barry_source.diagnostic(Some(&parse_error), &source_file) {
+        if let Some(error) = barry_source.diagnostic(Some(&errors[0]), &source_file) {
             return Err(error.into());
+        }
+        if let Some(error) = rustpython_compiler::normalize_raise_parse_error(&parsed) {
+            let compile_mode = if interactive {
+                rustpython_compiler::Mode::Single
+            } else {
+                rustpython_compiler::Mode::Exec
+            };
+            return Err(
+                CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
+            );
+        }
+        if let Some(error) = rustpython_compiler::normalize_starred_slice_parse_error(&parsed) {
+            let compile_mode = match mode {
+                parser::Mode::Expression => rustpython_compiler::Mode::Eval,
+                _ if interactive => rustpython_compiler::Mode::Single,
+                _ => rustpython_compiler::Mode::Exec,
+            };
+            return Err(
+                CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
+            );
+        }
+        let parse_error = errors[0].clone();
+        // Interactive EOF diagnostics must preserve the real last line and
+        // let the common compiler path distinguish token from tokenizer locations.
+        let interactive_eof = interactive
+            && parse_error.location.start().to_usize() >= source.len()
+            && !matches!(parse_error.error, parser::ParseErrorType::Lexical(_));
+        if interactive_eof
+            || matches!(
+                parse_error.error,
+                parser::ParseErrorType::InvalidInteractiveInput
+            )
+        {
+            return Err(CompileError::from_ruff_parse_error(
+                parse_error,
+                &source_file,
+                rustpython_compiler::Mode::Single,
+            )
+            .into());
+        }
+        if matches!(
+            parse_error.error,
+            parser::ParseErrorType::InvalidYieldExpressionUsage
+                | parser::ParseErrorType::InvalidLambdaExpressionUsage
+        ) {
+            let compile_mode = match mode {
+                parser::Mode::Expression => rustpython_compiler::Mode::Eval,
+                _ if interactive => rustpython_compiler::Mode::Single,
+                _ => rustpython_compiler::Mode::Exec,
+            };
+            return Err(CompileError::from_ruff_parse_error(
+                parse_error,
+                &source_file,
+                compile_mode,
+            )
+            .into());
         }
         let range = text_range_to_source_range(&source_file, parse_error.location);
         return Err(CompileError::from(ParseError {
@@ -1958,13 +1994,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     if let Some(error) = barry_source.diagnostic(None, &source_file) {
         return Err(error.into());
     }
-    if dont_imply_dedent
-        && interactive
-        && let Some(error) = rustpython_compiler::dont_imply_dedent_source_error(&source_file)
-    {
-        return Err(error.into());
-    }
-
     // Preserve the depth guard before the recursive AST validation walk.
     rustpython_compiler::too_deeply_nested_error(
         parsed.syntax(),
@@ -2024,7 +2053,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     if let Some(error) = rustpython_compiler::leading_byte_order_mark_error(&source_file) {
         return Err(error.into());
     }
-    let mut top = parsed.into_syntax();
+    let mut top = parsed.into_checked_syntax();
     if let Some(error) = rustpython_compiler::unsupported_grammar_error(&top, &source_file) {
         return Err(error.into());
     }
@@ -2033,7 +2062,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     }
     #[cfg(feature = "codegen")]
     let future_features = codegen::preprocess::checked_future_features(&top)
-        .map_err(|err| future_feature_compile_error(&source_file, err))?;
+        .map_err(|err| CompileError::from(err.into_codegen_error(&source_file)))?;
     // Keep original literal spans: preprocessing can fold multiple source
     // literals into one node, but each has its own lexical diagnostic.
     match &top {
@@ -2049,26 +2078,36 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             )?;
         }
     }
+    let ast_context = AstSourceContext::for_parser_output(source_file.clone());
     #[cfg(feature = "codegen")]
     {
         let future_annotations = explicit_future_features
             .contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS)
             || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        if interactive && let ast::Mod::Module(module) = &mut top {
-            codegen::preprocess::preprocess_statements(
-                &mut module.body,
-                optimize,
-                future_annotations,
-                !optimized_ast,
-            );
-        } else {
-            codegen::preprocess::preprocess_mod(
-                &mut top,
-                optimize,
-                future_annotations,
-                !optimized_ast,
-            );
-        }
+        let preprocess = |locations: &mut rustpython_compiler_core::AstLocations| {
+            if interactive && let ast::Mod::Module(module) = &mut top {
+                codegen::preprocess::preprocess_statements_with_locations(
+                    &mut module.body,
+                    &source_file,
+                    optimize,
+                    future_annotations,
+                    !optimized_ast,
+                    locations,
+                )
+            } else {
+                codegen::preprocess::preprocess_mod_with_locations(
+                    &mut top,
+                    &source_file,
+                    optimize,
+                    future_annotations,
+                    !optimized_ast,
+                    locations,
+                )
+            }
+        };
+        ast_context
+            .preprocess_locations(preprocess)
+            .map_err(|error| ast_location_exception(vm, error))?;
     }
     #[cfg(not(feature = "codegen"))]
     {
@@ -2086,7 +2125,6 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         }),
         ast::Mod::Expression(e) => Mod::Expression(e),
     };
-    let ast_context = AstSourceContext::new(source_file.clone());
     let obj = top.ast_to_object(vm, &ast_context);
     if let Some(lines) = &type_comment_source
         && obj.class().is(pyast::NodeModModule::static_type())
@@ -2173,14 +2211,21 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
     let left = source[..split_at].trim();
     let right = source[split_at + 2..].trim();
 
-    let parse_expr = |expr_src: &str| -> Result<ast::Expr, CompileError> {
+    let runtime = crate::unicode_names::ParserUnicodeNames::new(vm);
+    let parse_expr = |expr_src: &str| -> Result<ast::Expr, E> {
         let source_file = SourceFileBuilder::new(filename.to_owned(), expr_src.to_owned()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse(expr_src, options).map_err(|parse_error| {
+        let parsed = rustpython_compiler::parse_guarded(expr_src, options, Some(&runtime));
+        if let Some(parse_error) = parsed.errors().first() {
+            if let Some(exception) =
+                vm.format_spec_decode_error(&parse_error.error, parse_error.location, expr_src)
+            {
+                return Err(exception.into());
+            }
             let range = text_range_to_source_range(&source_file, parse_error.location);
-            CompileError::from(ParseError {
-                error: parse_error.error,
+            return Err(CompileError::from(ParseError {
+                error: parse_error.error.clone(),
                 raw_location: parse_error.location,
                 location: range.start,
                 end_location: range.end,
@@ -2189,13 +2234,14 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
                 is_unclosed_string: false,
                 eof_token: None,
             })
-        })?;
+            .into());
+        }
         rustpython_compiler::too_deeply_nested_error(
             parsed.syntax(),
             &source_file,
             rustpython_compiler::CompileOpts::default().recursion_limit,
         )?;
-        let ast::Mod::Expression(expression) = parsed.into_syntax() else {
+        let ast::Mod::Expression(expression) = parsed.into_checked_syntax() else {
             unreachable!();
         };
         Ok(*expression.body)
@@ -2218,10 +2264,16 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
         let source_file = SourceFileBuilder::new(filename.to_owned(), call_source.clone()).finish();
         let options = parser::ParseOptions::from(parser::Mode::Expression)
             .with_target_version(target_version.unwrap_or(ast::PythonVersion::PY315));
-        let parsed = parser::parse(&call_source, options).map_err(|parse_error| {
+        let parsed = rustpython_compiler::parse_guarded(&call_source, options, Some(&runtime));
+        if let Some(parse_error) = parsed.errors().first() {
+            if let Some(exception) =
+                vm.format_spec_decode_error(&parse_error.error, parse_error.location, &call_source)
+            {
+                return Err(exception.into());
+            }
             let range = text_range_to_source_range(&source_file, parse_error.location);
-            CompileError::from(ParseError {
-                error: parse_error.error,
+            return Err(CompileError::from(ParseError {
+                error: parse_error.error.clone(),
                 raw_location: parse_error.location,
                 location: range.start,
                 end_location: range.end,
@@ -2230,13 +2282,14 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
                 is_unclosed_string: false,
                 eof_token: None,
             })
-        })?;
+            .into());
+        }
         rustpython_compiler::too_deeply_nested_error(
             parsed.syntax(),
             &source_file,
             rustpython_compiler::CompileOpts::default().recursion_limit,
         )?;
-        let ast::Mod::Expression(expression) = parsed.into_syntax() else {
+        let ast::Mod::Expression(expression) = parsed.into_checked_syntax() else {
             unreachable!();
         };
         let ast::Expr::Call(call) = *expression.body else {
@@ -2620,7 +2673,7 @@ pub(crate) fn preprocess_ast_object(
     let original_object = object.clone();
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text).finish();
-    let ast_context = AstSourceContext::new(source_file.clone());
+    let ast_context = AstSourceContext::for_ast_roundtrip(source_file.clone());
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let syntax_check_only = !optimized_ast;
@@ -2630,7 +2683,7 @@ pub(crate) fn preprocess_ast_object(
             let mut ast = ast::Mod::Module(module.module);
             let future_features =
                 codegen::preprocess::checked_future_features(&ast).map_err(|err| {
-                    vm.new_syntax_error(&future_feature_compile_error(&source_file, err), None)
+                    vm.new_syntax_error(&err.into_codegen_error(&source_file).into(), None)
                 })?;
             let future_annotations = explicit_future_annotations
                 || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
@@ -2638,6 +2691,7 @@ pub(crate) fn preprocess_ast_object(
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_mod_with_locations(
                         &mut ast,
+                        &source_file,
                         optimize,
                         future_annotations,
                         syntax_check_only,
@@ -2652,18 +2706,17 @@ pub(crate) fn preprocess_ast_object(
             Mod::Module(module)
         }
         Mod::Interactive(mut interactive) => {
-            let future_features = codegen::preprocess::checked_future_features_in_body(
-                &interactive.body,
-            )
-            .map_err(|err| {
-                vm.new_syntax_error(&future_feature_compile_error(&source_file, err), None)
-            })?;
+            let future_features =
+                codegen::preprocess::checked_future_features_in_body(&interactive.body).map_err(
+                    |err| vm.new_syntax_error(&err.into_codegen_error(&source_file).into(), None),
+                )?;
             let future_annotations = explicit_future_annotations
                 || future_features.contains(crate::bytecode::CodeFlags::FUTURE_ANNOTATIONS);
             ast_context
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_statements_with_locations(
                         &mut interactive.body,
+                        &source_file,
                         optimize,
                         future_annotations,
                         syntax_check_only,
@@ -2679,6 +2732,7 @@ pub(crate) fn preprocess_ast_object(
                 .preprocess_locations(|locations| {
                     codegen::preprocess::preprocess_mod_with_locations(
                         &mut ast,
+                        &source_file,
                         optimize,
                         explicit_future_annotations,
                         syntax_check_only,
@@ -2720,7 +2774,7 @@ pub(crate) fn rust_mod_from_object(
     }
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text).finish();
-    let ast_context = AstSourceContext::new(source_file.clone());
+    let ast_context = AstSourceContext::for_compiler_input(source_file.clone());
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let ast = match ast {
@@ -2756,7 +2810,7 @@ pub(crate) fn compile(
     let _ = module;
     let text = synthetic_source_from_ast_object(vm, &object)?;
     let source_file = SourceFileBuilder::new(filename.to_owned(), text.clone()).finish();
-    let ast_context = AstSourceContext::new(source_file);
+    let ast_context = AstSourceContext::for_compiler_input(source_file);
     let ast = Node::ast_from_object(vm, &ast_context, object)?;
     validate::validate_mod(vm, &ast)?;
     let ast = match ast {
@@ -2782,41 +2836,13 @@ pub(crate) fn compile(
     };
     #[cfg(feature = "parser")]
     let code = {
-        let source_path = filename.to_owned();
-        // A warning the filter escalates to an exception is stashed here so a
-        // non-SyntaxWarning category propagates unchanged, matching
-        // PyErr_ExceptionMatches(SyntaxWarning) in compiler_warn.
-        let escalated: core::cell::Cell<Option<crate::builtins::PyBaseExceptionRef>> =
-            core::cell::Cell::new(None);
-        let mut syntax_warning_handler = |location: SourceLocation, message: String| {
-            let fname = vm.ctx.new_str(source_path.as_str());
-            let message = vm.ctx.new_str(message);
-            crate::warn::warn_explicit(
-                Some(vm.ctx.exceptions.syntax_warning.to_owned()),
-                message.into(),
-                fname,
-                location.line.get(),
-                module.map(|module| module.to_owned().into()),
-                vm.ctx.none(),
-                None,
-                None,
-                vm,
-            )
-            .map_err(|exception| {
-                let message = exception.as_object().str(vm).map_or_else(
-                    |_| "compiler warning raised as an exception".to_owned(),
-                    |message| message.as_wtf8().to_string(),
-                );
-                let marker = codegen::error::CodegenError {
-                    location: Some(location),
-                    end_location: None,
-                    error: codegen::error::CodegenErrorType::SyntaxError(message),
-                    source_path: source_path.clone(),
-                };
-                escalated.set(Some(exception));
-                marker
-            })
-        };
+        let escalated = core::cell::Cell::new(None);
+        let filename = vm.ctx.new_str(filename);
+        let mut syntax_warning_handler = vm.codegen_syntax_warning_handler(
+            &filename,
+            module.map(AsObject::as_object),
+            &escalated,
+        );
         let result = codegen::compile::compile_ast_with_syntax_warning_handler(
             input,
             mode,
@@ -2824,9 +2850,7 @@ pub(crate) fn compile(
             Some(&mut syntax_warning_handler),
         );
         match escalated.take() {
-            Some(exception) if !exception.fast_isinstance(vm.ctx.exceptions.syntax_warning) => {
-                return Err(exception);
-            }
+            Some(exception) => return Err(exception),
             _ => result,
         }
     };

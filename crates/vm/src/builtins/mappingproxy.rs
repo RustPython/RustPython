@@ -109,7 +109,7 @@ impl PyMappingProxy {
     ) -> PyResult<Option<PyObjectRef>> {
         // Non-string and string-subclass keys retain their hash and equality
         // callbacks even when the namespace uses a native attributes map.
-        class.attributes.get_item_opt(key, vm)
+        class.namespace(vm).get_item_opt(key, vm)
     }
 
     pub fn __getitem__(&self, key: PyObjectRef, vm: &VirtualMachine) -> PyResult {
@@ -128,7 +128,7 @@ impl PyMappingProxy {
     fn to_object(&self, vm: &VirtualMachine) -> PyResult {
         Ok(match &self.mapping {
             MappingProxyInner::Mapping(d) => d.as_ref().to_owned(),
-            MappingProxyInner::Class(c) => c.attributes.to_dict(vm)?.into(),
+            MappingProxyInner::Class(c) => c.namespace(vm).to_dict(vm)?.into(),
         })
     }
 
@@ -150,15 +150,18 @@ impl PyMappingProxy {
     }
 }
 
-#[pyclass(with(
-    AsMapping,
-    Iterable,
-    Constructor,
-    AsSequence,
-    Hashable,
-    AsNumber,
-    Representable
-))]
+#[pyclass(
+    with(
+        AsMapping,
+        Iterable,
+        Constructor,
+        AsSequence,
+        Hashable,
+        AsNumber,
+        Representable
+    ),
+    flags(IMMUTABLETYPE)
+)]
 impl Py<PyMappingProxy> {
     #[pyslot]
     fn slot_richcompare(

@@ -45,7 +45,7 @@ pub mod sys {
         },
         convert::ToPyObject,
         frame::FrameObjectRef,
-        function::{FuncArgs, OptionalArg, PosArgs},
+        function::{ArgIntoFloat, FuncArgs, OptionalArg, PosArgs},
         stdlib::_warnings::warn,
         types::PyStructSequence,
         version,
@@ -224,9 +224,13 @@ pub mod sys {
 
     #[cfg(not(windows))]
     #[pyattr(name = "abiflags")]
-    const ABIFLAGS_ATTR: &str = "t"; // 't' for free-threaded (no GIL)
+    const ABIFLAGS_ATTR: &str = ABIFLAGS;
     // Internal constant used for sysconfigdata_name
     pub const ABIFLAGS: &str = "t";
+    pub(crate) const PLATLIBDIR: &str = match option_env!("RUSTPYTHON_PLATLIBDIR") {
+        Some(dir) => dir,
+        None => "lib",
+    };
     #[pyattr(name = "api_version")]
     const API_VERSION: u32 = 0x0; // what C api?
     #[pyattr(name = "copyright")]
@@ -286,7 +290,7 @@ pub mod sys {
     }
     #[pyattr]
     fn platlibdir(_vm: &VirtualMachine) -> &'static str {
-        option_env!("RUSTPYTHON_PLATLIBDIR").unwrap_or("lib")
+        PLATLIBDIR
     }
     #[pyattr]
     fn _stdlib_dir(vm: &VirtualMachine) -> PyObjectRef {
@@ -1103,7 +1107,10 @@ pub mod sys {
 
     #[pyattr]
     fn lazy_modules(vm: &VirtualMachine) -> PyObjectRef {
-        vm.state.lazy_imports.modules.clone().into()
+        vm.state
+            .lazy_imports
+            .modules()
+            .map_or_else(|| vm.ctx.none(), Into::into)
     }
 
     #[pyfunction]
@@ -1162,6 +1169,11 @@ pub mod sys {
     #[pyfunction]
     fn getrefcount(object: PyObjectRef) -> usize {
         object.strong_count()
+    }
+
+    #[pyfunction]
+    fn _is_immortal(op: PyObjectRef) -> bool {
+        op.is_immortal()
     }
 
     #[pyfunction]
@@ -1655,14 +1667,14 @@ pub mod sys {
         }
 
         // Remove __dict__ descriptor if present
-        r#type.attributes.remove(identifier!(vm, __dict__));
+        r#type.namespace(vm).remove(identifier!(vm, __dict__));
 
         // Remove __weakref__ descriptor if present
-        r#type.attributes.remove(identifier!(vm, __weakref__));
+        r#type.namespace(vm).remove(identifier!(vm, __weakref__));
 
         // Update slots to notify subclasses and recalculate cached values
-        r#type.update_slot::<true>(identifier!(vm, __dict__), &vm.ctx);
-        r#type.update_slot::<true>(identifier!(vm, __weakref__), &vm.ctx);
+        r#type.update_slot::<true>(identifier!(vm, __dict__), vm);
+        r#type.update_slot::<true>(identifier!(vm, __weakref__), vm);
 
         Ok(())
     }
@@ -1675,7 +1687,8 @@ pub mod sys {
 
     // TODO: vm.state.switch_interval is currently not used anywhere in the VM
     #[pyfunction]
-    fn setswitchinterval(interval: f64, vm: &VirtualMachine) -> PyResult<()> {
+    fn setswitchinterval(interval: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<()> {
+        let interval = interval.into_float();
         // Validate the interval parameter like CPython does
         if interval <= 0.0 {
             return Err(vm.new_value_error("switch interval must be strictly positive"));
@@ -1734,7 +1747,7 @@ pub mod sys {
     #[pystruct_sequence(name = "asyncgen_hooks", data = "AsyncgenHooksData")]
     pub(super) struct PyAsyncgenHooks;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyAsyncgenHooks {}
 
     #[pyfunction]
@@ -1821,7 +1834,7 @@ pub mod sys {
     #[pystruct_sequence(name = "flags", data = "FlagsData", no_attr)]
     pub(super) struct PyFlags;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl Py<PyFlags> {
         #[pyslot]
         fn slot_new(_cls: PyTypeRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
@@ -1873,7 +1886,7 @@ pub mod sys {
     pub(super) struct PyThreadInfo;
 
     #[cfg(feature = "threading")]
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyThreadInfo {}
 
     #[pystruct_sequence_data]
@@ -1910,7 +1923,7 @@ pub mod sys {
     #[pystruct_sequence(name = "float_info", data = "FloatInfoData", no_attr)]
     pub(super) struct PyFloatInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyFloatInfo {}
 
     #[pystruct_sequence_data]
@@ -1946,7 +1959,7 @@ pub mod sys {
     #[pystruct_sequence(name = "hash_info", data = "HashInfoData", no_attr)]
     pub(super) struct PyHashInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyHashInfo {}
 
     #[pystruct_sequence_data]
@@ -1969,7 +1982,7 @@ pub mod sys {
     #[pystruct_sequence(name = "int_info", data = "IntInfoData", no_attr)]
     pub(super) struct PyIntInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyIntInfo {}
 
     #[derive(Default, Debug)]
@@ -2003,7 +2016,7 @@ pub mod sys {
     #[pystruct_sequence(name = "version_info", data = "VersionInfoData", no_attr)]
     pub struct PyVersionInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyVersionInfo {
         #[pyslot]
         fn slot_new(

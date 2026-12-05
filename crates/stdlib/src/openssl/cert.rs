@@ -161,8 +161,10 @@ pub(crate) mod ssl_cert {
                     Ok(sn) => sn.to_string(),
                     Err(_) => obj2txt(entry.object(), true).unwrap_or_default(),
                 };
-                if let Ok(value) = entry.data().as_utf8() {
-                    parts.push(format!("{}={}", name, value));
+                if let Ok(value) = entry.data().to_string() {
+                    // Preserve this repr's pre-existing display of the C string.
+                    let value = value.split('\0').next().unwrap_or_default();
+                    parts.push(format!("{name}={value}"));
                 }
             }
             if parts.is_empty() {

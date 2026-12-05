@@ -260,6 +260,56 @@ fn recovered_quot(r: ComplexParts, a: ComplexParts, b: ComplexParts) -> ComplexP
     }
 }
 
+/// Unsigned integer power: multiply in low-to-high bit order.
+fn power_unsigned(base: ComplexParts, exponent: u32) -> ComplexParts {
+    let mut result = (1.0, 0.0);
+    let mut factor = base;
+    let mut mask = 1u32;
+    while mask > 0 && exponent >= mask {
+        if exponent & mask != 0 {
+            result = multiply(result, factor);
+        }
+        mask <<= 1;
+        factor = multiply(factor, factor);
+    }
+    result
+}
+
+/// CPython's complex_pow dispatch and arithmetic, shared by the interpreter
+/// and constant folder. `None` signals division by zero; each caller handles
+/// nonfinite results according to its own policy.
+#[must_use]
+pub fn power(base: ComplexParts, exponent: ComplexParts) -> Option<ComplexParts> {
+    let integer = exponent.0 as i32;
+    if exponent.1 == 0.0 && exponent.0 == f64::from(integer) && exponent.0.abs() <= 100.0 {
+        let result = power_unsigned(base, integer.unsigned_abs());
+        return if integer > 0 {
+            Some(result)
+        } else {
+            divide((1.0, 0.0), result)
+        };
+    }
+
+    // _Py_c_pow: use polar form, but omit the imaginary-exponent terms
+    // for a real exponent. In particular, zero times log(inf) is a NaN.
+    if base.0 == 0.0 && base.1 == 0.0 {
+        return if exponent.1 != 0.0 || exponent.0 < 0.0 {
+            None
+        } else {
+            Some((0.0, 0.0))
+        };
+    }
+    let magnitude = base.0.hypot(base.1);
+    let mut len = magnitude.powf(exponent.0);
+    let angle = base.1.atan2(base.0);
+    let mut phase = angle * exponent.0;
+    if exponent.1 != 0.0 {
+        len *= (-angle * exponent.1).exp();
+        phase += exponent.1 * magnitude.ln();
+    }
+    Some((len * phase.cos(), len * phase.sin()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

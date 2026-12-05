@@ -103,22 +103,20 @@ pub use libc::{AF_UNIX, SOCK_STREAM, sa_family_t, sockaddr_storage, socklen_t};
 pub use libc::{
     AF_INET, AF_INET6, AF_UNSPEC, AI_ADDRCONFIG, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV,
     AI_PASSIVE, INADDR_ANY, INADDR_BROADCAST, INADDR_LOOPBACK, INADDR_NONE, IPPROTO_ICMP,
-    IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE,
-    MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN,
-    NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR,
-    SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE, SOCK_DGRAM,
+    IPPROTO_ICMPV6, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_PUP, IPPROTO_RAW,
+    IPPROTO_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
+    NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD,
+    SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
     SOL_SOCKET, SOMAXCONN, TCP_NODELAY,
 };
 
 #[cfg(all(unix, not(target_os = "redox")))]
 pub use libc::{
     AF_APPLETALK, AF_DECnet, AF_IPX, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_EGP, IPPROTO_ESP,
-    IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IPIP, IPPROTO_NONE,
-    IPPROTO_PIM, IPPROTO_PUP, IPPROTO_RAW, IPPROTO_ROUTING, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET,
+    IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP, IPPROTO_NONE, IPPROTO_PIM, IPPROTO_ROUTING,
+    SOCK_RDM,
 };
-
-#[cfg(unix)]
-pub use libc::SO_REUSEPORT;
 
 #[cfg(any(unix, target_os = "android"))]
 pub use libc::{
@@ -156,6 +154,7 @@ pub use libc::{IPV6_CHECKSUM, IPV6_HOPLIMIT};
     target_os = "fuchsia",
     target_os = "linux",
     target_vendor = "apple",
+    target_os = "redox",
 ))]
 pub use libc::{AI_ALL, AI_V4MAPPED};
 
@@ -165,6 +164,7 @@ pub use libc::{AI_ALL, AI_V4MAPPED};
     target_os = "netbsd",
     target_os = "openbsd",
     target_vendor = "apple",
+    target_os = "redox",
 ))]
 pub use libc::EAI_NODATA;
 
@@ -230,6 +230,9 @@ pub use libc::{
     MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG,
 };
 
+#[cfg(target_os = "redox")]
+pub use libc::{EAI_OVERFLOW, MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG};
+
 #[cfg(any(
     target_os = "android",
     target_os = "dragonfly",
@@ -249,7 +252,8 @@ pub use libc::{SOCK_CLOEXEC, SOCK_NONBLOCK};
     target_os = "fuchsia",
     target_os = "linux",
     target_os = "netbsd",
-    target_vendor = "apple"
+    target_vendor = "apple",
+    target_os = "redox"
 ))]
 pub use libc::{TCP_KEEPCNT, TCP_KEEPINTVL};
 
@@ -279,8 +283,14 @@ pub use libc::{MSG_CMSG_CLOEXEC, MSG_NOSIGNAL};
 pub use libc::{
     AF_SYSTEM, IP_ADD_SOURCE_MEMBERSHIP, IP_BLOCK_SOURCE, IP_DROP_SOURCE_MEMBERSHIP, IP_PKTINFO,
     IP_RECVTTL, IP_UNBLOCK_SOURCE, IPPROTO_MAX, IPPROTO_SCTP, MSG_NOSIGNAL, PF_SYSTEM,
-    SYSPROTO_CONTROL, TCP_CONNECTION_INFO, TCP_KEEPALIVE,
+    TCP_CONNECTION_INFO, TCP_KEEPALIVE,
 };
+
+#[cfg(target_os = "macos")]
+pub use libc::SYSPROTO_CONTROL;
+
+#[cfg(target_os = "redox")]
+pub use libc::IPPROTO_MAX;
 
 #[cfg(target_os = "linux")]
 pub use libc::{
@@ -455,7 +465,8 @@ pub use libc::TCP_INFO;
     target_os = "freebsd",
     target_os = "fuchsia",
     target_os = "linux",
-    target_vendor = "apple"
+    target_vendor = "apple",
+    target_os = "redox"
 ))]
 pub use libc::IP_RECVTOS;
 

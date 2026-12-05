@@ -36,7 +36,7 @@ static ATTR_EXCEPTIONS: [&str; 9] = [
 // Attributes that are blocked from being looked up on __origin__
 static ATTR_BLOCKED: [&str; 3] = ["__bases__", "__copy__", "__deepcopy__"];
 
-#[pyclass(module = "types", name = "GenericAlias")]
+#[pyclass(module = "types", name = "GenericAlias", traverse)]
 pub struct PyGenericAlias {
     #[pymember(name = "__origin__")]
     origin: PyObjectRef,
@@ -44,6 +44,7 @@ pub struct PyGenericAlias {
     args: PyTupleRef,
     parameters: PyMutex<Option<PyTupleRef>>,
     #[pymember(name = "__unpacked__")]
+    #[pytraverse(skip)]
     starred: bool, // for __unpacked__ attribute
 }
 
@@ -230,7 +231,7 @@ impl Py<PyGenericAlias> {
         for exc in &ATTR_EXCEPTIONS {
             let exc_obj = (*exc).to_pyobject(vm);
             if !dir.__contains__(&exc_obj, vm)? {
-                dir.append((*exc).to_pyobject(vm));
+                dir.append(exc_obj, vm)?;
             }
         }
         Ok(dir)
@@ -724,7 +725,7 @@ impl Iterable for PyGenericAlias {
 }
 
 // gaiterobject - yields one starred GenericAlias then exhausts
-#[pyclass(module = "types", name = "generic_alias_iterator")]
+#[pyclass(module = "types", name = "generic_alias_iterator", traverse)]
 #[derive(Debug, PyPayload)]
 pub(crate) struct PyGenericAliasIterator {
     obj: crate::common::lock::PyMutex<Option<PyObjectRef>>,

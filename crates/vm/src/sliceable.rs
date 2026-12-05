@@ -123,7 +123,9 @@ impl<T: Clone> SliceableSequenceMutOp for Vec<T> {
     }
 
     fn do_set_range(&mut self, range: Range<usize>, items: &[Self::Item]) {
-        self.splice(range, items.to_vec());
+        // The slice iterator has an exact length: splice can reserve the
+        // destination directly without collecting the replacement first.
+        self.splice(range, items.iter().cloned());
     }
 
     fn do_delete_range(&mut self, range: Range<usize>) {
@@ -288,23 +290,22 @@ sequence_index_name! {
 impl SequenceIndex {
     /// The index or slice `obj` stands for, or `None` when it is neither.
     fn try_from_object_opt(vm: &VirtualMachine, obj: &PyObject) -> Option<PyResult<Self>> {
-        const OVERFLOW: &str = "cannot fit 'int' into an index-sized integer";
+        // PyNumber_AsSsize_t reports the original index operand, not the
+        // temporary int returned by __index__.
+        let overflow = |_| {
+            let name = obj.class().slot_name();
+            let name = &name[..name.floor_char_boundary(200.min(name.len()))];
+            vm.new_index_error(format!("cannot fit '{name}' into an index-sized integer"))
+        };
         if let Some(i) = obj.downcast_ref::<PyInt>() {
             // TODO: number protocol
-            Some(
-                i.try_to_primitive(vm)
-                    .map_err(|_| vm.new_index_error(OVERFLOW))
-                    .map(Self::Int),
-            )
+            Some(i.try_to_primitive(vm).map_err(overflow).map(Self::Int))
         } else if let Some(slice) = obj.downcast_ref::<PySlice>() {
             Some(slice.to_saturated(vm).map(Self::Slice))
         } else {
             // TODO: __index__ for indices is no more supported?
-            obj.try_index_opt(vm).map(|i| {
-                i?.try_to_primitive(vm)
-                    .map_err(|_| vm.new_index_error(OVERFLOW))
-                    .map(Self::Int)
-            })
+            obj.try_index_opt(vm)
+                .map(|i| i?.try_to_primitive(vm).map_err(overflow).map(Self::Int))
         }
     }
 

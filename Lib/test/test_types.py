@@ -2653,7 +2653,6 @@ class FunctionTests(unittest.TestCase):
             )
 
 
-@unittest.skip("TODO: RUSTPYTHON; no subinterpreters yet")
 class SubinterpreterTests(unittest.TestCase):
 
     NUMERIC_METHODS = {

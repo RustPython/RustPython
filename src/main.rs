@@ -1,30 +1,30 @@
-use rustpython::{InterpreterBuilder, InterpreterBuilderExt};
+use rustpython::InterpreterBuilder;
+#[cfg(feature = "stdlib")]
+use rustpython::InterpreterBuilderExt;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub fn main() -> std::process::ExitCode {
-    let mut config = InterpreterBuilder::new();
+    let config = InterpreterBuilder::new();
     #[cfg(feature = "stdlib")]
-    {
-        config = config.init_stdlib();
-    }
+    let config = config.init_stdlib();
     #[cfg(all(
         feature = "host_env",
         feature = "stdio",
         any(target_os = "linux", target_os = "macos")
     ))]
-    {
+    let config = {
         let closed = startup_stdio::closed();
-        config = config.init_hook(move |vm| {
+        config.init_hook(move |vm| {
             rustpython::vm::common::rc::PyRc::get_mut(&mut vm.state)
                 .unwrap()
                 .config
                 .settings
                 .closed_stdio = closed;
-        });
-    }
+        })
+    };
     // SAFETY: the executable has not started threads or initialized the VM.
     unsafe { rustpython::run_with_locale(config) }
 }

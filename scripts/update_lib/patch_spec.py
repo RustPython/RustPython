@@ -581,28 +581,51 @@ def _conditional_retirements(document, old_content):
         ]
         if len(classes) != 1:
             raise ValueError("Missing or ambiguous conditional retirement class")
-        methods = [
-            node for node in _iter_class_methods(classes[0]) if node.name == key[1]
-        ]
-        if len(methods) != 1:
-            raise ValueError("Missing or ambiguous conditional retirement method")
+        (cls,) = classes
+        methods = [node for node in _iter_class_methods(cls) if node.name == key[1]]
+        if key[1] == "__self__":
+            # The patch format reserves this selector for the class itself.
+            if methods:
+                raise ValueError("Ambiguous conditional retirement class selector")
+            target = cls
+        else:
+            if len(methods) != 1:
+                raise ValueError("Missing or ambiguous conditional retirement method")
+            (target,) = methods
         matches = [
             node
-            for node in methods[0].decorator_list
+            for node in target.decorator_list
             if "".join(lines[node.lineno - 1 : node.end_lineno]) == entry["decorator"]
         ]
         if len(matches) != 1:
             raise ValueError(
                 "Original conditional decorator does not match exactly once"
             )
-        marker = PatchSpec.try_from_ast_node(matches[0], old_content.splitlines())
+        decorator = matches[0]
+        marker = PatchSpec.try_from_ast_node(decorator, old_content.splitlines())
         if marker is None or marker.ut_method not in (
             UtMethod.ExpectedFailureIf,
+            UtMethod.ExpectedFailureIfWindows,
+            UtMethod.ExpectedSuccess,
             UtMethod.Skip,
+            UtMethod.SkipIf,
+            UtMethod.SkipUnless,
         ):
-            raise ValueError(
-                "Only explicit expectedFailureIf and skip retirements are supported"
-            )
+            raise ValueError("Unsupported explicit retirement decorator")
+        if marker.ut_method in (UtMethod.SkipIf, UtMethod.ExpectedFailureIfWindows):
+            # The extraction path also handles legacy spellings; retirement
+            # needs an exact positional call with a local reason string.
+            count = 2 if marker.ut_method == UtMethod.SkipIf else 1
+            if (
+                not isinstance(decorator, ast.Call)
+                or decorator.keywords
+                or len(decorator.args) != count
+                or any(isinstance(arg, ast.Starred) for arg in decorator.args)
+                or not isinstance(reason := decorator.args[-1], ast.Constant)
+                or not isinstance(reason.value, str)
+                or not reason.value.startswith(COMMENT)
+            ):
+                raise ValueError("Invalid platform guard retirement decorator")
         result[key] = marker
     return result
 

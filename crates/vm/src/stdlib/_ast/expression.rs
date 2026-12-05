@@ -269,6 +269,7 @@ impl Node for ast::Expr {
                     &object,
                     range,
                 )?;
+                source_file.mark_formatted_value(range);
                 string::formatted_value_to_expr(true, formatted)
             }
             ExprKind::Interpolation => {
@@ -290,8 +291,10 @@ impl Node for ast::Expr {
                 string::template_str_to_expr(vm, source_file, template)?
             }
             ExprKind::Constant => {
-                constant::constant_from_object_with_range(vm, source_file, &object, range)?
-                    .into_expr()
+                let constant =
+                    constant::constant_from_object_with_range(vm, source_file, &object, range)?;
+                constant.record_wtf8_value(source_file, range);
+                constant.into_expr()
             }
             ExprKind::Attribute => Self::Attribute(expr_attribute_from_object_with_range(
                 vm,

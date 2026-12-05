@@ -121,9 +121,8 @@ impl Ucd {
         // CPython uses current combining classes for ordering and composition,
         // even for characters that were unassigned in the old database.
         let combining = |code: &CodePoint| {
-            code.to_char().map_or(0, |ch| {
-                CanonicalCombiningClass::for_char(ch).to_icu4c_value()
-            })
+            code.to_char()
+                .map_or(0, |ch| u16::from(CanonicalCombiningClass::for_char(ch)))
         };
         let mut start = 0;
         for i in 0..=decomposed.len() {

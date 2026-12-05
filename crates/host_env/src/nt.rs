@@ -80,22 +80,30 @@ pub use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub fn get_blocking(fd: crt_fd::Borrowed<'_>) -> io::Result<bool> {
-    let handle = crt_fd::as_handle(fd)?;
-    let mode = crate::winapi::get_named_pipe_handle_state(handle.as_raw_handle())?;
+    get_blocking_raw(fd.as_raw())
+}
+
+pub fn get_blocking_raw(fd: crt_fd::Raw) -> io::Result<bool> {
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
     Ok(mode & windows_sys::Win32::System::Pipes::PIPE_NOWAIT == 0)
 }
 
 pub fn set_blocking(fd: crt_fd::Borrowed<'_>, blocking: bool) -> io::Result<()> {
+    set_blocking_raw(fd.as_raw(), blocking)
+}
+
+pub fn set_blocking_raw(fd: crt_fd::Raw, blocking: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
 
-    let handle = crt_fd::as_handle(fd)?;
-    let mode = crate::winapi::get_named_pipe_handle_state(handle.as_raw_handle())?;
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
     let mode = if blocking {
         mode & !PIPE_NOWAIT
     } else {
         mode | PIPE_NOWAIT
     };
-    crate::winapi::set_named_pipe_handle_state(handle.as_raw_handle(), Some(mode), None, None)
+    crate::winapi::set_named_pipe_handle_state(handle, Some(mode), None, None)
 }
 
 pub type Handle = HANDLE;
@@ -268,7 +276,7 @@ pub enum ReadConsoleError {
     BufferTooSmall { available: usize, required: usize },
 }
 
-pub fn access(path: &WideCStr, mode: u8) -> bool {
+pub fn access(path: &WideCStr, mode: libc::c_int) -> bool {
     let attr = unsafe { GetFileAttributesW(path.as_ptr()) };
     attr != INVALID_FILE_ATTRIBUTES
         && (mode & 2 == 0
@@ -581,6 +589,11 @@ impl ScandirEntry {
     pub fn is_symlink(&self) -> bool {
         self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             && self.reserved0 == IO_REPARSE_TAG_SYMLINK
+    }
+
+    pub fn is_junction(&self) -> bool {
+        self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reserved0 == IO_REPARSE_TAG_MOUNT_POINT
     }
 
     pub fn is_file(&self) -> bool {
@@ -1909,6 +1922,14 @@ pub fn path_skip_root(path: &widestring::WideCStr) -> Option<usize> {
     } else {
         None
     }
+}
+
+pub fn get_terminal_size_fd(fd: libc::c_int) -> io::Result<(usize, usize)> {
+    let handle = handle_from_fd(fd);
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(crate::os::errno_io_error());
+    }
+    get_terminal_size_handle(handle)
 }
 
 pub fn get_terminal_size_handle(h: HANDLE) -> io::Result<(usize, usize)> {

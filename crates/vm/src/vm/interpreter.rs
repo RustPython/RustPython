@@ -81,7 +81,9 @@ where
     use crate::codecs::CodecsRegistry;
     use crate::common::lock::PyMutex;
     use crate::warn::WarningsState;
-    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
+    #[cfg(feature = "rustpython-compiler")]
+    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use crossbeam_utils::atomic::AtomicCell;
 
     // Before any lock this interpreter's threads can contend on exists.
@@ -164,6 +166,7 @@ where
         whence,
         is_main,
         inspect: AtomicBool::new(config.settings.inspect),
+        #[cfg(feature = "rustpython-compiler")]
         interactive_src_count: AtomicUsize::new(0),
         config,
         modules: Default::default(),
@@ -227,6 +230,7 @@ where
         ready: AtomicBool::new(false),
         id_refcount: AtomicI64::new(0),
         require_idref: AtomicBool::new(false),
+        types: Default::default(),
     });
 
     // Create VM with the global state
@@ -251,9 +255,13 @@ where
     // `initialize()` runs Python bytecode directly (e.g. importing `codecs`
     // and `encodings`) before any `enter_vm` scope exists, so attach this
     // thread for the duration so type cache reads see it as ATTACHED.
-    if whence != InterpreterWhence::Unknown {
+    // Weak references to static types created below must also belong to this interpreter.
+    {
         let _vm_guard = thread::VmBootstrapGuard::new(&vm);
-        vm.initialize();
+        crate::builtins::PyType::init_static_types_for_interpreter(&vm);
+        if whence != InterpreterWhence::Unknown {
+            vm.initialize();
+        }
     }
 
     if whence != InterpreterWhence::Unknown && vm.startup_error.is_none() {
@@ -906,6 +914,19 @@ impl VirtualMachine {
         crate::object::qsbr::QSBR.process();
 
         vm.clear_async_exception();
+        // `PyThreadState_Clear` drops `tstate->context` before
+        // `_PyTypes_FiniTypes`. A `__del__` may still look up attributes
+        // on static types. Drop outside the `RefCell` borrow so a finalizer
+        // can use contextvars again.
+        drop(vm.context_stack.take());
+
+        // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
+        // that can run `__del__` are gone.
+        vm.state.types.clear_subclasses();
+        vm.state.types.cache.clear();
+        vm.state.types.clear_attributes();
+        vm.state.types.clear_weakrefs();
+
         flush_status
     }
 }
@@ -968,6 +989,15 @@ fn core_frozen_inits() -> impl Iterator<Item = (&'static str, FrozenModule)> {
     ext_modules!(
         iter,
         dir = "../../Lib/core_modules",
+        crate_name = "rustpython_compiler_core"
+    );
+
+    // Open the package directory directly so py_freeze can handle Git
+    // checkouts that materialize the directory symlink as a plain file.
+    ext_modules!(
+        iter,
+        dir = "../../Lib/python_packages/__phello__",
+        module_name = "__phello__",
         crate_name = "rustpython_compiler_core"
     );
 
@@ -1576,8 +1606,6 @@ mod tests {
         });
     }
 
-    /// Subclassing a shared type records the subclass on an object every
-    /// interpreter reaches, but only the interpreter that created it lists it.
     fn run(vm: &VirtualMachine, scope: &crate::scope::Scope, source: &str) {
         let code = vm
             .compile(source, crate::compiler::Mode::Exec, "<test>")
@@ -1586,6 +1614,9 @@ mod tests {
         vm.run_code_obj(code, scope.clone()).unwrap();
     }
 
+    /// Heap subclasses of a static type appear only in the creating
+    /// interpreter's subclass list. The shared `PyType.subclasses` field of a
+    /// static type stays empty.
     #[test]
     fn subinterpreter_subclasses_are_scoped_to_their_interpreter() {
         use crate::scope::Scope;
@@ -1617,13 +1648,14 @@ mod tests {
         });
 
         main.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &main_scope, "MainOnly"));
             assert!(!lists_subclass(vm, &main_scope, "SubOnly"));
-            // A subclass built before either interpreter existed belongs to the
-            // shared context, so it stays visible to both.
+            // Static-to-static links are recreated for every interpreter.
             assert!(lists_subclass(vm, &main_scope, "bool"));
         });
         sub.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &sub_scope, "SubOnly"));
             assert!(!lists_subclass(vm, &sub_scope, "MainOnly"));
             assert!(lists_subclass(vm, &sub_scope, "bool"));
@@ -2128,6 +2160,56 @@ for _ in range(40):
 
         stop.store(true, Ordering::Release);
         worker.join().expect("nested worker panicked");
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn nested_enter_restores_detached_state() {
+        use super::super::thread::{ThreadState, current_thread_slot};
+        use alloc::sync::Arc;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::{catch_unwind, resume_unwind};
+
+        let main = Interpreter::without_stdlib(Default::default());
+        main.enter(|vm| {
+            let parent_slot = current_thread_slot().unwrap();
+            let sub = vm.allow_threads(|| {
+                let sub = main.create_subinterpreter();
+                assert_ne!(
+                    parent_slot.state.load(Ordering::Acquire),
+                    ThreadState::Attached as i32,
+                );
+                sub
+            });
+            for nested in [&main, &sub] {
+                for unwind in [false, true] {
+                    vm.allow_threads(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            nested.enter(|_| {
+                                assert_eq!(
+                                    current_thread_slot().unwrap().state.load(Ordering::Acquire),
+                                    ThreadState::Attached as i32,
+                                );
+                                if unwind {
+                                    resume_unwind(Box::new(()));
+                                }
+                            });
+                        }));
+                        assert_eq!(result.is_err(), unwind);
+                        assert!(Arc::ptr_eq(&current_thread_slot().unwrap(), &parent_slot));
+                        // A concurrent collector may have suspended the detached slot.
+                        assert_ne!(
+                            parent_slot.state.load(Ordering::Acquire),
+                            ThreadState::Attached as i32,
+                        );
+                    });
+                    assert_eq!(
+                        parent_slot.state.load(Ordering::Acquire),
+                        ThreadState::Attached as i32,
+                    );
+                }
+            }
+        });
     }
 
     /// A thread blocked on a detaching lock must not stall stop-the-world.

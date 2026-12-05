@@ -102,13 +102,23 @@ fn push_joined_str_literal(
     }
 }
 
-fn normalize_joined_str_parts(values: Vec<JoinedStrPart>) -> Vec<JoinedStrPart> {
+fn normalize_joined_str_parts(
+    values: Vec<JoinedStrPart>,
+    source: &AstSourceContext,
+) -> Vec<JoinedStrPart> {
     let mut output = Vec::with_capacity(values.len());
     let mut pending: Option<(Wtf8Buf, StringLiteralPrefix, TextRange)> = None;
 
     for part in values {
         match part {
             JoinedStrPart::Constant(constant) => {
+                // The percent-format optimizer already produced a single
+                // literal for this run, with CPython's artificial coordinates.
+                if source.location(constant.node_index.load()).is_some() {
+                    push_joined_str_literal(&mut output, &mut pending);
+                    output.push(JoinedStrPart::Constant(constant));
+                    continue;
+                }
                 let ConstantLiteral::Str { value, prefix } = constant.value else {
                     push_joined_str_literal(&mut output, &mut pending);
                     output.push(JoinedStrPart::Constant(constant));
@@ -492,10 +502,10 @@ fn ruff_format_spec_to_joined_str(
             for element in ruff_fstring_element_into_iter(elements) {
                 push_ruff_fstring_element(vm, source_file, flags, element, &mut values);
             }
-            let values = if source_file.has_locations() {
+            let values = if source_file.has_ast_object_locations() {
                 values
             } else {
-                normalize_joined_str_parts(values)
+                normalize_joined_str_parts(values, source_file)
             }
             .into_boxed_slice();
             Some(Box::new(JoinedStr {
@@ -774,6 +784,15 @@ impl Node for JoinedStr {
             runtime_values,
             range,
         } = self;
+        if runtime_values.is_none()
+            && source_file.is_formatted_value(node_index.load())
+            && let [JoinedStrPart::FormattedValue(_)] = values.as_ref()
+        {
+            return Box::<[_]>::into_iter(values)
+                .next()
+                .unwrap()
+                .ast_to_object(vm, source_file);
+        }
         let node = NodeAst
             .into_ref_with_type(vm, pyast::NodeExprJoinedStr::static_type().to_owned())
             .unwrap();
@@ -970,10 +989,10 @@ pub(super) fn fstring_to_object(
             }
         }
     }
-    let values = if source_file.has_locations() {
+    let values = if source_file.has_ast_object_locations() {
         values
     } else {
-        normalize_joined_str_parts(values)
+        normalize_joined_str_parts(values, source_file)
     };
     let c = JoinedStr {
         node_index,
@@ -1161,11 +1180,17 @@ fn template_part_to_element(
                 format_spec,
                 range,
             } = interpolation;
-            let str_constant =
-                super::constant::constant_object_to_constant_data(vm, source_file, str)?;
-            let runtime_str = Some(super::constant::constant_data_to_ast_constant_value(
-                str_constant,
-            ));
+            // ASDL declares Interpolation.str as a constant, not a string.
+            // AST-only compilation retains the object without lowering it
+            // to a bytecode constant. Keep the standalone-interpolation marker.
+            let runtime_str = Some(
+                if source_file.retain_interpolation_string(node_index.load(), &str) {
+                    ast::ConstantValue::None
+                } else {
+                    let value = super::constant::constant_object_to_constant_data(vm, str)?;
+                    super::constant::constant_data_to_ast_constant_value(value)
+                },
+            );
             let runtime_interpolation_format_spec = format_spec.clone();
             let format_spec = format_spec_expr_to_ruff_format_spec(format_spec);
             Ok(ast::InterpolatedStringElement::Interpolation(
@@ -1321,6 +1346,9 @@ impl Node for TStringInterpolation {
         let dict = node.as_object().dict().unwrap();
         dict.set_item("value", value.ast_to_object(vm, source_file), vm)
             .unwrap();
+        let str = source_file
+            .interpolation_string(node_index.load())
+            .unwrap_or(str);
         dict.set_item("str", str, vm).unwrap();
         dict.set_item("conversion", conversion.ast_to_object(vm, source_file), vm)
             .unwrap();
@@ -1404,7 +1432,7 @@ pub(super) fn tstring_to_object(
             push_ruff_tstring_element(vm, source_file, flags, element, &mut values);
         }
     }
-    let values = if source_file.has_locations() {
+    let values = if source_file.has_ast_object_locations() {
         values
     } else {
         normalize_template_str_parts(values)

@@ -5,9 +5,10 @@ use crate::{
     anystr::{self, AnyStr, AnyStrContainer, AnyStrWrapper},
     builtins::{
         PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyInt, PyIntRef, PyList, PyListRef,
-        PyStr, PyStrRef, PyTuple, PyTupleRef, pystr, pystr::PyUtf8StrRef,
+        PyStr, PyStrRef, PyTuple, PyTupleRef, pystr,
     },
     cformat::cformat_bytes,
+    codecs::{DEFAULT_ENCODING, TextCodecArgs},
     common::wtf8::is_py_ascii_whitespace,
     common::{borrow::BorrowedValue, hash},
     function::{
@@ -16,8 +17,9 @@ use crate::{
     },
     literal::escape::Escape,
     protocol::{BufferFlags, PyBuffer},
-    sequence::{SequenceExt, SequenceMutExt},
+    sequence::{SequenceExt, fill_repeated_prefix},
     types::PyComparisonOp,
+    vm::MAX_MEMORY_SIZE,
 };
 /// How a source object that is neither a size nor a string is turned into
 /// bytes: [`crate::byte::bytes_from_object`] or
@@ -1271,8 +1273,42 @@ impl PyBytesInner {
         self.elements.mul(vm, n)
     }
 
+    pub(crate) fn mul_bytearray(&self, n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let len = self.elements.len();
+        // Bulk copying helps when many copies of a short seed are needed.
+        // Keep the existing path for other sizes and for immutable bytes.
+        if n < 16 || !(1..=64).contains(&len) {
+            return self.mul(n, vm);
+        }
+
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if len >= MAX_MEMORY_SIZE / n {
+            return Err(vm.no_memory_error());
+        }
+        let total = len * n;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| vm.no_memory_error())?;
+        bytes.extend_from_slice(&self.elements);
+        fill_repeated_prefix(&mut bytes, total);
+        Ok(bytes)
+    }
+
     pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
-        self.elements.imul(vm, n)
+        let bytes = &mut self.elements;
+        let len = bytes.len();
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if n == 0 {
+            bytes.clear();
+        } else if len != 0 && n > 1 {
+            let total = len * n;
+            bytes
+                .try_reserve_exact(total - len)
+                .map_err(|_| vm.no_memory_error())?;
+            fill_repeated_prefix(bytes, total);
+        }
+        Ok(())
     }
 
     pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
@@ -1460,26 +1496,13 @@ pub struct ByteInnerReplaceOptions {
     count: isize,
 }
 
-#[derive(FromArgs)]
-pub(crate) struct DecodeArgs {
-    // None is filled in as utf-8 when decoding.
-    #[pyarg(any, optional, py_default = "'utf-8'")]
-    encoding: Option<PyUtf8StrRef>,
-    // None is filled in as strict when decoding.
-    #[pyarg(any, optional, py_default = "'strict'")]
-    errors: Option<PyUtf8StrRef>,
-}
-
 pub(crate) fn bytes_decode(
     zelf: PyObjectRef,
-    args: DecodeArgs,
+    args: TextCodecArgs,
     vm: &VirtualMachine,
 ) -> PyResult<PyStrRef> {
-    let DecodeArgs { encoding, errors } = args;
-    let encoding = match encoding.as_ref() {
-        None => crate::codecs::DEFAULT_ENCODING,
-        Some(e) => e.as_str(),
-    };
+    let (encoding, errors) = args.into_parts();
+    let encoding = encoding.as_deref().map_or(DEFAULT_ENCODING, |s| s.as_str());
     vm.state
         .codec_registry
         .decode_text_object(zelf, encoding, errors, vm)
@@ -1602,4 +1625,46 @@ pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
         .iter()
         .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
         .collect()
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn fallible_out_of_place_bytearray_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 64, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                let bytes = PyBytesInner::from(seed.clone());
+                for n in [-1, 0, 1, 2, 7, 15, 16, 17, 64, 65, 257] {
+                    let repeated = bytes.mul_bytearray(n, vm).unwrap();
+                    assert_eq!(repeated, seed.repeat(n.max(0) as usize));
+                    assert_eq!(bytes.as_bytes(), seed);
+                }
+            }
+            let bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.mul_bytearray(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
+
+    #[test]
+    fn fallible_in_place_byte_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                for n in [-1, 0, 1, 2, 3, 7, 16, 17, 64, 65] {
+                    let mut bytes = PyBytesInner::from(seed.clone());
+                    bytes.imul(n, vm).unwrap();
+                    assert_eq!(bytes.as_bytes(), seed.repeat(n.max(0) as usize));
+                }
+            }
+            let mut bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.imul(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
 }

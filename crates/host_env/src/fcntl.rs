@@ -1,7 +1,7 @@
 use std::io;
 
 #[cfg(unix)]
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 #[cfg(not(target_os = "wasi"))]
 use rustix::fs::{self, FlockOperation};
@@ -22,10 +22,13 @@ pub use libc::{F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC};
 pub use libc::{F_LOCK, F_TEST, F_TLOCK, F_ULOCK};
 
 #[cfg(not(target_os = "wasi"))]
-pub use libc::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETLK, F_SETLK, F_SETLKW};
+pub use libc::{
+    F_DUPFD, F_DUPFD_CLOEXEC, F_GETLK, F_RDLCK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, LOCK_EX,
+    LOCK_NB, LOCK_SH, LOCK_UN,
+};
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub use libc::{F_GETOWN, F_RDLCK, F_SETOWN, F_UNLCK, F_WRLCK, LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN};
+pub use libc::{F_GETOWN, F_SETOWN};
 
 #[cfg(target_vendor = "apple")]
 pub use libc::{F_FULLFSYNC, F_NOCACHE};
@@ -77,35 +80,41 @@ pub fn validate_fd(fd: i32) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn get_inheritable(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    use nix::fcntl as nix_fcntl;
+    get_inheritable_raw(fd.as_raw_fd())
+}
 
-    let flags = nix_fcntl::FdFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFD).map_err(io::Error::from)?,
-    );
-    Ok(!flags.contains(nix_fcntl::FdFlag::FD_CLOEXEC))
+#[cfg(unix)]
+pub fn get_inheritable_raw(fd: libc::c_int) -> io::Result<bool> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFD) }.check_libc_neg()?;
+    Ok(flags & FD_CLOEXEC == 0)
 }
 
 #[cfg(unix)]
 pub fn get_blocking(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    use nix::fcntl as nix_fcntl;
+    get_blocking_raw(fd.as_raw_fd())
+}
 
-    let flags = nix_fcntl::OFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFL).map_err(io::Error::from)?,
-    );
-    Ok(!flags.contains(nix_fcntl::OFlag::O_NONBLOCK))
+#[cfg(unix)]
+pub fn get_blocking_raw(fd: libc::c_int) -> io::Result<bool> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    Ok(flags & libc::O_NONBLOCK == 0)
 }
 
 #[cfg(unix)]
 pub fn set_blocking(fd: BorrowedFd<'_>, blocking: bool) -> io::Result<()> {
-    use nix::fcntl as nix_fcntl;
+    set_blocking_raw(fd.as_raw_fd(), blocking)
+}
 
-    let flags = nix_fcntl::OFlag::from_bits_truncate(
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_GETFL).map_err(io::Error::from)?,
-    );
-    let mut new_flags = flags;
-    new_flags.set(nix_fcntl::OFlag::O_NONBLOCK, !blocking);
+#[cfg(unix)]
+pub fn set_blocking_raw(fd: libc::c_int, blocking: bool) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let new_flags = if blocking {
+        flags & !libc::O_NONBLOCK
+    } else {
+        flags | libc::O_NONBLOCK
+    };
     if flags != new_flags {
-        nix_fcntl::fcntl(fd, nix_fcntl::FcntlArg::F_SETFL(new_flags)).map_err(io::Error::from)?;
+        unsafe { libc::fcntl(fd, F_SETFL, new_flags) }.check_libc_neg()?;
     }
     Ok(())
 }
@@ -145,14 +154,14 @@ pub fn flock(fd: &BorrowedFd<'_>, operation: i32) -> io::Result<()> {
     fs::flock(fd, operation).map_err(Into::into)
 }
 
-#[cfg(not(any(target_os = "wasi", target_os = "redox")))]
+#[cfg(not(target_os = "wasi"))]
 pub enum LockfError {
     InvalidCmd,
     Overflow(String),
     Io(io::Error),
 }
 
-#[cfg(not(any(target_os = "wasi", target_os = "redox")))]
+#[cfg(not(target_os = "wasi"))]
 pub fn lockf_type(cmd: i32) -> Result<libc::c_int, LockfError> {
     let l_type = if cmd == libc::LOCK_UN {
         libc::F_UNLCK
@@ -169,7 +178,7 @@ pub fn lockf_type(cmd: i32) -> Result<libc::c_int, LockfError> {
     Ok(l_type as libc::c_int)
 }
 
-#[cfg(not(any(target_os = "wasi", target_os = "redox")))]
+#[cfg(not(target_os = "wasi"))]
 pub fn lockf(fd: i32, cmd: i32, len: i64, start: i64, whence: i32) -> Result<i32, LockfError> {
     fn convert_field<T, U>(value: T) -> Result<U, LockfError>
     where

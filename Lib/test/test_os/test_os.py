@@ -4994,7 +4994,6 @@ class TestScandir(unittest.TestCase):
                                entry_lstat,
                                os.name == 'nt')
 
-    @unittest.skipIf(sys.platform == "linux", "TODO: RUSTPYTHON; flaky test")
     def test_attributes(self):
         link = os_helper.can_hardlink()
         symlink = os_helper.can_symlink()

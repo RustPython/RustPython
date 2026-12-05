@@ -11,7 +11,7 @@ mod _winapi {
         common::lock::{PyMutex, PyMutexGuard},
         convert::{ToPyException, ToPyObject},
         exceptions::nul_char_error,
-        function::{ArgBytesLike, ArgMapping, ArgSequence, OptionalArg},
+        function::{ArgBytesLike, ArgIntoBool, ArgMapping, ArgSequence, OptionalArg},
         types::Constructor,
         windows::{WinHandle, WindowsSysResult},
     };
@@ -106,7 +106,7 @@ mod _winapi {
 
     #[derive(FromArgs)]
     struct WaitTimeout {
-        #[pyarg(positional, default = host_winapi::INFINITE_TIMEOUT)]
+        #[pyarg(positional, default = host_winapi::INFINITE_TIMEOUT, py_default = "_winapi.INFINITE")]
         milliseconds: u32,
     }
 
@@ -264,9 +264,17 @@ mod _winapi {
         WinHandle(host_winapi::get_current_process())
     }
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "GetFileType")]
+    struct GetFileTypeArgs {
+        #[pyarg(any)]
+        handle: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn GetFileType(h: WinHandle, vm: &VirtualMachine) -> PyResult<host_winapi::FileType> {
-        host_winapi::get_file_type(h.0).map_err(|e| e.to_pyexception(vm))
+    fn GetFileType(args: GetFileTypeArgs, vm: &VirtualMachine) -> PyResult<host_winapi::FileType> {
+        let value = WinHandle::from_bitfield(&args.handle, vm, "GetFileType", "argument 1")?;
+        host_winapi::get_file_type(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     #[pyfunction]
@@ -659,9 +667,17 @@ mod _winapi {
             .map_err(|e| e.to_pyexception(vm))
     }
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "ReleaseMutex")]
+    struct ReleaseMutexArgs {
+        #[pyarg(any)]
+        mutex: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn ReleaseMutex(handle: WinHandle) -> WindowsSysResult<i32> {
-        WindowsSysResult(host_winapi::release_mutex(handle.0))
+    fn ReleaseMutex(args: ReleaseMutexArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.mutex, vm, "ReleaseMutex", "argument 1")?;
+        WindowsSysResult(host_winapi::release_mutex(value.0)).into_pyresult(vm)
     }
 
     #[pyattr]
@@ -795,9 +811,13 @@ mod _winapi {
     #[pyclass(with(Constructor))]
     impl Py<Overlapped> {
         #[pymethod]
-        fn GetOverlappedResult(&self, wait: bool, vm: &VirtualMachine) -> PyResult<(u32, u32)> {
+        fn GetOverlappedResult(
+            &self,
+            wait: ArgIntoBool,
+            vm: &VirtualMachine,
+        ) -> PyResult<(u32, u32)> {
             let mut inner = self.lock_inner(vm);
-            vm.allow_threads(|| inner.get_result(wait))
+            vm.allow_threads(|| inner.get_result(wait.into_bool()))
                 .map(|result| (result.transferred, result.error))
                 .map_err(|e| e.to_pyexception(vm))
         }
@@ -845,14 +865,14 @@ mod _winapi {
     struct ConnectNamedPipeArgs {
         #[pyarg(any)]
         handle: WinHandle,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     #[pyfunction]
     fn ConnectNamedPipe(args: ConnectNamedPipeArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
-        let use_overlapped = args.overlapped;
+        let use_overlapped = args.overlapped.into_bool();
 
         if use_overlapped {
             let ov = Overlapped::new_with_handle(handle.0, vm)?;
@@ -980,9 +1000,17 @@ mod _winapi {
     }
 
     // SetEvent - Set the specified event object to the signaled state.
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "SetEvent")]
+    struct SetEventArgs {
+        #[pyarg(any)]
+        event: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn SetEvent(event: WinHandle, vm: &VirtualMachine) -> PyResult<()> {
-        host_winapi::set_event(event.0).map_err(|e| e.to_pyexception(vm))
+    fn SetEvent(args: SetEventArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.event, vm, "SetEvent", "argument 1")?;
+        host_winapi::set_event(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     #[derive(FromArgs)]
@@ -991,20 +1019,25 @@ mod _winapi {
         #[pyarg(any)]
         handle: WinHandle,
         #[pyarg(any)]
-        buffer: ArgBytesLike,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        buffer: PyObjectRef,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     // WriteFile - Write data to a file or I/O device.
     #[pyfunction]
     fn WriteFile(args: WriteFileArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
-        let use_overlapped = args.overlapped;
-        let buf = args.buffer.borrow_buf();
-
-        if use_overlapped {
-            let ov = Overlapped::new_with_handle(handle.0, vm)?;
+        let ov = if args.overlapped.into_bool() {
+            Some(Overlapped::new_with_handle(handle.0, vm)?)
+        } else {
+            None
+        };
+        // Clinic truth-tests the overlapped flag before WriteFile obtains a
+        // buffer export. In particular, __bool__ can resize the input.
+        let buffer = ArgBytesLike::try_from_object(vm, args.buffer)?;
+        let buf = buffer.borrow_buf();
+        if let Some(ov) = ov {
             let err = {
                 let mut inner = ov.inner.lock();
                 inner.write(&buf).map_err(|e| e.to_pyexception(vm))?
@@ -1033,8 +1066,8 @@ mod _winapi {
         handle: WinHandle,
         #[pyarg(any)]
         size: u32,
-        #[pyarg(any, default)]
-        overlapped: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        overlapped: ArgIntoBool,
     }
 
     // ReadFile - Read data from a file or I/O device.
@@ -1042,7 +1075,7 @@ mod _winapi {
     fn ReadFile(args: ReadFileArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let handle = args.handle;
         let size = args.size;
-        let use_overlapped = args.overlapped;
+        let use_overlapped = args.overlapped.into_bool();
 
         if use_overlapped {
             let ov = Overlapped::new_with_handle(handle.0, vm)?;
@@ -1090,9 +1123,17 @@ mod _winapi {
     }
 
     // ResetEvent - Reset the specified event object to the nonsignaled state.
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "ResetEvent")]
+    struct ResetEventArgs {
+        #[pyarg(any)]
+        event: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn ResetEvent(event: WinHandle, vm: &VirtualMachine) -> PyResult<()> {
-        host_winapi::reset_event(event.0).map_err(|e| e.to_pyexception(vm))
+    fn ResetEvent(args: ResetEventArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let value = WinHandle::from_bitfield(&args.event, vm, "ResetEvent", "argument 1")?;
+        host_winapi::reset_event(value.0).map_err(|e| e.to_pyexception(vm))
     }
 
     // CreateMutexW - Create or open a named or unnamed mutex object.
@@ -1144,17 +1185,36 @@ mod _winapi {
 
     const MAXIMUM_WAIT_OBJECTS: usize = host_winapi::MAXIMUM_WAIT_OBJECTS as usize;
 
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "BatchedWaitForMultipleObjects")]
+    struct BatchedWaitArgs {
+        #[pyarg(any)]
+        handle_seq: PyObjectRef,
+        #[pyarg(any)]
+        wait_all: i32,
+        #[pyarg(any, optional, py_default = "_winapi.INFINITE")]
+        milliseconds: OptionalArg<PyObjectRef>,
+    }
+
     #[pyfunction]
     fn BatchedWaitForMultipleObjects(
-        handle_seq: PyObjectRef,
-        wait_all: bool,
-        milliseconds: OptionalArg<u32>,
+        args: BatchedWaitArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let milliseconds = milliseconds.unwrap_or(host_winapi::INFINITE_TIMEOUT);
+        let wait_all = args.wait_all != 0;
+        let milliseconds = if let Some(milliseconds) = args.milliseconds.into_option() {
+            WinHandle::unsigned_long_bitfield(
+                &milliseconds,
+                vm,
+                "BatchedWaitForMultipleObjects",
+                "argument 3",
+            )?
+        } else {
+            host_winapi::INFINITE_TIMEOUT
+        };
 
         // Get handles from sequence
-        let seq = ArgSequence::<isize>::try_from_object(vm, handle_seq)?;
+        let seq = ArgSequence::<isize>::try_from_object(vm, args.handle_seq)?;
         let handles: Vec<host_winapi::Handle> = seq
             .into_vec()
             .into_iter()
@@ -1311,24 +1371,27 @@ mod _winapi {
         #[pyarg(any)]
         new_file_name: ArgWideString,
         #[pyarg(any)]
-        flags: u32,
-        #[pyarg(any, default)]
+        flags: PyObjectRef,
+        #[pyarg(any, default = None)]
         progress_routine: Option<PyObjectRef>,
     }
 
     #[pyfunction]
     fn CopyFile2(args: CopyFile2Args, vm: &VirtualMachine) -> PyResult<()> {
-        let _ = args.progress_routine;
+        // As in CPython, progress_routine is reserved and not invoked.
+        let _progress_routine = args.progress_routine;
+        let flags = WinHandle::unsigned_long_bitfield(&args.flags, vm, "CopyFile2", "argument 3")?;
         let src_wide = &args.existing_file_name.wide;
         let dst_wide = &args.new_file_name.wide;
         vm.audit("_winapi.CopyFile2", || {
             (
                 audit_wide(Some(src_wide), vm),
                 audit_wide(Some(dst_wide), vm),
-                args.flags,
+                flags,
             )
         })?;
-        host_winapi::copy_file2(src_wide, dst_wide, args.flags).map_err(|e| e.to_pyexception(vm))
+        vm.allow_threads(|| host_winapi::copy_file2(src_wide, dst_wide, flags))
+            .map_err(|e| e.to_pyexception(vm))
     }
 
     #[derive(FromArgs)]

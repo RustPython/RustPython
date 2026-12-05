@@ -1,4 +1,9 @@
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};
+use malachite_bigint::BigInt;
 
 use ruff_python_ast::{
     self as ast, AtomicNodeIndex, ConversionFlag, Expr, ExprFString, FString, FStringFlags,
@@ -9,9 +14,17 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::compile::FutureFeature;
+use crate::{
+    compile::{FutureFeature, ruff_int_to_bigint},
+    error::{CodegenError, CodegenErrorType},
+    string_literal_value,
+};
 use core::cell::{Cell, RefCell};
-use rustpython_compiler_core::{AstLocationError, AstLocations, SourceLocationRange, bytecode};
+use rustpython_compiler_core::{
+    AstLocationError, AstLocations, PositionEncoding, SourceFile, SourceLocationRange, bytecode,
+};
+
+use rustpython_literal::float::bigint_to_finite_float;
 
 const MAXDIGITS: usize = 3;
 const F_LJUST: u8 = 1;
@@ -27,14 +40,14 @@ struct ControlFlowInFinallyContext {
 /// ast_preprocess.c before_return
 fn before_return<E>(
     contexts: &[ControlFlowInFinallyContext],
-    range: TextRange,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    stmt: &ast::Stmt,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     if let Some(ctx) = contexts.last()
         && ctx.in_finally
         && !ctx.in_funcdef
     {
-        warn(range, "'return' in a 'finally' block".to_owned())?;
+        warn(stmt, "'return' in a 'finally' block".to_owned())?;
     }
     Ok(())
 }
@@ -42,15 +55,15 @@ fn before_return<E>(
 /// ast_preprocess.c before_loop_exit
 fn before_loop_exit<E>(
     contexts: &[ControlFlowInFinallyContext],
-    range: TextRange,
+    stmt: &ast::Stmt,
     kw: &str,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     if let Some(ctx) = contexts.last()
         && ctx.in_finally
         && !ctx.in_loop
     {
-        warn(range, format!("'{kw}' in a 'finally' block"))?;
+        warn(stmt, format!("'{kw}' in a 'finally' block"))?;
     }
     Ok(())
 }
@@ -58,7 +71,7 @@ fn before_loop_exit<E>(
 fn visit_body_with_control_flow_context<E>(
     body: &[ast::Stmt],
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
     in_finally: bool,
     in_funcdef: bool,
     in_loop: bool,
@@ -76,7 +89,7 @@ fn visit_body_with_control_flow_context<E>(
 fn visit_body_for_control_flow_in_finally<E>(
     body: &[ast::Stmt],
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     for stmt in body {
         visit_stmt_for_control_flow_in_finally(stmt, contexts, warn)?;
@@ -88,7 +101,7 @@ fn visit_body_for_control_flow_in_finally<E>(
 fn visit_stmt_for_control_flow_in_finally<E>(
     stmt: &ast::Stmt,
     contexts: &mut Vec<ControlFlowInFinallyContext>,
-    warn: &mut impl FnMut(TextRange, String) -> Result<(), E>,
+    warn: &mut impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     match stmt {
         ast::Stmt::FunctionDef(function) => {
@@ -104,8 +117,8 @@ fn visit_stmt_for_control_flow_in_finally<E>(
         ast::Stmt::ClassDef(class) => {
             visit_body_for_control_flow_in_finally(&class.body, contexts, warn)?;
         }
-        ast::Stmt::Return(return_stmt) => {
-            before_return(contexts, return_stmt.range, warn)?;
+        ast::Stmt::Return(_) => {
+            before_return(contexts, stmt, warn)?;
         }
         ast::Stmt::For(for_stmt) => {
             visit_body_with_control_flow_context(
@@ -162,11 +175,11 @@ fn visit_stmt_for_control_flow_in_finally<E>(
                 visit_body_for_control_flow_in_finally(&case.body, contexts, warn)?;
             }
         }
-        ast::Stmt::Break(break_stmt) => {
-            before_loop_exit(contexts, break_stmt.range, "break", warn)?;
+        ast::Stmt::Break(_) => {
+            before_loop_exit(contexts, stmt, "break", warn)?;
         }
-        ast::Stmt::Continue(continue_stmt) => {
-            before_loop_exit(contexts, continue_stmt.range, "continue", warn)?;
+        ast::Stmt::Continue(_) => {
+            before_loop_exit(contexts, stmt, "continue", warn)?;
         }
         _ => {}
     }
@@ -176,7 +189,7 @@ fn visit_stmt_for_control_flow_in_finally<E>(
 /// ast_preprocess.c control_flow_in_finally_warning
 pub fn warn_control_flow_in_finally<E>(
     module: &ast::Mod,
-    mut warn: impl FnMut(TextRange, String) -> Result<(), E>,
+    mut warn: impl FnMut(&ast::Stmt, String) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut contexts = Vec::new();
     match module {
@@ -202,9 +215,55 @@ pub struct FutureFeatureError {
     pub kind: FutureFeatureErrorKind,
 }
 
+impl FutureFeatureError {
+    #[must_use]
+    pub fn into_codegen_error(self, source_file: &SourceFile) -> CodegenError {
+        let source_code = source_file.to_source_code();
+        CodegenError {
+            location: Some(source_code.source_location(self.range.start(), PositionEncoding::Utf8)),
+            end_location: Some(
+                source_code.source_location(self.range.end(), PositionEncoding::Utf8),
+            ),
+            error: self.kind.into(),
+            source_path: source_file.name().to_owned(),
+        }
+    }
+}
+
 pub enum FutureFeatureErrorKind {
     InvalidFeature(String),
     InvalidBraces,
+}
+
+impl From<FutureFeatureErrorKind> for CodegenErrorType {
+    fn from(kind: FutureFeatureErrorKind) -> Self {
+        match kind {
+            FutureFeatureErrorKind::InvalidFeature(feature) => Self::InvalidFutureFeature(feature),
+            FutureFeatureErrorKind::InvalidBraces => Self::InvalidFutureBraces,
+        }
+    }
+}
+
+/// Classify one imported name like CPython's future_check_features.
+pub(crate) fn future_alias_flags(
+    name: &str,
+) -> Result<bytecode::CodeFlags, FutureFeatureErrorKind> {
+    let feature = name
+        .try_into()
+        .map_err(FutureFeatureErrorKind::InvalidFeature)?;
+    Ok(match feature {
+        FutureFeature::Braces => return Err(FutureFeatureErrorKind::InvalidBraces),
+        FutureFeature::Annotations => bytecode::CodeFlags::FUTURE_ANNOTATIONS,
+        FutureFeature::BarryAsFLUFL => bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL,
+        FutureFeature::AbsoluteImport
+        | FutureFeature::Division
+        | FutureFeature::GeneratorStop
+        | FutureFeature::Generators
+        | FutureFeature::NestedScopes
+        | FutureFeature::PrintFunction
+        | FutureFeature::UnicodeLiterals
+        | FutureFeature::WithStatement => bytecode::CodeFlags::empty(),
+    })
 }
 
 pub fn checked_future_features(
@@ -235,42 +294,14 @@ pub fn checked_future_features_in_body(
                 ..
             }) if *level == 0 && module.as_ref().map(|id| id.as_str()) == Some("__future__") => {
                 for alias in names {
-                    let future_feature =
-                        alias
-                            .name
-                            .as_str()
-                            .try_into()
-                            .map_err(|name| FutureFeatureError {
-                                features: future_features,
-                                range: alias.range,
-                                kind: FutureFeatureErrorKind::InvalidFeature(name),
-                            })?;
-
-                    match future_feature {
-                        FutureFeature::Braces => {
-                            return Err(FutureFeatureError {
-                                features: future_features,
-                                range: alias.range,
-                                kind: FutureFeatureErrorKind::InvalidBraces,
-                            });
+                    let flags = future_alias_flags(alias.name.as_str()).map_err(|kind| {
+                        FutureFeatureError {
+                            features: future_features,
+                            range: alias.range,
+                            kind,
                         }
-                        FutureFeature::Annotations => {
-                            future_features.insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS)
-                        }
-                        FutureFeature::BarryAsFLUFL => {
-                            future_features.insert(bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL)
-                        }
-                        FutureFeature::AbsoluteImport
-                        | FutureFeature::Division
-                        | FutureFeature::GeneratorStop
-                        | FutureFeature::Generators
-                        | FutureFeature::NestedScopes
-                        | FutureFeature::PrintFunction
-                        | FutureFeature::UnicodeLiterals
-                        | FutureFeature::WithStatement => {
-                            // Python 3 features. They are already implemented by default.
-                        }
-                    }
+                    })?;
+                    future_features |= flags;
                 }
             }
             _ => return Ok(future_features),
@@ -281,16 +312,19 @@ pub fn checked_future_features_in_body(
 
 pub fn preprocess_statements(
     body: &mut [ast::Stmt],
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
 ) {
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
         locations: None,
         location_error: None,
+        generated_location_source: None,
     };
     for stmt in body {
         preprocessor.visit_stmt(stmt);
@@ -299,16 +333,19 @@ pub fn preprocess_statements(
 
 pub fn preprocess_mod(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
 ) {
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
         locations: None,
         location_error: None,
+        generated_location_source: None,
     };
     match module {
         ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
@@ -320,6 +357,7 @@ pub fn preprocess_mod(
 /// The table is borrowed only inside native transformations, never across Python calls.
 pub fn preprocess_mod_with_locations(
     module: &mut ast::Mod,
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
@@ -328,11 +366,13 @@ pub fn preprocess_mod_with_locations(
     let table = RefCell::new(core::mem::take(locations));
     let error = Cell::new(None);
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
         locations: Some(&table),
         location_error: Some(&error),
+        generated_location_source: None,
     };
     match module {
         ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
@@ -344,6 +384,7 @@ pub fn preprocess_mod_with_locations(
 
 pub fn preprocess_statements_with_locations(
     body: &mut [ast::Stmt],
+    source_file: &SourceFile,
     optimize: u8,
     future_annotations: bool,
     syntax_check_only: bool,
@@ -352,11 +393,13 @@ pub fn preprocess_statements_with_locations(
     let table = RefCell::new(core::mem::take(locations));
     let error = Cell::new(None);
     let preprocessor = AstPreprocessor {
+        source_file,
         optimize,
         future_annotations,
         constant_folding: !syntax_check_only,
         locations: Some(&table),
         location_error: Some(&error),
+        generated_location_source: None,
     };
     for stmt in body {
         preprocessor.visit_stmt(stmt);
@@ -365,16 +408,56 @@ pub fn preprocess_statements_with_locations(
     error.get().map_or(Ok(()), Err)
 }
 
+/// Lower parsed input while saving semantic coordinates for generated statements.
+pub(crate) fn preprocess_parser_input_with_generated_locations(
+    module: &mut ast::Mod,
+    source: &rustpython_compiler_core::SourceFile,
+    optimize: u8,
+    future_annotations: bool,
+    single: bool,
+    locations: &mut AstLocations,
+) -> Result<(), AstLocationError> {
+    let table = RefCell::new(core::mem::take(locations));
+    let error = Cell::new(None);
+    let preprocessor = AstPreprocessor {
+        optimize,
+        future_annotations,
+        constant_folding: true,
+        source_file: source,
+        locations: Some(&table),
+        location_error: Some(&error),
+        generated_location_source: Some(source),
+    };
+    match module {
+        ast::Mod::Module(module) if single => {
+            for stmt in &mut module.body {
+                preprocessor.visit_stmt(stmt);
+            }
+        }
+        ast::Mod::Module(module) => preprocessor.visit_astfold_body(&mut module.body),
+        ast::Mod::Expression(expr) => preprocessor.visit_expr(&mut expr.body),
+    }
+    *locations = table.into_inner();
+    error.get().map_or(Ok(()), Err)
+}
+
 #[derive(Clone, Copy)]
 struct AstPreprocessor<'a> {
+    source_file: &'a SourceFile,
     optimize: u8,
     future_annotations: bool,
     constant_folding: bool,
     locations: Option<&'a RefCell<AstLocations>>,
     location_error: Option<&'a Cell<Option<AstLocationError>>>,
+    // A sparse table on parser input only records synthesized locations.
+    generated_location_source: Option<&'a rustpython_compiler_core::SourceFile>,
 }
 
 impl AstPreprocessor<'_> {
+    fn has_explicit_locations(&self) -> bool {
+        self.locations.is_some() && self.generated_location_source.is_none()
+    }
+
     fn record_location_error(&self, error: AstLocationError) {
         if let Some(slot) = self.location_error
             && slot.get().is_none()
@@ -401,7 +484,7 @@ impl AstPreprocessor<'_> {
     }
 
     fn artificial_elements(&self, elements: &mut InterpolatedStringElements) {
-        if self.locations.is_none() {
+        if !self.has_explicit_locations() {
             return;
         }
         let artificial = SourceLocationRange {
@@ -456,7 +539,7 @@ impl AstPreprocessor<'_> {
         }
 
         if !docstring && body_starts_with_docstring(body) {
-            wrap_first_docstring_as_fstring(body, self.locations.is_some());
+            wrap_first_docstring_as_fstring(body, self.has_explicit_locations());
         }
     }
 }
@@ -489,6 +572,38 @@ impl Transformer for AstPreprocessor<'_> {
                     self.visit_decorator(decorator);
                 }
             }
+            // Ruff's general transformer follows evaluation order. The
+            // astfold pass instead walks these fields in CPython AST order.
+            ast::Stmt::Assign(node) => {
+                for target in &mut node.targets {
+                    self.visit_expr(target);
+                }
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::AugAssign(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::AnnAssign(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_annotation(&mut node.annotation);
+                if let Some(value) = &mut node.value {
+                    self.visit_expr(value);
+                }
+            }
+            ast::Stmt::TypeAlias(node) => {
+                self.visit_expr(&mut node.name);
+                if let Some(type_params) = &mut node.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_expr(&mut node.value);
+            }
+            ast::Stmt::For(node) => {
+                self.visit_expr(&mut node.target);
+                self.visit_expr(&mut node.iter);
+                self.visit_body(&mut node.body);
+                self.visit_body(&mut node.orelse);
+            }
             _ => transformer::walk_stmt(self, stmt),
         }
     }
@@ -499,27 +614,115 @@ impl Transformer for AstPreprocessor<'_> {
         }
     }
 
-    fn visit_pattern(&self, pattern: &mut ast::Pattern) {
-        transformer::walk_pattern(self, pattern);
-        if !self.constant_folding {
-            return;
+    /// ast_preprocess.c astfold_arguments: positional defaults come last.
+    fn visit_parameters(&self, parameters: &mut ast::Parameters) {
+        for arg in &mut parameters.posonlyargs {
+            self.visit_parameter(&mut arg.parameter);
         }
+        for arg in &mut parameters.args {
+            self.visit_parameter(&mut arg.parameter);
+        }
+        if let Some(arg) = &mut parameters.vararg {
+            self.visit_parameter(arg);
+        }
+        for arg in &mut parameters.kwonlyargs {
+            self.visit_parameter(&mut arg.parameter);
+        }
+        for arg in &mut parameters.kwonlyargs {
+            if let Some(default) = &mut arg.default {
+                self.visit_expr(default);
+            }
+        }
+        if let Some(arg) = &mut parameters.kwarg {
+            self.visit_parameter(arg);
+        }
+        for arg in parameters
+            .posonlyargs
+            .iter_mut()
+            .chain(&mut parameters.args)
+        {
+            if let Some(default) = &mut arg.default {
+                self.visit_expr(default);
+            }
+        }
+    }
+
+    fn visit_comprehension(&self, comprehension: &mut ast::Comprehension) {
+        self.visit_expr(&mut comprehension.target);
+        self.visit_expr(&mut comprehension.iter);
+        for filter in &mut comprehension.ifs {
+            self.visit_expr(filter);
+        }
+    }
+
+    fn visit_pattern(&self, pattern: &mut ast::Pattern) {
+        // CPython astfold_pattern applies only numeric folding to value
+        // patterns and mapping keys, not the general expression visitor.
         match pattern {
-            ast::Pattern::MatchValue(value) => fold_match_value_constant_expr(&mut value.value),
-            ast::Pattern::MatchMapping(mapping) => {
-                for key in &mut mapping.keys {
-                    fold_match_value_constant_expr(key);
+            ast::Pattern::MatchValue(value) => {
+                if self.constant_folding {
+                    fold_match_value_constant_expr(&mut value.value);
                 }
             }
-            _ => {}
+            ast::Pattern::MatchMapping(mapping) => {
+                if self.constant_folding {
+                    for key in &mut mapping.keys {
+                        fold_match_value_constant_expr(key);
+                    }
+                }
+                for pattern in &mut mapping.patterns {
+                    self.visit_pattern(pattern);
+                }
+            }
+            _ => transformer::walk_pattern(self, pattern),
         }
     }
 
     fn visit_expr(&self, expr: &mut Expr) {
-        transformer::walk_expr(self, expr);
+        match expr {
+            Expr::Dict(node) => {
+                for item in &mut node.items {
+                    if let Some(key) = &mut item.key {
+                        self.visit_expr(key);
+                    }
+                }
+                for item in &mut node.items {
+                    self.visit_expr(&mut item.value);
+                }
+            }
+            Expr::ListComp(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::SetComp(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::DictComp(node) => {
+                if let Some(key) = &mut node.key {
+                    self.visit_expr(key);
+                }
+                self.visit_expr(&mut node.value);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::Generator(node) => {
+                self.visit_expr(&mut node.elt);
+                for generator in &mut node.generators {
+                    self.visit_comprehension(generator);
+                }
+            }
+            Expr::Named(node) => self.visit_expr(&mut node.value),
+            _ => transformer::walk_expr(self, expr),
+        }
         widen_implicit_call_generator_range(expr);
         if self.constant_folding {
-            if let Some(mut optimized) = optimize_format(expr) {
+            if let Some(mut optimized) = optimize_format(expr, self.source_file, self.locations) {
                 if let Expr::FString(fstring) = &mut optimized {
                     for part in &mut fstring.value {
                         if let ast::FStringPartMut::FString(part) = part {
@@ -568,7 +771,11 @@ fn fold_debug_constant(expr: &Expr, optimize: u8) -> Option<Expr> {
     }))
 }
 
-fn optimize_format(expr: &Expr) -> Option<Expr> {
+fn optimize_format(
+    expr: &Expr,
+    source_file: &SourceFile,
+    locations: Option<&RefCell<AstLocations>>,
+) -> Option<Expr> {
     let Expr::BinOp(binop) = expr else {
         return None;
     };
@@ -576,6 +783,14 @@ fn optimize_format(expr: &Expr) -> Option<Expr> {
         return None;
     }
     let (format, _) = string_literal_expr_value(&binop.left)?;
+    // Keep the original modulo operation instead of folding lossy AST text.
+    if matches!(binop.left.as_ref(), Expr::Constant(_))
+        && binop.left.node_index().load().as_u32().is_some_and(|id| {
+            locations.is_some_and(|locations| locations.borrow().wtf8_constant(id).is_some())
+        })
+    {
+        return None;
+    }
     let Expr::Tuple(tuple) = binop.right.as_ref() else {
         return None;
     };
@@ -586,6 +801,19 @@ fn optimize_format(expr: &Expr) -> Option<Expr> {
     {
         return None;
     }
+
+    // Ruff uses U+FFFD for a lone surrogate. Resolve that ambiguity before
+    // creating literals with no source span. If the decoded value cannot fit
+    // in Ruff's UTF-8 string fields, preserve the original modulo expression.
+    let decoded;
+    let format = if format.contains(char::REPLACEMENT_CHARACTER)
+        && let Expr::StringLiteral(literal) = binop.left.as_ref()
+    {
+        decoded = string_literal_value(source_file, &literal.value);
+        decoded.as_str().ok()?
+    } else {
+        format
+    };
 
     let elements = parse_format(format, &tuple.elts)?;
     Some(Expr::FString(ExprFString {
@@ -771,7 +999,26 @@ fn remove_docstring_from_body(body: &mut ast::Suite, preprocessor: &AstPreproces
             return;
         }
         let start = range.start();
-        let pass_range = TextRange::new(start, start + ruff_text_size::TextSize::from(4));
+        let statement_location = statement_location.or_else(|| {
+            let source = preprocessor.generated_location_source?;
+            let start = source
+                .to_source_code()
+                .source_location(start, rustpython_compiler_core::PositionEncoding::Utf8);
+            let line = i32::try_from(start.line.get()).ok();
+            let col = i32::try_from(start.character_offset.to_zero_indexed()).ok();
+            match (line, col) {
+                (Some(line), Some(col)) => Some(SourceLocationRange {
+                    line,
+                    end_line: line,
+                    col,
+                    end_col: col,
+                }),
+                _ => {
+                    preprocessor.record_location_error(AstLocationError::CoordinateOverflow);
+                    None
+                }
+            }
+        });
         let node_index = statement_location.map_or(AtomicNodeIndex::NONE, |location| {
             let Some(end_col) = location.col.checked_add(4) else {
                 preprocessor.record_location_error(AstLocationError::CoordinateOverflow);
@@ -783,6 +1030,12 @@ fn remove_docstring_from_body(body: &mut ast::Suite, preprocessor: &AstPreproces
                 ..location
             })
         });
+        // The four semantic columns can extend beyond the physical line (or even EOF).
+        let pass_range = if preprocessor.generated_location_source.is_some() {
+            TextRange::empty(start)
+        } else {
+            TextRange::new(start, start + ruff_text_size::TextSize::from(4))
+        };
         body.push(ast::Stmt::Pass(ast::StmtPass {
             node_index,
             range: pass_range,
@@ -794,7 +1047,10 @@ fn take_docstring(body: &mut ast::Suite) -> Option<TextRange> {
     let ast::Stmt::Expr(expr_stmt) = body.first()? else {
         return None;
     };
-    if let Some((_, range)) = string_literal_expr_value(&expr_stmt.value) {
+    if string_literal_expr_value(&expr_stmt.value).is_some() {
+        // CPython anchors a replacement pass at the original statement,
+        // even when parentheses move the literal to a different line.
+        let range = expr_stmt.range;
         body.remove(0);
         return Some(range);
     }
@@ -817,11 +1073,7 @@ fn wrap_first_docstring_as_fstring(body: &mut [ast::Stmt], explicit_locations: b
     };
     let value = value.to_string();
     let literal_index = expr_stmt.value.node_index().clone();
-    let wrapper_range = if explicit_locations {
-        expr_stmt.range
-    } else {
-        range
-    };
+    let wrapper_range = expr_stmt.range;
     let wrapper_index = if explicit_locations {
         expr_stmt.node_index.clone()
     } else {
@@ -858,98 +1110,188 @@ fn string_literal_expr_value(expr: &Expr) -> Option<(&str, TextRange)> {
     }
 }
 
-fn fold_match_value_constant_expr(expr: &mut ast::Expr) {
-    match expr {
-        ast::Expr::UnaryOp(unary)
-            if matches!(unary.op, ast::UnaryOp::USub)
-                && matches!(unary.operand.as_ref(), ast::Expr::NumberLiteral(_)) =>
-        {
-            if let Some(number) = negate_match_number(&unary.operand) {
-                *expr = ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
-                    node_index: unary.node_index.clone(),
-                    range: unary.range,
-                    value: number,
-                });
-            }
+/// Numeric constants have two representations before preprocessing: Ruff's
+/// unsigned literal token and the Constant value from Python AST input.
+enum MatchNumber {
+    Int(BigInt),
+    Float(f64),
+    Complex { real: f64, imag: f64 },
+}
+
+impl MatchNumber {
+    fn from_expr(expr: &Expr) -> Option<Self> {
+        Some(match expr {
+            Expr::NumberLiteral(node) => match &node.value {
+                ast::Number::Int(value) => Self::Int(ruff_int_to_bigint(value).ok()?),
+                ast::Number::Float(value) => Self::Float(*value),
+                ast::Number::Complex { real, imag } => Self::Complex {
+                    real: *real,
+                    imag: *imag,
+                },
+            },
+            Expr::Constant(node) => match &node.value {
+                ast::ConstantValue::Integer(value) => Self::Int(value.parse().ok()?),
+                ast::ConstantValue::Float(value) => Self::Float(*value),
+                ast::ConstantValue::Complex { real, imag } => Self::Complex {
+                    real: *real,
+                    imag: *imag,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn negated(self) -> Self {
+        match self {
+            Self::Int(value) => Self::Int(-value),
+            Self::Float(value) => Self::Float(-value),
+            Self::Complex { real, imag } => Self::Complex {
+                real: -real,
+                imag: -imag,
+            },
         }
-        ast::Expr::BinOp(binop) if matches!(binop.op, ast::Operator::Add | ast::Operator::Sub) => {
+    }
+
+    fn into_constant(self) -> ast::ConstantValue {
+        match self {
+            Self::Int(value) => ast::ConstantValue::Integer(value.to_string().into_boxed_str()),
+            Self::Float(value) => ast::ConstantValue::Float(value),
+            Self::Complex { real, imag } => ast::ConstantValue::Complex { real, imag },
+        }
+    }
+}
+
+fn fold_match_value_constant_expr(expr: &mut Expr) {
+    let folded = match expr {
+        Expr::UnaryOp(unary) if matches!(unary.op, ast::UnaryOp::UAdd | ast::UnaryOp::USub) => {
+            MatchNumber::from_expr(&unary.operand).map(|value| {
+                if unary.op == ast::UnaryOp::USub {
+                    value.negated()
+                } else {
+                    value
+                }
+            })
+        }
+        Expr::BinOp(binop) if matches!(binop.op, Operator::Add | Operator::Sub) => {
             fold_match_value_constant_expr(&mut binop.left);
-            if let Some(number) = fold_match_number_binop(&binop.left, binop.op, &binop.right) {
-                *expr = ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
-                    node_index: binop.node_index.clone(),
-                    range: binop.range,
-                    value: number,
-                });
-            }
+            fold_match_number_binop(&binop.left, binop.op, &binop.right)
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(value) = folded {
+        *expr = Expr::Constant(ast::ExprConstant {
+            node_index: expr.node_index().clone(),
+            range: expr.range(),
+            value: value.into_constant(),
+            kind: None,
+            invalid_type: None,
+        });
     }
 }
 
-fn negate_match_number(expr: &ast::Expr) -> Option<ast::Number> {
-    let ast::Expr::NumberLiteral(number) = expr else {
+fn fold_match_number_binop(left: &Expr, op: Operator, right: &Expr) -> Option<MatchNumber> {
+    let MatchNumber::Complex { real, imag } = MatchNumber::from_expr(right)? else {
         return None;
     };
-    Some(match &number.value {
-        ast::Number::Int(value) => {
-            if *value == ast::Int::ZERO {
-                ast::Number::Int(ast::Int::ZERO)
-            } else {
-                return None;
-            }
+    let left = match MatchNumber::from_expr(left)? {
+        MatchNumber::Int(value) => {
+            // CPython refuses to convert an overflowing integer to float and
+            // leaves the binary expression unfolded in this optimization pass.
+            bigint_to_finite_float(&value)?
         }
-        ast::Number::Float(value) => ast::Number::Float(-value),
-        ast::Number::Complex { real, imag } => ast::Number::Complex {
-            real: -real,
-            imag: -imag,
-        },
-    })
-}
-
-fn fold_match_number_binop(
-    left: &ast::Expr,
-    op: ast::Operator,
-    right: &ast::Expr,
-) -> Option<ast::Number> {
-    let ast::Expr::NumberLiteral(left) = left else {
-        return None;
+        MatchNumber::Float(value) => value,
+        MatchNumber::Complex {
+            real: left_real,
+            imag: left_imag,
+        } => {
+            return Some(match op {
+                Operator::Add => MatchNumber::Complex {
+                    real: left_real + real,
+                    imag: left_imag + imag,
+                },
+                Operator::Sub => MatchNumber::Complex {
+                    real: left_real - real,
+                    imag: left_imag - imag,
+                },
+                _ => return None,
+            });
+        }
     };
-    let ast::Expr::NumberLiteral(right) = right else {
-        return None;
-    };
-    let right = match right.value {
-        ast::Number::Complex { real, imag } => (real, imag),
+    let (real, imag) = match op {
+        Operator::Add => (left + real, imag),
+        Operator::Sub => (left - real, -imag),
         _ => return None,
     };
-    enum MatchNumberLeft {
-        Real(f64),
-        Complex { real: f64, imag: f64 },
-    }
-    let left = match &left.value {
-        ast::Number::Int(value) => MatchNumberLeft::Real(value.as_i64()? as f64),
-        ast::Number::Float(value) => MatchNumberLeft::Real(*value),
-        ast::Number::Complex { real, imag } => MatchNumberLeft::Complex {
-            real: *real,
-            imag: *imag,
-        },
-    };
-    let (real, imag) = match (left, op) {
-        (MatchNumberLeft::Real(left), ast::Operator::Add) => (left + right.0, right.1),
-        (MatchNumberLeft::Real(left), ast::Operator::Sub) => (left - right.0, -right.1),
-        (MatchNumberLeft::Complex { real, imag }, ast::Operator::Add) => {
-            (real + right.0, imag + right.1)
-        }
-        (MatchNumberLeft::Complex { real, imag }, ast::Operator::Sub) => {
-            (real - right.0, imag - right.1)
-        }
-        _ => return None,
-    };
-    Some(ast::Number::Complex { real, imag })
+    Some(MatchNumber::Complex { real, imag })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustpython_compiler_core::SourceFileBuilder;
+
+    #[test]
+    fn replacement_pass_uses_the_statement_start() {
+        for (source, start) in [
+            ("(\"doc\")", 0),
+            ("class C:\n    (\n        \"doc\"\n    )", 13),
+        ] {
+            let ast::Mod::Module(module) = preprocess_source_with_optimize(source, 2) else {
+                panic!("expected module");
+            };
+            let body = if let [ast::Stmt::ClassDef(class)] = &module.body[..] {
+                &class.body
+            } else {
+                &module.body
+            };
+            let [ast::Stmt::Pass(pass)] = &body[..] else {
+                panic!("expected a replacement pass");
+            };
+            assert_eq!(pass.range, TextRange::new(start.into(), (start + 4).into()));
+        }
+    }
+
+    #[test]
+    fn astfold_dict_visits_all_keys_before_its_values() {
+        let source = "{'a %r' % (x,): 'b %r' % (x,), 'c %r' % (x,): 'd %r' % (x,)}";
+        let mut tree =
+            ruff_python_parser::parse(source, ruff_python_parser::Mode::Expression.into())
+                .unwrap()
+                .into_syntax();
+        preprocess_mod_with_locations(
+            &mut tree,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            false,
+            false,
+            &mut AstLocations::default(),
+        )
+        .unwrap();
+        let ast::Mod::Expression(expression) = tree else {
+            panic!("expected expression");
+        };
+        let Expr::Dict(dict) = *expression.body else {
+            panic!("expected dictionary");
+        };
+        let id = |expr: &Expr| {
+            let Expr::FString(expr) = expr else {
+                panic!("expected formatted string");
+            };
+            let part = expr.value.f_strings().next().unwrap();
+            part.elements[0].node_index().load().as_u32().unwrap()
+        };
+        let [first, second] = &dict.items[..] else {
+            panic!("expected two dictionary items");
+        };
+        let ids = [
+            id(first.key.as_ref().unwrap()),
+            id(second.key.as_ref().unwrap()),
+            id(&first.value),
+            id(&second.value),
+        ];
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
 
     #[test]
     fn preprocessing_preserves_first_location_error() {
@@ -978,12 +1320,15 @@ mod tests {
                 .set(ast::NodeIndex::from(AstLocations::MAX_ID));
             let locations = RefCell::new(locations);
             let error = Cell::new(None);
+            let source_file = SourceFileBuilder::new("<test>", "\"doc\"").finish();
             let preprocessor = AstPreprocessor {
+                source_file: &source_file,
                 optimize: 2,
                 future_annotations: false,
                 constant_folding: true,
                 locations: Some(&locations),
                 location_error: Some(&error),
+                generated_location_source: None,
             };
 
             if first_error == AstLocationError::ExhaustedNodeIdentities {
@@ -1002,7 +1347,13 @@ mod tests {
             .into_syntax();
         let mut module = parsed;
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, 0, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            future_annotations,
+            false,
+        );
         let ast::Mod::Module(module) = module else {
             panic!("expected module");
         };
@@ -1020,7 +1371,13 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, 0, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            0,
+            future_annotations,
+            false,
+        );
         module
     }
 
@@ -1029,7 +1386,13 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, optimize, future_annotations, false);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            optimize,
+            future_annotations,
+            false,
+        );
         module
     }
 
@@ -1038,8 +1401,58 @@ mod tests {
             .unwrap()
             .into_syntax();
         let future_annotations = has_future_annotations(&module);
-        preprocess_mod(&mut module, optimize, future_annotations, true);
+        preprocess_mod(
+            &mut module,
+            &SourceFileBuilder::new("<test>", source).finish(),
+            optimize,
+            future_annotations,
+            true,
+        );
         module
+    }
+
+    #[test]
+    fn preprocess_match_attributes_according_to_pattern_kind() {
+        let module = preprocess_source_with_optimize(
+            "\
+match subject:
+    case __debug__.real:
+        pass
+    case {__debug__.real: -1}:
+        pass
+    case __debug__.__class__():
+        pass
+",
+            1,
+        );
+        let ast::Mod::Module(module) = module else {
+            panic!("expected module");
+        };
+        let [ast::Stmt::Match(stmt)] = module.body.as_slice() else {
+            panic!("expected match");
+        };
+        let [value, mapping, class] = stmt.cases.as_slice() else {
+            panic!("expected three match cases");
+        };
+        let ast::Pattern::MatchValue(value) = &value.pattern else {
+            panic!("expected value pattern");
+        };
+        let ast::Pattern::MatchMapping(mapping) = &mapping.pattern else {
+            panic!("expected mapping pattern");
+        };
+        for expr in [&*value.value, &mapping.keys[0]] {
+            assert!(matches!(expr, Expr::Attribute(attr)
+                if matches!(&*attr.value, Expr::Name(name) if name.id.as_str() == "__debug__")));
+        }
+        assert!(
+            matches!(&mapping.patterns[0], ast::Pattern::MatchValue(value)
+            if matches!(&*value.value, Expr::Constant(_)))
+        );
+        let ast::Pattern::MatchClass(class) = &class.pattern else {
+            panic!("expected class pattern");
+        };
+        assert!(matches!(&*class.cls, Expr::Attribute(attr)
+            if matches!(&*attr.value, Expr::BooleanLiteral(literal) if !literal.value)));
     }
 
     #[test]
@@ -1051,10 +1464,10 @@ match value:
         pass
 ",
         );
-        let ast::Expr::NumberLiteral(number) = value else {
-            panic!("expected folded number literal, got {value:?}");
+        let ast::Expr::Constant(number) = value else {
+            panic!("expected folded constant, got {value:?}");
         };
-        assert!(matches!(number.value, ast::Number::Float(value) if value == -1.5));
+        assert!(matches!(number.value, ast::ConstantValue::Float(value) if value == -1.5));
     }
 
     #[test]
@@ -1066,11 +1479,11 @@ match value:
         pass
 ",
         );
-        let ast::Expr::NumberLiteral(number) = value else {
-            panic!("expected folded number literal, got {value:?}");
+        let ast::Expr::Constant(number) = value else {
+            panic!("expected folded constant, got {value:?}");
         };
         assert!(
-            matches!(number.value, ast::Number::Complex { real, imag } if real == 1.0 && imag == 2.0)
+            matches!(number.value, ast::ConstantValue::Complex { real, imag } if real == 1.0 && imag == 2.0)
         );
     }
 
@@ -1095,7 +1508,7 @@ match value:
         let number = fold_match_number_binop(&left, ast::Operator::Add, &right)
             .expect("CPython fold_const_match_patterns() uses PyNumber_Add");
         assert!(
-            matches!(number, ast::Number::Complex { real, imag } if real == 0.0 && imag == 3.0)
+            matches!(number, MatchNumber::Complex { real, imag } if real == 0.0 && imag == 3.0)
         );
     }
 
@@ -1108,11 +1521,13 @@ match value:
         pass
 ",
         );
-        let ast::Expr::NumberLiteral(number) = value else {
-            panic!("expected folded number literal, got {value:?}");
+        let ast::Expr::Constant(number) = value else {
+            panic!("expected folded constant, got {value:?}");
         };
-        assert!(matches!(number.value, ast::Number::Complex { real, imag }
-                if real == 0.0 && imag == 0.0 && imag.is_sign_negative()));
+        assert!(
+            matches!(number.value, ast::ConstantValue::Complex { real, imag }
+                if real == 0.0 && imag == 0.0 && imag.is_sign_negative())
+        );
     }
 
     #[test]

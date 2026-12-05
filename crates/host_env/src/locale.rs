@@ -427,6 +427,23 @@ pub fn nl_langinfo_codeset() -> Option<Vec<u8>> {
     (!codeset.is_null()).then(|| unsafe { CStr::from_ptr(codeset) }.to_bytes().to_vec())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CTYPE_COERCION_TARGETS: [&CStr; 3] = [c"C.UTF-8", c"C.utf8", c"UTF-8"];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_legacy_ctype(locale: &[u8]) -> bool {
+    matches!(locale, b"C" | b"POSIX")
+}
+
+/// Whether LC_CTYPE defaults standard streams to surrogateescape outside UTF-8 mode.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn ctype_uses_stdio_surrogateescape(locale: &[u8]) -> bool {
+    is_legacy_ctype(locale)
+        || CTYPE_COERCION_TARGETS
+            .iter()
+            .any(|target| locale == target.to_bytes())
+}
+
 /// Initialize the command-line interpreter's locale from its environment.
 ///
 /// Ordinary startup changes only LC_CTYPE. PEP 538 coercion additionally
@@ -449,17 +466,16 @@ pub unsafe fn initialize_ctype(ignore_environment: bool) {
         .flatten();
     let warn = control.as_deref() == Some(std::ffi::OsStr::new("warn"));
     let coerce = control.as_deref() != Some(std::ffi::OsStr::new("0"));
-    let legacy = |locale: &[u8]| locale == b"C" || locale == b"POSIX";
     let Some(original) = setlocale(LC_CTYPE, None) else {
         return;
     };
-    if !legacy(&original) {
+    if !is_legacy_ctype(&original) {
         return;
     }
 
     let overridden = std::env::var_os("LC_ALL").is_some_and(|value| !value.is_empty());
     if coerce && !overridden {
-        for candidate in [c"C.UTF-8", c"C.utf8", c"UTF-8"] {
+        for candidate in CTYPE_COERCION_TARGETS {
             if setlocale(LC_CTYPE, Some(candidate)).is_none() {
                 continue;
             }
@@ -501,6 +517,8 @@ pub unsafe fn initialize_ctype(ignore_environment: bool) {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use snapshot::decode_current_locale;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use snapshot::{LocaleEncodeError, LocaleSnapshot};
 
 // libc exposes mbstate_t on GNU Linux. Do not guess an opaque C conversion-
@@ -524,6 +542,34 @@ mod snapshot {
             state: *mut libc::mbstate_t,
         ) -> usize;
         fn __ctype_get_mb_cur_max() -> usize;
+    }
+
+    pub(crate) fn decode_current_locale(input: &[u8]) -> Wtf8Buf {
+        let mut output = Wtf8Buf::with_capacity(input.len());
+        let mut input = input;
+        // C specifies an all-zero mbstate_t as the initial conversion state.
+        let mut state: libc::mbstate_t = unsafe { core::mem::zeroed() };
+        while !input.is_empty() {
+            let mut value: libc::wchar_t = 0;
+            let count =
+                unsafe { mbrtowc(&mut value, input.as_ptr().cast(), input.len(), &mut state) };
+            let point = u32::try_from(value).ok().and_then(char::from_u32);
+            if count >= usize::MAX - 1 || point.is_none() {
+                // Invalid, incomplete, surrogate, and out-of-Unicode-range
+                // results all escape one byte and restart the shift state.
+                output.push(CodePoint::from(0xdc00u16 + u16::from(input[0])));
+                input = &input[1..];
+                state = unsafe { core::mem::zeroed() };
+            } else {
+                if let Some(point) = point {
+                    output.push_char(point);
+                }
+                // mbrtowc returns zero for an embedded NUL, consuming one
+                // byte. Our slice API retains NULs for later path validation.
+                input = &input[count.max(1)..];
+            }
+        }
+        output
     }
 
     /// A conversion failure with enough information for UnicodeEncodeError.
@@ -630,31 +676,7 @@ mod snapshot {
         /// Decode with CPython's locale bootstrap surrogateescape behavior.
         pub fn decode(&self, input: &[u8]) -> io::Result<Wtf8Buf> {
             let _locale = self.enter()?;
-            let mut output = Wtf8Buf::with_capacity(input.len());
-            let mut input = input;
-            // C specifies an all-zero mbstate_t as the initial conversion state.
-            let mut state: libc::mbstate_t = unsafe { core::mem::zeroed() };
-            while !input.is_empty() {
-                let mut value: libc::wchar_t = 0;
-                let count =
-                    unsafe { mbrtowc(&mut value, input.as_ptr().cast(), input.len(), &mut state) };
-                let point = u32::try_from(value).ok().and_then(char::from_u32);
-                if count >= usize::MAX - 1 || point.is_none() {
-                    // Invalid, incomplete, surrogate, and out-of-Unicode-range
-                    // results all escape one byte and restart the shift state.
-                    output.push(CodePoint::from(0xdc00u16 + u16::from(input[0])));
-                    input = &input[1..];
-                    state = unsafe { core::mem::zeroed() };
-                } else {
-                    if let Some(point) = point {
-                        output.push_char(point);
-                    }
-                    // mbrtowc returns zero for an embedded NUL, consuming one
-                    // byte. Our slice API retains NULs for later path validation.
-                    input = &input[count.max(1)..];
-                }
-            }
-            Ok(output)
+            Ok(decode_current_locale(input))
         }
 
         /// Encode with the locale captured at startup, preserving escaped bytes.

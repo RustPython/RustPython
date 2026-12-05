@@ -2,6 +2,7 @@
 use ruff_python_parser::{LexicalErrorType, ParseErrorType};
 
 use rustpython_common::wtf8::Wtf8Buf;
+#[cfg(any(feature = "parser", feature = "compiler"))]
 use rustpython_compiler_core::SourceLocation;
 
 use core::ops::RangeInclusive;
@@ -9,12 +10,14 @@ use core::ops::RangeInclusive;
 #[cfg(feature = "parser")]
 use rustpython_compiler::is_blank_python_source;
 
+#[cfg(any(feature = "parser", feature = "compiler"))]
+use crate::builtins::PySyntaxError;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         PyAttributeError, PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef,
         PyImportError, PyMemoryError, PyModule, PyNameError, PyOSError, PyStopIteration, PyStrRef,
-        PySyntaxError, PySystemExit, PyType, PyTypeRef,
+        PySystemExit, PyType, PyTypeRef,
         builtin_func::PyNativeFunction,
         code::{IntoCodeObject, PyCode},
         descriptor::PyMethodDescriptor,
@@ -507,6 +510,29 @@ impl VirtualMachine {
             return self.new_recursion_error(error.to_string());
         }
 
+        if let crate::compiler::CompileError::Codegen(
+            crate::compiler::codegen::error::CodegenError {
+                error:
+                    crate::compiler::codegen::error::CodegenErrorType::DocstringContainsSurrogate(text),
+                ..
+            },
+        ) = error
+        {
+            let expanded = rustpython_common::str::expandtabs(text, 8);
+            let mut points = expanded.code_points();
+            let start = points
+                .position(|point| point.to_char().is_none())
+                .expect("the compiler reported a surrogate");
+            let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+            return self.new_unicode_encode_error(
+                identifier!(self, utf_8).to_owned(),
+                self.ctx.new_str(expanded),
+                start,
+                end,
+                self.ctx.new_str("surrogates not allowed"),
+            );
+        }
+
         let source = source.map(crate::compiler::core::normalize_newlines);
         let source = source.as_deref();
 
@@ -663,7 +689,8 @@ impl VirtualMachine {
             source.and_then(|src| get_statement(src, error.location()))
         };
 
-        let msg = if syntax_error_type.is(self.ctx.exceptions.incomplete_input_error) {
+        let incomplete = syntax_error_type.is(self.ctx.exceptions.incomplete_input_error);
+        let msg = if incomplete {
             String::from("incomplete input")
         } else {
             error.to_string()
@@ -744,25 +771,16 @@ impl VirtualMachine {
             _ => false,
         };
 
-        let syntax_error: PyBaseExceptionRef = self
-            .new_payload_exception::<PySyntaxError>(
-                syntax_error_type,
-                vec![self.ctx.new_str(msg).into()].into(),
-            )
-            .expect("SyntaxError construction from internal args is infallible")
-            .upcast();
-
-        let (lineno_raw, offset_raw) = error.python_location();
+        let incomplete_eof = eof_token.filter(|_| incomplete);
+        let (lineno_raw, offset_raw) = incomplete_eof.map_or_else(
+            || error.python_location(),
+            |eof| (eof.lineno, eof.line.chars().count()),
+        );
         let lineno = self.ctx.new_int(lineno_raw);
         let offset = self.ctx.new_int(offset_raw);
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "lineno" => lineno,
-            "offset" => offset,
-        );
 
         // Set end_lineno and end_offset if available
-        if let Some((end_lineno, end_offset)) = error.python_end_location() {
+        let end = error.python_end_location().map(|(end_lineno, end_offset)| {
             // EOF errors have no source span in CPython.
             let standalone_case_suite = cfg_select! {
                 feature = "parser" => {
@@ -786,7 +804,9 @@ impl VirtualMachine {
                         .as_deref()
                         .and_then(|line| line.chars().next())
                         .is_some_and(|ch| ch.is_ascii_whitespace()));
-            let (end_lineno, end_offset) = if let Some(eof_token) = eof_token {
+            let (end_lineno, end_offset) = if let Some(eof) = incomplete_eof {
+                (eof.lineno, -1)
+            } else if let Some(eof_token) = eof_token {
                 (eof_token.lineno, eof_token.end_offset())
             } else if no_end_offset {
                 (end_lineno, -1)
@@ -801,22 +821,59 @@ impl VirtualMachine {
             } else {
                 (end_lineno, end_offset as isize)
             };
-            let end_lineno = self.ctx.new_int(end_lineno);
-            let end_offset = self.ctx.new_int(end_offset);
-            set_attrs!(
-                syntax_error.as_object(), self, unwrap,
-                "end_lineno" => end_lineno,
-                "end_offset" => end_offset,
+            (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
+        });
+        let text = statement.to_pyobject(self);
+        let filename =
+            filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
+
+        // Parser/pegen_errors.c and _PyCompile_Error pass a six-item location
+        // tuple. The symbol table and future-feature scanner only set attrs.
+        let location_argument = match error {
+            crate::compiler::CompileError::Parse(_) => true,
+            crate::compiler::CompileError::Codegen(error) => error.uses_location_argument(),
+        };
+        let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
+        if location_argument {
+            let (end_lineno, end_offset) = end.clone().map_or_else(
+                || (self.ctx.none(), self.ctx.none()),
+                |(line, col)| (line.into(), col.into()),
+            );
+            args.push(
+                self.ctx
+                    .new_tuple(vec![
+                        filename.clone().into(),
+                        lineno.clone().into(),
+                        offset.clone().into(),
+                        text.clone(),
+                        end_lineno,
+                        end_offset,
+                    ])
+                    .into(),
             );
         }
 
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "text" => statement.to_pyobject(self),
-            "filename" => filename.map_or_else(
-                || self.ctx.new_str(error.source_path()), ToOwned::to_owned,
-            )
-        );
+        let syntax_error: PyBaseExceptionRef = self
+            .new_payload_exception::<PySyntaxError>(syntax_error_type, args.into())
+            .expect("SyntaxError construction from internal args is infallible")
+            .upcast();
+
+        if !location_argument {
+            set_attrs!(
+                syntax_error.as_object(), self, unwrap,
+                "lineno" => lineno,
+                "offset" => offset,
+                "text" => text,
+                "filename" => filename,
+            );
+            if let Some((end_lineno, end_offset)) = end {
+                set_attrs!(
+                    syntax_error.as_object(), self, unwrap,
+                    "end_lineno" => end_lineno,
+                    "end_offset" => end_offset,
+                );
+            }
+        }
 
         // Set _metadata for keyword typo suggestions in traceback module.
         // Format: (start_line, col_offset, source_code)

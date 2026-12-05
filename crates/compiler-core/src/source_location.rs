@@ -1,3 +1,5 @@
+use crate::bytecode::ConstantData;
+
 /// A Python source range with signed line and column coordinates.
 ///
 /// Unlike a parser text range, this preserves absent coordinates (negative
@@ -19,6 +21,10 @@ pub struct SourceLocationRange {
 pub struct AstLocations {
     locations: alloc::collections::BTreeMap<u32, SourceLocationRange>,
     next_index: u32,
+    // Only Python-supplied NaN constants need identity in addition to value.
+    non_reflexive_constants: alloc::collections::BTreeMap<u32, u32>,
+    // Ruff's UTF-8 strings cannot carry Python's lone surrogates.
+    wtf8_constants: alloc::collections::BTreeMap<u32, ConstantData>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +54,25 @@ impl AstLocations {
             self.insert(id, location)?;
         }
         Ok(id)
+    }
+
+    /// Record the same origin for occurrences of one Python NaN constant.
+    pub fn set_non_reflexive_constant_origin(&mut self, node: u32, origin: u32) {
+        self.non_reflexive_constants.insert(node, origin);
+    }
+
+    #[must_use]
+    pub fn non_reflexive_constant_origin(&self, node: u32) -> Option<u32> {
+        self.non_reflexive_constants.get(&node).copied()
+    }
+
+    pub fn set_wtf8_constant(&mut self, node: u32, value: ConstantData) {
+        self.wtf8_constants.insert(node, value);
+    }
+
+    #[must_use]
+    pub fn wtf8_constant(&self, node: u32) -> Option<&ConstantData> {
+        self.wtf8_constants.get(&node)
     }
 
     /// An inherited identity may be shared only with identical coordinates.

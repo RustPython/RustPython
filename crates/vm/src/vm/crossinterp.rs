@@ -119,6 +119,38 @@ impl Drop for SharedQueueId {
     }
 }
 
+/// An owned reference to a channel while its ID is in transit.
+#[derive(Clone)]
+pub struct SharedChannel {
+    cid: i64,
+    end: i32,
+    resolve: bool,
+    endpoint: bool,
+    _lease: Option<alloc::sync::Arc<ChannelLease>>,
+}
+
+struct ChannelLease(i64);
+
+impl Drop for ChannelLease {
+    fn drop(&mut self) {
+        crate::stdlib::_interpchannels::channel_xid_decref(self.0);
+    }
+}
+
+impl SharedChannel {
+    fn new(cid: i64, end: i32, resolve: bool, endpoint: bool) -> Self {
+        let lease = crate::stdlib::_interpchannels::channel_xid_incref(cid)
+            .then(|| alloc::sync::Arc::new(ChannelLease(cid)));
+        Self {
+            cid,
+            end,
+            resolve,
+            endpoint,
+            _lease: lease,
+        }
+    }
+}
+
 /// Interpreter-neutral payload that can be materialized in any interpreter
 /// sharing the process-wide [`crate::Context`].
 #[derive(Clone)]
@@ -130,10 +162,7 @@ pub enum SharedValue {
     Bytes(Vec<u8>),
     Str(Wtf8Buf),
     Tuple(Vec<Self>),
-    Channel {
-        cid: i64,
-        end: i32,
-    },
+    Channel(SharedChannel),
     Queue(SharedQueueId),
     #[cfg(feature = "threading")]
     Buffer(PyBuffer),
@@ -243,11 +272,9 @@ impl SharedValue {
         if cls.is(vm.ctx.types.memoryview_type) && memoryview_registered() {
             return Some(Self::from_buffer_object(obj, vm));
         }
-        // Registered by the `_interpchannels` module for ChannelID.
-        if let Some(ch) = crate::stdlib::_interpchannels::channel_id_parts(obj) {
-            return Some(Ok(Self::Channel {
-                cid: ch.0,
-                end: ch.1,
+        if let Some(source) = crate::stdlib::_interpchannels::channel_xid_parts(obj, vm) {
+            return Some(source.map(|(cid, end, resolve, endpoint)| {
+                Self::Channel(SharedChannel::new(cid, end, resolve, endpoint))
             }));
         }
         if let Some(qid) = crate::stdlib::_interpqueues::queue_id_from_object(obj, vm) {
@@ -321,9 +348,13 @@ impl SharedValue {
                 }
                 Ok(vm.ctx.new_tuple(els).into())
             }
-            Self::Channel { cid, end } => {
-                crate::stdlib::_interpchannels::channel_id_from_parts(cid, end, false, false, vm)
-            }
+            Self::Channel(channel) => crate::stdlib::_interpchannels::channel_from_xid(
+                channel.cid,
+                channel.end,
+                channel.resolve,
+                channel.endpoint,
+                vm,
+            ),
             Self::Queue(queue) => crate::stdlib::_interpqueues::queue_from_xid(queue.qid, vm),
             #[cfg(feature = "threading")]
             Self::Buffer(buffer) => memoryview_from_buffer(buffer, vm),
@@ -569,7 +600,7 @@ pub fn is_shareable(obj: &PyObject, vm: &VirtualMachine) -> bool {
         || cls.is(vm.ctx.types.str_type)
         || cls.is(vm.ctx.types.tuple_type)
         || (cls.is(vm.ctx.types.memoryview_type) && memoryview_registered())
-        || crate::stdlib::_interpchannels::channel_id_parts(obj).is_some()
+        || crate::stdlib::_interpchannels::is_shareable_channel(obj, vm)
         || crate::stdlib::_interpqueues::is_external_queue(obj, vm)
 }
 
@@ -742,7 +773,7 @@ fn verify_stateless(
 /// The `co_names` entries `identify_unbound_names` reaches through `LOAD_GLOBAL`.
 pub(crate) fn global_names(code: &Py<PyCode>) -> impl Iterator<Item = &'static PyStrInterned> + '_ {
     walk_instructions(code).filter_map(|(_, instr, arg)| match instr {
-        Instruction::LoadGlobal { namei } => Some(code.names[(namei.get(arg) >> 1) as usize]),
+        Instruction::LoadGlobal { namei } => Some(code.names[namei.get(arg).name_idx()]),
         _ => None,
     })
 }

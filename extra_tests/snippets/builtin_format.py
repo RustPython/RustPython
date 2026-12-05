@@ -384,3 +384,96 @@ def test_format_parse_error_messages():
 
 
 test_format_parse_error_messages()
+
+
+def test_unknown_format_code_messages():
+    values = (1, 1.5, 1 + 2j, "one", True)
+    values += tuple(
+        type(type(value).__name__.title() + "Child", (type(value),), {})(value)
+        for value in values[:-1]
+    )
+    codes = (
+        ("q", "q"),
+        ("\x7f", "\x7f"),
+        ("\t", r"\x9"),
+        ("\x80", r"\x80"),
+        ("é", r"\xe9"),
+        ("🙂", r"\x1f642"),
+    )
+
+    def expect_error(formatter, code, rendered, obj, typename):
+        try:
+            formatter(obj, code)
+        except ValueError as exc:
+            assert str(exc) == (
+                f"Unknown format code '{rendered}' for object of type '{typename}'"
+            ), str(exc)
+        else:
+            raise AssertionError(f"unexpected successful format with code {code!r}")
+
+    for value in values:
+        for code, rendered in codes:
+            for formatter in (
+                format,
+                lambda value, code: "{0:{1}}".format(value, code),
+                lambda value, code: f"{value:{code}}",
+            ):
+                expect_error(formatter, code, rendered, value, type(value).__name__)
+
+    for value in (1, True, "one"):
+        expect_error(format, "\0", r"\x0", value, type(value).__name__)
+
+    long_name = "x" * 199 + "é" + "z"
+    expect_error(format, "q", "q", type(long_name, (int,), {})(1), "x" * 199)
+    assert format(7, "é>4") == "ééé7"
+    assert format("x", "🙂^3") == "🙂x🙂"
+
+
+test_unknown_format_code_messages()
+
+
+def test_malformed_and_grouped_format_messages():
+    def expect_error(formatter, obj, spec, message):
+        try:
+            formatter(obj, spec)
+        except ValueError as exc:
+            assert str(exc) == message, str(exc)
+        else:
+            raise AssertionError(f"unexpected successful format with spec {spec!r}")
+
+    for formatter in (
+        format,
+        lambda value, spec: "{0:{1}}".format(value, spec),
+        lambda value, spec: f"{value:{spec}}",
+    ):
+        for value in (7, 1.0, 1j, "s"):
+            for name, shortened in (
+                ("a" * 199 + "é" + "z", "a" * 199),
+                ("a" * 198 + "é" + "z", "a" * 198 + "é"),
+            ):
+                obj = type(name, (type(value),), {})(value)
+                for spec in ("qq", "éq", "q\0"):
+                    expect_error(
+                        formatter,
+                        obj,
+                        spec,
+                        f"Invalid format specifier '{spec}' for object of type '{shortened}'",
+                    )
+
+        for separator in (",", "_"):
+            for code, rendered in (
+                ("q", "q"),
+                ("\x7f", "\x7f"),
+                ("\t", r"\x9"),
+                ("é", r"\xe9"),
+                ("🙂", r"\x1f642"),
+            ):
+                expect_error(
+                    formatter,
+                    1.5,
+                    separator + code,
+                    f"Cannot specify '{separator}' with '{rendered}'.",
+                )
+
+
+test_malformed_and_grouped_format_messages()

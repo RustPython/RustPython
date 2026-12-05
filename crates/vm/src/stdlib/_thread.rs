@@ -826,6 +826,13 @@ pub(crate) mod _thread {
                 report_unraisable_thread_exception(exc, &func, vm);
             }
         }
+        // Match CPython: the callable is released before the count changes,
+        // but thread-state finalizers observe that the worker has stopped.
+        vm.state.thread_count.fetch_sub(1);
+        cleanup_worker_state(vm);
+    }
+
+    fn cleanup_worker_state(vm: &VirtualMachine) {
         for lock in SENTINELS.take() {
             if lock.mu.is_locked() {
                 unsafe { lock.mu.unlock() };
@@ -835,9 +842,12 @@ pub(crate) mod _thread {
         // This ensures __del__ methods are called properly
         cleanup_thread_local_data();
         vm.clear_async_exception();
+        // Release ContextVar values on this attached worker, before its
+        // frame slot is torn down. Dropping the old stack can run Python
+        // finalizers that use contextvars again, so do not hold its borrow.
+        drop(vm.context_stack.take());
         // Clean up frame tracking
         crate::vm::thread::cleanup_current_thread_frames(vm);
-        vm.state.thread_count.fetch_sub(1);
     }
 
     /// Default stack size for Python threads in **debug builds only**, where
@@ -2261,21 +2271,8 @@ pub(crate) mod _thread {
                     // Ensure cleanup happens even if the function panics.
                     let vm_state = vm.state.clone();
                     scopeguard::defer! {
-                        // Handle sentinels
-                        for lock in SENTINELS.take() {
-                            if lock.mu.is_locked() {
-                                unsafe { lock.mu.unlock() };
-                            }
-                        }
-
-                        // Clean up thread-local data while VM context is still active
-                        cleanup_thread_local_data();
-                        vm.clear_async_exception();
-
-                        // Clean up frame tracking
-                        crate::vm::thread::cleanup_current_thread_frames(vm);
-
                         vm_state.thread_count.fetch_sub(1);
+                        cleanup_worker_state(vm);
                     }
 
                     // Increment thread count when thread actually starts executing

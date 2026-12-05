@@ -12,7 +12,7 @@ use crate::{
     iter::PyExactSizeIterator,
     protocol::{PyMappingMethods, PySequenceMethods},
     sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
-    types::PyComparisonOp,
+    types::{PyComparisonOp, PyTypeSlots},
     vm::Context,
 };
 
@@ -271,6 +271,14 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
         )
     }
 
+    fn extend_slots(slots: &mut PyTypeSlots) {
+        slots.as_sequence.copy_from(&STRUCT_SEQUENCE_AS_SEQUENCE);
+        slots.as_mapping.copy_from(&STRUCT_SEQUENCE_AS_MAPPING);
+        slots.iter.store(Some(struct_sequence_iter));
+        slots.hash.store(Some(struct_sequence_hash));
+        slots.richcompare.store(Some(struct_sequence_richcompare));
+    }
+
     /// Convert a Data struct into a PyStructSequence instance.
     fn from_data(data: Self::Data, vm: &VirtualMachine) -> PyTupleRef {
         let tuple =
@@ -437,28 +445,6 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
             identifier!(ctx, n_unnamed_fields),
             ctx.new_int(n_unnamed_fields).into(),
         );
-
-        // Override as_sequence and as_mapping slots to use visible length
-        class
-            .slots
-            .as_sequence
-            .copy_from(&STRUCT_SEQUENCE_AS_SEQUENCE);
-        class
-            .slots
-            .as_mapping
-            .copy_from(&STRUCT_SEQUENCE_AS_MAPPING);
-
-        // Override iter slot to return only visible elements
-        class.slots.iter.store(Some(struct_sequence_iter));
-
-        // Override hash slot to hash only visible elements
-        class.slots.hash.store(Some(struct_sequence_hash));
-
-        // Override richcompare slot to compare only visible elements
-        class
-            .slots
-            .richcompare
-            .store(Some(struct_sequence_richcompare));
 
         // An impl's own __reduce__ method replaces this default, because method
         // definitions are installed after class extension.

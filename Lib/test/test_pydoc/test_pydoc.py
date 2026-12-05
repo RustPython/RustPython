@@ -2141,7 +2141,6 @@ class PydocServerTest(unittest.TestCase):
 class PydocUrlHandlerTest(PydocBaseTest):
     """Tests for pydoc._url_handler"""
 
-    @unittest.skip("TODO: RUSTPYTHON; Panic")
     def test_content_type_err(self):
         f = pydoc._url_handler
         self.assertRaises(TypeError, f, 'A', '')

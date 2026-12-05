@@ -67,6 +67,41 @@ exec(
 assert ns["inherited"].co_flags & 0x1000000
 assert not (ns["not_inherited"].co_flags & 0x1000000)
 
+
+# future_check_features uses a UTF-8 byte limit for the diagnostic
+# text, not for the source range. Exercise source and AST entry points.
+def check_future_error_precision():
+    prefix = "from __future__ import "
+    cases = (
+        ("a" * 100, "a" * 100),
+        ("a" * 101, "a" * 100),
+        ("é" * 51, "é" * 50),
+        ("a" * 99 + "é", "a" * 99),
+        ("ａ" * 101, "a" * 100),
+    )
+    for name, shown in cases:
+        source = prefix + name
+        tree = ast.parse(prefix + "annotations")
+        alias = tree.body[0].names[0]
+        alias.name = "a" * len(name) if name.startswith("ａ") else name
+        alias.end_col_offset = len(source.encode())
+        for input_value in (source, tree):
+            for flags in (0, ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+                try:
+                    compile(input_value, "<future>", "exec", flags=flags)
+                except SyntaxError as exc:
+                    assert exc.msg == f"future feature {shown} is not defined"
+                    assert (exc.lineno, exc.offset) == (1, len(prefix) + 1)
+                    assert (exc.end_lineno, exc.end_offset) == (
+                        1,
+                        len(source.encode()) + 1,
+                    )
+                else:
+                    raise AssertionError("expected an invalid future feature")
+
+
+check_future_error_precision()
+
 barry_flag = __future__.barry_as_FLUFL.compiler_flag
 barry_code = compile("x = 1", "<test>", "exec", flags=barry_flag)
 compile("from __future__ import barry_as_FLUFL\nx = 1\n", "<test>", "exec")
@@ -122,32 +157,63 @@ assert_raises(
 PY_CF_DONT_IMPLY_DEDENT = 0x0200
 PY_CF_ALLOW_INCOMPLETE_INPUT = 0x4000
 compile(b"# coding: latin-1\nx = '\xe9'\n", "<test>", "exec")
-compile("if 1:\n pass", "<test>", "single")
-assert_raises(
-    SyntaxError,
-    compile,
-    "if 1:\n pass",
-    "<test>",
-    "single",
-    flags=PY_CF_DONT_IMPLY_DEDENT,
-)
-compile(
-    "if 1:\n pass\n",
-    "<test>",
-    "single",
-    flags=PY_CF_DONT_IMPLY_DEDENT | PY_CF_ALLOW_INCOMPLETE_INPUT,
-)
-try:
-    compile(
-        "if 1:\n pass",
-        "<test>",
-        "single",
-        flags=PY_CF_DONT_IMPLY_DEDENT | PY_CF_ALLOW_INCOMPLETE_INPUT,
+for _ast_flag in (0, ast.PyCF_ONLY_AST):
+    _block = "if 1:\n pass"
+    _both = PY_CF_DONT_IMPLY_DEDENT | PY_CF_ALLOW_INCOMPLETE_INPUT
+    for _flags in (0, PY_CF_ALLOW_INCOMPLETE_INPUT):
+        compile(_block, "<test>", "single", flags=_ast_flag | _flags)
+    compile(_block + "\n", "<test>", "single", flags=_ast_flag | _both)
+    with assert_raises(SyntaxError) as _raised:
+        compile(_block, "<test>", "single", flags=_ast_flag | PY_CF_DONT_IMPLY_DEDENT)
+    _exc = _raised.exception
+    assert type(_exc) is SyntaxError
+    assert (_exc.msg, _exc.lineno, _exc.offset, _exc.end_offset, _exc.text) == (
+        "invalid syntax",
+        2,
+        0,
+        0,
+        " pass",
     )
-except _IncompleteInputError as exc:
-    assert exc.args[0] == "incomplete input", repr(exc)
-else:
-    raise AssertionError("expected _IncompleteInputError")
+    with assert_raises(_IncompleteInputError) as _raised:
+        compile(_block, "<test>", "single", flags=_ast_flag | _both)
+    _exc = _raised.exception
+    assert (_exc.msg, _exc.lineno, _exc.offset, _exc.end_offset, _exc.text) == (
+        "incomplete input",
+        2,
+        5,
+        -1,
+        " pass",
+    )
+
+
+# A compound single input needs a terminator before AST or code validation.
+# A real or implied DEDENT can finish a block, but not an inline suite.
+for _source, _line, _last_line in (
+    ("def f(x, x): ...", 1, "def f(x, x): ..."),
+    ("if (\n 1\n): pass", 3, "): pass"),
+    ("if 1:\n pass\nelse: pass", 3, "else: pass"),
+    ("if 1: 'é'", 1, "if 1: 'é'"),
+):
+    for _flags in (0, ast.PyCF_ONLY_AST):
+        with assert_raises(SyntaxError) as _raised:
+            compile(_source, "<test>", "single", flags=_flags)
+        _exc = _raised.exception
+        assert (_exc.msg, _exc.lineno, _exc.offset) == ("invalid syntax", _line, 0)
+        assert (_exc.end_lineno, _exc.end_offset, _exc.text) == (_line, 0, _last_line)
+        with assert_raises(_IncompleteInputError) as _raised:
+            compile(
+                _source, "<test>", "single", flags=_flags | PY_CF_ALLOW_INCOMPLETE_INPUT
+            )
+        _exc = _raised.exception
+        assert (_exc.msg, _exc.lineno, _exc.offset) == (
+            "incomplete input",
+            _line,
+            len(_last_line),
+        )
+        assert (_exc.end_lineno, _exc.end_offset, _exc.text) == (_line, -1, _last_line)
+
+compile("if 1: pass\n# comment", "<test>", "single", flags=ast.PyCF_ONLY_AST)
+compile("if 1:\n pass", "<test>", "single", flags=ast.PyCF_ONLY_AST)
 
 
 def _expect_incomplete(source, mode):
@@ -281,6 +347,35 @@ for ending in ("\r", "\r\n", "\n\r", "\r\r\n"):
 assert eval(r'"a\rb"') == "a\rb"
 assert eval(r'r"a\rb"') == r"a\rb"
 
+# Compiled docstrings strip ASCII indentation, not other whitespace.
+for leading in ("\u2003", "\xa0", "\r", "\v"):
+    doc = f"  {leading}first\n    second\n      third"
+    code = f"def f():\n    {doc!r}"
+    for compile_input in (code, ast.parse(code)):
+        namespace = {}
+        exec(compile(compile_input, "<docstring>", "exec"), namespace)
+        assert namespace["f"].__doc__ == f"{leading}first\nsecond\n  third"
+
+# Docstrings require UTF-8 after tab expansion, unless optimization strips them.
+invalid_doc = " \t🙂\ud800\udc00"
+for prefix in ("", "class C:\n    ", "def f():\n    "):
+    source = prefix + repr(invalid_doc)
+    for compile_input in (source, ast.parse(source)):
+        for optimization in (0, 1):
+            try:
+                compile(compile_input, "<docstring>", "exec", optimize=optimization)
+            except UnicodeEncodeError as exc:
+                assert (exc.encoding, exc.start, exc.end, exc.reason) == (
+                    "utf-8",
+                    9,
+                    11,
+                    "surrogates not allowed",
+                )
+                assert exc.object == invalid_doc.expandtabs()
+            else:
+                raise AssertionError("invalid docstring was accepted")
+        compile(compile_input, "<docstring>", "exec", optimize=2)
+
 # Warnings and SyntaxError text must use the same source as the parser.
 import warnings
 
@@ -298,6 +393,32 @@ for source in ('"""a\r\\q"""', '"""a\r\\q""" + )', "1\r+", '"a\rb"'):
             results.append((result, [(str(w.message), w.lineno) for w in captured]))
     assert results[0] == results[1], (source, results)
 
+# A restricted expression position is diagnosed at its keyword rather than
+# at the entire expression recovered by the parser.
+for line, keyword in (
+    ("return yield 42", "yield"),
+    ("raise yield from values", "yield"),
+    ("return café + yield 42", "yield"),
+    ("consume(yield 42)", "yield"),
+    ("return 1 + lambda x: x", "lambda"),
+    ("return not lambda: None", "lambda"),
+):
+    source = f"def f():\n    {line}\n"
+    start = line.index(keyword) + 5
+    for flags in (0, ast.PyCF_ONLY_AST):
+        try:
+            compile(source, "<test>", "exec", flags=flags)
+        except SyntaxError as exc:
+            assert exc.msg == "invalid syntax", (source, exc)
+            assert (exc.lineno, exc.offset, exc.end_lineno, exc.end_offset) == (
+                2,
+                start,
+                2,
+                start + len(keyword),
+            ), (source, exc)
+        else:
+            raise AssertionError(source)
+
 # Audit hooks see the caller's bytes, not the parser's translated buffer.
 import sys
 
@@ -313,3 +434,106 @@ def record_newline_compile(event, args):
 sys.addaudithook(record_newline_compile)
 assert eval(newline_audit_source) == "audit\nsource"
 assert newline_audit_events == [newline_audit_source.encode()]
+
+
+def test_parser_syntax_error_arguments():
+    import ast
+    import pickle
+
+    cases = (
+        ("def f(: pass", SyntaxError, ("invalid syntax", 1, 7, "def f(: pass\n", 1, 8)),
+        ("x = (", SyntaxError, ("'(' was never closed", 1, 5, "x = (\n", 1, 0)),
+        ("  x", IndentationError, ("unexpected indent", 1, 2, "  x\n", 1, -1)),
+        (
+            "if x:\n\tpass\n        pass\n",
+            TabError,
+            (
+                "inconsistent use of tabs and spaces in indentation",
+                3,
+                1,
+                "        pass\n",
+                3,
+                0,
+            ),
+        ),
+    )
+    filename = "<syntax-arguments>"
+    for source, error_type, (message, *location) in cases:
+        for flags in (0, ast.PyCF_ONLY_AST):
+            try:
+                compile(source, filename, "exec", flags=flags)
+            except error_type as error:
+                assert type(error) is error_type
+                assert error.args == (message, (filename, *location)), error.args
+                copy = pickle.loads(pickle.dumps(error))
+                assert copy.args == error.args
+                assert (
+                    copy.lineno == error.lineno and copy.end_offset == error.end_offset
+                )
+            else:
+                raise AssertionError(f"expected {error_type.__name__} for {source!r}")
+
+    # In CPython the symbol table attaches attributes to an existing exception
+    # without changing its arguments. A location tuple is parser-specific here.
+    try:
+        compile("def f(a, a): pass", filename, "exec")
+    except SyntaxError as error:
+        assert error.args == ("duplicate parameter 'a' in function definition",)
+        assert error.filename == filename and error.lineno == 1
+    else:
+        raise AssertionError("expected a duplicate-parameter error")
+
+
+test_parser_syntax_error_arguments()
+
+
+def test_codegen_syntax_error_arguments():
+    import ast
+
+    filename = "<codegen-arguments>"
+    cases = (
+        ("break\n", "'break' outside loop", (1, 1, None, 1, 6)),
+        ("é; return 2\n", "'return' outside function", (1, 5, None, 1, 13)),
+        (
+            'match x:\n case f"a": pass\n',
+            "patterns may only match literals and attribute lookups",
+            (2, 7, None, 2, 11),
+        ),
+        (
+            'match x:\n case t"a": pass\n',
+            "patterns may only match literals and attribute lookups",
+            (2, 7, None, 2, 11),
+        ),
+    )
+    for source, message, location in cases:
+        for value in (source, ast.parse(source)):
+            try:
+                compile(value, filename, "exec")
+            except SyntaxError as error:
+                assert error.args == (message, (filename, *location)), error.args
+            else:
+                raise AssertionError(
+                    f"expected code-generator SyntaxError for {source!r}"
+                )
+
+    for source, message in (
+        ("await f()\n", "'await' outside function"),
+        ("def f():\n nonlocal x\n", "no binding for nonlocal 'x' found"),
+        ("from __future__ import braces\n", "not a chance"),
+        (
+            "x = 1\nfrom __future__ import annotations\n",
+            "from __future__ imports must occur at the beginning of the file",
+        ),
+    ):
+        try:
+            compile(source, filename, "exec")
+        except SyntaxError as error:
+            assert error.args == (message,), error.args
+            assert error.filename == filename and error.lineno >= 1
+        else:
+            raise AssertionError(
+                f"expected an earlier compilation failure for {source!r}"
+            )
+
+
+test_codegen_syntax_error_arguments()

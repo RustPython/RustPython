@@ -6,6 +6,7 @@
 mod async_exception;
 #[cfg(feature = "rustpython-compiler")]
 mod compile;
+#[cfg(feature = "ast")]
 pub(crate) mod compile_mode;
 #[cfg(feature = "rustpython-compiler")]
 pub use compile::VmCompileError;
@@ -55,9 +56,11 @@ use crate::{
 use alloc::collections::BTreeMap;
 #[cfg(all(not(unix), feature = "threading"))]
 use core::ptr::NonNull;
+#[cfg(feature = "rustpython-compiler")]
+use core::sync::atomic::AtomicUsize;
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
@@ -876,6 +879,7 @@ pub struct PyGlobalState {
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
+    #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
     // Core extension reload state belongs to the interpreter, not a thread or
     // the process-wide native module definitions.
@@ -967,6 +971,11 @@ pub struct PyGlobalState {
     pub id_refcount: AtomicI64,
     /// When true, dropping the last ID ref destroys the interpreter.
     pub require_idref: AtomicBool,
+    /// Per-interpreter subclass lists, `tp_dict`, and `tp_weaklist` for static types.
+    /// Analog of `managed_static_type_state`. Last so the bucket table
+    /// outlives other interpreter-owned objects that can still run Python
+    /// while this state is dropped.
+    pub(crate) types: builtins::type_::StaticTypesState,
 }
 
 impl PyGlobalState {
@@ -2584,6 +2593,7 @@ impl VirtualMachine {
 
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
+        self.state.lazy_imports.clear_bookkeeping();
         // Do not keep initialization snapshots alive after interpreter teardown.
         for dict in [
             &self.state.builtins_copy,
@@ -3357,7 +3367,6 @@ impl VirtualMachine {
             future_features: crate::bytecode::CodeFlags::empty(),
             dont_imply_dedent: false,
             recursion_limit: self.recursion_limit.get(),
-            build_list_from_arg: false,
         }
     }
 

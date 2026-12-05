@@ -89,6 +89,8 @@ pub struct SymbolTable {
     /// Whether this block visited at least one annotation expression.
     pub annotations_used: bool,
 
+    has_nonlocal_directives: bool,
+
     /// Optional description of the current type-variable evaluator context.
     pub scope_info: Option<&'static str>,
 
@@ -103,11 +105,6 @@ pub struct SymbolTable {
     /// PEP 649: Reference to annotation scope for this block
     /// Annotations are compiled as a separate `__annotate__` function
     pub annotation_block: Option<Box<Self>>,
-
-    /// True only for deferred function/class/module annotation scopes that
-    /// should resolve outer names as if they were siblings of the owning
-    /// function body, matching PEP 649 lookup rules.
-    pub skip_enclosing_function_scope: bool,
 
     /// PEP 649: Whether this scope has conditional annotations
     /// (annotations inside if/for/while/etc. blocks or at module level)
@@ -152,11 +149,11 @@ impl SymbolTable {
             is_coroutine: false,
             returns_value: false,
             annotations_used: false,
+            has_nonlocal_directives: false,
             scope_info: None,
             in_unevaluated_annotation: false,
             comp_inlined: false,
             annotation_block: None,
-            skip_enclosing_function_scope: false,
             has_conditional_annotations: false,
             future_annotations: false,
             mangled_names: None,
@@ -382,7 +379,7 @@ impl SymbolTableError {
         let error = if self.error == RECURSION_ERROR {
             CodegenErrorType::RecursionError
         } else {
-            CodegenErrorType::SyntaxError(self.error)
+            CodegenErrorType::SymbolTable(self.error)
         };
         CodegenError {
             location: self.location,
@@ -409,7 +406,32 @@ impl core::fmt::Debug for SymbolTable {
 /* Perform some sort of analysis on nonlocals, globals etc..
   See also: https://github.com/python/cpython/blob/main/Python/symtable.c#L410
 */
-fn analyze_symbol_table(symbol_table: &mut SymbolTable) -> SymbolTableResult {
+fn analyze_symbol_table(
+    symbol_table: &mut SymbolTable,
+    has_module_nonlocal: bool,
+) -> SymbolTableResult {
+    // CPython's analyze_block() checks the current scope's directives
+    // before its children. Do this for the module, where no enclosing
+    // binding can make a nonlocal valid. Statement scanning has already
+    // finished, so later scan errors still take precedence.
+    if has_module_nonlocal
+        && let Some(symbol) = symbol_table
+            .symbols
+            .values()
+            .find(|symbol| symbol.flags.contains(SymbolFlags::DEF_NONLOCAL))
+    {
+        let error = if symbol.flags.contains(SymbolFlags::DEF_GLOBAL) {
+            format!("name '{}' is nonlocal and global", symbol.name)
+        } else {
+            "nonlocal declaration not allowed at module level".into()
+        };
+        return Err(SymbolTableError {
+            error,
+            location: symbol.location,
+            end_location: symbol.end_location,
+        });
+    }
+
     let mut analyzer = SymbolTableAnalyzer::default();
     // Discard the newfree set at the top level - it's only needed for propagation
     // Pass None for class_entry at top level
@@ -534,6 +556,21 @@ fn inline_comprehension(
             symbol.scope = scope;
             parent_symbols.insert(name.clone(), symbol);
         }
+
+        // An inlined comprehension contributes its symbols before
+        // update_symbols(), including forwarding-only FREE entries. Those
+        // entries have no flags of their own but are no longer placeholders
+        // introduced solely to forward a nested scope's free variable.
+        if parent_type == CompilerScope::Class
+            && scope == SymbolScope::Free
+            && comp_free.contains(name)
+        {
+            parent_symbols
+                .get_mut(name)
+                .unwrap()
+                .flags
+                .insert(SymbolFlags::DEF_FREE_CLASS);
+        }
     }
     removed_class_implicits
 }
@@ -610,7 +647,12 @@ use stack::StackStack;
 #[derive(Default)]
 #[repr(transparent)]
 struct SymbolTableAnalyzer {
-    tables: StackStack<(SymbolMap, CompilerScope, bool)>,
+    tables: StackStack<(SymbolMap, CompilerScope)>,
+}
+
+enum OuterBinding {
+    Global,
+    Local(usize),
 }
 
 impl SymbolTableAnalyzer {
@@ -622,6 +664,16 @@ impl SymbolTableAnalyzer {
         symbol_table: &mut SymbolTable,
         class_entry: Option<&SymbolMap>,
     ) -> SymbolTableResult<IndexSet<Name>> {
+        // CPython's analyze_block() checks explicit directives before processing
+        // child blocks. This read-only phase leaves closure propagation below.
+        if symbol_table.typ != CompilerScope::Module && symbol_table.has_nonlocal_directives {
+            for symbol in symbol_table.symbols.values() {
+                if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) && symbol.location.is_some() {
+                    self.validate_nonlocal(symbol)?;
+                }
+            }
+        }
+
         let symbols = core::mem::take(&mut symbol_table.symbols);
         let sub_tables = &mut *symbol_table.sub_tables;
 
@@ -652,11 +704,7 @@ impl SymbolTableAnalyzer {
         let mut child_frees: Vec<(IndexSet<Name>, bool)> = Vec::new();
         let mut annotation_free: Option<IndexSet<Name>> = None;
 
-        let mut info = (
-            symbols,
-            symbol_table.typ,
-            symbol_table.skip_enclosing_function_scope,
-        );
+        let mut info = (symbols, symbol_table.typ);
         let class_scope_entry = if is_class {
             class_symbols_clone.as_ref()
         } else {
@@ -673,7 +721,9 @@ impl SymbolTableAnalyzer {
                 child_frees.push((child_free, sub_table.comp_inlined));
             }
             // PEP 649: Analyze annotation block if present
-            if let Some(annotation_table) = annotation_block {
+            if let Some(annotation_table) = annotation_block
+                && !annotation_table.future_annotations
+            {
                 let ann_class_entry = annotation_table
                     .can_see_class_scope
                     .then_some(class_scope_entry)
@@ -708,14 +758,10 @@ impl SymbolTableAnalyzer {
             }
             newfree.extend(child_free);
         }
-        if let Some(ann_free) = annotation_free
-            && symbol_table.typ == CompilerScope::Class
-        {
-            // Annotation-only free variables should not leak into function
-            // bodies. We only need to propagate them through class scopes so
-            // drop_class_free() can materialize implicit class cells when
-            // annotation scopes reference them.
-            newfree.extend(ann_free);
+        // The non-stringized AnnAssign block is a child in CPython's
+        // analyze_block(), even when its expressions will not emit code.
+        if let Some(ann_free) = &annotation_free {
+            newfree.extend(ann_free.iter().cloned());
         }
 
         let mut inlined_blocks = Vec::new();
@@ -752,13 +798,16 @@ impl SymbolTableAnalyzer {
         // closure. Keep its free names out of drop_class_free().
         let mut scope_free = IndexSet::default();
         for symbol in symbol_table.symbols.values_mut() {
-            self.analyze_symbol(
-                symbol,
-                symbol_table.typ,
-                symbol_table.skip_enclosing_function_scope,
-                sub_tables,
-                class_entry,
-            )?;
+            self.analyze_symbol(symbol, symbol_table.typ, sub_tables, class_entry)?;
+
+            if function_like_scope
+                && symbol.scope == SymbolScope::Local
+                && annotation_free
+                    .as_ref()
+                    .is_some_and(|free| free.contains(&symbol.name))
+            {
+                symbol.scope = SymbolScope::Cell;
+            }
 
             // analyze_cells(): once a function-like scope owns a
             // child-requested name as a cell, that name is no longer free in
@@ -802,7 +851,11 @@ impl SymbolTableAnalyzer {
         // generator expressions.
         if symbol_table.typ == CompilerScope::Class || symbol_table.can_see_class_scope {
             for name in &newfree {
-                if let Some(symbol) = symbol_table.symbols.get_mut(name) {
+                if let Some(symbol) = symbol_table.symbols.get_mut(name)
+                    // Forwarding-only entries do not exist until update_symbols()
+                    // inserts them as FREE; they do not get DEF_FREE_CLASS.
+                    && !symbol.flags.is_empty()
+                {
                     symbol.flags.insert(SymbolFlags::DEF_FREE_CLASS);
                 }
             }
@@ -812,72 +865,64 @@ impl SymbolTableAnalyzer {
         Ok(newfree)
     }
 
-    fn analyze_symbol(
-        &mut self,
-        symbol: &mut Symbol,
-        st_typ: CompilerScope,
-        skip_enclosing_function_scope: bool,
-        sub_tables: &[SymbolTable],
-        class_entry: Option<&SymbolMap>,
-    ) -> SymbolTableResult {
-        if symbol
-            .flags
-            .contains(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL)
+    fn validate_nonlocal(&self, symbol: &Symbol) -> SymbolTableResult {
+        let error = if symbol.flags.contains(SymbolFlags::DEF_GLOBAL) {
+            format!("name '{}' is nonlocal and global", symbol.name)
+        } else if self.tables.is_empty() {
+            format!(
+                "nonlocal {} defined at place without an enclosing scope",
+                symbol.name
+            )
+        } else if self.tables.len() < 2
+            || !matches!(
+                self.find_outer_binding(&symbol.name),
+                Some(OuterBinding::Local(_))
+            )
         {
-            return Err(SymbolTableError {
-                error: format!("name '{}' is nonlocal and global", symbol.name),
-                location: symbol.location,
-                end_location: symbol.end_location,
-            });
-        }
-        match symbol.scope {
-            // Only an explicit `nonlocal` has to name a binding. Every other free
-            // variable was already resolved by the scope it travelled up from.
-            SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
-                if !self.tables.as_ref().is_empty() {
-                    let scope_depth = self.tables.as_ref().len();
-                    // check if the name is already defined in any outer scope
-                    if scope_depth < 2
-                        || self.found_in_outer_scope(
-                            &symbol.name,
-                            st_typ,
-                            skip_enclosing_function_scope,
-                        ) != Some(SymbolScope::Free)
-                    {
+            format!("no binding for nonlocal '{}' found", symbol.name)
+        } else {
+            // Keep the existing type-parameter lookup rules.
+            for (symbols, _typ) in self.tables.iter().rev() {
+                if let Some(sym) = symbols.get(&symbol.name) {
+                    if sym.flags.contains(SymbolFlags::DEF_TYPE_PARAM) {
                         return Err(SymbolTableError {
-                            error: format!("no binding for nonlocal '{}' found", symbol.name),
+                            error: format!(
+                                "nonlocal binding not allowed for type parameter '{}'",
+                                symbol.name
+                            ),
                             location: symbol.location,
                             end_location: symbol.end_location,
                         });
                     }
-                    // Check if the nonlocal binding refers to a type parameter
-                    for (symbols, _typ, _skip) in self.tables.iter().rev() {
-                        if let Some(sym) = symbols.get(&symbol.name) {
-                            if sym.flags.contains(SymbolFlags::DEF_TYPE_PARAM) {
-                                return Err(SymbolTableError {
-                                    error: format!(
-                                        "nonlocal binding not allowed for type parameter '{}'",
-                                        symbol.name
-                                    ),
-                                    location: symbol.location,
-                                    end_location: symbol.end_location,
-                                });
-                            }
-                            if sym.is_bound() {
-                                break;
-                            }
-                        }
+                    if sym.is_bound() {
+                        break;
                     }
-                } else {
-                    return Err(SymbolTableError {
-                        error: format!(
-                            "nonlocal {} defined at place without an enclosing scope",
-                            symbol.name
-                        ),
-                        location: symbol.location,
-                        end_location: symbol.end_location,
-                    });
                 }
+            }
+            return Ok(());
+        };
+        Err(SymbolTableError {
+            error,
+            location: symbol.location,
+            end_location: symbol.end_location,
+        })
+    }
+
+    fn analyze_symbol(
+        &mut self,
+        symbol: &mut Symbol,
+        st_typ: CompilerScope,
+        sub_tables: &[SymbolTable],
+        class_entry: Option<&SymbolMap>,
+    ) -> SymbolTableResult {
+        if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL)
+            && (st_typ == CompilerScope::Module || symbol.location.is_none())
+        {
+            self.validate_nonlocal(symbol)?;
+        }
+        match symbol.scope {
+            SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
+                self.found_in_outer_scope(&symbol.name);
             }
             SymbolScope::Free => {}
             SymbolScope::GlobalExplicit | SymbolScope::GlobalImplicit => {}
@@ -913,9 +958,7 @@ impl SymbolTableAnalyzer {
                     })
                 {
                     scope
-                } else if let Some(scope) =
-                    self.found_in_outer_scope(&symbol.name, st_typ, skip_enclosing_function_scope)
-                {
+                } else if let Some(scope) = self.found_in_outer_scope(&symbol.name) {
                     // If found in enclosing scope (function/TypeParams), use that
                     scope
                 } else {
@@ -928,31 +971,11 @@ impl SymbolTableAnalyzer {
         Ok(())
     }
 
-    fn found_in_outer_scope(
-        &mut self,
-        name: &Name,
-        st_typ: CompilerScope,
-        skip_enclosing_function_scope: bool,
-    ) -> Option<SymbolScope> {
+    fn find_outer_binding(&self, name: &Name) -> Option<OuterBinding> {
         let mut decl_depth = None;
-        for (i, (symbols, typ, _skip)) in self.tables.iter().rev().enumerate() {
+        for (i, (symbols, typ)) in self.tables.iter().rev().enumerate() {
             if matches!(typ, CompilerScope::Module)
                 || matches!(typ, CompilerScope::Class if name != "__class__" && name != "__classdict__" && name != "__conditional_annotations__")
-            {
-                continue;
-            }
-
-            // Real PEP 649 annotation blocks resolve names as siblings of the
-            // owning function body. Other annotation-like scopes such as type
-            // aliases and TypeVar bound/default evaluators keep normal lexical
-            // lookup and therefore leave this path disabled.
-            if st_typ == CompilerScope::Annotation
-                && skip_enclosing_function_scope
-                && i == 0
-                && matches!(
-                    typ,
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                )
             {
                 continue;
             }
@@ -977,7 +1000,7 @@ impl SymbolTableAnalyzer {
                 match sym.scope {
                     // A global declaration binds nothing, so a name it covers is
                     // global here only by not being found anywhere else.
-                    SymbolScope::GlobalExplicit => return Some(SymbolScope::GlobalImplicit),
+                    SymbolScope::GlobalExplicit => return Some(OuterBinding::Global),
                     SymbolScope::GlobalImplicit => {}
                     _ => {
                         if sym.is_bound() {
@@ -989,44 +1012,37 @@ impl SymbolTableAnalyzer {
             }
         }
 
-        if let Some(decl_depth) = decl_depth {
-            // decl_depth is the number of tables between the current one and
-            // the one that declared the cell var
-            // For implicit class scope variables (__classdict__, __conditional_annotations__),
-            // only propagate free to annotation/type-param scopes, not regular functions.
-            // Regular method functions don't need these in their freevars.
-            let is_class_implicit =
-                name == "__classdict__" || name == "__conditional_annotations__";
+        decl_depth.map(OuterBinding::Local)
+    }
 
-            for (table, typ, _skip) in self.tables.iter_mut().rev().take(decl_depth) {
-                if let CompilerScope::Class = typ {
-                    if let Some(free_class) = table.get_mut(name) {
-                        free_class.flags.insert(SymbolFlags::DEF_FREE_CLASS)
-                    } else {
-                        let mut symbol = Symbol::new(name.clone());
-                        symbol.flags.insert(SymbolFlags::DEF_FREE_CLASS);
-                        symbol.scope = SymbolScope::Free;
-                        table.insert(name.to_owned(), symbol);
-                    }
-                } else if is_class_implicit
-                    && matches!(
-                        typ,
-                        CompilerScope::Function
-                            | CompilerScope::AsyncFunction
-                            | CompilerScope::Lambda
-                    )
-                {
-                    // Skip: don't add __classdict__/__conditional_annotations__
-                    // as free vars in regular functions — only annotation/type scopes need them
-                } else if !table.contains_key(name) {
-                    let mut symbol = Symbol::new(name.clone());
-                    symbol.scope = SymbolScope::Free;
-                    table.insert(name.to_owned(), symbol);
-                }
+    fn found_in_outer_scope(&mut self, name: &Name) -> Option<SymbolScope> {
+        let decl_depth = match self.find_outer_binding(name)? {
+            OuterBinding::Global => return Some(SymbolScope::GlobalImplicit),
+            OuterBinding::Local(depth) => depth,
+        };
+        // decl_depth is the number of tables between the current one and
+        // the one that declared the cell var
+        // For implicit class scope variables (__classdict__, __conditional_annotations__),
+        // only propagate free to annotation/type-param scopes, not regular functions.
+        // Regular method functions don't need these in their freevars.
+        let is_class_implicit = name == "__classdict__" || name == "__conditional_annotations__";
+
+        for (table, typ) in self.tables.iter_mut().rev().take(decl_depth) {
+            if is_class_implicit
+                && matches!(
+                    typ,
+                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
+                )
+            {
+                // Skip: don't add __classdict__/__conditional_annotations__
+                // as free vars in regular functions — only annotation/type scopes need them
+            } else if !table.contains_key(name) {
+                let mut symbol = Symbol::new(name.clone());
+                symbol.scope = SymbolScope::Free;
+                table.insert(name.to_owned(), symbol);
             }
         }
-
-        decl_depth.map(|_| SymbolScope::Free)
+        Some(SymbolScope::Free)
     }
 
     fn found_in_inner_scope(
@@ -1075,25 +1091,36 @@ enum SymbolUsage {
     TypeParam,
 }
 
+bitflags! {
+    // Statement traversal state, owned by the current lexical scope.
+    #[derive(Clone, Copy)]
+    struct ScanRegion: u8 {
+        const CONDITIONAL = 1 << 0;
+        const TRY = 1 << 1;
+    }
+}
+
+/// A scope owns a statement visit region only while its visit is active.
+#[derive(Clone, Copy)]
+struct ActiveScanRegion {
+    owner: usize,
+    flags: ScanRegion,
+}
+
 struct SymbolTableBuilder {
     class_name: Option<Name>,
     // Scope stack.
     tables: Vec<SymbolTable>,
     future_annotations: bool,
     allow_top_level_await: bool,
+    has_module_nonlocal: bool,
     source_file: SourceFile,
-    // Current scope's varnames being collected (temporary storage)
-    current_varnames: Vec<Name>,
-    // Stack to preserve parent varnames when entering nested scopes
-    varnames_stack: Vec<Vec<Name>>,
     // Track if we're inside an iterable definition expression (for nested comprehensions)
     in_iter_def_exp: bool,
     // yield/yield from inside comprehension scopes is rejected with a
     // message that names the comprehension kind.
     comprehension_yield_context: Option<&'static str>,
-    // PEP 649: Track if we're inside a conditional block (if/for/while/etc.)
-    in_conditional_block: bool,
-    lazy_prohibited_scopes: Vec<usize>,
+    active_scan_region: Option<ActiveScanRegion>,
     // Mirrors symtable ENTER_RECURSIVE guards during compilation.
     recursion_depth: usize,
     recursion_limit: usize,
@@ -1119,7 +1146,6 @@ enum ExpressionContext {
     Store,
     Delete,
     Iter,
-    IterDefinitionExp,
 }
 
 impl SymbolTableBuilder {
@@ -1129,13 +1155,11 @@ impl SymbolTableBuilder {
             tables: vec![],
             future_annotations: false,
             allow_top_level_await: false,
+            has_module_nonlocal: false,
             source_file,
-            current_varnames: Vec::new(),
-            varnames_stack: Vec::new(),
             in_iter_def_exp: false,
             comprehension_yield_context: None,
-            in_conditional_block: false,
-            lazy_prohibited_scopes: Vec::new(),
+            active_scan_region: None,
             recursion_depth: 0,
             recursion_limit: DEFAULT_RECURSION_LIMIT,
             next_block_index: 0,
@@ -1192,11 +1216,9 @@ impl SymbolTableBuilder {
     fn finish(mut self) -> Result<SymbolTable, SymbolTableError> {
         assert_eq!(self.tables.len(), 1);
         let mut symbol_table = self.tables.pop().unwrap();
-        // Save varnames for the top-level module scope
-        symbol_table.varnames = self.current_varnames;
         // Propagate future_annotations to the symbol table
         symbol_table.future_annotations = self.future_annotations;
-        analyze_symbol_table(&mut symbol_table)?;
+        analyze_symbol_table(&mut symbol_table, self.has_module_nonlocal)?;
         Ok(symbol_table)
     }
 
@@ -1227,9 +1249,6 @@ impl SymbolTableBuilder {
         table.future_annotations = self.future_annotations;
         table.mangled_names = inherited_mangled_names;
         self.tables.push(table);
-        // Save parent's varnames and start fresh for the new scope
-        self.varnames_stack
-            .push(core::mem::take(&mut self.current_varnames));
     }
 
     fn enter_type_param_block(
@@ -1287,20 +1306,13 @@ impl SymbolTableBuilder {
 
     /// Pop symbol table and add to sub table of parent table.
     fn leave_scope(&mut self) {
-        let mut table = self.tables.pop().unwrap();
-        // Save the collected varnames to the symbol table
-        table.varnames = core::mem::take(&mut self.current_varnames);
+        let table = self.tables.pop().unwrap();
         self.tables.last_mut().unwrap().sub_tables.push(table);
-        // Restore parent's varnames
-        self.current_varnames = self.varnames_stack.pop().unwrap_or_default();
     }
 
     /// Pop symbol table without adding it to the parent children list.
     fn discard_scope(&mut self) -> SymbolTable {
-        let mut table = self.tables.pop().unwrap();
-        table.varnames = core::mem::take(&mut self.current_varnames);
-        self.current_varnames = self.varnames_stack.pop().unwrap_or_default();
-        table
+        self.tables.pop().unwrap()
     }
 
     fn resolve_future_annotation_names_as_globals(table: &mut SymbolTable) {
@@ -1345,7 +1357,7 @@ impl SymbolTableBuilder {
             );
             // Annotation scope in class can see class scope
             annotation_table.can_see_class_scope = can_see_class_scope;
-            annotation_table.skip_enclosing_function_scope = true;
+            annotation_table.future_annotations = self.future_annotations;
             annotation_table.add_format_parameter();
             self.tables.last_mut().unwrap().annotation_block = Some(Box::new(annotation_table));
         }
@@ -1359,10 +1371,6 @@ impl SymbolTableBuilder {
             .take()
             .unwrap();
         self.tables.push(*annotation_table);
-        // Save parent's varnames and seed with existing annotation varnames (e.g., "format")
-        self.varnames_stack
-            .push(core::mem::take(&mut self.current_varnames));
-        self.current_varnames = self.tables.last().unwrap().varnames.clone();
 
         if can_see_class_scope && (include_classdict_with_future || !self.future_annotations) {
             self.add_classdict_freevar();
@@ -1378,16 +1386,12 @@ impl SymbolTableBuilder {
     /// Stores the annotation block back to parent instead of sub_tables
     fn leave_annotation_scope(&mut self) {
         let mut table = self.tables.pop().unwrap();
-        // Save the collected varnames to the symbol table
-        table.varnames = core::mem::take(&mut self.current_varnames);
         if self.future_annotations {
             Self::resolve_future_annotation_names_as_globals(&mut table);
         }
         // Store back to parent's annotation_block (not sub_tables)
         let parent = self.tables.last_mut().unwrap();
         parent.annotation_block = Some(Box::new(table));
-        // Restore parent's varnames
-        self.current_varnames = self.varnames_stack.pop().unwrap_or_default();
     }
 
     fn add_classdict_freevar(&mut self) {
@@ -1398,16 +1402,11 @@ impl SymbolTableBuilder {
             .entry(name.clone())
             .or_insert_with(|| Symbol::new(name));
         symbol.scope = SymbolScope::Free;
-        symbol
-            .flags
-            .insert(SymbolFlags::USE | SymbolFlags::DEF_FREE_CLASS);
+        symbol.flags.insert(SymbolFlags::USE);
     }
 
     fn add_format_parameter(&mut self) {
         self.tables.last_mut().unwrap().add_format_parameter();
-        if !self.current_varnames.iter().any(|name| name == ".format") {
-            self.current_varnames.push(".format".into());
-        }
     }
 
     /// Walk up the scope chain to determine if we're inside an async function.
@@ -1584,7 +1583,7 @@ impl SymbolTableBuilder {
         let needs_conditional_annotations = is_ann_assign
             && (matches!(current_scope, Some(CompilerScope::Module))
                 || (matches!(current_scope, Some(CompilerScope::Class))
-                    && self.in_conditional_block));
+                    && self.current_scan_region().contains(ScanRegion::CONDITIONAL)));
         let should_register_conditional_annotations = needs_conditional_annotations
             && !self.tables.last().unwrap().has_conditional_annotations;
 
@@ -1658,10 +1657,11 @@ impl SymbolTableBuilder {
             ),
             _ => return Ok(()),
         };
-        let reason = if self.lazy_prohibited_scopes.contains(&self.tables.len()) {
+        let scope = self.tables.last().unwrap();
+        let reason = if self.current_scan_region().contains(ScanRegion::TRY) {
             Some(format!("lazy {kind} not allowed inside try/except blocks"))
         } else {
-            match self.tables.last().unwrap().typ {
+            match scope.typ {
                 CompilerScope::Function | CompilerScope::AsyncFunction => {
                     Some(format!("lazy {kind} not allowed inside functions"))
                 }
@@ -1677,6 +1677,32 @@ impl SymbolTableBuilder {
         }
     }
 
+    fn current_scan_region(&self) -> ScanRegion {
+        let owner = self.tables.last().unwrap().block_index;
+        match self.active_scan_region {
+            Some(region) if region.owner == owner => region.flags,
+            _ => ScanRegion::empty(),
+        }
+    }
+
+    /// CPython's conditional and try bits are local to an entry. Statement
+    /// visits nest in stack order, so only the latest region can belong to
+    /// the current entry; a newly entered scope sees no inherited flags.
+    fn with_scan_region(
+        &mut self,
+        flags: ScanRegion,
+        visit: impl FnOnce(&mut Self) -> SymbolTableResult,
+    ) -> SymbolTableResult {
+        let owner = self.tables.last().unwrap().block_index;
+        let flags = flags | self.current_scan_region();
+        let previous = self
+            .active_scan_region
+            .replace(ActiveScanRegion { owner, flags });
+        let result = visit(self);
+        self.active_scan_region = previous;
+        result
+    }
+
     fn scan_statement(&mut self, statement: &ast::Stmt) -> SymbolTableResult {
         if self.recursion_depth >= self.recursion_limit {
             return Err(SymbolTableError {
@@ -1689,7 +1715,9 @@ impl SymbolTableBuilder {
         let result = (|| {
             use ast::*;
             self.validate_lazy_import(statement)?;
-            self.track_future_statement(statement)?;
+            if !matches!(statement, Stmt::ImportFrom(_)) {
+                self.track_future_statement(statement)?;
+            }
             match &statement {
                 Stmt::Global(StmtGlobal { names, .. }) => {
                     for name in names {
@@ -1697,6 +1725,7 @@ impl SymbolTableBuilder {
                     }
                 }
                 Stmt::Nonlocal(StmtNonlocal { names, .. }) => {
+                    self.has_module_nonlocal |= self.tables.len() == 1;
                     for name in names {
                         self.register_name(name.id(), SymbolUsage::Nonlocal, statement.range())?;
                     }
@@ -1712,8 +1741,6 @@ impl SymbolTableBuilder {
                     is_async,
                     ..
                 }) => {
-                    self.register_name(name.id(), SymbolUsage::Assigned, *range)?;
-
                     let def_range = crate::decorated_definition_range(
                         &self.source_file,
                         *range,
@@ -1721,6 +1748,7 @@ impl SymbolTableBuilder {
                         if *is_async { "async def " } else { "def " },
                     );
 
+                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
                     self.scan_parameter_defaults(parameters)?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
@@ -1771,8 +1799,6 @@ impl SymbolTableBuilder {
                     ..
                 }) => {
                     let prev_class = self.class_name.clone();
-                    self.register_name(name.id(), SymbolUsage::Assigned, *range)?;
-
                     let def_range = crate::decorated_definition_range(
                         &self.source_file,
                         *range,
@@ -1780,6 +1806,7 @@ impl SymbolTableBuilder {
                         "class ",
                     );
 
+                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
                     if let Some(type_params) = type_params {
@@ -1816,9 +1843,6 @@ impl SymbolTableBuilder {
                         CompilerScope::Class,
                         self.line_index_start(def_range),
                     );
-                    // Reset in_conditional_block for new class scope
-                    let saved_in_conditional = self.in_conditional_block;
-                    self.in_conditional_block = false;
                     self.class_name = Some(name.id().clone());
                     if type_params.is_some() {
                         self.register_name(
@@ -1830,7 +1854,6 @@ impl SymbolTableBuilder {
                     }
                     self.scan_statements(body)?;
                     self.leave_scope();
-                    self.in_conditional_block = saved_in_conditional;
                     if type_params.is_some() {
                         self.leave_scope();
                     }
@@ -1847,17 +1870,16 @@ impl SymbolTableBuilder {
                     ..
                 }) => {
                     self.scan_expression(test, ExpressionContext::Load)?;
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    self.scan_statements(body)?;
-                    for elif in elif_else_clauses {
-                        if let Some(test) = &elif.test {
-                            self.scan_expression(test, ExpressionContext::Load)?;
+                    self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
+                        builder.scan_statements(body)?;
+                        for elif in elif_else_clauses {
+                            if let Some(test) = &elif.test {
+                                builder.scan_expression(test, ExpressionContext::Load)?;
+                            }
+                            builder.scan_statements(&elif.body)?;
                         }
-                        self.scan_statements(&elif.body)?;
-                    }
-                    self.in_conditional_block = saved_in_conditional_block;
+                        Ok(())
+                    })?;
                 }
                 Stmt::For(StmtFor {
                     target,
@@ -1878,56 +1900,49 @@ impl SymbolTableBuilder {
                     }
                     self.scan_expression(target, ExpressionContext::Store)?;
                     self.scan_expression(iter, ExpressionContext::Load)?;
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    self.scan_statements(body)?;
-                    self.scan_statements(orelse)?;
-                    self.in_conditional_block = saved_in_conditional_block;
+                    self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
+                        builder.scan_statements(body)?;
+                        builder.scan_statements(orelse)
+                    })?;
                 }
                 Stmt::While(StmtWhile {
                     test, body, orelse, ..
                 }) => {
                     self.scan_expression(test, ExpressionContext::Load)?;
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    self.scan_statements(body)?;
-                    self.scan_statements(orelse)?;
-                    self.in_conditional_block = saved_in_conditional_block;
+                    self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
+                        builder.scan_statements(body)?;
+                        builder.scan_statements(orelse)
+                    })?;
                 }
                 Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pass(_) => {
                     // No symbols here.
                 }
                 Stmt::Import(StmtImport { names, .. })
                 | Stmt::ImportFrom(StmtImportFrom { names, .. }) => {
-                    for name in names {
-                        if let Some(alias) = &name.asname {
-                            // `import my_module as my_alias`
-                            self.register_name(alias.id(), SymbolUsage::Imported, name.name.range)?;
-                        } else if name.name.as_str() == "*" {
-                            // Star imports are only allowed at module level
+                    for alias in names {
+                        // symtable_visit_alias reports LOCATION(a), including
+                        // the complete "as name" suffix when present.
+                        let imported_name = if let Some(asname) = &alias.asname {
+                            Cow::Borrowed(asname.id())
+                        } else if alias.name.as_str() == "*" {
                             if self.tables.last().unwrap().typ != CompilerScope::Module {
                                 return Err(self.error_ranged(
-                                    "import * only allowed at module level".to_string(),
-                                    name.name.range,
+                                    "import * only allowed at module level".to_owned(),
+                                    alias.range,
                                 ));
                             }
-                            // Don't register star imports as symbols
+                            continue;
                         } else {
-                            // `import module` or `from x import name`
-                            let imported_name = name.name.split('.').next().unwrap().into();
-                            self.check_name(
-                                &imported_name,
-                                ExpressionContext::Store,
-                                name.name.range,
-                            )?;
-                            self.register_name(
-                                &imported_name,
-                                SymbolUsage::Imported,
-                                name.name.range,
-                            )?;
-                        }
+                            match alias.name.split_once('.') {
+                                Some((head, _)) => Cow::Owned(head.into()),
+                                None => Cow::Borrowed(alias.name.id()),
+                            }
+                        };
+                        self.register_name(&imported_name, SymbolUsage::Imported, alias.range)?;
+                    }
+                    // symtable_visit_stmt checks placement after visiting aliases.
+                    if matches!(statement, Stmt::ImportFrom(_)) {
+                        self.track_future_statement(statement)?;
                     }
                 }
                 Stmt::Return(StmtReturn { value, .. }) => {
@@ -2031,17 +2046,15 @@ impl SymbolTableBuilder {
                             statement.range(),
                         ));
                     }
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    for item in items {
-                        self.scan_expression(&item.context_expr, ExpressionContext::Load)?;
-                        if let Some(expression) = &item.optional_vars {
-                            self.scan_expression(expression, ExpressionContext::Store)?;
+                    self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
+                        for item in items {
+                            builder.scan_expression(&item.context_expr, ExpressionContext::Load)?;
+                            if let Some(expression) = &item.optional_vars {
+                                builder.scan_expression(expression, ExpressionContext::Store)?;
+                            }
                         }
-                    }
-                    self.scan_statements(body)?;
-                    self.in_conditional_block = saved_in_conditional_block;
+                        builder.scan_statements(body)
+                    })?;
                 }
                 Stmt::Try(StmtTry {
                     body,
@@ -2050,44 +2063,43 @@ impl SymbolTableBuilder {
                     finalbody,
                     ..
                 }) => {
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    self.lazy_prohibited_scopes.push(self.tables.len());
-                    self.scan_statements(body)?;
-                    for handler in handlers {
-                        let ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler {
-                            type_,
-                            name,
-                            body,
-                            ..
-                        }) = &handler;
-                        if let Some(expression) = type_ {
-                            self.scan_expression(expression, ExpressionContext::Load)?;
+                    self.with_scan_region(ScanRegion::CONDITIONAL | ScanRegion::TRY, |builder| {
+                        builder.scan_statements(body)?;
+                        for handler in handlers {
+                            let ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler {
+                                type_,
+                                name,
+                                body,
+                                ..
+                            }) = &handler;
+                            if let Some(expression) = type_ {
+                                builder.scan_expression(expression, ExpressionContext::Load)?;
+                            }
+                            if let Some(name) = name {
+                                builder.register_name(
+                                    name.id(),
+                                    SymbolUsage::Assigned,
+                                    handler.range(),
+                                )?;
+                            }
+                            builder.scan_statements(body)?;
                         }
-                        if let Some(name) = name {
-                            self.register_name(name.id(), SymbolUsage::Assigned, handler.range())?;
-                        }
-                        self.scan_statements(body)?;
-                    }
-                    self.scan_statements(orelse)?;
-                    self.scan_statements(finalbody)?;
-                    self.lazy_prohibited_scopes.pop();
-                    self.in_conditional_block = saved_in_conditional_block;
+                        builder.scan_statements(orelse)?;
+                        builder.scan_statements(finalbody)
+                    })?;
                 }
                 Stmt::Match(StmtMatch { subject, cases, .. }) => {
                     self.scan_expression(subject, ExpressionContext::Load)?;
-                    // PEP 649: Track conditional block for annotations
-                    let saved_in_conditional_block = self.in_conditional_block;
-                    self.in_conditional_block = true;
-                    for case in cases {
-                        self.scan_pattern(&case.pattern)?;
-                        if let Some(guard) = &case.guard {
-                            self.scan_expression(guard, ExpressionContext::Load)?;
+                    self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
+                        for case in cases {
+                            builder.scan_pattern(&case.pattern)?;
+                            if let Some(guard) = &case.guard {
+                                builder.scan_expression(guard, ExpressionContext::Load)?;
+                            }
+                            builder.scan_statements(&case.body)?;
                         }
-                        self.scan_statements(&case.body)?;
-                    }
-                    self.in_conditional_block = saved_in_conditional_block;
+                        Ok(())
+                    })?;
                 }
                 Stmt::Raise(StmtRaise { exc, cause, .. }) => {
                     if let Some(expression) = exc {
@@ -2365,10 +2377,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Generator expression - is_generator = true
                     self.scan_comprehension(
                         &"genexpr".into(),
@@ -2378,7 +2386,6 @@ impl SymbolTableBuilder {
                         *range,
                         true,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::ListComp(ExprListComp {
                     elt,
@@ -2386,10 +2393,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // List comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
                         &"<listcomp>".into(),
@@ -2399,7 +2402,6 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::SetComp(ExprSetComp {
                     elt,
@@ -2407,10 +2409,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Set comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
                         &"<setcomp>".into(),
@@ -2420,7 +2418,6 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::DictComp(ExprDictComp {
                     key,
@@ -2429,10 +2426,6 @@ impl SymbolTableBuilder {
                     range,
                     ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
-                    if context == ExpressionContext::IterDefinitionExp {
-                        self.in_iter_def_exp = true;
-                    }
                     // Dict comprehension - is_generator = false (can be inlined)
                     let (element, value) = match key.as_deref() {
                         Some(key) => (key, Some(value.as_ref())),
@@ -2446,19 +2439,11 @@ impl SymbolTableBuilder {
                         *range,
                         false,
                     )?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                 }
                 Expr::Call(ExprCall {
                     func, arguments, ..
                 }) => {
-                    match context {
-                        ExpressionContext::IterDefinitionExp => {
-                            self.scan_expression(func, ExpressionContext::IterDefinitionExp)?;
-                        }
-                        _ => {
-                            self.scan_expression(func, ExpressionContext::Load)?;
-                        }
-                    }
+                    self.scan_expression(func, ExpressionContext::Load)?;
 
                     self.scan_expressions(&arguments.args, ExpressionContext::Load)?;
                     for keyword in &arguments.keywords {
@@ -2483,7 +2468,7 @@ impl SymbolTableBuilder {
                             ExpressionContext::Delete => {
                                 self.register_name(id, SymbolUsage::Assigned, *range)?;
                             }
-                            ExpressionContext::Load | ExpressionContext::IterDefinitionExp => {
+                            ExpressionContext::Load => {
                                 self.register_name(id, SymbolUsage::Used, *range)?;
                             }
                             ExpressionContext::Store => {
@@ -2506,18 +2491,14 @@ impl SymbolTableBuilder {
                 Expr::Lambda(ExprLambda {
                     body, parameters, ..
                 }) => {
-                    let was_in_iter_def_exp = self.in_iter_def_exp;
                     if let Some(parameters) = parameters {
-                        if was_in_iter_def_exp {
-                            self.scan_parameter_defaults(parameters)?;
-                        }
                         self.enter_scope_with_parameters(
                             &"lambda".into(),
                             parameters,
                             self.line_index_start(expression.range()),
                             None, // lambdas have no return annotation
                             CompilerScope::Lambda,
-                            was_in_iter_def_exp,
+                            false,
                             false,
                         )?;
                     } else {
@@ -2528,7 +2509,6 @@ impl SymbolTableBuilder {
                         );
                     }
                     self.scan_expression(body, ExpressionContext::Load)?;
-                    self.in_iter_def_exp = was_in_iter_def_exp;
                     self.leave_scope();
                 }
                 Expr::FString(fstring) => {
@@ -2601,7 +2581,7 @@ impl SymbolTableBuilder {
                 }) => {
                     // named expressions are not allowed in the definition of
                     // comprehension iterator definitions (including nested comprehensions)
-                    if context == ExpressionContext::IterDefinitionExp || self.in_iter_def_exp {
+                    if self.in_iter_def_exp {
                         return Err(self.error_ranged(
                             "assignment expression cannot be used in a comprehension iterable expression"
                                 .to_string(),
@@ -2609,34 +2589,34 @@ impl SymbolTableBuilder {
                         ));
                     }
 
-                    let named_target = if let Expr::Name(ExprName {
-                        id,
-                        range: target_range,
-                        ..
-                    }) = &**target
+                    if self.tables.last().unwrap().typ == CompilerScope::Comprehension
+                        && let Expr::Name(ExprName {
+                            id,
+                            range: target_range,
+                            ..
+                        }) = &**target
                     {
-                        self.check_name(id, ExpressionContext::Store, *target_range)?;
-                        let table = self.tables.last().unwrap();
-                        if table.typ == CompilerScope::Comprehension {
-                            self.extend_namedexpr_scope(id, *target_range)?;
-                        }
-                        Some((id, *target_range))
-                    } else {
-                        None
-                    };
-
-                    self.scan_expression(value, ExpressionContext::Load)?;
-
-                    if let Some((id, target_range)) = named_target {
-                        self.register_name(id, SymbolUsage::Assigned, target_range)?;
-                    } else {
-                        self.scan_expression(target, ExpressionContext::Store)?;
+                        self.extend_namedexpr_scope(id, *target_range)?;
                     }
+
+                    // CPython resolves the comprehension binding first,
+                    // then visits the value before validating the store.
+                    self.scan_expression(value, ExpressionContext::Load)?;
+                    self.scan_expression(target, ExpressionContext::Store)?;
                 }
             }
             Ok(())
         })();
         self.recursion_depth -= 1;
+        result
+    }
+
+    fn scan_comprehension_iter(&mut self, iter: &ast::Expr) -> SymbolTableResult {
+        // Like ste_comp_iter_expr, this restriction is inherited by nested
+        // scopes without changing the normal Load context of the expression.
+        let previous = core::mem::replace(&mut self.in_iter_def_exp, true);
+        let result = self.scan_expression(iter, ExpressionContext::Load);
+        self.in_iter_def_exp = previous;
         result
     }
 
@@ -2654,10 +2634,7 @@ impl SymbolTableBuilder {
 
         // CPython evaluates the outermost iterator in the enclosing scope
         // before entering the comprehension scope.
-        let was_in_iter_def_exp = self.in_iter_def_exp;
-        self.in_iter_def_exp = true;
-        self.scan_expression(&outermost.iter, ExpressionContext::IterDefinitionExp)?;
-        self.in_iter_def_exp = was_in_iter_def_exp;
+        self.scan_comprehension_iter(&outermost.iter)?;
 
         // Comprehensions are compiled as functions, so create a scope for them:
         self.enter_scope(
@@ -2700,10 +2677,7 @@ impl SymbolTableBuilder {
 
         for generator in &generators[1..] {
             self.scan_expression(&generator.target, ExpressionContext::Iter)?;
-            let was_in_iter_def_exp = self.in_iter_def_exp;
-            self.in_iter_def_exp = true;
-            self.scan_expression(&generator.iter, ExpressionContext::IterDefinitionExp)?;
-            self.in_iter_def_exp = was_in_iter_def_exp;
+            self.scan_comprehension_iter(&generator.iter)?;
             for if_expr in &generator.ifs {
                 self.scan_expression(if_expr, ExpressionContext::Load)?;
             }
@@ -3178,7 +3152,6 @@ impl SymbolTableBuilder {
             self.check_name(name, ExpressionContext::Store, range)?;
         }
 
-        let scope_depth = self.tables.len();
         let table = self.tables.last_mut().unwrap();
         let current_scope = table.typ;
 
@@ -3211,83 +3184,56 @@ impl SymbolTableBuilder {
                 });
             }
 
-            if matches!(role, SymbolUsage::Parameter) && flags.contains(SymbolFlags::DEF_PARAM) {
+            // CPython's symtable_add_def_helper() checks the mangled key
+            // but formats both duplicate diagnostics using the original name.
+            let duplicate_parameter = match role {
+                SymbolUsage::Parameter if flags.contains(SymbolFlags::DEF_PARAM) => Some(format!(
+                    "duplicate parameter '{original_name}' in function definition"
+                )),
+                SymbolUsage::TypeParam if flags.contains(SymbolFlags::DEF_TYPE_PARAM) => {
+                    Some(format!("duplicate type parameter '{original_name}'"))
+                }
+                _ => None,
+            };
+            if let Some(error) = duplicate_parameter {
                 return Err(SymbolTableError {
-                    error: format!("duplicate parameter '{original_name}' in function definition"),
-                    location,
-                    end_location,
-                });
-            }
-
-            // Role already set..
-            if matches!(role, SymbolUsage::TypeParam) && flags.contains(SymbolFlags::DEF_TYPE_PARAM)
-            {
-                return Err(SymbolTableError {
-                    error: format!("duplicate type parameter '{name}'"),
+                    error,
                     location,
                     end_location,
                 });
             }
             match role {
-                SymbolUsage::Global if !symbol.is_global() => {
-                    if flags.contains(SymbolFlags::DEF_PARAM) {
+                SymbolUsage::Global | SymbolUsage::Nonlocal => {
+                    // CPython checks the accumulated flags even on a repeated
+                    // directive. Lookup uses the mangled name; diagnostics use
+                    // the spelling from the current directive.
+                    let directive = if matches!(role, SymbolUsage::Global) {
+                        "global"
+                    } else {
+                        "nonlocal"
+                    };
+                    let error = if flags.contains(SymbolFlags::DEF_PARAM) {
+                        Some(format!(
+                            "name '{original_name}' is parameter and {directive}"
+                        ))
+                    } else if flags.contains(SymbolFlags::USE) {
+                        Some(format!(
+                            "name '{original_name}' is used prior to {directive} declaration"
+                        ))
+                    } else if flags.contains(SymbolFlags::DEF_ANNOT) {
+                        Some(format!(
+                            "annotated name '{original_name}' can't be {directive}"
+                        ))
+                    } else if flags.contains(SymbolFlags::DEF_LOCAL) {
+                        Some(format!(
+                            "name '{original_name}' is assigned to before {directive} declaration"
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(error) = error {
                         return Err(SymbolTableError {
-                            error: format!("name '{name}' is parameter and global"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::USE) {
-                        return Err(SymbolTableError {
-                            error: format!("name '{name}' is used prior to global declaration"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::DEF_ANNOT) {
-                        return Err(SymbolTableError {
-                            error: format!("annotated name '{name}' can't be global"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::DEF_LOCAL) {
-                        return Err(SymbolTableError {
-                            error: format!(
-                                "name '{name}' is assigned to before global declaration"
-                            ),
-                            location,
-                            end_location,
-                        });
-                    }
-                }
-                SymbolUsage::Nonlocal => {
-                    if flags.contains(SymbolFlags::DEF_PARAM) {
-                        return Err(SymbolTableError {
-                            error: format!("name '{name}' is parameter and nonlocal"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::USE) {
-                        return Err(SymbolTableError {
-                            error: format!("name '{name}' is used prior to nonlocal declaration"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::DEF_ANNOT) {
-                        return Err(SymbolTableError {
-                            error: format!("annotated name '{name}' can't be nonlocal"),
-                            location,
-                            end_location,
-                        });
-                    }
-                    if flags.contains(SymbolFlags::DEF_LOCAL) {
-                        return Err(SymbolTableError {
-                            error: format!(
-                                "name '{name}' is assigned to before nonlocal declaration"
-                            ),
+                            error,
                             location,
                             end_location,
                         });
@@ -3315,21 +3261,6 @@ impl SymbolTableBuilder {
             }
             symbol
         } else {
-            // The symbol does not present on this scope level.
-            // Some checks to insert new symbol into symbol table:
-            match role {
-                SymbolUsage::Nonlocal if scope_depth < 2 => {
-                    return Err(SymbolTableError {
-                        error: "nonlocal declaration not allowed at module level".into(),
-                        location,
-                        end_location,
-                    });
-                }
-                _ => {
-                    // Ok!
-                }
-            }
-            // Insert symbol when required:
             let symbol = Symbol::new(name.clone().into_owned());
             table
                 .symbols
@@ -3347,6 +3278,7 @@ impl SymbolTableBuilder {
         let flags = &mut symbol.flags;
         match role {
             SymbolUsage::Nonlocal => {
+                table.has_nonlocal_directives = true;
                 symbol.scope = SymbolScope::Free;
                 flags.insert(SymbolFlags::DEF_NONLOCAL);
             }
@@ -3357,8 +3289,8 @@ impl SymbolTableBuilder {
                 flags.insert(SymbolFlags::DEF_PARAM);
                 // Parameters are always added to varnames first
                 let name_str = symbol.name.clone();
-                if !self.current_varnames.contains(&name_str) {
-                    self.current_varnames.push(name_str);
+                if !table.varnames.contains(&name_str) {
+                    table.varnames.push(name_str);
                 }
             }
             SymbolUsage::AnnotationAssigned => {
@@ -3503,6 +3435,121 @@ mod tests {
     }
 
     #[test]
+    fn type_parameter_diagnostics_preserve_source_spelling_and_range() {
+        for (source, message, line, start, end) in [
+            (
+                "class C:\n def f[__T, __T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                16,
+            ),
+            (
+                "class C:\n def f[__T, *__T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                17,
+            ),
+            (
+                "class C:\n def f[__T, **__T](self): pass",
+                "duplicate type parameter '__T'",
+                2,
+                13,
+                18,
+            ),
+            (
+                "class C:\n def f[__T, _C__T](self): pass",
+                "duplicate type parameter '_C__T'",
+                2,
+                13,
+                18,
+            ),
+            (
+                "class C:\n class D[__T, __T]: pass",
+                "duplicate type parameter '__T'",
+                2,
+                15,
+                18,
+            ),
+            (
+                "class C:\n type A[__T, __T: int] = tuple",
+                "duplicate type parameter '__T'",
+                2,
+                14,
+                22,
+            ),
+            (
+                "class _C:\n type A[__T, __T] = tuple",
+                "duplicate type parameter '__T'",
+                2,
+                14,
+                17,
+            ),
+            (
+                "def public[T, T](): pass",
+                "duplicate type parameter 'T'",
+                1,
+                15,
+                16,
+            ),
+            (
+                "type A[__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                21,
+            ),
+            (
+                "type A[*__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                22,
+            ),
+            (
+                "type A[**__classdict__] = int",
+                "reserved name '__classdict__' cannot be used for type parameter",
+                1,
+                8,
+                23,
+            ),
+            (
+                "type A[__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                17,
+            ),
+            (
+                "type A[*__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                18,
+            ),
+            (
+                "type A[**__debug__] = int",
+                "cannot assign to __debug__",
+                1,
+                8,
+                19,
+            ),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(error.error, message, "{source}");
+            let location = error.location.unwrap();
+            assert_eq!(location.line.get(), line, "{source}");
+            assert_eq!(location.character_offset.get(), start, "{source}");
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn super_name_marks_class_use_in_lambda_scope_like_cpython() {
         let table = scan_source("def f():\n    return lambda: super()\n");
         let function = table
@@ -3523,6 +3570,109 @@ mod tests {
     }
 
     #[test]
+    fn comprehension_iterators_resolve_super_like_other_loads() {
+        for generators in [
+            "for x in super()",
+            "for x in super",
+            "for unused in () for x in super()",
+        ] {
+            let table = scan_source(&format!(
+                "class C:\n def f(self):\n  return [x {generators}]"
+            ));
+            let class = table
+                .sub_tables
+                .iter()
+                .find(|table| table.name == "C")
+                .unwrap();
+            let method = class
+                .sub_tables
+                .iter()
+                .find(|table| table.name == "f")
+                .unwrap();
+            let class_ref = method.lookup(&"__class__".into()).unwrap();
+            assert_eq!(class_ref.scope, super::SymbolScope::Free, "{generators}");
+        }
+    }
+
+    #[test]
+    fn named_expression_checks_binding_value_and_store_in_cpython_order() {
+        for (source, message, line, start, end) in [
+            (
+                "(__debug__ := await foo())",
+                "'await' outside function",
+                1,
+                15,
+                26,
+            ),
+            (
+                "class A:\n r = [(__debug__ := 1) for i in xs]",
+                "assignment expression within a comprehension cannot be used in a class body",
+                2,
+                8,
+                17,
+            ),
+            (
+                "[(x := 0) for x in xs]",
+                "assignment expression cannot rebind comprehension iteration variable 'x'",
+                1,
+                3,
+                4,
+            ),
+            (
+                "[i for i in xs if (q := 0) for q in ys]",
+                "comprehension inner loop cannot rebind assignment expression target 'q'",
+                1,
+                32,
+                33,
+            ),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(error.error, message, "{source}");
+            let location = error.location.unwrap();
+            assert_eq!(location.line.get(), line, "{source}");
+            assert_eq!(location.character_offset.get(), start, "{source}");
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn comprehension_iterable_restriction_is_inherited_by_nested_scopes() {
+        for (source, start, end) in [
+            (
+                "[item for item in (lambda arg=(saved := 1): arg)()]",
+                32,
+                42,
+            ),
+            ("[item for item in (lambda: (saved := 1))()]", 29, 39),
+            ("[item for item in [[(saved := 1) for x in xs]]]", 22, 32),
+        ] {
+            let error = scan_source_result(source).unwrap_err();
+            assert_eq!(
+                error.error,
+                "assignment expression cannot be used in a comprehension iterable expression",
+                "{source}"
+            );
+            assert_eq!(
+                error.location.unwrap().character_offset.get(),
+                start,
+                "{source}"
+            );
+            assert_eq!(
+                error.end_location.unwrap().character_offset.get(),
+                end,
+                "{source}"
+            );
+        }
+
+        // Leaving the iterable restores the enclosing context.
+        scan_source("[i for i in xs]; (saved := 1)");
+    }
+
+    #[test]
     fn comprehension_iteration_target_sets_comp_iter_flag_like_cpython() {
         let table = scan_source("result = [i for i in xs]\n");
         let comprehension = table
@@ -3538,6 +3688,47 @@ mod tests {
             symbol.flags.contains(SymbolFlags::DEF_COMP_ITER),
             "CPython symtable_add_def_helper sets DEF_COMP_ITER on comprehension iteration targets"
         );
+    }
+
+    #[test]
+    fn free_class_flag_distinguishes_forwarding_from_class_symbols() {
+        for (class_body, has_flag) in [
+            ("", false),
+            ("        x = 2\n", true),
+            ("        item = x\n", true),
+            ("        global x\n", true),
+            ("        nonlocal x\n", true),
+            ("        item = [lambda: x for _ in range(2)]\n", true),
+        ] {
+            let source = format!(
+                "def outer():\n    x = 1\n    class C:\n{class_body}        def a(self): return x\n        def b(self): return x\n"
+            );
+            let top = scan_source(&source);
+            let outer = top.sub_tables.iter().find(|st| st.name == "outer").unwrap();
+            let class = outer.sub_tables.iter().find(|st| st.name == "C").unwrap();
+            let x = class.lookup(&"x".into()).unwrap();
+            assert_eq!(x.flags.contains(SymbolFlags::DEF_FREE_CLASS), has_flag);
+        }
+    }
+
+    #[test]
+    fn annotation_classdict_only_has_free_class_flag_when_needed_by_child() {
+        for (expression, has_flag) in [
+            ("int", false),
+            ("(__classdict__, (lambda: __classdict__)())", true),
+        ] {
+            let source = format!("class C:\n    item: {expression}\n");
+            let top = scan_source(&source);
+            let class = top.sub_tables.iter().find(|st| st.name == "C").unwrap();
+            let block = class.annotation_block.as_ref().unwrap();
+            let classdict = block.lookup(&"__classdict__".into()).unwrap();
+            assert_eq!(classdict.scope, super::SymbolScope::Free);
+            assert!(classdict.flags.contains(SymbolFlags::USE));
+            assert_eq!(
+                classdict.flags.contains(SymbolFlags::DEF_FREE_CLASS),
+                has_flag
+            );
+        }
     }
 
     #[test]
@@ -3828,17 +4019,41 @@ def f(x=(lambda: 1)()):
 
     #[test]
     fn import_as_error_location_uses_alias_location_like_cpython() {
-        let source = "import module as __debug__\n";
-        let err = scan_source_result(source).unwrap_err();
-
-        assert_eq!(err.error, "cannot assign to __debug__");
-        let location = err.location.unwrap();
-        assert_eq!(location.line.get(), 1);
-        assert_eq!(
-            location.character_offset.get(),
-            8,
-            "CPython reports LOCATION(a) for import aliases, at the imported name"
-        );
+        for (source, line, start, end) in [
+            ("import module as __debug__\n", 1, 8, 27),
+            ("import thing.more as __debug__", 1, 8, 31),
+            ("from thing import other as __debug__", 1, 19, 37),
+            ("from thing import (\n other as __debug__,\n)", 2, 2, 20),
+            ("from __future__ import division as __debug__", 1, 24, 45),
+            ("lazy import thing as __debug__", 1, 13, 31),
+            (
+                "pass\nfrom __future__ import division as __debug__",
+                2,
+                24,
+                45,
+            ),
+            (
+                "pass; from __future__ import division as __debug__",
+                1,
+                30,
+                51,
+            ),
+            (
+                "def f():\n from __future__ import division as __debug__",
+                2,
+                25,
+                46,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, "cannot assign to __debug__", "{source:?}");
+            let location = err.location.unwrap();
+            let end_location = err.end_location.unwrap();
+            assert_eq!(location.line.get(), line, "{source:?}");
+            assert_eq!(end_location.line.get(), line, "{source:?}");
+            assert_eq!(location.character_offset.get(), start, "{source:?}");
+            assert_eq!(end_location.character_offset.get(), end, "{source:?}");
+        }
     }
 
     #[test]
@@ -3857,6 +4072,49 @@ def f(x=(lambda: 1)()):
     }
 
     #[test]
+    fn decorated_definition_positions_start_at_the_header_like_cpython() {
+        for (source, line, column) in [
+            ("@d # def is not a header\ndef \tNAME(): pass", 2, 1),
+            ("@d\n# class is not a header\nclass\tNAME: pass", 3, 1),
+            ("@(d\n  # def is not a header\n)\ndef NAME(): pass", 4, 1),
+            ("@d\nasync\tdef NAME(): pass", 2, 1),
+            ("@d\nasync \\\n def NAME(): pass", 2, 1),
+            ("def outer():\n    @d\n    def NAME(): pass", 3, 5),
+        ] {
+            let table = scan_source(&source.replace("NAME", "named"));
+            let owner = if source.starts_with("def outer") {
+                table
+                    .sub_tables
+                    .iter()
+                    .find(|table| table.name == "outer" && table.typ == CompilerScope::Function)
+                    .unwrap()
+            } else {
+                &table
+            };
+            let scope = owner
+                .sub_tables
+                .iter()
+                .find(|table| {
+                    table.name == "named"
+                        && matches!(
+                            table.typ,
+                            CompilerScope::Function
+                                | CompilerScope::AsyncFunction
+                                | CompilerScope::Class
+                        )
+                })
+                .unwrap();
+            assert_eq!(scope.line_number, line, "{source:?}");
+
+            let err = scan_source_result(&source.replace("NAME", "__debug__")).unwrap_err();
+            assert_eq!(err.error, "cannot assign to __debug__", "{source:?}");
+            let location = err.location.unwrap();
+            assert_eq!(location.line.get(), line as usize, "{source:?}");
+            assert_eq!(location.character_offset.get(), column, "{source:?}");
+        }
+    }
+
+    #[test]
     fn global_after_assign_error_location_uses_statement_location_like_cpython() {
         let source = "def f():\n    x = 1\n    global x\n";
         let err = scan_source_result(source).unwrap_err();
@@ -3872,6 +4130,186 @@ def f(x=(lambda: 1)()):
             5,
             "CPython reports LOCATION(s) for global directives, at 'global'"
         );
+    }
+
+    #[test]
+    fn repeated_global_rechecks_prior_uses_and_definitions() {
+        for (statement, reason) in [
+            ("x", "is used prior to"),
+            ("x = 1", "is assigned to before"),
+            ("del x", "is assigned to before"),
+        ] {
+            let source = format!("def f():\n    global x\n    {statement}\n    global x\n");
+            let err = scan_source_result(&source).unwrap_err();
+            assert_eq!(err.error, format!("name 'x' {reason} global declaration"));
+            let start = err.location.unwrap();
+            let end = err.end_location.unwrap();
+            assert_eq!((start.line.get(), start.character_offset.get()), (4, 5));
+            assert_eq!((end.line.get(), end.character_offset.get()), (4, 13));
+        }
+        // Repetition alone is legal. Imports do not carry any of the
+        // definition flags checked by a scope directive.
+        assert!(scan_source_result("global x\nglobal x\n").is_ok());
+        assert!(scan_source_result("def f():\n    global x\n    import x\n    global x\n").is_ok());
+    }
+
+    #[test]
+    fn module_nonlocal_is_rejected_during_scope_analysis() {
+        let module_error = "nonlocal declaration not allowed at module level";
+        let conflict = "name 'x' is nonlocal and global";
+        for (source, error, line, start_col, end_col) in [
+            ("nonlocal x", module_error, 1, 1, 11),
+            ("nonlocal x\nnonlocal x", module_error, 1, 1, 11),
+            (
+                "x\nnonlocal x",
+                "name 'x' is used prior to nonlocal declaration",
+                2,
+                1,
+                11,
+            ),
+            (
+                "x: int\nnonlocal x",
+                "annotated name 'x' can't be nonlocal",
+                2,
+                1,
+                11,
+            ),
+            ("global x\nnonlocal x", conflict, 1, 1, 9),
+            ("nonlocal x\nglobal x", conflict, 1, 1, 11),
+            ("nonlocal x\ndef f():\n    global x", conflict, 1, 1, 11),
+            (
+                "nonlocal x\n__debug__ = 42",
+                "cannot assign to __debug__",
+                2,
+                1,
+                10,
+            ),
+            (
+                "nonlocal x\ndef f(x):\n    global x",
+                "name 'x' is parameter and global",
+                3,
+                5,
+                13,
+            ),
+            (
+                "def f():\n    nonlocal missing\nnonlocal x",
+                module_error,
+                3,
+                1,
+                11,
+            ),
+            (
+                "def f():\n    nonlocal x",
+                "no binding for nonlocal 'x' found",
+                2,
+                5,
+                15,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, error, "{source}");
+            let start = err.location.unwrap();
+            let end = err.end_location.unwrap();
+            assert_eq!(
+                (start.line.get(), start.character_offset.get()),
+                (line, start_col),
+                "{source}"
+            );
+            assert_eq!(
+                (end.line.get(), end.character_offset.get()),
+                (line, end_col),
+                "{source}"
+            );
+        }
+
+        assert!(scan_source_result(
+            "def f():\n    x = 0\n    def g():\n        nonlocal x\n        return x\n    return g"
+        ).is_ok());
+    }
+
+    #[test]
+    fn private_scope_directive_conflicts_use_source_spelling() {
+        for (directive, statement, message) in [
+            (
+                "global",
+                "__x = 1",
+                "name '__x' is assigned to before global declaration",
+            ),
+            (
+                "nonlocal",
+                "__x",
+                "name '__x' is used prior to nonlocal declaration",
+            ),
+            (
+                "nonlocal",
+                "__x: int",
+                "annotated name '__x' can't be nonlocal",
+            ),
+        ] {
+            let source =
+                format!("class C:\n    def f():\n        {statement}\n        {directive} __x\n");
+            let err = scan_source_result(&source).unwrap_err();
+            assert_eq!(err.error, message);
+            let start = err.location.unwrap();
+            assert_eq!((start.line.get(), start.character_offset.get()), (4, 9));
+        }
+    }
+
+    #[test]
+    fn parent_directive_errors_precede_child_scope_analysis() {
+        for (source, error, line, column, end_column) in [
+            (
+                "def f():\n    def g():\n        nonlocal child\n    nonlocal parent",
+                "no binding for nonlocal 'parent' found",
+                4,
+                5,
+                20,
+            ),
+            (
+                "def f():\n    def g():\n        nonlocal child\n    global outer\n    nonlocal outer",
+                "name 'outer' is nonlocal and global",
+                4,
+                5,
+                17,
+            ),
+            (
+                "def f[T]():\n    def g():\n        nonlocal child\n    nonlocal T",
+                "nonlocal binding not allowed for type parameter 'T'",
+                4,
+                5,
+                15,
+            ),
+            (
+                "class C:\n    def f(self):\n        nonlocal child\n    nonlocal outer",
+                "no binding for nonlocal 'outer' found",
+                4,
+                5,
+                19,
+            ),
+        ] {
+            let err = scan_source_result(source).unwrap_err();
+            assert_eq!(err.error, error, "{source}");
+            let start = err.location.unwrap();
+            let end = err.end_location.unwrap();
+            assert_eq!(
+                (start.line.get(), start.character_offset.get()),
+                (line, column)
+            );
+            assert_eq!(
+                (end.line.get(), end.character_offset.get()),
+                (line, end_column)
+            );
+        }
+
+        for source in [
+            "def f():\n    x = 1\n    class C:\n        x = 2\n        def g(self):\n            nonlocal x\n            return x",
+            "def f():\n    x = 1\n    class C:\n        nonlocal x\n        x = 2\n    return x",
+            "def f[T]():\n    T = 1\n    def g():\n        nonlocal T\n        return T",
+            "class C[T]:\n    T = 1\n    def g(self):\n        nonlocal T",
+            "class C[T]:\n    def g(self):\n        nonlocal __class__\n        return __class__",
+        ] {
+            assert!(scan_source_result(source).is_ok(), "{source}");
+        }
     }
 
     #[test]

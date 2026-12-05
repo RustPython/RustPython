@@ -7,7 +7,9 @@ use core::{
 use crate::{IndexMap, IndexSet, error::InternalError};
 use malachite_bigint::BigInt;
 use num_complex::Complex;
-use num_traits::{ToPrimitive, Zero};
+use num_integer::Integer;
+use num_traits::{Signed, ToPrimitive, Zero};
+use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
 
 use rustpython_compiler_core::{
@@ -113,6 +115,31 @@ impl ConstantPool {
         }
     }
 
+    fn set_element_eq(left: &ConstantData, right: &ConstantData) -> bool {
+        if let Some(equal) = crate::constants::numeric_eq(left, right) {
+            return equal;
+        }
+        match (left, right) {
+            (ConstantData::Tuple { elements: left }, ConstantData::Tuple { elements: right }) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left, right)| Self::set_element_eq(left, right))
+            }
+            (
+                ConstantData::Frozenset { elements: left },
+                ConstantData::Frozenset { elements: right },
+            ) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .all(|left| right.iter().any(|right| Self::set_element_eq(left, right)))
+            }
+            _ => left == right,
+        }
+    }
+
     fn canonicalize_constant_key(constant: ConstantData) -> crate::InternalResult<ConstantData> {
         match constant {
             ConstantData::Tuple { elements } => {
@@ -144,7 +171,13 @@ impl ConstantPool {
                     .map_err(|_| InternalError::MalformedControlFlowGraph)?;
                 for element in elements {
                     let element = Self::canonicalize_constant_key(element)?;
-                    if !Self::frozenset_key_contains(&canonical, &element) {
+                    // PyFrozenSet_New keeps the first equal element. Only
+                    // after construction does CPython compute a typed key,
+                    // so distinct frozensets can retain different representatives.
+                    if !canonical
+                        .iter()
+                        .any(|existing| Self::set_element_eq(existing, &element))
+                    {
                         canonical.push(element);
                     }
                 }
@@ -262,8 +295,7 @@ pub struct CodeUnitMetadata {
     pub varnames: IndexSet<String>,          // u_varnames
     pub cellvars: IndexSet<String>,          // u_cellvars
     pub freevars: IndexSet<String>,          // u_freevars
-    pub fast_hidden: IndexMap<String, bool>, // u_fast_hidden
-    pub fast_hidden_final: IndexSet<String>, // final CO_FAST_HIDDEN names
+    pub fast_hidden: IndexMap<String, bool>, // u_fasthidden; value selects fast name resolution
     pub argcount: u32,                       // u_argcount
     pub posonlyargcount: u32,                // u_posonlyargcount
     pub kwonlyargcount: u32,                 // u_kwonlyargcount
@@ -1381,9 +1413,7 @@ fn compute_localsplus_info(
                 .expect("varname index is in range")
                 .as_str();
             let mut kind = CO_FAST_LOCAL | argkind;
-            if umd.fast_hidden.get(name).copied().unwrap_or(false)
-                || umd.fast_hidden_final.contains(name)
-            {
+            if umd.fast_hidden.contains_key(name) {
                 kind |= CO_FAST_HIDDEN;
             }
             if umd.cellvars.contains(name) {
@@ -1581,14 +1611,6 @@ impl Block {
     /// flowgraph.c direct `b_iused = 0`
     fn basicblock_clear(&mut self) {
         self.instruction_used = 0;
-    }
-
-    /// CPython direct `b_instr[0]` access. Some passes set `b_iused = 0`
-    /// without clearing the backing array, so an empty basic block can still have
-    /// a first raw instruction slot.
-    fn basicblock_raw_first_instr_mut(&mut self) -> &mut InstructionInfo {
-        debug_assert!(self.instruction_allocation > 0);
-        &mut self.instructions[0]
     }
 
     /// flowgraph.c BB_NO_FALLTHROUGH
@@ -2071,7 +2093,7 @@ impl Blocks {
             };
 
             let nextop = self[block_idx]
-                .instructions
+                .used_instructions()
                 .get(i + 1)
                 .and_then(|next| next.instr.real());
 
@@ -2199,10 +2221,12 @@ impl Blocks {
                 }
                 AnyInstruction::Real(Instruction::LoadGlobal { .. })
                     if matches!(nextop, Some(Instruction::PushNull))
-                        && (u32::from(inst.arg) & 1) == 0 =>
+                        && !oparg::LoadGlobal::from_u32(u32::from(inst.arg)).push_null() =>
                 {
+                    let name_idx = oparg::LoadGlobal::from_u32(u32::from(inst.arg)).name_idx();
+                    let load_global = oparg::LoadGlobal::new(name_idx, true);
                     self[block_idx].instructions[i]
-                        .instr_set_op1(inst.instr, OpArg::new(u32::from(inst.arg) | 1));
+                        .instr_set_op1(inst.instr, OpArg::new(load_global.as_u32()));
                     self[block_idx].instructions[i + 1].set_to_nop();
                 }
                 AnyInstruction::Real(Instruction::CompareOp { .. })
@@ -2566,13 +2590,10 @@ impl Blocks {
                 }
             }
 
-            let term = self[block_idx].basicblock_last_instr().copied();
-            if let Some(term) = term
-                && let Some(fallthrough) = self[block_idx].next
-                && !term.instr.is_unconditional_jump()
-                && !term.instr.is_scope_exit()
+            // CPython's BB_HAS_FALLTHROUGH also accepts empty blocks.
+            if let Some(fallthrough) = self[block_idx].next
+                && self[block_idx].bb_has_fallthrough()
             {
-                debug_assert!(self[block_idx].bb_has_fallthrough());
                 load_fast_push_block(&mut worklist, self, fallthrough, refs.size);
             }
 
@@ -2639,9 +2660,20 @@ impl Blocks {
             }
 
             if last.is_jump() {
-                let target = last.target.expect("jump has a target");
-                if self[target].predecessors == 1 {
-                    let instr = self[target].basicblock_raw_first_instr_mut();
+                let mut target = last.target;
+                debug_assert!(target.is_some());
+                // CPython propagates through empty blocks only while the
+                // jump is still the unique source of the location.
+                while let Some(t) = target
+                    && self[t].instruction_used == 0
+                    && self[t].predecessors == 1
+                {
+                    target = self[t].next;
+                }
+                if let Some(target) = target
+                    && self[target].predecessors == 1
+                {
+                    let instr = &mut self[target].instructions[0];
                     if instr.instruction_is_no_location() {
                         instr.instr_set_location(prev_location);
                     }
@@ -2992,9 +3024,7 @@ impl Blocks {
     /// empty unreachable placeholders left by remove_unreachable; they stay in
     /// their original chain position (e.g. between entry and the post-try
     /// continuation for a nested try/except whose inner_end was emptied by
-    /// optimize_cfg). This is necessary for
-    /// optimize_load_fast to terminate fall-through at those placeholders.
-    /// flowgraph.c mark_warm
+    /// optimize_cfg). Later passes can still traverse their fall-through edges.
     fn mark_warm(&mut self) -> crate::InternalResult<()> {
         let mut stack = self.make_cfg_traversal_stack()?;
         stack.push(BlockIdx::MIN);
@@ -3781,16 +3811,6 @@ fn instruction_sequence_label_map_resolve_label(
     if !is_label(label) {
         return Some(block);
     }
-    instruction_sequence_label_map_resolve_label_to_block(map, label)
-}
-
-fn instruction_sequence_label_map_resolve_label_to_block(
-    map: &InstructionSequenceLabelMap,
-    label: InstructionSequenceLabel,
-) -> Option<BlockIdx> {
-    if !is_label(label) {
-        return None;
-    }
     let block = instruction_sequence_label_map_block_for_label(map, label);
     debug_assert!(
         block.is_some(),
@@ -3973,26 +3993,9 @@ impl CodeInfo {
         instruction_sequence_use_label(&mut self.instr_sequence, label)
     }
 
-    pub(crate) fn mark_cpython_cfg_label(&mut self, block: BlockIdx) -> crate::InternalResult<()> {
-        let label = instruction_sequence_label_map_ensure_label_for_block(
-            &mut self.instr_sequence_label_map,
-            &mut self.instr_sequence,
-            block,
-        )?;
-        self.blocks[block].cpython_label = label;
-        Ok(())
-    }
-
     pub(crate) fn resolve_instr_sequence_label(&self, block: BlockIdx) -> BlockIdx {
         instruction_sequence_label_map_resolve_label(&self.instr_sequence_label_map, block)
             .expect("CPython instruction-sequence label must map to a codegen CFG block")
-    }
-
-    pub(crate) fn block_for_instr_sequence_label(
-        &self,
-        label: InstructionSequenceLabel,
-    ) -> Option<BlockIdx> {
-        instruction_sequence_label_map_resolve_label_to_block(&self.instr_sequence_label_map, label)
     }
 
     pub(crate) fn use_instr_sequence_label_at_block(
@@ -4213,7 +4216,6 @@ pub fn optimize_cfg_for_tests(
         cellvars: IndexSet::default(),
         freevars: IndexSet::default(),
         fast_hidden: IndexMap::default(),
-        fast_hidden_final: IndexSet::default(),
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
@@ -4240,8 +4242,29 @@ pub fn assemble_for_tests(
     blocks.mark_except_handlers();
     label_exception_targets(&mut blocks)?;
     let flags = CodeFlags::empty();
-    let (max_stackdepth, nlocalsplus, mut instr_sequence) =
+    let (max_stackdepth, nlocalsplus, instr_sequence) =
         optimized_cfg_to_instruction_sequence(&metadata, flags, &mut blocks)?;
+    assemble_code_object(
+        filename,
+        metadata,
+        flags,
+        max_stackdepth,
+        nlocalsplus,
+        instr_sequence,
+        debug_ranges,
+    )
+}
+
+/// assemble.c _PyAssemble_MakeCodeObject
+fn assemble_code_object(
+    source_path: String,
+    metadata: CodeUnitMetadata,
+    flags: CodeFlags,
+    max_stackdepth: u32,
+    nlocalsplus: usize,
+    mut instr_sequence: InstructionSequence,
+    debug_ranges: bool,
+) -> crate::InternalResult<CodeObject> {
     let localsplusinfo = compute_localsplus_info(&metadata, nlocalsplus, flags)?;
     let CodeUnitMetadata {
         name: obj_name,
@@ -4252,7 +4275,6 @@ pub fn assemble_for_tests(
         cellvars: _,
         freevars: freevar_cache,
         fast_hidden: _,
-        fast_hidden_final: _,
         argcount: arg_count,
         posonlyargcount: posonlyarg_count,
         kwonlyargcount: kwonlyarg_count,
@@ -4278,10 +4300,11 @@ pub fn assemble_for_tests(
         posonlyarg_count,
         arg_count: code_arg_count,
         kwonlyarg_count,
-        source_path: filename,
+        source_path,
         first_line_number: Some(first_line_number),
         obj_name: obj_name.clone(),
         qualname: qualname.unwrap_or(obj_name),
+        // Room for one value is always reserved, even where nothing is pushed.
         max_stackdepth: max_stackdepth.max(1),
         instructions: CodeUnits::from(assembled.instructions),
         locations,
@@ -4295,7 +4318,6 @@ pub fn assemble_for_tests(
         exceptiontable: assembled.exceptiontable,
     })
 }
-
 impl CodeInfo {
     pub fn finalize_code(
         mut self,
@@ -4311,85 +4333,17 @@ impl CodeInfo {
             nlocals,
             nparams,
         )?;
-        let (max_stackdepth, nlocalsplus, mut instr_sequence) =
+        let (max_stackdepth, nlocalsplus, instr_sequence) =
             optimized_cfg_to_instruction_sequence(&self.metadata, self.flags, &mut self.blocks)?;
-        let localsplusinfo = compute_localsplus_info(&self.metadata, nlocalsplus, self.flags)?;
-
-        let Self {
-            flags,
-            source_path,
-            private: _, // private is only used during compilation
-
-            blocks: _,
-            current_block: _,
-            instr_sequence: _,
-            instr_sequence_label_map: _,
-            annotations_instr_sequence: _,
-            metadata,
-            static_attributes: _,
-            in_inlined_comp: _,
-            fblock: _,
-            symbol_table_index: _,
-            nparams: _,
-            in_conditional_block: _,
-            next_conditional_annotation_index: _,
-        } = self;
-
-        let CodeUnitMetadata {
-            name: obj_name,
-            qualname,
-            consts: constants,
-            names: name_cache,
-            varnames: varname_cache,
-            cellvars: _,
-            freevars: freevar_cache,
-            fast_hidden: _,
-            fast_hidden_final: _,
-            argcount: arg_count,
-            posonlyargcount: posonlyarg_count,
-            kwonlyargcount: kwonlyarg_count,
-            firstlineno: first_line_number,
-        } = metadata;
-        let code_arg_count = posonlyarg_count
-            .checked_add(arg_count)
-            .ok_or(InternalError::MalformedControlFlowGraph)?;
-
-        resolve_unconditional_jumps(&mut instr_sequence);
-        resolve_jump_offsets(&mut instr_sequence);
-        let assembled = assemble_emit(
-            &mut instr_sequence,
-            first_line_number.get() as i32,
+        assemble_code_object(
+            self.source_path,
+            self.metadata,
+            self.flags,
+            max_stackdepth,
+            nlocalsplus,
+            instr_sequence,
             opts.debug_ranges,
-        )?;
-        let locations = rustpython_compiler_core::marshal::linetable_to_locations(
-            &assembled.linetable,
-            first_line_number.get() as i32,
-            assembled.instructions.len(),
-        );
-
-        Ok(CodeObject {
-            flags,
-            posonlyarg_count,
-            arg_count: code_arg_count,
-            kwonlyarg_count,
-            source_path,
-            first_line_number: Some(first_line_number),
-            obj_name: obj_name.clone(),
-            qualname: qualname.unwrap_or(obj_name),
-
-            // Room for one value is always reserved, even where nothing is pushed.
-            max_stackdepth: max_stackdepth.max(1),
-            instructions: CodeUnits::from(assembled.instructions),
-            locations,
-            constants: constants.into_iter().collect(),
-            names: name_cache.into_iter().collect(),
-            varnames: varname_cache.into_iter().collect(),
-            cellvars: localsplusinfo.cellvars,
-            freevars: freevar_cache.into_iter().collect(),
-            localspluskinds: localsplusinfo.kinds,
-            linetable: assembled.linetable,
-            exceptiontable: assembled.exceptiontable,
-        })
+        )
     }
 }
 
@@ -4725,12 +4679,15 @@ fn repeat_wtf8(value: &Wtf8Buf, n: usize) -> Option<Wtf8Buf> {
     Some(result)
 }
 
-fn checked_repeat_count(n: &BigInt, item_size: usize) -> Option<usize> {
+fn checked_repeat_count(n: &BigInt, item_size: usize, budget: usize) -> Option<usize> {
+    // PyNumber_Multiply converts a sequence repeat count to Py_ssize_t
+    // even for an empty sequence. Once converted, an empty input needs no work.
     let n = n.to_isize()?;
-    if item_size != 0 && (n < 0 || n as usize > MAX_STR_SIZE / item_size) {
-        return None;
+    if item_size == 0 {
+        return Some(0);
     }
-    Some(n.max(0) as usize)
+    let n = usize::try_from(n).ok()?;
+    (n <= budget / item_size).then_some(n)
 }
 
 /// flowgraph.c const_folding_safe_multiply
@@ -4746,7 +4703,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             Some(ConstantData::Float { value: l * r })
         }
         (ConstantData::Str { value: s }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, s.code_points().count())?;
+            let n = checked_repeat_count(n, s.code_points().count(), MAX_STR_SIZE)?;
             Some(ConstantData::Str {
                 value: repeat_wtf8(s, n)?,
             })
@@ -4755,7 +4712,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Bytes { value: b }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, b.len())?;
+            let n = checked_repeat_count(n, b.len(), MAX_STR_SIZE)?;
             let mut value = Vec::new();
             value.try_reserve_exact(b.len().checked_mul(n)?).ok()?;
             for _ in 0..n {
@@ -4767,16 +4724,8 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Tuple { elements }, ConstantData::Integer { value: n }) => {
-            if elements.is_empty() {
-                return Some(ConstantData::Tuple {
-                    elements: Vec::new(),
-                });
-            }
-            let n = n.to_usize()?;
+            let n = checked_repeat_count(n, elements.len(), MAX_COLLECTION_SIZE)?;
             if n != 0 {
-                if n > MAX_COLLECTION_SIZE / elements.len() {
-                    return None;
-                }
                 const_folding_check_complexity(
                     &ConstantData::Tuple {
                         elements: elements.clone(),
@@ -4804,27 +4753,39 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
 fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option<ConstantData> {
     match (left, right) {
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
-            if r < &BigInt::from(0) {
-                if l.is_zero() {
+            if r.is_negative() {
+                // long_pow delegates negative exponents to float_pow. powi
+                // can overflow before taking the reciprocal, losing subnormals.
+                let base = bigint_to_finite_float(l)?;
+                let exponent = bigint_to_finite_float(r)?;
+                let magnitude = base.abs();
+                if magnitude == 0.0 {
                     return None;
                 }
-                let base = l.to_f64()?;
-                if !base.is_finite() {
-                    return None;
-                }
-                let result = if let Some(exp) = r.to_i32() {
-                    base.powi(exp)
+                let result = if magnitude == 1.0 {
+                    1.0
                 } else {
-                    base.powf(r.to_f64()?)
+                    magnitude.powf(exponent)
                 };
-                if !result.is_finite() {
-                    return None;
-                }
-                return Some(ConstantData::Float { value: result });
+                let result = if base < 0.0 && exponent.abs() % 2.0 == 1.0 {
+                    -result
+                } else {
+                    result
+                };
+                return result
+                    .is_finite()
+                    .then_some(ConstantData::Float { value: result });
+            }
+            // CPython bypasses the exponent size guard for a zero base.
+            // Its nonnegative power is independent of the exponent's width.
+            if l.is_zero() {
+                return Some(ConstantData::Integer {
+                    value: BigInt::from(u8::from(r.is_zero())),
+                });
             }
             let exp: u64 = r.try_into().ok()?;
             let exp_usize = usize::try_from(exp).ok()?;
-            if !l.is_zero() && exp > 0 && l.bits() > MAX_INT_SIZE / exp {
+            if exp > 0 && l.bits() > MAX_INT_SIZE / exp {
                 return None;
             }
             Some(ConstantData::Integer {
@@ -4832,13 +4793,61 @@ fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option
             })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
-            let result = l.powf(*r);
-            result
-                .is_finite()
-                .then_some(ConstantData::Float { value: result })
+            const_float_power(*l, *r)
         }
         _ => None,
     }
+}
+
+/// CPython floatobject.c float_pow, with errors deferred to runtime.
+fn const_float_power(base: f64, exponent: f64) -> Option<ConstantData> {
+    let magnitude = base.abs();
+    let value = if exponent == 0.0 {
+        1.0
+    } else if base.is_nan() {
+        base
+    } else if exponent.is_nan() {
+        if base == 1.0 { 1.0 } else { exponent }
+    } else if exponent.is_infinite() {
+        if magnitude == 1.0 {
+            1.0
+        } else if (exponent > 0.0) == (magnitude > 1.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else {
+        let odd = exponent.abs() % 2.0 == 1.0;
+        if base.is_infinite() {
+            let result = if exponent > 0.0 { f64::INFINITY } else { 0.0 };
+            if odd { result.copysign(base) } else { result }
+        } else if base == 0.0 {
+            if exponent < 0.0 {
+                return None;
+            }
+            if odd { base } else { 0.0 }
+        } else if base < 0.0 && exponent != exponent.floor() {
+            // _Py_c_pow for (base + 0j) ** (exponent + 0j): hypot is |base|
+            // and atan2(+0, base) is pi. Skip the general complex terms.
+            let len = magnitude.powf(exponent);
+            let phase = core::f64::consts::PI * exponent;
+            let value = Complex::new(len * phase.cos(), len * phase.sin());
+            return (!(value.re.is_infinite() || value.im.is_infinite()))
+                .then_some(ConstantData::Complex { value });
+        } else {
+            let result = if magnitude == 1.0 {
+                1.0
+            } else {
+                magnitude.powf(exponent)
+            };
+            // Unlike an infinite input, overflow from finite inputs raises.
+            if result.is_infinite() {
+                return None;
+            }
+            if base < 0.0 && odd { -result } else { result }
+        }
+    };
+    Some(ConstantData::Float { value })
 }
 
 /// flowgraph.c const_folding_safe_lshift
@@ -4847,9 +4856,18 @@ fn const_folding_safe_lshift(left: &ConstantData, right: &ConstantData) -> Optio
     else {
         return None;
     };
+    if r.is_negative() {
+        return None;
+    }
+    // CPython's size guard applies only when neither operand is zero.
+    // The integer operation itself handles a zero left operand before
+    // converting the shift count to a native integer.
+    if l.is_zero() || r.is_zero() {
+        return Some(ConstantData::Integer { value: l.clone() });
+    }
     let shift: u64 = r.try_into().ok()?;
     let shift_usize = usize::try_from(shift).ok()?;
-    if shift > MAX_INT_SIZE || (!l.is_zero() && l.bits() > MAX_INT_SIZE - shift) {
+    if shift > MAX_INT_SIZE || l.bits() > MAX_INT_SIZE - shift {
         return None;
     }
     Some(ConstantData::Integer {
@@ -4868,52 +4886,16 @@ fn const_folding_safe_mod(left: &ConstantData, right: &ConstantData) -> Option<C
             if r.is_zero() {
                 return None;
             }
-            let rem = l.clone() % r.clone();
-            let value = if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                rem + r
-            } else {
-                rem
-            };
-            Some(ConstantData::Integer { value })
+            Some(ConstantData::Integer {
+                value: l.mod_floor(r),
+            })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
-            let (_, modulo) = float_div_mod(*l, *r)?;
+            let (_, modulo) = rustpython_literal::float::divmod(*l, *r)?;
             Some(ConstantData::Float { value: modulo })
         }
         _ => None,
     }
-}
-
-fn float_div_mod(left: f64, right: f64) -> Option<(f64, f64)> {
-    if right == 0.0 {
-        return None;
-    }
-
-    let mut modulo = left % right;
-    let div = (left - modulo) / right;
-    let floordiv = if modulo != 0.0 {
-        let div = if (right < 0.0) != (modulo < 0.0) {
-            modulo += right;
-            div - 1.0
-        } else {
-            div
-        };
-        let mut floordiv = div.floor();
-        if div - floordiv > 0.5 {
-            floordiv += 1.0;
-        }
-        floordiv
-    } else {
-        modulo = 0.0f64.copysign(right);
-        0.0f64.copysign(left / right)
-    };
-
-    Some((floordiv, modulo))
-}
-
-/// flowgraph.c eval_const_binop complex result construction
-fn eval_const_complex_const(value: Complex<f64>) -> Option<ConstantData> {
-    (value.re.is_finite() && value.im.is_finite()).then_some(ConstantData::Complex { value })
 }
 
 /// flowgraph.c eval_const_binop complex operations
@@ -4938,35 +4920,18 @@ fn eval_const_complex_binop(
             Complex::new(re, im)
         }
         BinOp::Power => {
-            if left == Complex::new(0.0, 0.0) {
-                if right.im != 0.0 || right.re < 0.0 {
-                    return None;
-                }
-
-                return eval_const_complex_const(if right.re == 0.0 {
-                    Complex::new(1.0, 0.0)
-                } else {
-                    Complex::new(0.0, 0.0)
-                });
+            let (re, im) =
+                rustpython_literal::complex::power((left.re, left.im), (right.re, right.im))?;
+            // Keep nonfinite powers at runtime, where floating-point errors
+            // are handled; successful finite results may be folded.
+            if !re.is_finite() || !im.is_finite() {
+                return None;
             }
-
-            if right.im == 0.0
-                && right.re.fract() == 0.0
-                && right.re >= f64::from(i32::MIN)
-                && right.re <= f64::from(i32::MAX)
-            {
-                left.powi(right.re as i32)
-            } else {
-                left.powc(right)
-            }
+            Complex::new(re, im)
         }
         _ => return None,
     };
-    if matches!(op, BinOp::Power) {
-        eval_const_complex_const(value)
-    } else {
-        Some(ConstantData::Complex { value })
-    }
+    Some(ConstantData::Complex { value })
 }
 
 // Python keeps real/complex operands distinct; coercing the real operand to
@@ -5034,8 +4999,9 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let len = i64::try_from(len).ok()?;
     let start = slice_bound(&slice[0])?;
     let stop = slice_bound(&slice[1])?;
-    let step = slice_bound(&slice[2])?.unwrap_or(1);
-    if step == 0 || step == i64::MIN {
+    // PySlice_Unpack clips the minimum step to -PY_SSIZE_T_MAX.
+    let step = slice_bound(&slice[2])?.unwrap_or(1).max(-i64::MAX);
+    if step == 0 {
         return None;
     }
 
@@ -5043,7 +5009,10 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let lower = if step_is_negative { -1 } else { 0 };
     let upper = if step_is_negative { len - 1 } else { len };
     let adjust = |value: Option<i64>, default: i64| {
-        let mut value = value.unwrap_or(default);
+        // A missing bound is already normalized; an explicit -1 is not.
+        let Some(mut value) = value else {
+            return default;
+        };
         if value < 0 {
             value = value.saturating_add(len);
             if value < 0 {
@@ -5109,38 +5078,34 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
             ConstantData::Str { value },
             ConstantData::Integer { .. } | ConstantData::Boolean { .. },
         ) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let index = adjusted_const_index(chars.len(), index)?;
-            Some(ConstantData::Str {
-                value: chars[index].to_string().into(),
-            })
+            // Python strings index code points, including surrogate code
+            // points. Take the selected point directly from the WTF-8 string.
+            let index = constant_as_index(index)?;
+            let mut points = value.code_points();
+            let point = if index < 0 {
+                points.nth_back(usize::try_from(index.unsigned_abs() - 1).ok()?)
+            } else {
+                points.nth(usize::try_from(index).ok()?)
+            }?;
+            let mut result = Wtf8Buf::new();
+            result.try_reserve_exact(point.len_wtf8()).ok()?;
+            result.push(point);
+            Some(ConstantData::Str { value: result })
         }
         (ConstantData::Str { value }, ConstantData::Slice { elements }) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let indices = adjusted_slice_indices(chars.len(), elements)?;
+            let mut points = Vec::new();
+            points.try_reserve_exact(value.code_points().count()).ok()?;
+            points.extend(value.code_points());
+            let indices = adjusted_slice_indices(points.len(), elements)?;
             let capacity = indices.iter().try_fold(0usize, |capacity, &index| {
-                capacity.checked_add(chars[index].len_utf8())
+                capacity.checked_add(points[index].len_wtf8())
             })?;
-            let mut result = String::new();
+            let mut result = Wtf8Buf::new();
             result.try_reserve_exact(capacity).ok()?;
             for index in indices {
-                result.push(chars[index]);
+                result.push(points[index]);
             }
-            Some(ConstantData::Str {
-                value: result.into(),
-            })
+            Some(ConstantData::Str { value: result })
         }
         (
             ConstantData::Bytes { value },
@@ -5180,13 +5145,85 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
     }
 }
 
-/// flowgraph.c eval_const_binop bool/int coercion
-fn constant_as_int(value: &ConstantData) -> Option<(BigInt, bool)> {
-    match value {
-        ConstantData::Boolean { value } => Some((BigInt::from(u8::from(*value)), true)),
-        ConstantData::Integer { value } => Some((value.clone(), false)),
-        _ => None,
+/// Bound the work of scanning and comparing compile-time set members.
+fn check_foldable_frozenset_elements(
+    elements: &[ConstantData],
+    remaining: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    *remaining = remaining.checked_sub(elements.len())?;
+    for element in elements {
+        match element {
+            ConstantData::Tuple { elements } | ConstantData::Frozenset { elements } => {
+                check_foldable_frozenset_elements(elements, remaining, depth)?;
+            }
+            // The compiler does not have enough object identity information
+            // to distinguish identical from distinct NaNs in these operands.
+            ConstantData::Float { value } if value.is_nan() => return None,
+            ConstantData::Complex { value } if value.re.is_nan() || value.im.is_nan() => {
+                return None;
+            }
+            ConstantData::Str { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Bytes { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Code { .. } | ConstantData::Slice { .. } => return None,
+            _ => {}
+        }
     }
+    Some(())
+}
+
+/// flowgraph.c eval_const_binop calls the frozenset number slots.
+fn eval_const_frozenset_binop(
+    left: &[ConstantData],
+    right: &[ConstantData],
+    op: oparg::BinaryOperator,
+) -> Option<ConstantData> {
+    use oparg::BinaryOperator as BinOp;
+
+    if !matches!(op, BinOp::Or | BinOp::And | BinOp::Subtract | BinOp::Xor)
+        || left.len().checked_add(right.len())? > MAX_COLLECTION_SIZE
+    {
+        return None;
+    }
+    let mut remaining = MAX_TOTAL_ITEMS as usize;
+    check_foldable_frozenset_elements(left, &mut remaining, 16)?;
+    check_foldable_frozenset_elements(right, &mut remaining, 16)?;
+    let contains = |set: &[ConstantData], key: &ConstantData| {
+        set.iter()
+            .any(|item| ConstantPool::set_element_eq(item, key))
+    };
+
+    let mut elements = Vec::new();
+    elements.try_reserve_exact(left.len() + right.len()).ok()?;
+    match op {
+        // set_or copies the left operand first, so equal right elements
+        // don't replace the left representative.
+        BinOp::Or => {
+            elements.extend_from_slice(left);
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+        }
+        BinOp::And => {
+            // set_intersection traverses the smaller collection, taking the
+            // right operand on a tie. Keep those elements, not their matches.
+            let (source, target) = if left.len() < right.len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            elements.extend(source.iter().filter(|key| contains(target, key)).cloned());
+        }
+        BinOp::Subtract => {
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        // set_symmetric_difference starts with the right operand.
+        BinOp::Xor => {
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        _ => unreachable!(),
+    }
+    Some(ConstantData::Frozenset { elements })
 }
 
 /// flowgraph.c eval_const_binop
@@ -5201,39 +5238,39 @@ fn eval_const_binop(
         return eval_const_subscript(left, right);
     }
 
-    if let (Some((left_int, left_is_bool)), Some((right_int, right_is_bool))) =
-        (constant_as_int(left), constant_as_int(right))
-        && (left_is_bool || right_is_bool)
+    // bool overrides the three bitwise operators only for another bool;
+    // otherwise it participates as an int in numeric dispatch and sequence
+    // repetition (via the inherited index slot).
+    if let (ConstantData::Boolean { value: left }, ConstantData::Boolean { value: right }) =
+        (left, right)
     {
-        if left_is_bool && right_is_bool {
-            match op {
-                BinOp::And => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() & !right_int.is_zero(),
-                    });
-                }
-                BinOp::Or => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() | !right_int.is_zero(),
-                    });
-                }
-                BinOp::Xor => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() ^ !right_int.is_zero(),
-                    });
-                }
-                _ => {}
-            }
+        let value = match op {
+            BinOp::And => Some(*left && *right),
+            BinOp::Or => Some(*left || *right),
+            BinOp::Xor => Some(*left ^ *right),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Some(ConstantData::Boolean { value });
         }
-
-        return eval_const_binop(
-            &ConstantData::Integer { value: left_int },
-            &ConstantData::Integer { value: right_int },
-            op,
-        );
     }
 
+    let bool_as_int = |operand: &ConstantData| match operand {
+        ConstantData::Boolean { value } => Some(ConstantData::Integer {
+            value: BigInt::from(u8::from(*value)),
+        }),
+        _ => None,
+    };
+    let left_int = bool_as_int(left);
+    let right_int = bool_as_int(right);
+    let left = left_int.as_ref().unwrap_or(left);
+    let right = right_int.as_ref().unwrap_or(right);
+
     match (left, right) {
+        (
+            ConstantData::Frozenset { elements: left },
+            ConstantData::Frozenset { elements: right },
+        ) => eval_const_frozenset_binop(left, right, op),
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
             let result = match op {
                 BinOp::Add => l + r,
@@ -5245,9 +5282,13 @@ fn eval_const_binop(
                     if r.is_zero() {
                         return None;
                     }
-                    let l_f = l.to_f64()?;
-                    let r_f = r.to_f64()?;
-                    let result = l_f / r_f;
+                    // Python divides first and rounds the quotient once. Converting
+                    // large operands independently can change the rounded value.
+                    let result = if l.bits().max(r.bits()) <= u64::from(f64::MANTISSA_DIGITS) {
+                        l.to_f64()? / r.to_f64()?
+                    } else {
+                        rustpython_literal::float::true_div(l, r)
+                    };
                     if !result.is_finite() {
                         return None;
                     }
@@ -5257,20 +5298,23 @@ fn eval_const_binop(
                     if r.is_zero() {
                         return None;
                     }
-                    // Python floor division: round towards negative infinity
-                    let (q, rem) = (l.clone() / r.clone(), l.clone() % r.clone());
-                    if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                        q - 1
-                    } else {
-                        q
-                    }
+                    // As in the VM's int floor division, let the backend
+                    // compute the floored quotient without a second division.
+                    l.div_floor(r)
                 }
                 BinOp::Remainder => return const_folding_safe_mod(left, right),
                 BinOp::Power => return const_folding_safe_power(left, right),
                 BinOp::Lshift => return const_folding_safe_lshift(left, right),
                 BinOp::Rshift => {
-                    let shift: u32 = r.try_into().ok()?;
-                    l >> (shift as usize)
+                    if r.is_negative() {
+                        return None;
+                    }
+                    // Bits beyond the magnitude are the sign extension, even
+                    // when the shift count exceeds the native integer range.
+                    match r.to_u64() {
+                        Some(shift) if shift < l.bits() => l >> usize::try_from(shift).ok()?,
+                        _ => BigInt::from(if l.is_negative() { -1 } else { 0 }),
+                    }
                 }
                 BinOp::And => l & r,
                 BinOp::Or => l | r,
@@ -5291,21 +5335,18 @@ fn eval_const_binop(
                     l / r
                 }
                 BinOp::FloorDivide => {
-                    let (floordiv, _) = float_div_mod(*l, *r)?;
+                    let (floordiv, _) = rustpython_literal::float::divmod(*l, *r)?;
                     floordiv
                 }
                 BinOp::Remainder => return const_folding_safe_mod(left, right),
                 BinOp::Power => return const_folding_safe_power(left, right),
                 _ => return None,
             };
-            if matches!(op, BinOp::Power) && !result.is_finite() {
-                return None;
-            }
             Some(ConstantData::Float { value: result })
         }
         // Int op Float or Float op Int → Float
         (ConstantData::Integer { value: l }, ConstantData::Float { value: r }) => {
-            let l_f = l.to_f64()?;
+            let l_f = bigint_to_finite_float(l)?;
             eval_const_binop(
                 &ConstantData::Float { value: l_f },
                 &ConstantData::Float { value: *r },
@@ -5313,7 +5354,7 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Float { value: l }, ConstantData::Integer { value: r }) => {
-            let r_f = r.to_f64()?;
+            let r_f = bigint_to_finite_float(r)?;
             eval_const_binop(
                 &ConstantData::Float { value: *l },
                 &ConstantData::Float { value: r_f },
@@ -5321,20 +5362,10 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Integer { value: l }, ConstantData::Complex { value: r }) => {
-            eval_const_mixed_complex_binop(
-                l.to_f64().filter(|value| value.is_finite())?,
-                *r,
-                true,
-                op,
-            )
+            eval_const_mixed_complex_binop(bigint_to_finite_float(l)?, *r, true, op)
         }
         (ConstantData::Complex { value: l }, ConstantData::Integer { value: r }) => {
-            eval_const_mixed_complex_binop(
-                r.to_f64().filter(|value| value.is_finite())?,
-                *l,
-                false,
-                op,
-            )
+            eval_const_mixed_complex_binop(bigint_to_finite_float(r)?, *l, false, op)
         }
         (ConstantData::Float { value: l }, ConstantData::Complex { value: r }) => {
             eval_const_mixed_complex_binop(*l, *r, true, op)
@@ -5659,6 +5690,13 @@ fn is_swappable(instr: AnyInstruction) -> bool {
     )
 }
 
+fn loaded_const(metadata: &CodeUnitMetadata, instr: InstructionInfo) -> Option<&ConstantData> {
+    let Some(Instruction::LoadConst { consti }) = instr.instr.real() else {
+        return None;
+    };
+    metadata.consts.get_index(consti.get(instr.arg).as_usize())
+}
+
 /// flowgraph.c basicblock_optimize_load_const
 fn basicblock_optimize_load_const(
     metadata: &mut CodeUnitMetadata,
@@ -5668,12 +5706,8 @@ fn basicblock_optimize_load_const(
     let mut effective_oparg = OpArg::new(0);
     for i in 0..block.instruction_used {
         'instruction: {
-            if matches!(
-                block.instructions[i].instr.real(),
-                Some(Instruction::LoadConst { .. })
-            ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-            {
-                block.instructions[i].maybe_instr_make_load_smallint(&constant);
+            if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+                block.instructions[i].maybe_instr_make_load_smallint(constant);
             }
 
             let curr = block.instructions[i];
@@ -5804,12 +5838,8 @@ fn basicblock_optimize_load_const(
                 break 'instruction;
             }
         }
-        if matches!(
-            block.instructions[i].instr.real_opcode(),
-            Some(Opcode::LoadConst)
-        ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-        {
-            block.instructions[i].maybe_instr_make_load_common_const(&constant);
+        if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+            block.instructions[i].maybe_instr_make_load_common_const(constant);
         }
     }
     Ok(())
@@ -5995,8 +6025,8 @@ impl InstrDisplayContext for CodeInfo {
         &self.metadata.consts[consti.as_usize()]
     }
 
-    fn get_name(&self, i: usize) -> &str {
-        self.metadata.names[i].as_ref()
+    fn get_name(&self, namei: oparg::NameIdx) -> &str {
+        self.metadata.names[namei.as_usize()].as_ref()
     }
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str {
@@ -7254,6 +7284,150 @@ mod tests {
     }
 
     #[test]
+    fn omitted_reverse_slice_stop_differs_from_explicit_negative_one() {
+        let minus_one = ConstantData::Integer {
+            value: BigInt::from(-1),
+        };
+        let mut slice = [ConstantData::None, ConstantData::None, minus_one.clone()];
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![2, 1, 0]));
+        slice[1] = minus_one;
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![]));
+    }
+
+    #[test]
+    fn minimum_constant_slice_step_is_clipped_like_cpython() {
+        for step in [BigInt::from(i64::MIN), BigInt::from(i64::MIN) - 1u8] {
+            let slice = [
+                ConstantData::None,
+                ConstantData::None,
+                ConstantData::Integer { value: step },
+            ];
+            assert_eq!(adjusted_slice_indices(2, &slice), Some(vec![1]));
+            assert_eq!(adjusted_slice_indices(0, &slice), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn empty_sequence_repeat_validates_the_signed_size() {
+        let empty = [
+            ConstantData::Str {
+                value: Wtf8Buf::new(),
+            },
+            ConstantData::Bytes { value: Vec::new() },
+            ConstantData::Tuple {
+                elements: Vec::new(),
+            },
+        ];
+        let valid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX),
+        };
+        let invalid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX) + 1,
+        };
+        for sequence in &empty {
+            for count in [&valid, &int_const(-3)] {
+                assert_eq!(
+                    const_folding_safe_multiply(sequence, count).as_ref(),
+                    Some(sequence)
+                );
+                assert_eq!(
+                    const_folding_safe_multiply(count, sequence).as_ref(),
+                    Some(sequence)
+                );
+            }
+            assert!(const_folding_safe_multiply(sequence, &invalid).is_none());
+            assert!(const_folding_safe_multiply(&invalid, sequence).is_none());
+        }
+    }
+
+    #[test]
+    fn constant_shifts_apply_zero_and_sign_extension_before_size_limits() {
+        use oparg::BinaryOperator;
+        let huge = ConstantData::Integer {
+            value: BigInt::from(1) << 80usize,
+        };
+        assert_eq!(
+            eval_const_binop(&int_const(0), &huge, BinaryOperator::Lshift),
+            Some(int_const(0))
+        );
+        for left in [&huge, &int_const(1), &int_const(-3)] {
+            assert_eq!(
+                eval_const_binop(left, &int_const(0), BinaryOperator::Lshift).as_ref(),
+                Some(left)
+            );
+        }
+        for (left, expected) in [(1, 0), (-3, -1), (0, 0)] {
+            assert_eq!(
+                eval_const_binop(&int_const(left), &huge, BinaryOperator::Rshift),
+                Some(int_const(expected))
+            );
+            for op in [BinaryOperator::Lshift, BinaryOperator::Rshift] {
+                assert!(eval_const_binop(&int_const(left), &int_const(-1), op).is_none());
+            }
+        }
+        assert!(eval_const_binop(&int_const(1), &huge, BinaryOperator::Lshift).is_none());
+    }
+
+    #[test]
+    fn mixed_numeric_folding_leaves_overflow_to_runtime() {
+        let integer = ConstantData::Integer {
+            value: BigInt::from(1) << 1024usize,
+        };
+        let float = ConstantData::Float { value: 0.0 };
+        assert!(eval_const_binop(&integer, &float, oparg::BinaryOperator::Add).is_none());
+        assert!(eval_const_binop(&float, &integer, oparg::BinaryOperator::Add).is_none());
+        let exponent = ConstantData::Integer {
+            value: -(BigInt::from(1) << 1024usize),
+        };
+        assert!(const_folding_safe_power(&int_const(2), &exponent).is_none());
+        assert!(matches!(
+            const_folding_safe_power(&int_const(2), &int_const(-1075)),
+            Some(ConstantData::Float { value: 0.0 })
+        ));
+    }
+
+    #[test]
+    fn frozenset_operator_folding_retains_numeric_representatives() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let a = ConstantData::Boolean { value: true };
+        let b = ConstantData::Float { value: 1.0 };
+        let c = int_const(2);
+        let d = int_const(3);
+        let left = frozen(vec![a.clone(), c.clone()]);
+        let right = frozen(vec![b.clone(), d.clone()]);
+
+        for (op, expected) in [
+            (BinOp::Or, vec![a.clone(), c.clone(), d.clone()]),
+            (BinOp::And, vec![b]),
+            (BinOp::Subtract, vec![c.clone()]),
+            (BinOp::Xor, vec![d, c]),
+        ] {
+            assert_eq!(eval_const_binop(&left, &right, op), Some(frozen(expected)));
+        }
+        assert_eq!(
+            eval_const_binop(&frozen(vec![a.clone()]), &right, BinOp::And),
+            Some(frozen(vec![a]))
+        );
+    }
+
+    #[test]
+    fn frozenset_operator_folding_defers_identity_and_cost_sensitive_cases() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let empty = frozen(vec![]);
+        let nan = frozen(vec![ConstantData::Tuple {
+            elements: vec![ConstantData::Float { value: f64::NAN }],
+        }]);
+        let larger = frozen(vec![int_const(0); MAX_COLLECTION_SIZE + 1]);
+        assert!(eval_const_binop(&nan, &nan, BinOp::Subtract).is_none());
+        assert!(eval_const_binop(&larger, &empty, BinOp::Or).is_none());
+        assert!(eval_const_binop(&empty, &empty, BinOp::Add).is_none());
+    }
+
+    #[test]
     fn constant_pool_frozenset_key_ignores_order_and_duplicates_like_cpython() {
         let mut pool = ConstantPool::default();
         let (first, inserted) = pool.insert_full(ConstantData::Frozenset {
@@ -7361,7 +7535,6 @@ mod tests {
                 cellvars: IndexSet::default(),
                 freevars: IndexSet::default(),
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
@@ -7551,6 +7724,41 @@ mod tests {
                 assert_eq!(actual.lineno_override, expected.lineno_override);
             }
         }
+    }
+
+    #[test]
+    fn float_divmod_folds_quotient_and_remainder_independently() {
+        use oparg::BinaryOperator::{FloorDivide, Remainder};
+
+        let float = |value| ConstantData::Float { value };
+        let smallest = f64::from_bits(1);
+        for (left, right, quotient, remainder) in [
+            (2.0, 2.0, 1.0, 0.0),
+            (2.0, -2.0, -1.0, -0.0),
+            (-2.0, -2.0, 1.0, -0.0),
+            (-2.0, -3.0, 0.0, -2.0),
+            (-0.0, 2.0, -0.0, 0.0),
+            (smallest, smallest, 1.0, 0.0),
+            (1.0, 0.1, 9.0, f64::from_bits(0x3fb9_9999_9999_9996)),
+            (2.0, f64::NEG_INFINITY, -1.0, f64::NEG_INFINITY),
+            (f64::INFINITY, 2.0, f64::NAN, f64::NAN),
+            (f64::NAN, -2.0, f64::NAN, f64::NAN),
+        ] {
+            for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
+                let Some(ConstantData::Float { value: result }) =
+                    eval_const_binop(&float(left), &float(right), op)
+                else {
+                    panic!("expected float constant");
+                };
+                if expected.is_nan() {
+                    assert!(result.is_nan());
+                } else {
+                    assert_eq!(result.to_bits(), expected.to_bits());
+                }
+            }
+        }
+        assert!(eval_const_binop(&float(2.0), &float(-0.0), FloorDivide).is_none());
+        assert!(eval_const_binop(&float(2.0), &float(0.0), Remainder).is_none());
     }
 
     #[test]
@@ -7819,6 +8027,64 @@ mod tests {
     }
 
     #[test]
+    fn basicblock_optimizer_looks_ahead_only_to_used_instructions() {
+        // CPython's optimize_basic_block treats the last live instruction as
+        // having no successor inside the block, even if its array is reused.
+        for (first, arg, second, expected) in [
+            (Opcode::LoadGlobal, 0, Opcode::PushNull, Opcode::LoadGlobal),
+            (
+                Opcode::CompareOp,
+                u8::from(oparg::ComparisonOperator::Less).into(),
+                Opcode::ToBool,
+                Opcode::Nop,
+            ),
+            (Opcode::IsOp, 0, Opcode::UnaryNot, Opcode::Nop),
+        ] {
+            let block_idx = BlockIdx::new(0);
+            let setup = [(first, arg), (second, 0)];
+            let mut reused = test_sequence_block(&setup);
+            reused.basicblock_clear();
+            let mut instr = test_instr(first.into(), 1);
+            instr.arg = OpArg::new(arg);
+            test_block_push(&mut reused, instr);
+            assert_eq!(reused.instructions[1].instr.real_opcode(), Some(second));
+
+            let mut info = test_code_info(reused);
+            info.blocks
+                .optimize_basic_block(&mut info.metadata, block_idx)
+                .unwrap();
+            let live = info.blocks[block_idx].used_instructions();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].instr.real_opcode(), Some(first));
+            assert_eq!(u32::from(live[0].arg), arg);
+
+            // With both instructions live, the same peephole still applies.
+            let mut control = test_code_info(test_sequence_block(&setup));
+            control
+                .blocks
+                .optimize_basic_block(&mut control.metadata, block_idx)
+                .unwrap();
+            let live = control.blocks[block_idx].used_instructions();
+            assert_eq!(live[0].instr.real_opcode(), Some(expected));
+            match first {
+                Opcode::LoadGlobal => {
+                    assert_eq!(u32::from(live[0].arg), 1);
+                    assert_eq!(live[1].instr.real_opcode(), Some(Opcode::Nop));
+                }
+                Opcode::CompareOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg | oparg::COMPARE_OP_BOOL_MASK);
+                }
+                Opcode::IsOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg ^ 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn basicblock_next_instr_tracks_cpython_c_array_allocation() {
         let mut block = Block::default();
         for i in 0..15 {
@@ -8067,6 +8333,33 @@ mod tests {
     }
 
     #[test]
+    fn optimize_load_fast_traverses_empty_fallthrough_blocks() {
+        let mut tail = Block::default();
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 10));
+        test_block_push(&mut tail, test_instr(Instruction::PopTop, 10));
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 11));
+        test_block_push(&mut tail, test_instr(Opcode::StoreFast.into(), 11));
+
+        let mut blocks = Blocks::from([Block::default(), Block::default(), tail]);
+        blocks[0].next = Some(BlockIdx::new(1));
+        blocks[1].next = Some(BlockIdx::new(2));
+        blocks[1].start_depth = 0;
+        blocks[2].start_depth = 0;
+        blocks
+            .optimize_load_fast()
+            .expect("optimize_load_fast succeeds");
+
+        assert!(matches!(
+            blocks[2].instructions[0].instr.real(),
+            Some(Instruction::LoadFastBorrow { .. })
+        ));
+        assert!(matches!(
+            blocks[2].instructions[2].instr.real(),
+            Some(Instruction::LoadFast { .. })
+        ));
+    }
+
+    #[test]
     fn optimize_load_fast_records_no_input_opcode_ref_at_cpython_instruction_index() {
         let mut block = Block::default();
         test_block_push(&mut block, test_instr(Opcode::LoadFast.into(), 10));
@@ -8087,6 +8380,83 @@ mod tests {
             code.blocks[0].instructions[0].instr.real(),
             Some(Instruction::LoadFastBorrow { .. })
         ));
+    }
+
+    #[test]
+    fn integer_true_division_folds_the_exact_quotient() {
+        use oparg::BinaryOperator::TrueDivide;
+
+        let ten_to_310 = BigInt::from(10_u8).pow(310_u32);
+        let ten_to_400 = BigInt::from(10_u8).pow(400_u32);
+        let integer = |value| ConstantData::Integer { value };
+        let cases = [
+            (
+                BigInt::from((1_u64 << 53) + 1),
+                BigInt::from(3),
+                Some(0x4325_5555_5555_5556),
+            ),
+            (
+                BigInt::from(1),
+                ten_to_310.clone(),
+                Some(0x0000_1268_8b70_e62b),
+            ),
+            (ten_to_310.clone(), ten_to_310, Some(1.0_f64.to_bits())),
+            (BigInt::from(0), -&ten_to_400, Some((-0.0_f64).to_bits())),
+            (
+                BigInt::from(-1),
+                ten_to_400.clone(),
+                Some((-0.0_f64).to_bits()),
+            ),
+            (ten_to_400, BigInt::from(2), None),
+            (BigInt::from(1), BigInt::from(0), None),
+        ];
+
+        for (numerator, denominator, expected) in cases {
+            let result = eval_const_binop(&integer(numerator), &integer(denominator), TrueDivide);
+            assert_eq!(
+                result.map(|result| match result {
+                    ConstantData::Float { value } => value.to_bits(),
+                    other => panic!("expected float, got {other:?}"),
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn integer_floor_operations_fold_with_divisor_sign() {
+        use oparg::BinaryOperator::{FloorDivide, Remainder};
+
+        let large = BigInt::from(1_u8) << 256usize;
+        let numerator = &large * &large + BigInt::from(1_u8);
+        let integer = |value| ConstantData::Integer { value };
+        for (left, right, quotient, remainder) in [
+            (
+                numerator.clone(),
+                large.clone(),
+                large.clone(),
+                BigInt::from(1),
+            ),
+            (-&numerator, large.clone(), -&large - 1, &large - 1),
+            (numerator.clone(), -&large, -&large - 1, 1 - &large),
+            (-&numerator, -&large, large.clone(), BigInt::from(-1)),
+            (-&large, large, BigInt::from(-1), BigInt::from(0)),
+        ] {
+            let (left, right) = (integer(left), integer(right));
+            for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
+                let Some(ConstantData::Integer { value }) = eval_const_binop(&left, &right, op)
+                else {
+                    panic!("expected folded {op:?}");
+                };
+                assert_eq!(value, expected);
+            }
+        }
+        for op in [FloorDivide, Remainder] {
+            assert!(
+                eval_const_binop(&integer(numerator.clone()), &integer(BigInt::from(0)), op)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -8171,25 +8541,52 @@ mod tests {
     }
 
     #[test]
-    fn propagate_line_numbers_updates_empty_jump_target_raw_slot_like_cpython() {
-        let mut blocks = Blocks::from([Block::default(), Block::default(), Block::default()]);
-        blocks[0].next = Some(BlockIdx::new(2));
-        test_block_push(&mut blocks[0], test_cond_jump(BlockIdx::new(1), 10));
-        test_block_push(&mut blocks[1], test_instr(Instruction::Nop, 20));
-        blocks[1].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
-        blocks[1].basicblock_clear();
-        test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
+    fn propagate_line_numbers_crosses_only_single_predecessor_empty_targets() {
+        for shared_target in [false, true] {
+            let mut blocks = Blocks::from([
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+            ]);
+            let empty = BlockIdx::new(2);
+            blocks[0].next = Some(BlockIdx::new(1));
+            blocks[1].next = Some(empty);
+            blocks[2].next = Some(BlockIdx::new(3));
+            blocks[3].next = Some(BlockIdx::new(4));
+            test_block_push(&mut blocks[0], test_cond_jump(empty, 10));
+            if shared_target {
+                test_block_push(&mut blocks[1], test_jump(empty, 11));
+            } else {
+                test_block_push(&mut blocks[1], test_instr(Instruction::ReturnValue, 11));
+            }
+            for i in [2, 3] {
+                test_block_push(&mut blocks[i], test_instr(Instruction::Nop, 20));
+                blocks[i].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
+                blocks[i].basicblock_clear();
+            }
+            test_block_push(&mut blocks[4], test_instr(Instruction::ReturnValue, 30));
+            blocks[4].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
 
-        blocks
-            .remove_unreachable()
-            .expect("remove_unreachable succeeds");
-        blocks.propagate_line_numbers();
+            blocks.remove_unreachable().expect("reachable graph");
+            blocks.propagate_line_numbers();
 
-        // CPython `propagate_line_numbers()` directly reads `target->b_instr[0]`
-        // for jump targets without checking `b_iused`. If
-        // `remove_redundant_nops()` emptied the target, that writes the stale
-        // backing slot rather than an active instruction.
-        assert_eq!(blocks[1].instructions[0].instruction_lineno(), 10);
+            // Skipped blocks' inactive instruction slots are not locations.
+            for i in [2, 3] {
+                assert_eq!(
+                    blocks[i].instructions[0].lineno_override,
+                    Some(NO_LOCATION_OVERRIDE)
+                );
+            }
+            assert_eq!(
+                blocks[4].instructions[0].lineno_override,
+                shared_target.then_some(NO_LOCATION_OVERRIDE)
+            );
+            if !shared_target {
+                assert_eq!(blocks[4].instructions[0].instruction_lineno(), 10);
+            }
+        }
     }
 
     #[test]

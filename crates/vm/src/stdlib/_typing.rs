@@ -98,6 +98,7 @@ pub(crate) mod decl {
         },
         common::wtf8::Wtf8Buf,
         function::{FuncArgs, OptionalArg, PySetterValue},
+        object::{Traverse, TraverseFn},
         protocol::{PyMappingMethods, PyNumberMethods},
         types::{AsMapping, AsNumber, Callable, Constructor, Iterable, Representable},
     };
@@ -150,7 +151,7 @@ pub(crate) mod decl {
     }
 
     #[pyattr]
-    #[pyclass(name = "_ConstEvaluator", module = "_typing")]
+    #[pyclass(name = "_ConstEvaluator", module = "_typing", traverse)]
     #[derive(Debug, PyPayload)]
     pub(crate) struct ConstEvaluator {
         value: PyObjectRef,
@@ -220,8 +221,8 @@ pub(crate) mod decl {
     }
 
     #[pyattr]
-    #[pyclass(name, module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name, module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub(crate) struct TypeAliasType {
         #[pymember(name = "__name__")]
         name: PyStrRef,
@@ -233,6 +234,35 @@ pub(crate) mod decl {
         module: crate::common::lock::PyMutex<Option<PyObjectRef>>,
         is_lazy: bool,
     }
+
+    impl PyPayload for TypeAliasType {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &crate::Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeAliasType {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.qualname.traverse(tracer_fn);
+            self.type_params.traverse(tracer_fn);
+            self.compute_value.traverse(tracer_fn);
+            self.cached_value.traverse(tracer_fn);
+            self.module.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            // Either mutable field may refer directly back to the alias.
+            out.extend(self.cached_value.get_mut().take());
+            out.extend(self.module.get_mut().take());
+        }
+    }
+
     #[derive(FromArgs)]
     pub(crate) struct TypeAliasArgs {
         #[pyarg(any)]

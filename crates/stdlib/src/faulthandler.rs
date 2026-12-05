@@ -8,6 +8,7 @@ mod decl {
         builtins::PyInt,
         function::{ArgIntoBool, OptionalArg},
         stdlib::time::pytime,
+        vm::thread::allow_threads,
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -18,6 +19,8 @@ mod decl {
     use rustpython_host_env::faulthandler as host_faulthandler;
     #[cfg(any(unix, windows))]
     use rustpython_host_env::os::{get_errno, set_errno};
+    #[cfg(unix)]
+    use rustpython_host_env::posix::getpid;
     use std::thread;
 
     /// fatal_error state
@@ -39,6 +42,7 @@ mod decl {
     // Watchdog thread state for dump_traceback_later
     struct WatchdogState {
         cancel: bool,
+        finished: bool,
         fd: i32,
         timeout_us: u64,
         max_threads: isize,
@@ -49,8 +53,50 @@ mod decl {
         thread_frame_slots: Vec<(u64, ThreadFrameSlot)>,
     }
 
-    type WatchdogHandle = Arc<(Mutex<WatchdogState>, Condvar)>;
-    static WATCHDOG: Mutex<Option<WatchdogHandle>> = Mutex::new(None);
+    struct Watchdog {
+        state: Mutex<WatchdogState>,
+        changed: Condvar,
+        #[cfg(unix)]
+        pid: libc::pid_t,
+    }
+
+    impl Watchdog {
+        fn new(state: WatchdogState) -> Self {
+            Self {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                #[cfg(unix)]
+                pid: getpid(),
+            }
+        }
+
+        fn finish(&self) {
+            self.state.lock().finished = true;
+            self.changed.notify_all();
+        }
+
+        fn cancel_and_wait(&self) {
+            // A child must not wait for a worker that only exists in the parent,
+            // or lock its state (the lock could be held at the time of fork).
+            #[cfg(unix)]
+            if self.pid != getpid() {
+                return;
+            }
+            let mut state = self.state.lock();
+            state.cancel = true;
+            self.changed.notify_all();
+            self.changed.wait_while(&mut state, |state| !state.finished);
+        }
+    }
+
+    static WATCHDOG: Mutex<Option<Arc<Watchdog>>> = Mutex::new(None);
+
+    fn clear_watchdog(watchdog: &Arc<Watchdog>) {
+        let mut current = WATCHDOG.lock();
+        if current.as_ref().is_some_and(|w| Arc::ptr_eq(w, watchdog)) {
+            *current = None;
+        }
+    }
 
     // Signal-safe output functions
 
@@ -662,8 +708,10 @@ mod decl {
         Ok((fd, file))
     }
 
-    fn watchdog_thread(state: WatchdogHandle) {
-        let (lock, cvar) = &*state;
+    fn watchdog_thread(watchdog: Arc<Watchdog>) {
+        let lock = &watchdog.state;
+        let cvar = &watchdog.changed;
+        scopeguard::defer! { watchdog.finish(); }
 
         loop {
             // Hold lock across wait_timeout to avoid race condition
@@ -839,57 +887,51 @@ mod decl {
                 .collect()
         };
 
-        // Cancel any previous watchdog
-        cancel_dump_traceback_later();
+        let watchdog = Arc::new(Watchdog::new(WatchdogState {
+            cancel: false,
+            finished: false,
+            fd,
+            timeout_us,
+            max_threads: if args.max_threads == 0 {
+                100
+            } else {
+                args.max_threads
+            },
+            repeat: args.repeat.into_bool(),
+            exit: args.exit.into_bool(),
+            header,
+            #[cfg(feature = "threading")]
+            thread_frame_slots,
+        }));
 
-        // Create new watchdog state
-        let state = Arc::new((
-            Mutex::new(WatchdogState {
-                cancel: false,
-                fd,
-                timeout_us,
-                max_threads: if args.max_threads == 0 {
-                    100
-                } else {
-                    args.max_threads
-                },
-                repeat: args.repeat.into_bool(),
-                exit: args.exit.into_bool(),
-                header,
-                #[cfg(feature = "threading")]
-                thread_frame_slots,
-            }),
-            Condvar::new(),
-        ));
-
-        // Store the state
-        {
-            let mut watchdog = WATCHDOG.lock();
-            *watchdog = Some(Arc::clone(&state));
+        // Publish the request before waiting to give concurrent arm/cancel
+        // callers a single order. A matching cancellation can wait even before
+        // our worker starts. Never hold the registry lock while waiting on I/O.
+        let previous = WATCHDOG.lock().replace(Arc::clone(&watchdog));
+        if let Some(previous) = previous {
+            allow_threads(vm, || previous.cancel_and_wait());
         }
 
-        // Start watchdog thread
-        thread::spawn(move || {
-            watchdog_thread(state);
-        });
-
+        let worker = Arc::clone(&watchdog);
+        if thread::Builder::new()
+            .spawn(move || watchdog_thread(worker))
+            .is_err()
+        {
+            watchdog.finish();
+            clear_watchdog(&watchdog);
+            return Err(vm.new_runtime_error("unable to start watchdog thread"));
+        }
         Ok(())
     }
 
     #[pyfunction]
-    fn cancel_dump_traceback_later() {
-        let state = {
-            let mut watchdog = WATCHDOG.lock();
-            watchdog.take()
-        };
-
-        if let Some(state) = state {
-            let (lock, cvar) = &*state;
-            {
-                let mut guard = lock.lock();
-                guard.cancel = true;
-            }
-            cvar.notify_all();
+    fn cancel_dump_traceback_later(vm: &VirtualMachine) {
+        let watchdog = WATCHDOG.lock().clone();
+        if let Some(watchdog) = watchdog {
+            // Keep it published during the wait so a concurrent arm also
+            // waits for the old worker before starting a new writer.
+            allow_threads(vm, || watchdog.cancel_and_wait());
+            clear_watchdog(&watchdog);
         }
     }
 
@@ -1109,22 +1151,65 @@ mod decl {
         use std::sync::mpsc;
         use std::time::Instant;
 
+        fn test_watchdog() -> Arc<Watchdog> {
+            Arc::new(Watchdog::new(WatchdogState {
+                cancel: false,
+                finished: false,
+                fd: 2,
+                timeout_us: 60_000_000,
+                max_threads: 100,
+                repeat: false,
+                exit: false,
+                header: String::new(),
+                #[cfg(feature = "threading")]
+                thread_frame_slots: Vec::new(),
+            }))
+        }
+
+        #[test]
+        fn cancellation_waits_for_watchdog_output_to_finish() {
+            let state = test_watchdog();
+            let writer_state = Arc::clone(&state);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let writer = thread::spawn(move || {
+                scopeguard::defer! { writer_state.finish(); }
+                started_tx.send(()).unwrap();
+                // Stand in for output after the worker released its state lock.
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let cancelling_state = Arc::clone(&state);
+            let (done_tx, done_rx) = mpsc::channel();
+            let canceller = thread::spawn(move || {
+                cancelling_state.cancel_and_wait();
+                done_tx.send(()).unwrap();
+            });
+            let cancelled = {
+                let mut guard = state.state.lock();
+                state.changed.wait_while_for(
+                    &mut guard,
+                    |state| !state.cancel,
+                    Duration::from_secs(5),
+                );
+                guard.cancel
+            };
+            let early_result = done_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            writer.join().unwrap();
+            canceller.join().unwrap();
+            assert!(cancelled, "canceller did not notify the worker");
+            assert!(
+                matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+                "cancellation returned before output completed"
+            );
+            done_rx.try_recv().unwrap();
+        }
+
         #[test]
         fn watchdog_notification_does_not_expire_timeout() {
-            let state = Arc::new((
-                Mutex::new(WatchdogState {
-                    cancel: false,
-                    fd: 2,
-                    timeout_us: 60_000_000,
-                    max_threads: 100,
-                    repeat: false,
-                    exit: false,
-                    header: String::new(),
-                    #[cfg(feature = "threading")]
-                    thread_frame_slots: Vec::new(),
-                }),
-                Condvar::new(),
-            ));
+            let state = test_watchdog();
             let worker_state = Arc::clone(&state);
             let (done_tx, done_rx) = mpsc::channel();
             let worker = thread::spawn(move || {
@@ -1136,7 +1221,7 @@ mod decl {
             // the watchdog starts. No Python frames are exposed to this worker.
             let deadline = Instant::now() + Duration::from_secs(5);
             let notified = loop {
-                if state.1.notify_one() {
+                if state.changed.notify_one() {
                     break true;
                 }
                 if Instant::now() >= deadline {
@@ -1147,8 +1232,7 @@ mod decl {
             let completed = done_rx.recv_timeout(Duration::from_millis(100));
 
             // Always stop and join before asserting, including failure paths.
-            state.0.lock().cancel = true;
-            state.1.notify_all();
+            state.cancel_and_wait();
             worker.join().unwrap();
             assert!(notified, "watchdog did not start waiting");
             assert!(matches!(completed, Err(mpsc::RecvTimeoutError::Timeout)));

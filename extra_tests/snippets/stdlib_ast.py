@@ -207,11 +207,69 @@ second.targets[0].col_offset = second.targets[0].end_col_offset = -1
 assert store_positions(tree) == [(2, 2, 0, 0), (2, 2, None, None)]
 
 
+def check_ast_string_field_diagnostic():
+    class Text(str):
+        pass
+
+    class Data(bytes):
+        pass
+
+    sources = (
+        ("x = 1", lambda tree: tree.body[0], "type_comment"),
+        ("def f(x): pass", lambda tree: tree.body[0].args.args[0], "type_comment"),
+        ("pass # type: ignore[tag]", lambda tree: tree.type_ignores[0], "tag"),
+    )
+    for source, get_node, field in sources:
+        tree = ast.parse(source, type_comments=True)
+        value = bytes((0xFC, 0xFD))
+        setattr(get_node(tree), field, value)
+        out = compile(tree, "<ast-string-field>", "exec", ast.PyCF_ONLY_AST)
+        assert getattr(get_node(out), field) is value
+        for value in (Text("tag"), Data(b"tag"), 42):
+            tree = ast.parse(source, type_comments=True)
+            setattr(get_node(tree), field, value)
+            try:
+                compile(tree, "<ast-string-field>", "exec", ast.PyCF_ONLY_AST)
+            except TypeError as exc:
+                assert str(exc) == "AST string must be of type str"
+            else:
+                raise AssertionError("expected a TypeError for the AST string field")
+
+
+check_ast_string_field_diagnostic()
+
+
 def set_location(node, line, col, end_col):
     node.lineno = node.end_lineno = line
     node.col_offset = col
     node.end_col_offset = end_col
     return node
+
+
+# Interpolation.str is an ASDL constant even though a parser supplies a string.
+# An AST round trip retains the original objects, including at equal locations.
+def check_interpolation_objects():
+    class StringSubclass(str):
+        pass
+
+    for flags in (ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        tree = ast.parse('t"{a!r:>3}{b}{c!s}"', mode="eval")
+        parts = [n for n in tree.body.values if isinstance(n, ast.Interpolation)]
+        original_objects = (object(), StringSubclass("expression"), None)
+        for part, original in zip(parts, original_objects, strict=True):
+            part.str = original
+            set_location(part, 1, 0, 1)
+        result = compile(tree, "<interpolation>", "eval", flags=flags)
+        output_parts = [
+            n for n in result.body.values if isinstance(n, ast.Interpolation)
+        ]
+        for part, original in zip(output_parts, original_objects, strict=True):
+            assert part.str is original
+        assert output_parts[0].format_spec.values[0].value == ">3"
+        assert [n.conversion for n in output_parts] == [ord("r"), -1, ord("s")]
+
+
+check_interpolation_objects()
 
 
 # Outbound conversion must not merge or drop explicitly supplied literal nodes.
@@ -263,6 +321,67 @@ assert (spec.lineno, spec.end_lineno, spec.col_offset, spec.end_col_offset) == (
     -1,
     -1,
 )
+
+# Text parsing must run the same preprocessing as AST input, without
+# changing how raw Ruff string parts are normalized on ordinary f-strings.
+source = "'left %8s %% %.0r right' % (first, second)"
+flags = ast.PyCF_OPTIMIZED_AST
+for mode in ("eval", "exec", "single"):
+    parsed = compile(source, "<format>", mode, flags, optimize=0)
+    from_ast = compile(
+        ast.parse(source, mode=mode), "<format>", mode, flags, optimize=0
+    )
+    assert ast.dump(parsed, include_attributes=True) == ast.dump(
+        from_ast, include_attributes=True
+    )
+    expr = parsed.body if mode == "eval" else parsed.body[0].value
+    assert isinstance(expr, ast.JoinedStr)
+    assert [lit.value for lit in expr.values[::2]] == ["left ", " % ", " right"]
+    assert [item.format_spec.value for item in expr.values[1::2]] == [">8", ".0"]
+    for literal in expr.values[::2] + [item.format_spec for item in expr.values[1::2]]:
+        assert isinstance(literal, ast.Constant)
+        assert (
+            literal.lineno,
+            literal.end_lineno,
+            literal.col_offset,
+            literal.end_col_offset,
+        ) == (-1, -1, -1, -1)
+    plain = compile(source, "<format>", mode, ast.PyCF_ONLY_AST, optimize=0)
+    assert isinstance(plain.body if mode == "eval" else plain.body[0].value, ast.BinOp)
+
+# CPython retains the original Unicode value of an AST Constant. The Ruff
+# representation must not make a lone surrogate equal to U+FFFD.
+for surrogate_value in (
+    "\ud800",
+    ("\ud800", "\ufffd"),
+    frozenset(("\udfff", "\ufffd")),
+    (frozenset(("\ud800", "\ufffd")),),
+):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(surrogate_value)))
+    for optimization in (0, 1, 2):
+        assert (
+            eval(compile(tree, "<surrogate>", "eval", optimize=optimization))
+            == surrogate_value
+        )
+
+surrogate_format = ast.parse(r"'\ud800%s' % ('tail',)", mode="eval")
+assert (
+    eval(compile(surrogate_format, "<surrogate>", "eval", optimize=1)) == "\ud800tail"
+)
+
+mapping_tree = ast.parse("match subject:\n    case {'a': x, 'b': y}: result = x, y")
+mapping = mapping_tree.body[0].cases[0].pattern
+mapping.keys[0].value = "\ud800"
+mapping.keys[1].value = "\ufffd"
+namespace = {"subject": {"\ud800": 3, "\ufffd": 5}}
+exec(compile(mapping_tree, "<surrogate>", "exec"), namespace)
+assert namespace["result"] == (3, 5)
+
+
+usual = compile('f"a" f"b{value:>8}"', "<format>", "eval", flags, optimize=0).body
+assert [type(item) for item in usual.values] == [ast.Constant, ast.FormattedValue]
+assert usual.values[0].value == "ab"
+assert isinstance(usual.values[1].format_spec, ast.JoinedStr)
 
 # Parameter diagnostics preserve the complete ast.arg range through AST input,
 # including annotations but excluding the * and ** prefixes.
@@ -333,3 +452,125 @@ for source, offset in [
         )
     else:
         raise AssertionError(source)
+
+
+def match_values(tree):
+    value, mapping = tree.body[0].cases
+    return value.pattern.value, mapping.pattern.keys[0]
+
+
+# Match-only folding also runs at optimization level zero when an optimized AST
+# is requested. Both a source parse and an AST-object input produce constants.
+for pattern, expected in [
+    ("-1", -1),
+    ("-0", 0),
+    ("-9223372036854775808", -(1 << 63)),
+    ("-0x10000000000000001", -((1 << 64) + 1)),
+    ("9223372036854775808+1j", complex(1 << 63, 1)),
+    ("-9223372036854775808-1j", complex(-(1 << 63), -1)),
+    ("0x10000000000000001+2j", complex((1 << 64) + 1, 2)),
+    ("-0.0-0j", complex(-0.0, -0.0)),
+    ("-0j", complex(-0.0, -0.0)),
+]:
+    source = (
+        f"match subject:\n"
+        f"    case {pattern}: matched = 'value'\n"
+        f"    case {{{pattern}: _}}: matched = 'mapping'\n"
+    )
+    plain = compile(source, "<match>", "exec", ast.PyCF_ONLY_AST, optimize=0)
+
+    assert all(isinstance(n, (ast.UnaryOp, ast.BinOp)) for n in match_values(plain))
+    source_result = compile(
+        source, "<match>", "exec", ast.PyCF_OPTIMIZED_AST, optimize=0
+    )
+    object_result = compile(
+        plain, "<match>", "exec", ast.PyCF_OPTIMIZED_AST, optimize=0
+    )
+    for result in (source_result, object_result):
+        for orig, folded in zip(match_values(plain), match_values(result), strict=True):
+            assert isinstance(folded, ast.Constant)
+            assert type(folded.value) is type(expected)
+            if isinstance(expected, complex):
+                assert folded.value.real.hex() == expected.real.hex()
+                assert folded.value.imag.hex() == expected.imag.hex()
+            else:
+                assert folded.value == expected
+            coords = ("lineno", "col_offset", "end_lineno", "end_col_offset")
+            assert all(getattr(folded, k) == getattr(orig, k) for k in coords)
+        for subject, matched in ((expected, "value"), ({expected: 0}, "mapping")):
+            namespace = {"subject": subject}
+            exec(compile(result, "<match>", "exec", optimize=0), namespace)
+            assert namespace["matched"] == matched
+
+# A Python integer too large to convert to double does not turn into infinity
+# in the optimized AST. Only the preceding unary sign can be folded.
+huge = "1" + "0" * 310
+source = f"match subject:\n    case -{huge}+1j: pass\n"
+plain = compile(source, "<match>", "exec", ast.PyCF_ONLY_AST, optimize=0)
+for input_tree in (source, plain):
+    result = compile(input_tree, "<match>", "exec", ast.PyCF_OPTIMIZED_AST, optimize=0)
+    value = result.body[0].cases[0].pattern.value
+    assert isinstance(value, ast.BinOp)
+    assert isinstance(value.left, ast.Constant)
+    assert value.left.value == -int(huge)
+
+# A FormattedValue represented internally by a singleton f-string must not
+# acquire a second JoinedStr on an optimized AST round trip.
+for fstring_source in ("f'{value}'", "f'{value=}'", "'x' f'{value!r:>8}y'"):
+    original = ast.parse(fstring_source, mode="eval")
+    formatted_value = next(
+        part for part in original.body.values if isinstance(part, ast.FormattedValue)
+    )
+    for tree in (original, ast.Expression(body=formatted_value)):
+        for optimization in (0, 1, 2):
+            result = compile(
+                tree, "<fstring>", "eval", ast.PyCF_OPTIMIZED_AST, optimize=optimization
+            )
+            assert ast.compare(tree, result, compare_attributes=True), ast.dump(result)
+    # A real one-element JoinedStr must stay a JoinedStr.
+    assert isinstance(original.body, ast.JoinedStr)
+
+
+# Constant.kind is an ASDL string: CPython accepts exact str or bytes, keeps
+# the original object in AST output, and doesn't use it to generate bytecode.
+class ConstantKindText(str):
+    pass
+
+
+class ConstantKindBytes(bytes):
+    pass
+
+
+kind_text = "-".join(("input", "kind"))
+kind_bytes = kind_text.encode()
+for metadata in (kind_text, kind_bytes, b"", None):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(42, kind=metadata)))
+    compile(tree, "<kind>", "eval")
+    for flags in (ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        result = compile(tree, "<kind>", "eval", flags, optimize=1)
+        assert result.body.kind is metadata
+
+for metadata in (17, ConstantKindText(kind_text), ConstantKindBytes(kind_bytes)):
+    tree = ast.fix_missing_locations(ast.Expression(ast.Constant(42, kind=metadata)))
+    for flags in (0, ast.PyCF_ONLY_AST, ast.PyCF_OPTIMIZED_AST):
+        try:
+            compile(tree, "<kind>", "eval", flags, optimize=1)
+        except TypeError as error:
+            assert str(error) == "AST string must be of type str"
+        else:
+            raise AssertionError(metadata)
+
+# Identical source coordinates must not mix up original metadata.
+tree = ast.fix_missing_locations(
+    ast.Expression(
+        ast.Tuple(
+            [ast.Constant(1, kind=kind_bytes), ast.Constant(2, kind=kind_text)],
+            ast.Load(),
+        )
+    )
+)
+# Keep this as a tuple of distinct nodes without optimization folding the tuple.
+result = compile(tree, "<kind>", "eval", ast.PyCF_ONLY_AST)
+assert result.body.elts[0].kind is kind_bytes
+assert result.body.elts[1].kind is kind_text
+assert ast.parse("u'value'", mode="eval").body.kind == "u"

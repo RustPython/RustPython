@@ -114,6 +114,96 @@ if os.name == "posix" and hasattr(os, "fchmod"):
     chmod_supports_directory_descriptors()
 
 
+def chmod_uses_clinic_converters():
+    if os.name == "nt":
+        assert hasattr(os, "lchmod")
+        assert os.chmod in os.supports_fd
+        assert os.chmod in os.supports_follow_symlinks
+
+    calls = []
+
+    class Mode:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            calls.append("mode")
+            return self.value
+
+    class Follow:
+        def __bool__(self):
+            calls.append("follow")
+            return True
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        with open(path, "wb") as stream:
+            fd = stream.fileno()
+            for target in (path, fd):
+                calls.clear()
+                os.chmod(target, Mode(-(2**31) + 0o600), follow_symlinks=Follow())
+                assert calls == ["mode", "follow"]
+
+                calls.clear()
+                with assert_raises(OverflowError):
+                    os.chmod(target, Mode(2**31 + 0o600), follow_symlinks=Follow())
+                assert calls == ["mode"]
+
+            os.fchmod(fd, Mode(-(2**31) + 0o600))
+            with assert_raises(OverflowError):
+                os.fchmod(fd, Mode(2**31 + 0o600))
+
+        if hasattr(os, "lchmod"):
+            os.lchmod(path, Mode(-(2**31) + 0o600))
+            with assert_raises(OverflowError):
+                os.lchmod(path, Mode(2**31 + 0o600))
+
+
+if hasattr(os, "fchmod") and sys.platform not in ("emscripten", "wasi"):
+    chmod_uses_clinic_converters()
+
+
+def chown_uses_uid_and_gid_converters():
+    class Unchanged:
+        def __index__(self):
+            return -1
+
+    class Follow:
+        def __bool__(self):
+            return True
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        with open(path, "wb") as stream:
+            fd = stream.fileno()
+            for func, target in ((os.chown, path), (os.lchown, path), (os.fchown, fd)):
+                func(target, Unchanged(), Unchanged())
+                with assert_raises(OverflowError):
+                    func(target, -1, -2)
+
+            missing = os.path.join(directory, "missing")
+            for func in (os.chown, os.lchown):
+                with assert_raises(OverflowError):
+                    func(missing, 2**32, -1)
+
+            os.chown(fd, -1, -1, follow_symlinks=Follow())
+            with assert_raises(ValueError) as error:
+                os.chown(fd, -1, -1, follow_symlinks=False)
+            assert "cannot use fd and follow_symlinks together" in str(error.exception)
+
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                with assert_raises(ValueError) as error:
+                    os.chown(fd, -1, -1, dir_fd=dir_fd)
+                assert "can't specify both dir_fd and fd" in str(error.exception)
+            finally:
+                os.close(dir_fd)
+
+
+if hasattr(os, "lchown") and hasattr(os, "fchown") and os.chown in os.supports_dir_fd:
+    chown_uses_uid_and_gid_converters()
+
+
 fd = os.open("README.md", os.O_RDONLY)
 assert fd > 0
 
@@ -185,6 +275,67 @@ else:
 assert os.fspath("Testing") == "Testing"
 assert os.fspath(b"Testing") == b"Testing"
 assert_raises(TypeError, lambda: os.fspath([1, 2, 3]))
+
+
+def test_stat_and_utime_argument_conversion():
+    class TupleSubclass(tuple):
+        pass
+
+    class Truth:
+        def __bool__(self):
+            return True
+
+    class BrokenTruth:
+        def __bool__(self):
+            raise RuntimeError("truth check failed")
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        with open(path, "wb") as file:
+            file.write(b"data")
+
+        assert os.utime(path) is None
+        for kwargs in ({"ns": None}, {"ns": []}, {"ns": TupleSubclass((1, 2))}):
+            with assert_raises(TypeError) as error:
+                os.utime(path, **kwargs)
+            assert str(error.exception) == "utime: 'ns' must be a tuple of two ints"
+
+        for times in ([], TupleSubclass((1, 2))):
+            with assert_raises(TypeError) as error:
+                os.utime(path, times)
+            assert str(error.exception) == (
+                "utime: 'times' must be either a tuple of two numbers or None"
+            )
+        for times, ns in (((1, 2), None), ([], ())):
+            with assert_raises(ValueError) as error:
+                os.utime(path, times, ns=ns)
+            assert str(error.exception) == (
+                "utime: you may specify either 'times' or 'ns' but not both"
+            )
+
+        with assert_raises(RuntimeError) as error:
+            os.utime(path, [], follow_symlinks=BrokenTruth())
+        assert str(error.exception) == "truth check failed"
+        os.utime(path, (1_000_000_000, 1_000_000_002), follow_symlinks=Truth())
+        st = os.stat(path, follow_symlinks=Truth())
+        assert st.st_mtime_ns == 1_000_000_002_000_000_000
+        assert st.st_size == 4
+
+        if os.stat in os.supports_dir_fd:
+            directory_fd = os.open(directory, os.O_RDONLY)
+            try:
+                with open(path, "rb") as file:
+                    with assert_raises(ValueError) as error:
+                        os.stat(file.fileno(), dir_fd=directory_fd)
+                    assert str(error.exception) == (
+                        "stat: can't specify dir_fd without matching path"
+                    )
+                assert os.stat("file", dir_fd=directory_fd).st_size == 4
+            finally:
+                os.close(directory_fd)
+
+
+test_stat_and_utime_argument_conversion()
 
 
 class TestWithTempDir:
@@ -612,6 +763,74 @@ with TestWithTempDir() as tmpdir:
             collected_files = [dir_entry.name for dir_entry in dir_iter]
             assert set(collected_files) == set(expected_files)
 
+
+def test_direntry_follow_symlinks_truth():
+    calls = []
+
+    class Truth:
+        def __bool__(self):
+            calls.append("bool")
+            return False
+
+    class BrokenTruth:
+        def __bool__(self):
+            raise TypeError("cannot test truth")
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        with open(path, "wb"):
+            pass
+        with os.scandir(directory) as entries:
+            entry = next(entries)
+        for method in (entry.stat, entry.is_file, entry.is_dir):
+            assert method(follow_symlinks=Truth()) == method(follow_symlinks=False)
+            assert method(follow_symlinks=[]) == method(follow_symlinks=False)
+            with assert_raises(TypeError) as error:
+                method(follow_symlinks=BrokenTruth())
+            assert str(error.exception) == "cannot test truth"
+            with assert_raises(TypeError):
+                method(False)
+        assert calls == ["bool"] * 3
+
+
+def test_windows_direntry_cached_metadata():
+    from _winapi import CreateJunction
+
+    with tempfile.TemporaryDirectory() as directory:
+        target = os.path.join(directory, "target")
+        junction = os.path.join(directory, "junction")
+        moved = os.path.join(directory, "moved")
+        os.mkdir(target)
+        CreateJunction(target, junction)
+        try:
+            with os.scandir(directory) as entries:
+                by_name = {entry.name: entry for entry in entries}
+            os.rename(junction, moved)
+            assert by_name["junction"].is_junction()
+            assert not by_name["target"].is_junction()
+        finally:
+            os.rmdir(moved if os.path.lexists(moved) else junction)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        link = os.path.join(directory, "link")
+        with open(path, "wb"):
+            pass
+        os.symlink(path, link)
+        with os.scandir(directory) as entries:
+            entry = next(entry for entry in entries if entry.name == "link")
+        assert stat.S_ISREG(entry.stat().st_mode)
+        os.rename(path, os.path.join(directory, "moved"))
+        assert entry.is_file()
+        assert not entry.is_dir()
+        assert not entry.is_file(follow_symlinks=False)
+
+
+test_direntry_follow_symlinks_truth()
+if sys.platform == "win32":
+    test_windows_direntry_cached_metadata()
+
+
 # system()
 if os.name in ("posix", "nt"):
     assert os.system("echo test") == 0
@@ -619,6 +838,69 @@ if os.name in ("posix", "nt"):
 
     for arg in [None, 1, 1.0, TabError]:
         assert_raises(TypeError, os.system, arg)
+
+
+def test_link_argument_conversion():
+    class Truth:
+        def __init__(self, value):
+            self.value = value
+
+        def __bool__(self):
+            return self.value
+
+    class BrokenTruth:
+        def __bool__(self):
+            raise RuntimeError("link truth check failed")
+
+    with tempfile.TemporaryDirectory() as directory:
+        src = os.path.join(directory, "file")
+        with open(src, "wb") as file:
+            file.write(b"data")
+
+        omitted = os.path.join(directory, "omitted")
+        nofollow = os.path.join(directory, "nofollow")
+        follow = os.path.join(directory, "follow")
+        os.link(src, omitted)
+        os.link(src, nofollow, follow_symlinks=Truth(False))
+        assert os.path.samefile(src, omitted)
+        assert os.path.samefile(src, nofollow)
+
+        if os.name == "nt":
+            with assert_raises(NotImplementedError) as error:
+                os.link(src, follow, follow_symlinks=Truth(True))
+            assert str(error.exception) == (
+                "link: follow_symlinks=True unavailable on this platform"
+            )
+            assert not os.path.lexists(follow)
+        else:
+            os.link(src, follow, follow_symlinks=Truth(True))
+            assert os.path.samefile(src, follow)
+
+        if sys.platform.startswith("linux"):
+            assert os.link in os.supports_dir_fd
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.link("file", "relative", src_dir_fd=fd, dst_dir_fd=fd)
+                assert os.path.samefile(src, os.path.join(directory, "relative"))
+            finally:
+                os.close(fd)
+
+        with assert_raises(RuntimeError) as error:
+            os.link(src, follow, follow_symlinks=BrokenTruth())
+        assert str(error.exception) == "link truth check failed"
+
+        symlink = os.path.join(directory, "symlink")
+        with assert_raises(RuntimeError) as error:
+            os.symlink(src, symlink, target_is_directory=BrokenTruth())
+        assert str(error.exception) == "link truth check failed"
+        assert not os.path.lexists(symlink)
+        if os.name == "posix":
+            os.symlink(src, symlink, target_is_directory=Truth(False))
+            assert os.path.samefile(src, symlink)
+
+
+test_link_argument_conversion()
+
 
 # Testing for os.pathconf_names
 if not sys.platform.startswith("win"):
@@ -630,6 +912,38 @@ if not sys.platform.startswith("win"):
             if option in ["PC_MAX_CANON", "PC_MAX_INPUT", "PC_VDISABLE"]:
                 continue
         assert os.pathconf("/", index) == os.pathconf("/", option)
+
+# Configuration names may be any object with __index__ (CPython 3.14+).
+if not sys.platform.startswith("win"):
+
+    class ConfName:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+    sc_open_max = os.sysconf_names["SC_OPEN_MAX"]
+    assert os.sysconf(ConfName(sc_open_max)) == os.sysconf("SC_OPEN_MAX")
+    pc_name_max = os.pathconf_names["PC_NAME_MAX"]
+    assert os.pathconf("/", ConfName(pc_name_max)) == os.pathconf("/", "PC_NAME_MAX")
+    fd = os.open("/", os.O_RDONLY)
+    try:
+        assert os.fpathconf(fd, ConfName(pc_name_max)) == os.pathconf(
+            "/", "PC_NAME_MAX"
+        )
+    finally:
+        os.close(fd)
+    for func, args in [(os.sysconf, ()), (os.pathconf, ("/",))]:
+        assert_raises(OverflowError, func, *args, ConfName(2**40))
+    assert_raises(TypeError, os.pathconf, "/", 1.23)
+
+    # A str is looked up by name even when it also defines __index__.
+    class StrConfName(str):
+        def __index__(self):
+            return sc_open_max
+
+    assert os.sysconf(StrConfName("SC_ARG_MAX")) == os.sysconf("SC_ARG_MAX")
 
 # os.access - test with empty path and nonexistent files
 assert os.access("", os.F_OK) is False
@@ -645,6 +959,62 @@ assert os.access("README.md", os.R_OK) is True
 if os.name != "nt":
     with tempfile.NamedTemporaryFile() as tmp:
         assert not os.access(tmp.name, 255)
+
+
+def test_access_argument_conversion():
+    class Mode:
+        def __index__(self):
+            return os.F_OK
+
+    class Truth:
+        def __init__(self, value):
+            self.value = value
+
+        def __bool__(self):
+            return self.value
+
+    class BrokenTruth:
+        def __bool__(self):
+            raise RuntimeError("access truth check failed")
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "file")
+        with open(path, "wb"):
+            pass
+
+        assert (
+            os.access(
+                path, Mode(), effective_ids=Truth(False), follow_symlinks=Truth(True)
+            )
+            is True
+        )
+        with assert_raises(OverflowError) as error:
+            os.access(path, 1 << 31)
+        assert str(error.exception) == "Python int too large to convert to C int"
+
+        for args in (
+            {"effective_ids": BrokenTruth()},
+            {"follow_symlinks": BrokenTruth()},
+        ):
+            with assert_raises(RuntimeError) as error:
+                os.access(path, os.F_OK, **args)
+            assert str(error.exception) == "access truth check failed"
+
+        with assert_raises(ValueError) as error:
+            os.access(path + "\0", os.F_OK)
+        assert str(error.exception) == "access: embedded null character in path"
+
+        if sys.platform.startswith("linux"):
+            assert os.access(path, 256) is False
+            assert os.access(path, -1) is False
+        elif sys.platform == "win32":
+            # Windows examines the write bit and ignores the other bits.
+            assert os.access(path, 256) is True
+            assert os.access(path, -256) is True
+
+
+test_access_argument_conversion()
+
 
 # argv and the group list are sequences; an arbitrary iterable must be rejected
 # rather than drained.
@@ -948,3 +1318,36 @@ if sys.platform == "win32":
         env=environment,
         check=True,
     )
+
+
+def test_scandir_warning_preserves_source():
+    import gc
+    import warnings
+
+    def check(path_or_fd):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter("always", ResourceWarning)
+            iterator = os.scandir(path_or_fd)
+            iterator_type = type(iterator)
+            del iterator
+            gc.collect()
+        assert len(records) == 1
+        assert records[0].category is ResourceWarning
+        source = records[0].source
+        assert type(source) is iterator_type
+        assert next(source, None) is None
+
+    with tempfile.TemporaryDirectory() as directory:
+        with open(os.path.join(directory, "entry"), "wb"):
+            pass
+        check(directory)
+        if os.scandir in os.supports_fd:
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                check(fd)
+                os.fstat(fd)
+            finally:
+                os.close(fd)
+
+
+test_scandir_warning_preserves_source()

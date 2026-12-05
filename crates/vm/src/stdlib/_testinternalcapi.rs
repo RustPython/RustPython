@@ -535,7 +535,7 @@ mod _testinternalcapi {
                 continue;
             }
             out.push(cls.clone().into());
-            for weak in cls.subclasses.read().iter() {
+            for weak in cls.subclass_list(vm).read().iter() {
                 if let Some(sub) = weak.upgrade()
                     && let Ok(sub) = sub.downcast::<PyType>()
                 {
@@ -550,7 +550,7 @@ mod _testinternalcapi {
     fn identify_type_slot_wrappers(vm: &VirtualMachine) -> Vec<PyObjectRef> {
         let object = vm.ctx.types.object_type;
         object
-            .get_attributes(&vm.ctx)
+            .get_attributes(vm)
             .into_iter()
             .filter(|(_, value)| value.downcastable::<PyWrapper>())
             .map(|(name, _)| name.to_owned().into())
@@ -1464,6 +1464,8 @@ mod _testinternalcapi {
     }
 }
 
+#[cfg(feature = "codegen")]
+use crate::convert::ToPyObject;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
     builtins::{PyCode, PyDict, PyDictRef, PyFunction, PySet, PyStr, PyStrInterned, PyStrRef},
@@ -1471,7 +1473,6 @@ use crate::{
         CO_FAST_ARG, CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL, CO_FAST_FREE,
         CO_FAST_HIDDEN, Instruction,
     },
-    convert::ToPyObject,
     function::OptionalArg,
 };
 use std::collections::HashSet;
@@ -1741,7 +1742,7 @@ fn identify_unbound_names(
     for (_, instr, arg) in crate::vm::crossinterp::walk_instructions(code) {
         match instr {
             Instruction::LoadAttr { namei } => {
-                let name = code.names[namei.get(arg).name_idx() as usize];
+                let name = code.names[namei.get(arg).name_idx()];
                 if name_already_seen(&seen_attrs, attrnames.as_deref(), name, vm)? {
                     continue;
                 }
@@ -1756,7 +1757,7 @@ fn identify_unbound_names(
                 }
             }
             Instruction::LoadGlobal { namei } => {
-                let name = code.names[(namei.get(arg) >> 1) as usize];
+                let name = code.names[namei.get(arg).name_idx()];
                 if name_already_seen(&seen_globals, globalnames.as_deref(), name, vm)? {
                     continue;
                 }
@@ -2275,7 +2276,7 @@ fn snapshot_code_constant(
     Ok(CodeObject {
         instructions,
         constants: constants.into_iter().collect(),
-        names: map_names(&source.names),
+        names: map_names(source.names.as_slice()).into(),
         varnames: map_names(&source.varnames),
         cellvars: map_names(&source.cellvars),
         freevars: map_names(&source.freevars),
@@ -2354,7 +2355,6 @@ fn metadata_to_code_unit(
         cellvars: cellvars.into_iter().collect(),
         freevars: freevars.into_iter().collect(),
         fast_hidden: Default::default(),
-        fast_hidden_final: Default::default(),
         argcount: dict_nonneg_int(metadata, "argcount", vm)?,
         posonlyargcount: dict_nonneg_int(metadata, "posonlyargcount", vm)?,
         kwonlyargcount: dict_nonneg_int(metadata, "kwonlyargcount", vm)?,

@@ -620,3 +620,183 @@ def check_interpreter_clinic():
 
 
 check_interpreter_clinic()
+
+
+def names(xs):
+    return {c.__name__ for c in xs}
+
+
+# Heap subclasses of a static type stay on the creating interpreter's list.
+main_before = names(int.__subclasses__())
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+class SubInt(int):
+    pass
+assert 'SubInt' in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+    assert "SubInt" not in names(int.__subclasses__())
+    assert names(int.__subclasses__()) == main_before
+
+    class MainSub(int):
+        pass
+
+    res = _interpreters.exec(
+        interp,
+        """
+assert 'MainSub' not in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert "SubInt" not in names(int.__subclasses__())
+assert "MainSub" in names(int.__subclasses__())
+
+
+# Static-to-static links are recreated for a fresh interpreter.
+assert int in object.__subclasses__()
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+assert int in object.__subclasses__()
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+
+
+# Main still works after destroy.
+list(int.__subclasses__())
+int.__mro__
+(1).__class__
+
+
+# A queued ChannelID keeps the referenced mailbox alive, even after the
+# sender drops its last local ID. An explicitly resolvable ID reconstructs
+# the high-level endpoint without changing its direction.
+def check_channel_transport():
+    from concurrent import interpreters
+
+    import _interpchannels as low
+    from test.support import channels
+
+    mailbox = low.create()
+    receiver, sender = channels.create()
+    try:
+        assert interpreters.is_shareable(receiver)
+        assert interpreters.is_shareable(sender)
+        source = low._channel_id(int(sender.id), send=True, _resolve=True)
+        low.send(mailbox, source, blocking=False)
+        del source, sender
+        got, unbound = low.recv(mailbox)
+        assert type(got) is channels.SendChannel
+        assert unbound is None
+        got.send_nowait(b"resolved")
+        assert receiver.recv_nowait() == b"resolved"
+
+        payload = low.create()
+        expected = int(payload)
+        low.send(mailbox, payload, blocking=False)
+        del payload
+        received_id, unbound = low.recv(mailbox)
+        assert int(received_id) == expected
+        assert unbound is None
+    finally:
+        receiver.close()
+        low.destroy(mailbox)
+
+
+check_channel_transport()
+
+
+# Per-interpreter static type namespace.
+import ast
+
+assert not hasattr(ast.AST, "_rp_marker")
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+import ast
+ast.AST._rp_marker = 1
+assert ast.AST._rp_marker == 1
+""",
+    )
+    assert res is None, res
+    assert not hasattr(ast.AST, "_rp_marker")
+finally:
+    _interpreters.destroy(interp)
+
+main_add_id = id(int.__add__)
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+assert id(int.__add__) != {main_add_id}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert int.__add__(1, 2) == 3
+
+
+# Per-interpreter weakrefs to static types.
+import weakref
+
+main_int_ref = weakref.ref(int)
+main_int_proxy = weakref.proxy(int)
+main_ref_ids = [id(x) for x in weakref.getweakrefs(int)]
+main_count = weakref.getweakrefcount(int)
+assert main_int_ref() is int
+assert weakref.ref(int) is main_int_ref
+assert id(main_int_ref) in main_ref_ids
+
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+import os
+import weakref
+
+r = weakref.ref(int)
+assert r() is int
+assert r is weakref.ref(int)
+assert id(r) != {id(main_int_ref)}
+child_ids = [id(x) for x in weakref.getweakrefs(int)]
+assert all(i not in child_ids for i in {main_ref_ids})
+p = weakref.proxy(int)
+assert id(p) != {id(main_int_proxy)}
+
+def cb(wr, _exit=os._exit):
+    _exit(3)
+cb_ref = weakref.ref(int, cb)
+assert any(
+    x.__callback__ is cb
+    for x in weakref.getweakrefs(int)
+    if isinstance(x, weakref.ref)
+)
+""",
+    )
+    assert res is None, res
+    assert weakref.ref(int) is main_int_ref
+    assert weakref.getweakrefcount(int) == main_count
+    assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids
+finally:
+    _interpreters.destroy(interp)
+
+assert weakref.ref(int) is main_int_ref
+assert weakref.ref(int)() is int
+assert weakref.getweakrefcount(int) == main_count
+assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids

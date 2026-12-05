@@ -304,15 +304,13 @@ impl VirtualMachine {
             write_traceback(output, &tb, vm)?;
         }
 
-        let varargs = exc.args();
-        let args_repr = vm.exception_args_as_string(&varargs, true);
-
         let exc_class = exc.class();
-
         if exc_class.fast_issubclass(vm.ctx.exceptions.syntax_error) {
-            return self.write_syntaxerror(output, exc, exc_class, &args_repr);
+            return self.write_syntaxerror(output, exc, exc_class);
         }
 
+        let varargs = exc.args();
+        let args_repr = vm.exception_args_as_string(&varargs, true);
         let exc_name = exc_class.name();
         match args_repr.len() {
             0 => write!(output, "{exc_name}"),
@@ -334,15 +332,11 @@ impl VirtualMachine {
 
     /// Format and write a SyntaxError
     /// This logic is derived from TracebackException._format_syntax_error
-    ///
-    /// The logic has support for `end_offset` to highlight a range in the source code,
-    /// but it looks like `end_offset` is not used yet when SyntaxErrors are created.
     fn write_syntaxerror<W: Write>(
         &self,
         output: &mut W,
         exc: &Py<PyBaseException>,
         exc_type: &Py<PyType>,
-        args_repr: &[PyRef<PyStr>],
     ) -> Result<(), W::Error> {
         let vm = self;
         debug_assert!(exc_type.fast_issubclass(vm.ctx.exceptions.syntax_error));
@@ -445,19 +439,19 @@ impl VirtualMachine {
             }
         }
 
+        // SyntaxError.args can contain a location tuple. The traceback-style
+        // display renders msg, not the exception's constructor arguments.
+        let message = getattr("msg")
+            .filter(|msg| msg.try_to_bool(vm).unwrap_or(true))
+            .map_or_else(
+                || vm.ctx.new_str("<no detail available>"),
+                |msg| {
+                    msg.str(vm)
+                        .unwrap_or_else(|_| vm.ctx.new_str("<msg str() failed>"))
+                },
+            );
         let exc_name = exc_type.name();
-
-        match args_repr.len() {
-            0 => write!(output, "{exc_name}{filename_suffix}"),
-            1 => write!(output, "{}: {}{}", exc_name, args_repr[0], filename_suffix),
-            _ => write!(
-                output,
-                "{}: ({}){}",
-                exc_name,
-                args_repr.iter().format(", "),
-                filename_suffix
-            ),
-        }?;
+        write!(output, "{exc_name}: {message}{filename_suffix}")?;
 
         match offer_suggestions(exc, vm) {
             Some(suggestions) => writeln!(output, ". Did you mean: '{suggestions}'?"),
@@ -908,8 +902,7 @@ impl Py<PyBaseException> {
                 notes
             }
         };
-        notes.append(note.into());
-        Ok(())
+        notes.append(note.into(), vm)
     }
 
     fn reduce_with_state(&self, state: Option<PyDictRef>, vm: &VirtualMachine) -> PyTupleRef {
@@ -1674,6 +1667,8 @@ impl OSErrorBuilder {
             filename2,
         } = self;
 
+        #[cfg(windows)]
+        let has_winerror = winerror.is_some();
         let args = if let Some(errno) = errno {
             let winerror = cfg_select! {
                 windows => winerror.to_pyobject(vm),
@@ -1691,8 +1686,16 @@ impl OSErrorBuilder {
             vec![strerror.to_pyobject(vm)]
         };
 
-        vm.new_payload_exception::<PyOSError>(exc_type, args.into())
-            .expect("new_os_error usage error")
+        let exc = vm
+            .new_payload_exception::<PyOSError>(exc_type, args.into())
+            .expect("new_os_error usage error");
+        // The builder uses None as an argument placeholder, not an explicit
+        // Python winerror value. Keep the underlying native field unset.
+        #[cfg(windows)]
+        if !has_winerror {
+            exc.clear_winerror(vm);
+        }
+        exc
     }
 }
 
@@ -1750,7 +1753,14 @@ impl IntoPyException for std::io::Error {
     }
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+impl IntoPyException for alloc::collections::TryReserveError {
+    #[inline]
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.no_memory_error()
+    }
+}
+
+#[cfg(unix)]
 impl ToPyException for rustpython_host_env::fcntl::LockfError {
     fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
         match self {
@@ -2682,37 +2692,13 @@ pub(super) mod types {
     impl Constructor for PyOSError {
         type Args = FuncArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
-            let len = args.args.len();
-            // CPython only sets errno/strerror when args len is 2-5
-            let (errno, strerror) = if (2..=5).contains(&len) {
-                (Some(args.args[0].clone()), Some(args.args[1].clone()))
-            } else {
-                (None, None)
-            };
-            let filename = if (3..=5).contains(&len) {
-                Some(args.args[2].clone())
-            } else {
-                None
-            };
-            let filename2 = if len == 5 {
-                args.args.get(4).cloned()
-            } else {
-                None
-            };
-            // Truncate args for base exception when 3-5 args
-            let base_args = if (3..=5).contains(&len) {
-                args.args[..2].to_vec()
-            } else {
-                args.args.to_vec()
-            };
-            let base_exception = PyBaseException::new(base_args, vm);
+        fn py_new(_cls: &Py<PyType>, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self {
-                base: PyException(base_exception),
-                errno: errno.into(),
-                strerror: strerror.into(),
-                filename: filename.into(),
-                filename2: filename2.into(),
+                base: PyException(PyBaseException::new(vec![], vm)),
+                errno: None.into(),
+                strerror: None.into(),
+                filename: None.into(),
+                filename2: None.into(),
                 #[cfg(windows)]
                 winerror: None.into(),
                 written: AtomicCell::new(-1),
@@ -2721,17 +2707,7 @@ pub(super) mod types {
 
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             if oserror_use_init(&cls) {
-                let payload = Self {
-                    base: PyException(PyBaseException::new(vec![], vm)),
-                    errno: None.into(),
-                    strerror: None.into(),
-                    filename: None.into(),
-                    filename2: None.into(),
-                    #[cfg(windows)]
-                    winerror: None.into(),
-                    written: AtomicCell::new(-1),
-                };
-                return payload
+                return Self::py_new(&cls, args, vm)?
                     .into_ref_with_type_lazy_dict(vm, cls)
                     .map(Into::into);
             }
@@ -2748,19 +2724,12 @@ pub(super) mod types {
             if cls.is(vm.ctx.exceptions.os_error) {
                 let args_vec = args.args.to_vec();
                 let len = args_vec.len();
-                if (2..=5).contains(&len) {
-                    let errno = &args_vec[0];
-                    if let Some(error) = errno
-                        .downcast_ref::<PyInt>()
-                        .and_then(|errno| errno.try_to_primitive::<i32>(vm).ok())
-                        .and_then(|errno| super::errno_to_exc_type(errno, vm))
-                        .and_then(|typ| {
-                            vm.new_payload_exception::<Self>(typ.to_owned(), args_vec.into())
-                                .ok()
-                        })
-                    {
-                        return error.to_pyresult(vm);
-                    }
+                if (2..=5).contains(&len)
+                    && let Some(typ) = oserror_type_for_errno(&args_vec[0], vm)?
+                {
+                    return vm
+                        .new_payload_exception::<Self>(typ.to_owned(), args_vec.into())?
+                        .to_pyresult(vm);
                 }
             }
             let payload = Self::py_new(&cls, args.clone(), vm)?;
@@ -2780,6 +2749,35 @@ pub(super) mod types {
             && matches!(new, Some(f) if core::ptr::fn_addr_eq(f, slot_new))
     }
 
+    fn oserror_type_for_errno(
+        errno: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<&'static Py<PyType>>> {
+        let Some(int) = errno.downcast_ref::<PyInt>() else {
+            return Ok(None);
+        };
+        if errno.class().is(vm.ctx.types.int_type) {
+            return Ok(int
+                .try_to_primitive::<i32>(vm)
+                .ok()
+                .and_then(|errno| super::errno_to_exc_type(errno, vm)));
+        }
+
+        // CPython looks up the original int subclass in a dict of exact int
+        // keys. Positive errno keys are small enough for hash(key) == key,
+        // so the native table selects the one possible key without allocating
+        // a dictionary or skipping the original key's Python callbacks.
+        let hash = crate::builtins::PyDict::hash_or_unhashable(errno, vm)?;
+        let Ok(key) = i32::try_from(hash) else {
+            return Ok(None);
+        };
+        let Some(typ) = super::errno_to_exc_type(key, vm) else {
+            return Ok(None);
+        };
+        let stored = vm.ctx.new_int(key);
+        Ok(vm.bool_eq(stored.as_object(), errno)?.then_some(typ))
+    }
+
     fn oserror_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
         let len = args.args.len();
         let mut new_args = args;
@@ -2791,74 +2789,61 @@ pub(super) mod types {
         #[allow(deprecated)]
         let exc: &Py<PyOSError> = zelf.downcast_ref::<PyOSError>().unwrap();
 
-        // Check if this is BlockingIOError - need to handle characters_written
-        let is_blocking_io_error = zelf
-            .class()
-            .is(vm.ctx.exceptions.blocking_io_error.as_ref());
-
-        // SAFETY: slot_init is called during object initialization,
-        // so fields are None and swap result can be safely ignored
-        let mut set_filename = true;
-        if len <= 5 {
-            // Only set errno/strerror when args len is 2-5
-            if 2 <= len {
-                let _ = unsafe { exc.errno.swap(Some(new_args.args[0].clone())) };
-                let _ = unsafe { exc.strerror.swap(Some(new_args.args[1].clone())) };
-            }
-            if 3 <= len {
-                let third_arg = &new_args.args[2];
-                // BlockingIOError's 3rd argument can be the number of characters written
-                if is_blocking_io_error
-                    && !vm.is_none(third_arg)
-                    && crate::protocol::PyNumber::check(third_arg)
-                    && let Ok(written) = third_arg.try_index(vm)
-                    && let Ok(n) = written.try_to_primitive::<isize>(vm)
+        if (2..=5).contains(&len) {
+            let mut took_filename = false;
+            if let Some(filename) = new_args.args.get(2).filter(|obj| !vm.is_none(obj)) {
+                if zelf.class().is(vm.ctx.exceptions.blocking_io_error)
+                    && crate::protocol::PyNumber::check(filename)
                 {
-                    exc.written.store(n);
-                    set_filename = false;
-                    // The count leaves neither filename taken, so both are
-                    // put back the way `py_new` found them.
-                    let _ = unsafe { exc.filename.swap(None) };
-                    let _ = unsafe { exc.filename2.swap(None) };
-                }
-                if set_filename {
-                    let _ = unsafe { exc.filename.swap(Some(third_arg.clone())) };
+                    let written = filename
+                        .try_index(vm)?
+                        .try_to_primitive::<isize>(vm)
+                        .map_err(|_| {
+                            vm.new_value_error(format!(
+                                "cannot fit '{}' into an index-sized integer",
+                                super::truncated_type_name(filename, 200)
+                            ))
+                        })?;
+                    exc.written.store(written);
+                } else {
+                    took_filename = true;
+                    exc.filename
+                        .swap_to_temporary_refs(Some(filename.clone()), vm);
+                    if let Some(filename2) = new_args.args.get(4).filter(|obj| !vm.is_none(obj)) {
+                        exc.filename2
+                            .swap_to_temporary_refs(Some(filename2.clone()), vm);
+                    }
                 }
             }
-            #[cfg(windows)]
-            if 4 <= len {
-                let winerror = new_args.args.get(3).cloned();
-                // Store original winerror
-                let _ = unsafe { exc.winerror.swap(winerror.clone()) };
 
-                // Convert winerror to errno and update errno + args[0]
+            #[cfg(windows)]
+            {
+                let winerror = new_args.args.get(3).cloned();
                 if let Some(errno) = winerror
                     .as_ref()
                     .and_then(|w| w.downcast_ref::<crate::builtins::PyInt>())
                     .and_then(|w| w.try_to_primitive::<i32>(vm).ok())
                     .map(crate::host_env::os::winerror_to_errno)
                 {
-                    let errno_obj = vm.new_pyobj(errno);
-                    let _ = unsafe { exc.errno.swap(Some(errno_obj.clone())) };
-                    new_args.args[0] = errno_obj;
+                    new_args.args[0] = vm.new_pyobj(errno);
                 }
+                exc.winerror.swap_to_temporary_refs(winerror, vm);
             }
-        }
+            exc.errno
+                .swap_to_temporary_refs(Some(new_args.args[0].clone()), vm);
+            exc.strerror
+                .swap_to_temporary_refs(Some(new_args.args[1].clone()), vm);
 
-        // A second filename, and the two arguments the rest are cut back
-        // to, both follow the filename itself having been taken.
-        let has_filename = exc
-            .filename
-            .load_owned()
-            .as_ref()
-            .is_some_and(|f| !vm.is_none(f));
-        if (3..=5).contains(&len) && has_filename {
-            if let Some(filename2) = new_args.args.get(4)
-                && !vm.is_none(filename2)
-            {
-                let _ = unsafe { exc.filename2.swap(Some(filename2.clone())) };
+            // Only a filename taken from these arguments shortens args. An
+            // existing filename on a reinitialized object does not count.
+            if took_filename {
+                new_args.args.truncate(2);
             }
-            new_args.args.truncate(2);
+        } else {
+            exc.errno.swap_to_temporary_refs(None, vm);
+            exc.strerror.swap_to_temporary_refs(None, vm);
+            #[cfg(windows)]
+            exc.winerror.swap_to_temporary_refs(None, vm);
         }
         PyBaseException::slot_init(zelf, new_args, vm)
     }
@@ -2886,90 +2871,40 @@ pub(super) mod types {
 
     #[pyexception(with(Constructor, Initializer))]
     impl PyOSError {
+        #[cfg(windows)]
+        pub(super) fn clear_winerror(&self, vm: &VirtualMachine) {
+            self.winerror.swap_to_temporary_refs(None, vm);
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-            let obj = zelf;
-
-            // Get OSError fields directly
-            let errno_field = obj.get_attr("errno", vm).ok().filter(|v| !vm.is_none(v));
-            let strerror = obj.get_attr("strerror", vm).ok().filter(|v| !vm.is_none(v));
-            let filename = obj.get_attr("filename", vm).ok().filter(|v| !vm.is_none(v));
-            let filename2 = obj
-                .get_attr("filename2", vm)
-                .ok()
-                .filter(|v| !vm.is_none(v));
+            #[allow(deprecated)]
+            let exc: &Py<Self> = zelf.downcast_ref().expect("OSError payload");
+            let filename = exc.filename.load_owned();
+            let filename2 = exc.filename2.load_owned();
+            let strerror = exc.strerror.load_owned();
+            let errno = exc.errno.load_owned();
+            #[cfg(not(windows))]
+            let (label, code) = ("Errno", errno);
             #[cfg(windows)]
-            let winerror = obj.get_attr("winerror", vm).ok().filter(|v| !vm.is_none(v));
+            let (label, code) = match exc.winerror.load_owned() {
+                Some(winerror) => ("WinError", Some(winerror)),
+                None => ("Errno", errno),
+            };
 
-            // Windows: winerror takes priority over errno
-            #[cfg(windows)]
-            if let Some(ref win_err) = winerror {
-                let code = win_err.str(vm)?;
-                if let Some(ref f) = filename {
-                    let msg = strerror
-                        .as_ref()
-                        .map(|s| s.str(vm))
-                        .transpose()?
-                        .map_or_else(|| "None".to_owned(), |s| s.to_string());
-
-                    if let Some(ref f2) = filename2 {
-                        return Ok(vm.ctx.new_str(format!(
-                            "[WinError {}] {}: {} -> {}",
-                            code,
-                            msg,
-                            f.repr(vm)?,
-                            f2.repr(vm)?
-                        )));
+            if filename.is_some() || (code.is_some() && strerror.is_some()) {
+                let code = code.unwrap_or_else(|| vm.ctx.none()).str(vm)?;
+                let msg = strerror.unwrap_or_else(|| vm.ctx.none()).str(vm)?;
+                let mut result = wtf8_concat!("[", label, " ", code.as_wtf8(), "] ", msg.as_wtf8());
+                if let Some(filename) = filename {
+                    result.push_str(": ");
+                    result.push_wtf8(filename.repr(vm)?.as_wtf8());
+                    if let Some(filename2) = filename2 {
+                        result.push_str(" -> ");
+                        result.push_wtf8(filename2.repr(vm)?.as_wtf8());
                     }
-                    return Ok(vm.ctx.new_str(format!(
-                        "[WinError {}] {}: {}",
-                        code,
-                        msg,
-                        f.repr(vm)?
-                    )));
                 }
-                // winerror && strerror (no filename)
-                if let Some(ref s) = strerror {
-                    return Ok(vm
-                        .ctx
-                        .new_str(format!("[WinError {}] {}", code, s.str(vm)?)));
-                }
-            }
-
-            // Non-Windows or fallback: use errno
-            if let Some(ref f) = filename {
-                let errno_str = errno_field
-                    .as_ref()
-                    .map(|e| e.str(vm))
-                    .transpose()?
-                    .map_or_else(|| "None".to_owned(), |s| s.to_string());
-                let msg = strerror
-                    .as_ref()
-                    .map(|s| s.str(vm))
-                    .transpose()?
-                    .map_or_else(|| "None".to_owned(), |s| s.to_string());
-                if let Some(ref f2) = filename2 {
-                    return Ok(vm.ctx.new_str(format!(
-                        "[Errno {}] {}: {} -> {}",
-                        errno_str,
-                        msg,
-                        f.repr(vm)?,
-                        f2.repr(vm)?
-                    )));
-                }
-                return Ok(vm.ctx.new_str(format!(
-                    "[Errno {}] {}: {}",
-                    errno_str,
-                    msg,
-                    f.repr(vm)?
-                )));
-            }
-
-            // errno && strerror (no filename)
-            if let (Some(e), Some(s)) = (&errno_field, &strerror) {
-                return Ok(vm
-                    .ctx
-                    .new_str(format!("[Errno {}] {}", e.str(vm)?, s.str(vm)?)));
+                return Ok(vm.ctx.new_str(result));
             }
 
             // fallback to BaseException.__str__
@@ -2980,63 +2915,39 @@ pub(super) mod types {
 
         #[pymethod]
         fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyTupleRef {
-            let base: &Py<PyBaseException> = zelf
-                .as_object()
-                .downcast_ref()
-                .expect("OSError is a BaseException");
+            let obj = zelf.as_object();
+            let base: &Py<PyBaseException> =
+                obj.downcast_ref().expect("OSError is a BaseException");
             let args = base.args();
-            let obj = zelf.as_object().to_owned();
-            let mut result: Vec<PyObjectRef> = vec![obj.class().to_owned().into()];
-
-            if args.as_slice().len() >= 2 && args.as_slice().len() <= 5 {
-                // SAFETY: len() == 2 is checked so get_arg 1 or 2 won't panic
-                let errno = base.get_arg(0).expect("args len checked");
-                let msg = base.get_arg(1).expect("args len checked");
-
-                if let Ok(filename) = obj.get_attr("filename", vm) {
-                    if !vm.is_none(&filename) {
-                        let mut args_reduced: Vec<PyObjectRef> = vec![errno, msg, filename];
-
-                        let filename2 = obj
-                            .get_attr("filename2", vm)
-                            .ok()
-                            .filter(|f| !vm.is_none(f));
-
-                        let winerror: Option<PyObjectRef> = cfg_select! {
-                            windows => {
-                                obj.get_attr("winerror", vm).ok().filter(|w| !vm.is_none(w))
-                            }
-                            _ => None,
-                        };
-
-                        if let Some(filename2) = filename2 {
-                            #[allow(clippy::unnecessary_literal_unwrap)]
-                            let winerror = winerror.unwrap_or_else(|| vm.ctx.none());
-                            args_reduced.extend([winerror, filename2]);
-                        } else {
-                            // Diverges from CPython: include winerror even without
-                            // filename2 so it survives pickle round-trips.
-                            if let Some(winerror) = winerror {
-                                args_reduced.push(winerror);
-                            }
-                        }
-                        result.push(args_reduced.into_pytuple(vm).into());
-                    } else {
-                        // filename is None - use original args as-is
-                        // (may contain winerror at position 3)
-                        result.push(args.into());
-                    }
+            // Only the two-argument constructor form omits the stored location.
+            // Do not run Python attribute access or reread args while reducing it.
+            let args = if let [errno, message] = args.as_slice()
+                && let Some(filename) = zelf.filename.load_owned()
+            {
+                let mut restored = vec![errno.clone(), message.clone(), filename];
+                let filename2 = zelf.filename2.load_owned();
+                #[cfg(windows)]
+                let winerror = zelf.winerror.load_owned().filter(|code| !vm.is_none(code));
+                if let Some(filename2) = filename2 {
+                    #[cfg(windows)]
+                    let code = winerror.unwrap_or_else(|| vm.ctx.none());
+                    #[cfg(not(windows))]
+                    let code = vm.ctx.none();
+                    restored.extend([code, filename2]);
                 } else {
-                    result.push(args.into());
+                    // Preserve the existing RustPython Windows pickle behavior.
+                    #[cfg(windows)]
+                    restored.extend(winerror);
                 }
+                restored.into_pytuple(vm)
             } else {
-                result.push(args.into());
+                args
+            };
+            let class = obj.class().to_owned();
+            match obj.dict() {
+                Some(state) => vm.new_tuple((class, args, state)),
+                None => vm.new_tuple((class, args)),
             }
-
-            if let Some(dict) = obj.dict().filter(|x| !x.is_empty()) {
-                result.push(dict.into());
-            }
-            result.into_pytuple(vm)
         }
 
         #[pygetset]

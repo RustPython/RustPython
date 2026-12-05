@@ -969,7 +969,11 @@ impl PyType {
     ///
     /// Iterates SLOT_DEFS to find all slots matching the given name and updates them.
     /// Also recursively updates subclasses that don't have their own definition.
-    pub(crate) fn update_slot<const ADD: bool>(&self, name: &'static PyStrInterned, ctx: &Context) {
+    pub(crate) fn update_slot<const ADD: bool>(
+        &self,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) {
         debug_assert!(name.as_str().starts_with("__"));
         debug_assert!(name.as_str().ends_with("__"));
 
@@ -977,37 +981,34 @@ impl PyType {
         // NOTE: Collect into Vec first to avoid issues during iteration
         let defs: Vec<_> = find_slot_defs_by_name(name.as_str()).collect();
         for def in defs {
-            self.update_one_slot::<ADD>(def.accessor, name, ctx);
+            self.update_one_slot::<ADD>(def.accessor, name, vm);
         }
 
         // Recursively update subclasses that don't have their own definition
-        self.update_subclasses::<ADD>(name, ctx);
+        self.update_subclasses::<ADD>(name, vm);
     }
 
     /// Recursively update subclasses' slots
     /// recurse_down_subclasses
-    fn update_subclasses<const ADD: bool>(&self, name: &'static PyStrInterned, ctx: &Context) {
-        let subclasses = self.subclasses.read();
-        for weak_ref in subclasses.iter() {
-            let Some(subclass) = weak_ref.upgrade() else {
-                continue;
-            };
-            let Some(subclass) = subclass.downcast_ref::<Self>() else {
-                continue;
-            };
-
+    fn update_subclasses<const ADD: bool>(
+        &self,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) {
+        let children = self.with_subclass_list(Self::collect_subclass_types);
+        for subclass in children {
             // Skip if subclass has its own definition for this attribute
-            if subclass.attributes.contains(name) {
+            if subclass.namespace(vm).contains(name) {
                 continue;
             }
 
             // Update subclass's slots
             for def in find_slot_defs_by_name(name.as_str()) {
-                subclass.update_one_slot::<ADD>(def.accessor, name, ctx);
+                subclass.update_one_slot::<ADD>(def.accessor, name, vm);
             }
 
             // Recurse into subclass's subclasses
-            subclass.update_subclasses::<ADD>(name, ctx);
+            subclass.update_subclasses::<ADD>(name, vm);
         }
     }
 
@@ -1016,15 +1017,16 @@ impl PyType {
         &self,
         accessor: SlotAccessor,
         name: &'static PyStrInterned,
-        ctx: &Context,
+        vm: &VirtualMachine,
     ) {
+        let ctx = &vm.ctx;
         use crate::builtins::descriptor::{PyWrapper, SlotFunc};
 
         // Helper macro for main slots
         macro_rules! update_main_slot {
             ($slot:ident, $wrapper:expr, $variant:ident) => {{
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if let SlotFunc::$variant(f) = sf {
                             Some(*f)
                         } else {
@@ -1069,7 +1071,7 @@ impl PyType {
                     // is defined, we must use the wrapper to ensure Python method calls.
                     let has_own = {
                         // Check the current method name
-                        let mut result = self.attributes.contains(name);
+                        let mut result = self.namespace(vm).contains(name);
                         // For ass_item/ass_subscript slots, also check the paired method
                         // (__setitem__ and __delitem__ share the same slot)
                         if !result
@@ -1078,8 +1080,8 @@ impl PyType {
                         {
                             let setitem = ctx.intern_str("__setitem__");
                             let delitem = ctx.intern_str("__delitem__");
-                            result = self.attributes.contains(setitem)
-                                || self.attributes.contains(delitem);
+                            result = self.namespace(vm).contains(setitem)
+                                || self.namespace(vm).contains(delitem);
                         }
                         result
                     };
@@ -1093,7 +1095,7 @@ impl PyType {
                     if has_own {
                         store_wrapper();
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::$variant(f) = sf {
                                 Some(*f)
                             } else {
@@ -1137,17 +1139,17 @@ impl PyType {
             SlotAccessor::TpHash => {
                 // Special handling for __hash__ = None
                 if ADD {
-                    let method = self.attributes.get(name).or_else(|| {
+                    let method = self.namespace(vm).get(name).or_else(|| {
                         self.mro
                             .read()
                             .iter()
-                            .find_map(|cls| cls.attributes.get(name))
+                            .find_map(|cls| cls.namespace(vm).get(name))
                     });
 
                     if method.as_ref().is_some_and(|m| m.is(&ctx.none)) {
                         self.slots.hash.store(Some(hash_not_implemented));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::Hash(f) = sf {
                                 Some(*f)
                             } else {
@@ -1201,13 +1203,13 @@ impl PyType {
                 // builtin __new__ entry (or no entry at all) means the slot
                 // is inherited from the solid base, matching update_one_slot's
                 // tp_new special case over the tp_base-inherited value.
-                let needs_wrapper = if ADD && self.attributes.contains(name) {
+                let needs_wrapper = if ADD && self.namespace(vm).contains(name) {
                     true
                 } else {
                     // mro[0] is self, so skip it
                     self.mro.read()[1..]
                         .iter()
-                        .find(|cls| cls.attributes.contains(name))
+                        .find(|cls| cls.namespace(vm).contains(name))
                         .is_some_and(|cls| {
                             cls.slots.new.load().map(|f| fn_addr(f))
                                 == Some(fn_addr(new_wrapper as NewFunc))
@@ -1244,8 +1246,8 @@ impl PyType {
                     _ => None,
                 };
                 let getattribute =
-                    self.lookup_slot_in_mro(identifier!(ctx, __getattribute__), ctx, extract);
-                let getattr = self.lookup_slot_in_mro(identifier!(ctx, __getattr__), ctx, extract);
+                    self.lookup_slot_in_mro(identifier!(ctx, __getattribute__), vm, extract);
+                let getattr = self.lookup_slot_in_mro(identifier!(ctx, __getattr__), vm, extract);
                 use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
                 match (getattribute, getattr) {
                     (PythonMethod, _) | (_, PythonMethod) => {
@@ -1278,8 +1280,8 @@ impl PyType {
                     SlotFunc::SetAttro(f) | SlotFunc::DelAttro(f) => Some(*f),
                     _ => None,
                 };
-                let setattr = self.lookup_slot_in_mro(identifier!(ctx, __setattr__), ctx, extract);
-                let delattr = self.lookup_slot_in_mro(identifier!(ctx, __delattr__), ctx, extract);
+                let setattr = self.lookup_slot_in_mro(identifier!(ctx, __setattr__), vm, extract);
+                let delattr = self.lookup_slot_in_mro(identifier!(ctx, __delattr__), vm, extract);
                 use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
                 match (setattr, delattr) {
                     (PythonMethod, _) | (_, PythonMethod) => {
@@ -1313,8 +1315,8 @@ impl PyType {
                     SlotFunc::DescrSet(f) | SlotFunc::DescrDel(f) => Some(*f),
                     _ => None,
                 };
-                let set = self.lookup_slot_in_mro(identifier!(ctx, __set__), ctx, extract);
-                let delete = self.lookup_slot_in_mro(identifier!(ctx, __delete__), ctx, extract);
+                let set = self.lookup_slot_in_mro(identifier!(ctx, __set__), vm, extract);
+                let delete = self.lookup_slot_in_mro(identifier!(ctx, __delete__), vm, extract);
                 use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
                 match (set, delete) {
                     (PythonMethod, _) | (_, PythonMethod) => {
@@ -1354,10 +1356,10 @@ impl PyType {
 
                     let has_python_cmp = {
                         // Check self first, then the rest of the MRO
-                        cmp_names.iter().any(|n| self.attributes.contains(n))
+                        cmp_names.iter().any(|n| self.namespace(vm).contains(n))
                             || self.mro.read()[1..].iter().any(|cls| {
                                 cmp_names.iter().any(|n| {
-                                    cls.attributes.get(n).is_some_and(|attr| {
+                                    cls.namespace(vm).get(n).is_some_and(|attr| {
                                         // Check if it's a Python function (not a native descriptor)
                                         !attr.class().is(ctx.types.wrapper_descriptor_type)
                                             && !attr.class().is(ctx.types.method_descriptor_type)
@@ -1373,7 +1375,7 @@ impl PyType {
                         // Use wrapper to call the Python method
                         self.slots.richcompare.store(Some(richcompare_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::RichCompare(f, _) = sf {
                                 Some(*f)
                             } else {
@@ -1852,7 +1854,7 @@ impl PyType {
             }
             SlotAccessor::SqConcat => {
                 // Python __add__ overrides use nb_add, not the inherited sq_concat.
-                let concat = match self.lookup_slot_in_mro(name, ctx, |sf| {
+                let concat = match self.lookup_slot_in_mro(name, vm, |sf| {
                     if let SlotFunc::SeqConcat(f) = sf {
                         Some(*f)
                     } else {
@@ -1867,7 +1869,7 @@ impl PyType {
             SlotAccessor::SqInplaceConcat => {
                 // Python __iadd__ overrides use nb_inplace_add, not the
                 // inherited sq_inplace_concat.
-                let inplace_concat = match self.lookup_slot_in_mro(name, ctx, |sf| {
+                let inplace_concat = match self.lookup_slot_in_mro(name, vm, |sf| {
                     if let SlotFunc::SeqConcat(f) = sf {
                         Some(*f)
                     } else {
@@ -1895,7 +1897,7 @@ impl PyType {
                 };
                 let mut repeat = None;
                 for &name in names {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if let SlotFunc::SeqRepeat(f) = sf {
                             Some(*f)
                         } else {
@@ -1921,7 +1923,7 @@ impl PyType {
                     let has_own = {
                         let setitem = ctx.intern_str("__setitem__");
                         let delitem = ctx.intern_str("__delitem__");
-                        self.attributes.contains(setitem) || self.attributes.contains(delitem)
+                        self.namespace(vm).contains(setitem) || self.namespace(vm).contains(delitem)
                     };
                     if has_own {
                         self.slots
@@ -1929,7 +1931,7 @@ impl PyType {
                             .ass_item
                             .store(Some(sequence_setitem_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| match sf {
+                        match self.lookup_slot_in_mro(name, vm, |sf| match sf {
                             SlotFunc::SeqSetItem(f) | SlotFunc::SeqDelItem(f) => Some(*f),
                             _ => None,
                         }) {
@@ -1973,7 +1975,7 @@ impl PyType {
                     let has_own = {
                         let setitem = ctx.intern_str("__setitem__");
                         let delitem = ctx.intern_str("__delitem__");
-                        self.attributes.contains(setitem) || self.attributes.contains(delitem)
+                        self.namespace(vm).contains(setitem) || self.namespace(vm).contains(delitem)
                     };
                     if has_own {
                         self.slots
@@ -1981,7 +1983,7 @@ impl PyType {
                             .ass_subscript
                             .store(Some(mapping_setitem_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| match sf {
+                        match self.lookup_slot_in_mro(name, vm, |sf| match sf {
                             SlotFunc::MapSetSubscript(f) | SlotFunc::MapDelSubscript(f) => Some(*f),
                             _ => None,
                         }) {
@@ -2007,7 +2009,7 @@ impl PyType {
             // === Buffer protocol ===
             SlotAccessor::BfGetBuffer => {
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if let SlotFunc::GetBuffer(f) = sf {
                             Some(*f)
                         } else {
@@ -2032,7 +2034,7 @@ impl PyType {
                 // Which of the two implementations `__release_buffer__` resolves to
                 // decides whether buffer release has to call back into Python.
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if matches!(sf, SlotFunc::ReleaseBuffer) {
                             Some(())
                         } else {
@@ -2065,9 +2067,10 @@ impl PyType {
     fn lookup_slot_in_mro<T: Copy>(
         &self,
         name: &'static PyStrInterned,
-        ctx: &Context,
+        vm: &VirtualMachine,
         extract: impl Fn(&crate::builtins::descriptor::SlotFunc) -> Option<T>,
     ) -> SlotLookupResult<T> {
+        let ctx = &vm.ctx;
         use crate::builtins::descriptor::PyWrapper;
 
         // Helper to check if a class is a subclass of another by checking MRO
@@ -2096,7 +2099,7 @@ impl PyType {
         let mro = self.mro.read();
 
         // Look up in self's dict first
-        let attr_name = self.attributes.get(name);
+        let attr_name = self.namespace(vm).get(name);
         if let Some(attr) = attr_name {
             if let Some(func) = try_extract(&attr, &mro) {
                 return SlotLookupResult::NativeSlot(func);
@@ -2106,7 +2109,7 @@ impl PyType {
 
         // Look up in MRO (mro[0] is self, so skip it)
         for (i, cls) in mro[1..].iter().enumerate() {
-            let attr_name = cls.attributes.get(name);
+            let attr_name = cls.namespace(vm).get(name);
             if let Some(attr) = attr_name {
                 // Use the slice starting from this class in MRO
                 if let Some(func) = try_extract(&attr, &mro[i + 1..]) {

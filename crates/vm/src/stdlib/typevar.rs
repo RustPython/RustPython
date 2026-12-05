@@ -9,6 +9,7 @@ pub(crate) mod typevar {
         builtins::{PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef, make_union},
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         function::{FromArgs, FuncArgs, OptionalArg, PosArgs, PyComparisonValue},
+        object::{Traverse, TraverseFn},
         protocol::PyNumberMethods,
         stdlib::_typing::{call_typing_func_object, decl::const_evaluator_alloc},
         types::{AsNumber, Comparable, Constructor, Iterable, PyComparisonOp, Representable},
@@ -137,8 +138,8 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "TypeVar", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "TypeVar", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct TypeVar {
         #[pymember(name = "__name__")]
         name: PyObjectRef, // TODO PyStrRef?
@@ -154,6 +155,43 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for TypeVar {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeVar {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.evaluate_bound.traverse(tracer_fn);
+            self.constraints.traverse(tracer_fn);
+            self.evaluate_constraints.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            // Lazy evaluation can cache the parameter itself.
+            for value in [
+                &mut self.bound,
+                &mut self.constraints,
+                &mut self.default_value,
+            ] {
+                out.push(core::mem::replace(
+                    value.get_mut(),
+                    Context::genesis().none(),
+                ));
+            }
+        }
     }
 
     #[pyclass(
@@ -437,8 +475,8 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpec", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "ParamSpec", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct ParamSpec {
         #[pymember(name = "__name__")]
         name: PyObjectRef,
@@ -452,6 +490,33 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for ParamSpec {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for ParamSpec {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.push(core::mem::replace(
+                self.default_value.get_mut(),
+                Context::genesis().none(),
+            ));
+        }
     }
 
     #[pyclass(
@@ -626,8 +691,8 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "TypeVarTuple", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "TypeVarTuple", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct TypeVarTuple {
         #[pymember(name = "__name__")]
         name: PyObjectRef,
@@ -641,6 +706,33 @@ pub(crate) mod typevar {
         contravariant: bool,
         #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
+    }
+
+    impl PyPayload for TypeVarTuple {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeVarTuple {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.push(core::mem::replace(
+                self.default_value.get_mut(),
+                Context::genesis().none(),
+            ));
+        }
     }
 
     #[pyclass(
@@ -803,7 +895,7 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpecArgs", module = "typing", unhashable = true)]
+    #[pyclass(name = "ParamSpecArgs", module = "typing", unhashable = true, traverse)]
     #[derive(Debug, PyPayload)]
     pub struct ParamSpecArgs {
         #[pymember]
@@ -863,7 +955,12 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpecKwargs", module = "typing", unhashable = true)]
+    #[pyclass(
+        name = "ParamSpecKwargs",
+        module = "typing",
+        unhashable = true,
+        traverse
+    )]
     #[derive(Debug, PyPayload)]
     pub struct ParamSpecKwargs {
         #[pymember]

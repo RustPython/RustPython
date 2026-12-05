@@ -1,21 +1,8 @@
-use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
 use malachite_bigint::{BigInt, BigUint, Sign};
 use malachite_q::Rational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 
-#[must_use]
-pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
-    // Rational has no signed zero. Preserve the division sign before
-    // converting a zero numerator, as CPython's long_true_divide does.
-    if numerator.is_zero() && denominator.sign() == Sign::Minus {
-        return -0.0;
-    }
-    let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
-    // Nearest rounding can return the largest finite value for a quotient
-    // slightly beyond it; overflow starts at the halfway rounding boundary.
-    let (rounded, _) = rational.rounding_into(RoundingMode::Nearest);
-    rounded
-}
+pub use rustpython_literal::float::{bigint_to_finite_float, true_div};
 
 #[must_use]
 pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
@@ -202,18 +189,6 @@ fn word_all_ascii_digits(word: u64) -> bool {
     let below = word.wrapping_sub(0x3030_3030_3030_3030);
     let above = 0x3939_3939_3939_3939u64.wrapping_sub(word);
     (below | above) & 0x8080_8080_8080_8080 == 0
-}
-
-/// Convert an integer to a finite float, or return None when it overflows.
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    // malachite-bigint's ToPrimitive returns None when the input exceeds
-    // the largest finite magnitude, even when nearest rounding is finite.
-    let value = int
-        .to_f64()
-        .unwrap_or_else(|| true_div(int, &BigInt::one()));
-    value.is_finite().then_some(value)
 }
 
 #[cfg(test)]
