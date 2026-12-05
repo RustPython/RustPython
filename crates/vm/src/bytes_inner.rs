@@ -1313,17 +1313,18 @@ impl PyBytesInner {
 
     pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
         let buffer = PyBuffer::from_object(vm, other, BufferFlags::SIMPLE)?;
-        let borrowed = buffer.as_contiguous();
-        if let Some(other) = borrowed {
-            let mut v = Vec::with_capacity(self.elements.len() + other.len());
-            v.extend_from_slice(&self.elements);
-            v.extend_from_slice(&other);
-            Ok(v)
-        } else {
-            let mut v = self.elements.clone();
-            buffer.append_to(&mut v);
-            Ok(v)
-        }
+        let len = self
+            .elements
+            .len()
+            .checked_add(buffer.desc.len)
+            .ok_or_else(|| vm.no_memory_error())?;
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(len)
+            .map_err(|_| vm.no_memory_error())?;
+        result.extend_from_slice(&self.elements);
+        buffer.append_to(&mut result);
+        Ok(result)
     }
 }
 
