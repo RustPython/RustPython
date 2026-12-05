@@ -6749,14 +6749,18 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_comprehension_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
         let saved_range = self.current_source_span;
         self.compile_expression(&generator.iter)?;
+        self.emit_comprehension_get_iter(generator);
+        self.restore_source_span(saved_range);
+        Ok(())
+    }
+
+    fn emit_comprehension_get_iter(&mut self, generator: &ast::Comprehension) {
         self.set_source_node(generator.iter.range(), generator.iter.node_index());
         if generator.is_async {
             emit!(self, Instruction::GetAiter);
         } else {
             emit!(self, Instruction::GetIter { mode: 0 });
         }
-        self.restore_source_span(saved_range);
-        Ok(())
     }
 
     fn singleton_comprehension_assignment_iter(iter: &ast::Expr) -> Option<&ast::Expr> {
@@ -10728,11 +10732,9 @@ impl<'warnings> Compiler<'warnings> {
                 // Genexpr creation has already left the acquired iterator on the stack.
                 if comprehension_type != ComprehensionType::Generator {
                     emit!(self, Instruction::LoadFast { var_num: arg0 });
-                    if generator.is_async {
-                        emit!(self, Instruction::GetAiter);
-                    } else {
-                        emit!(self, Instruction::GetIter { mode: 0 });
-                    }
+                    let saved_span = self.current_source_span;
+                    self.emit_comprehension_get_iter(generator);
+                    self.restore_source_span(saved_span);
                 }
             } else {
                 // Evaluate iterated item:
@@ -11106,12 +11108,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.compile_comprehension_iter(generator)?;
                 } else {
                     let saved_range = self.current_source_span;
-                    self.set_source_node(generator.iter.range(), generator.iter.node_index());
-                    if generator.is_async {
-                        emit!(self, Instruction::GetAiter);
-                    } else {
-                        emit!(self, Instruction::GetIter { mode: 0 });
-                    }
+                    self.emit_comprehension_get_iter(generator);
                     self.restore_source_span(saved_range);
                 }
 
@@ -32259,6 +32256,37 @@ def g():
             }),
             "expected BUILD_LIST before saved locals, output collection, and GET_ITER for single-item list iterable in comprehension, got ops={ops:?}"
         );
+    }
+
+    #[test]
+    fn outlined_class_annotation_comprehension_uses_iter_location() {
+        for (name, display, column) in [
+            ("<listcomp>", "[Y for Y in X]", 31),
+            ("<setcomp>", "{Y for Y in X}", 31),
+            ("<dictcomp>", "{Y: Y for Y in X}", 34),
+        ] {
+            let source =
+                format!("class Outer:\n    X = [int]\n    type Alias[T = {display}] = T\n");
+            let code = compile_exec(&source);
+            let comp = find_code(&code, name).expect("missing outlined comprehension");
+            let iter_location =
+                comp.instructions
+                    .iter()
+                    .zip(&comp.locations)
+                    .find_map(|(unit, (start, end))| {
+                        matches!(unit.op, Instruction::GetIter { .. }).then_some((
+                            start.line.get(),
+                            start.character_offset.get(),
+                            end.line.get(),
+                            end.character_offset.get(),
+                        ))
+                    });
+            assert_eq!(
+                iter_location,
+                Some((3, column + 1, 3, column + 2)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
