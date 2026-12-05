@@ -9126,7 +9126,6 @@ impl<'warnings> Compiler<'warnings> {
                         Ok(())
                     },
                     ComprehensionType::List,
-                    Self::contains_await(elt) || Self::generators_contain_await(generators),
                     expression_span,
                     self.node_span(elt.as_ref()),
                     self.node_span(elt.as_ref()),
@@ -9156,7 +9155,6 @@ impl<'warnings> Compiler<'warnings> {
                         Ok(())
                     },
                     ComprehensionType::Set,
-                    Self::contains_await(elt) || Self::generators_contain_await(generators),
                     expression_span,
                     self.node_span(elt.as_ref()),
                     self.node_span(elt.as_ref()),
@@ -9200,9 +9198,6 @@ impl<'warnings> Compiler<'warnings> {
                         Ok(())
                     },
                     ComprehensionType::Dict,
-                    key.as_deref().is_some_and(Self::contains_await)
-                        || Self::contains_await(value)
-                        || Self::generators_contain_await(generators),
                     expression_span,
                     element_span,
                     self.node_span(key.as_deref().unwrap_or(value)),
@@ -9939,10 +9934,6 @@ impl<'warnings> Compiler<'warnings> {
         generators: &[ast::Comprehension],
         range: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        // Check if element or generators contain async content
-        // This makes the generator expression into an async generator
-        let element_contains_await =
-            Self::contains_await(elt) || Self::generators_contain_await(generators);
         self.compile_comprehension(
             "<genexpr>",
             None,
@@ -9991,7 +9982,6 @@ impl<'warnings> Compiler<'warnings> {
                 Ok(())
             },
             ComprehensionType::Generator,
-            element_contains_await,
             range,
             self.node_span(elt),
             self.node_span(elt),
@@ -10592,42 +10582,11 @@ impl<'warnings> Compiler<'warnings> {
         generators: &[ast::Comprehension],
         compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
         comprehension_type: ComprehensionType,
-        element_contains_await: bool,
         comprehension_range: CompilerSourceSpan,
         element_range: CompilerSourceSpan,
         outer_backedge_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         let prev_ctx = self.ctx;
-        let has_an_async_gen = generators.iter().any(|g| g.is_async);
-        let is_top_level_await_context = self.opts.allow_top_level_await
-            && prev_ctx.func == FunctionContext::NoFunction
-            && !prev_ctx.in_class;
-
-        // Check for async comprehension outside async function (list/set/dict only, not generator expressions)
-        // Use in_async_scope to allow nested async comprehensions inside an async function
-        if comprehension_type != ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await)
-            && !prev_ctx.in_async_scope
-            && !is_top_level_await_context
-        {
-            return Err(self.error(CodegenErrorType::InvalidAsyncComprehension));
-        }
-
-        // async comprehensions are allowed in various contexts:
-        // - list/set/dict comprehensions in async functions (or nested within)
-        // - always for generator expressions
-        let is_async_list_set_dict_comprehension = comprehension_type
-            != ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await)
-            && (prev_ctx.in_async_scope || is_top_level_await_context);
-
-        let is_async_generator_comprehension = comprehension_type == ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await);
-
-        debug_assert!(!(is_async_list_set_dict_comprehension && is_async_generator_comprehension));
-
-        let is_async = is_async_list_set_dict_comprehension || is_async_generator_comprehension;
-
         // We must have at least one generator:
         assert!(!generators.is_empty());
         let outermost = &generators[0];
@@ -10637,6 +10596,11 @@ impl<'warnings> Compiler<'warnings> {
                 comprehension_type,
             )?;
 
+        // Like CPython's ste_coroutine, this belongs to the comprehension
+        // scope, not every nested expression that happens to contain await.
+        let is_async = comp_table.is_coroutine;
+        let is_async_list_set_dict_comprehension =
+            is_async && comprehension_type != ComprehensionType::Generator;
         let is_inlined = self.is_inlined_comprehension_context(comprehension_type, &comp_table);
 
         if is_inlined {
@@ -12560,70 +12524,6 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    /// Whether the expression contains an await expression and
-    /// thus requires the function to be async.
-    ///
-    /// Both:
-    /// ```py
-    /// async with: ...
-    /// async for: ...
-    /// ```
-    /// are statements, so we won't check for them here
-    fn contains_await(expression: &ast::Expr) -> bool {
-        use ast::visitor::Visitor;
-
-        #[derive(Default)]
-        struct AwaitVisitor {
-            found: bool,
-        }
-
-        impl ast::visitor::Visitor<'_> for AwaitVisitor {
-            fn visit_expr(&mut self, expr: &ast::Expr) {
-                if self.found {
-                    return;
-                }
-
-                match expr {
-                    ast::Expr::Await(_) => self.found = true,
-                    ast::Expr::ListComp(ast::ExprListComp { generators, .. })
-                    | ast::Expr::SetComp(ast::ExprSetComp { generators, .. })
-                        if generators.iter().any(|generator| generator.is_async) =>
-                    {
-                        self.found = true
-                    }
-                    ast::Expr::DictComp(ast::ExprDictComp { generators, .. })
-                        if generators.iter().any(|generator| generator.is_async) =>
-                    {
-                        self.found = true
-                    }
-                    _ => ast::visitor::walk_expr(self, expr),
-                }
-            }
-        }
-
-        let mut visitor = AwaitVisitor::default();
-        visitor.visit_expr(expression);
-        visitor.found
-    }
-
-    /// Check if any of the generators (except the first one's iter) contains an await expression.
-    /// The first generator's iter is evaluated outside the comprehension scope.
-    fn generators_contain_await(generators: &[ast::Comprehension]) -> bool {
-        for (i, generator) in generators.iter().enumerate() {
-            // First generator's iter is evaluated outside the comprehension
-            if i > 0 && Self::contains_await(&generator.iter) {
-                return true;
-            }
-            // Check ifs in all generators
-            for if_expr in &generator.ifs {
-                if Self::contains_await(if_expr) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     fn compile_expr_fstring(&mut self, fstring: &ast::ExprFString) -> CompileResult<()> {
         let fstring_range = self.node_span(fstring);
         let value = &fstring.value;
@@ -13655,152 +13555,6 @@ trait ToU32 {
 impl ToU32 for usize {
     fn to_u32(self) -> u32 {
         self.try_into().unwrap()
-    }
-}
-
-#[cfg(test)]
-mod ruff_tests {
-    use super::*;
-    use ast::name::Name;
-
-    /// Test if the compiler can correctly identify fstrings containing an `await` expression.
-    #[test]
-    fn fstring_contains_await() {
-        let range = TextRange::default();
-        let flags = ast::FStringFlags::empty();
-
-        // f'{x}'
-        let expr_x = ast::Expr::Name(ast::ExprName {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            id: Name::new("x"),
-            ctx: ast::ExprContext::Load,
-        });
-        let not_present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: None,
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(!Compiler::contains_await(not_present));
-
-        // f'{await x}'
-        let expr_await_x = ast::Expr::Await(ast::ExprAwait {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: Box::new(ast::Expr::Name(ast::ExprName {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                id: Name::new("x"),
-                ctx: ast::ExprContext::Load,
-            })),
-        });
-        let present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_await_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: None,
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(Compiler::contains_await(present));
-
-        // f'{x:{await y}}'
-        let expr_x = ast::Expr::Name(ast::ExprName {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            id: Name::new("x"),
-            ctx: ast::ExprContext::Load,
-        });
-        let expr_await_y = ast::Expr::Await(ast::ExprAwait {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: Box::new(ast::Expr::Name(ast::ExprName {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                id: Name::new("y"),
-                ctx: ast::ExprContext::Load,
-            })),
-        });
-        let present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: Some(Box::new(ast::InterpolatedStringFormatSpec {
-                            node_index: ast::AtomicNodeIndex::NONE,
-                            range,
-                            elements: vec![ast::InterpolatedStringElement::Interpolation(
-                                ast::InterpolatedElement {
-                                    node_index: ast::AtomicNodeIndex::NONE,
-                                    range,
-                                    expression: Box::new(expr_await_y),
-                                    debug_text: None,
-                                    conversion: ast::ConversionFlag::None,
-                                    format_spec: None,
-                                    runtime_str: None,
-                                    runtime_interpolation_format_spec: None,
-                                    runtime_formatted_value_format_spec: None,
-                                },
-                            )]
-                            .into(),
-                        })),
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(Compiler::contains_await(present));
     }
 }
 
@@ -33018,6 +32772,26 @@ async def f(cm, source, tgt):
             }),
             "expected CPython-style line-marker NOP between END_ASYNC_FOR and with cleanup, got ops={ops:?}"
         );
+    }
+
+    #[test]
+    fn nested_async_genexpr_does_not_mark_its_enclosing_comprehension_async() {
+        for (source, expected_async) in [
+            ("((await f(j) for j in xs) for i in xs)", false),
+            ("[(await f(j) for j in xs) for i in xs]", true),
+            ("{(await f(j) for j in xs) for i in xs}", true),
+            ("{i: (await f(j) for j in xs) for i in xs}", true),
+            ("(f'{await f(i)}' for i in xs)", true),
+            ("(f'{i:{await f(i)}}' for i in xs)", true),
+        ] {
+            let code = compile_exec(source);
+            let genexpr = find_code(&code, "<genexpr>").expect("missing genexpr code");
+            assert_eq!(
+                genexpr.flags.contains(bytecode::CodeFlags::ASYNC_GENERATOR),
+                expected_async,
+                "{source}"
+            );
+        }
     }
 
     #[test]
