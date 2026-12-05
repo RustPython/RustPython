@@ -178,7 +178,11 @@ pub(crate) mod _signal {
     ) {
         // Process-global signal disposition is owned by the main interpreter only.
         // Subinterpreters (PEP 734) must not reinstall SIGINT / probe handlers.
-        if vm.state.is_main_interpreter() && vm.state.config.settings.install_signal_handlers {
+        let install = vm.state.config.settings.install_signal_handlers;
+        // Unix can query dispositions without changing them, even when the
+        // embedder opts out of installing Python's SIGINT handler. The other
+        // backends temporarily change the disposition to probe it.
+        if vm.state.is_main_interpreter() && (cfg!(unix) || install) {
             let sig_dfl = vm.new_pyobj(SIG_DFL as u8);
             let sig_ign = vm.new_pyobj(SIG_IGN as u8);
 
@@ -216,7 +220,7 @@ pub(crate) mod _signal {
             let sigint_handler = vm.state.signal_handlers.lock()[SignalNum::SIGINT].clone();
             let default_sigint = sigint_handler
                 .is_some_and(|handler| handler_disposition(&handler, vm) == Some(SIG_DFL));
-            if default_sigint {
+            if install && default_sigint {
                 let int_handler = module
                     .get_attr("default_int_handler", vm)
                     .expect("_signal does not have this attr?");
