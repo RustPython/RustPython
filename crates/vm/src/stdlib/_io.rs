@@ -6602,7 +6602,7 @@ mod _io {
                     buffer: PyRwLock::new(StringIOBuffer::new(vec![b'x'; 1024])),
                     newline: AtomicCell::new(Newlines::Lf),
                     seennl: AtomicCell::new(SeenNewline::empty()),
-                    closed: AtomicCell::new(false),
+                    state: AtomicCell::new(StringIOState::Open),
                 };
                 let text = text.into_ref(&vm.ctx);
                 text.close();
