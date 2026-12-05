@@ -372,6 +372,12 @@ mod _pyexpat {
         standalone: AtomicBool,
         #[pytraverse(skip)]
         external_subset_handled: AtomicBool,
+        /// General entities declared external and parsed in the internal
+        /// subset (name -> (system_id, public_id)), armed when the Doctype
+        /// event dispatches so external-entity markers in later events can
+        /// be recognized and resolved.
+        #[pytraverse(skip)]
+        external_entities: PyRwLock<ExternalEntityMap>,
         #[pytraverse(skip)]
         started: AtomicBool,
         #[pytraverse(skip)]
@@ -451,6 +457,16 @@ mod _pyexpat {
         system_id: Option<String>,
         public_id: Option<String>,
         has_internal_subset: bool,
+        /// Whether the internal subset contains parameter-entity references
+        /// (blanked out for xml-rs by the input filter); they may pull in
+        /// declarations from the unparsed external subset.
+        has_parameter_entity_reference: bool,
+        /// Position of the closing `>` of the DOCTYPE declaration, where
+        /// libexpat reports `EndDoctypeDeclHandler` (line, column, byte
+        /// index). `-1` until filled in from the input filter's record.
+        end_line: i64,
+        end_column: i64,
+        end_byte_index: i64,
     }
 
     impl Doctype {
@@ -477,8 +493,699 @@ mod _pyexpat {
                 system_id: ids.system_id().map(str::to_owned),
                 public_id: ids.public_id().map(str::to_owned),
                 has_internal_subset,
+                has_parameter_entity_reference: false,
+                end_line: -1,
+                end_column: -1,
+                end_byte_index: -1,
             })
         }
+    }
+
+    type ExternalEntityIds = (Option<String>, Option<String>);
+    type ExternalEntityMap = alloc::collections::BTreeMap<String, ExternalEntityIds>;
+
+    /// A general entity declared external and parsed (no value, no NDATA
+    /// notation): references to it are reported through
+    /// `ExternalEntityRefHandler` instead of being expanded by xml-rs.
+    fn is_external_parsed_entity(
+        parameter: bool,
+        value: Option<&String>,
+        notation: Option<&String>,
+        system_id: Option<&String>,
+    ) -> bool {
+        !parameter && value.is_none() && notation.is_none() && system_id.is_some()
+    }
+
+    /// A declaration collected from an internal DTD subset, to be replayed
+    /// as libexpat declaration callbacks when the `Doctype` event is
+    /// dispatched. xml-rs consumes the internal subset without exposing any
+    /// of it, so the declarations are recovered from the `Doctype` event's
+    /// full `syntax` text.
+    #[derive(Debug)]
+    enum DtdDeclaration {
+        Comment(String),
+        ProcessingInstruction(String, String),
+        Element(String, String),
+        Attlist(String, String, String, Option<String>, bool),
+        Notation(String, Option<String>, Option<String>),
+        Entity {
+            name: String,
+            parameter: bool,
+            value: Option<String>,
+            system_id: Option<String>,
+            public_id: Option<String>,
+            notation: Option<String>,
+        },
+    }
+
+    fn normalize_public_id(value: &str) -> String {
+        let mut normalized = String::with_capacity(value.len());
+        let mut pending_space = false;
+        for character in value.chars() {
+            if matches!(character, ' ' | '\t' | '\r' | '\n') {
+                pending_space = !normalized.is_empty();
+            } else {
+                if pending_space {
+                    normalized.push(' ');
+                    pending_space = false;
+                }
+                normalized.push(character);
+            }
+        }
+        normalized
+    }
+
+    /// Resolve character references inside a declared entity value for the
+    /// `EntityDeclHandler` callback (xml-rs expands them at reference time,
+    /// but the declaration callback must already report the resolved text).
+    fn decode_xml_entity_value(value: &str) -> String {
+        let mut output = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(start) = rest.find("&#") {
+            output.push_str(&rest[..start]);
+            let after_start = &rest[start + 2..];
+            let Some(end) = after_start.find(';') else {
+                output.push_str(&rest[start..]);
+                return output;
+            };
+            let number = &after_start[..end];
+            let decoded = if let Some(digits) = number
+                .strip_prefix('x')
+                .or_else(|| number.strip_prefix('X'))
+            {
+                u32::from_str_radix(digits, 16).ok()
+            } else {
+                number.parse().ok()
+            }
+            .and_then(char::from_u32);
+            if let Some(character) = decoded {
+                output.push(character);
+            } else {
+                output.push_str(&rest[start..=(start + 2 + end)]);
+            }
+            rest = &after_start[end + 1..];
+        }
+        output.push_str(rest);
+        output
+    }
+
+    fn normalize_attlist_default(value: &str, kind: &str) -> String {
+        let decoded = decode_xml_entity_value(value);
+        let replaced = decoded.replace(['\t', '\r', '\n'], " ");
+        if kind == "CDATA" {
+            replaced
+        } else {
+            replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+    }
+
+    /// Tokenize every `<!...>` declaration of an internal DTD subset in
+    /// document order. Comments and processing instructions are reported as
+    /// declarations too, mirroring libexpat's callback order.
+    fn dtd_declarations(syntax: &str) -> Vec<DtdDeclaration> {
+        let Some((subset_start, subset_end)) = internal_subset_bounds(syntax) else {
+            return Vec::new();
+        };
+        let subset = &syntax[subset_start + 1..subset_end];
+        let mut declarations = Vec::new();
+        let mut offset = 0;
+        while let Some(relative) = subset[offset..].find('<') {
+            let start = offset + relative;
+            if subset[start..].starts_with("<!--") {
+                let Some(end) = subset[start + 4..].find("-->") else {
+                    break;
+                };
+                declarations.push(DtdDeclaration::Comment(
+                    subset[start + 4..start + 4 + end].to_owned(),
+                ));
+                offset = start + 4 + end + 3;
+                continue;
+            }
+            if subset[start..].starts_with("<?") {
+                let Some(end) = subset[start + 2..].find("?>") else {
+                    break;
+                };
+                let content = subset[start + 2..start + 2 + end].trim_start();
+                let split = content.find(char::is_whitespace).unwrap_or(content.len());
+                declarations.push(DtdDeclaration::ProcessingInstruction(
+                    content[..split].to_owned(),
+                    content[split..].to_owned(),
+                ));
+                offset = start + 2 + end + 2;
+                continue;
+            }
+            if !subset[start..].starts_with("<!") {
+                offset = start + 1;
+                continue;
+            }
+            let rest = &subset[start + 2..];
+            let mut quote = None;
+            let Some(end) = rest.char_indices().find_map(|(index, character)| {
+                if let Some(delimiter) = quote {
+                    if character == delimiter {
+                        quote = None;
+                    }
+                } else if matches!(character, '\'' | '"') {
+                    quote = Some(character);
+                } else if character == '>' {
+                    return Some(index);
+                }
+                None
+            }) else {
+                break;
+            };
+            let declaration = rest[..end].trim();
+            let mut tokens = Vec::new();
+            let mut quoted_tokens = Vec::new();
+            let mut token = String::new();
+            let mut token_quote = None;
+            let mut group_depth = 0;
+            for character in declaration.chars() {
+                if let Some(delimiter) = token_quote {
+                    if character == delimiter {
+                        token_quote = None;
+                        tokens.push(core::mem::take(&mut token));
+                        quoted_tokens.push(true);
+                    } else {
+                        token.push(character);
+                    }
+                } else if matches!(character, '\'' | '"') {
+                    if !token.is_empty() {
+                        tokens.push(core::mem::take(&mut token));
+                        quoted_tokens.push(false);
+                    }
+                    token_quote = Some(character);
+                } else if character == '(' {
+                    token.push(character);
+                    group_depth += 1;
+                } else if character == ')' && group_depth > 0 {
+                    group_depth -= 1;
+                    token.push(character);
+                } else if character.is_whitespace() {
+                    if group_depth == 0 && !token.is_empty() {
+                        tokens.push(core::mem::take(&mut token));
+                        quoted_tokens.push(false);
+                    }
+                } else {
+                    token.push(character);
+                }
+            }
+            if !token.is_empty() {
+                tokens.push(token);
+                quoted_tokens.push(false);
+            }
+            match tokens.first().map(String::as_str) {
+                Some("ELEMENT") if tokens.len() >= 3 => {
+                    declarations.push(DtdDeclaration::Element(
+                        tokens[1].clone(),
+                        tokens[2].clone(),
+                    ));
+                }
+                Some("ATTLIST") if tokens.len() >= 5 => {
+                    let element = tokens[1].clone();
+                    let mut index = 2;
+                    while index + 2 < tokens.len() {
+                        let name = tokens[index].clone();
+                        let mut kind = tokens[index + 1].clone();
+                        let mut default_index = index + 2;
+                        if kind.starts_with('(') && !kind.ends_with(')') {
+                            while default_index < tokens.len() {
+                                kind.push_str(&tokens[default_index]);
+                                default_index += 1;
+                                if kind.ends_with(')') {
+                                    break;
+                                }
+                            }
+                        } else if kind == "NOTATION"
+                            && tokens
+                                .get(default_index)
+                                .is_some_and(|value| value.starts_with('('))
+                        {
+                            kind.push_str(&tokens[default_index]);
+                            default_index += 1;
+                            while default_index < tokens.len() && !kind.ends_with(')') {
+                                kind.push_str(&tokens[default_index]);
+                                default_index += 1;
+                            }
+                        }
+                        let Some(default_kind) = tokens.get(default_index) else {
+                            break;
+                        };
+                        let default_is_quoted = quoted_tokens.get(default_index) == Some(&true);
+                        let (default, required, next) = match default_kind.as_str() {
+                            "#REQUIRED" if !default_is_quoted => (None, true, default_index + 1),
+                            "#IMPLIED" if !default_is_quoted => (None, false, default_index + 1),
+                            "#FIXED" if !default_is_quoted && default_index + 1 < tokens.len() => (
+                                Some(tokens[default_index + 1].clone()),
+                                true,
+                                default_index + 2,
+                            ),
+                            value => (Some(value.to_owned()), false, default_index + 1),
+                        };
+                        declarations.push(DtdDeclaration::Attlist(
+                            element.clone(),
+                            name,
+                            kind,
+                            default,
+                            required,
+                        ));
+                        index = next;
+                    }
+                }
+                Some("NOTATION") if tokens.len() >= 4 => {
+                    let name = tokens[1].clone();
+                    let (public_id, system_id) = match tokens[2].as_str() {
+                        "SYSTEM" => (None, Some(tokens[3].clone())),
+                        "PUBLIC" => (
+                            Some(normalize_public_id(&tokens[3])),
+                            tokens
+                                .get(4)
+                                .filter(|_| quoted_tokens.get(4) == Some(&true))
+                                .cloned(),
+                        ),
+                        _ => (None, None),
+                    };
+                    declarations.push(DtdDeclaration::Notation(name, public_id, system_id));
+                }
+                Some("ENTITY") if tokens.len() >= 3 => {
+                    let parameter = tokens.get(1).is_some_and(|value| value == "%");
+                    let name_index = if parameter { 2 } else { 1 };
+                    let Some(name) = tokens.get(name_index).cloned() else {
+                        break;
+                    };
+                    let value_index = name_index + 1;
+                    if let Some(value) = tokens.get(value_index)
+                        && (quoted_tokens.get(value_index) == Some(&true)
+                            || !matches!(value.as_str(), "SYSTEM" | "PUBLIC"))
+                    {
+                        declarations.push(DtdDeclaration::Entity {
+                            name,
+                            parameter,
+                            value: Some(value.clone()),
+                            system_id: None,
+                            public_id: None,
+                            notation: None,
+                        });
+                    } else {
+                        let find_notation = |skip: usize| {
+                            tokens
+                                .iter()
+                                .enumerate()
+                                .skip(skip)
+                                .find(|(position, token)| {
+                                    token.as_str() == "NDATA"
+                                        && quoted_tokens.get(*position) != Some(&true)
+                                })
+                                .and_then(|(position, _)| tokens.get(position + 1).cloned())
+                        };
+                        let (public_id, system_id, notation) =
+                            match tokens.get(value_index).map(String::as_str) {
+                                Some("SYSTEM") => (
+                                    None,
+                                    tokens.get(value_index + 1).cloned(),
+                                    find_notation(value_index + 2),
+                                ),
+                                Some("PUBLIC") => (
+                                    tokens
+                                        .get(value_index + 1)
+                                        .map(|value| normalize_public_id(value)),
+                                    tokens.get(value_index + 2).cloned(),
+                                    find_notation(value_index + 3),
+                                ),
+                                _ => (None, None, None),
+                            };
+                        declarations.push(DtdDeclaration::Entity {
+                            name,
+                            parameter,
+                            value: None,
+                            system_id,
+                            public_id,
+                            notation,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            offset = start + 2 + end + 1;
+        }
+        declarations
+    }
+
+    /// Byte bounds of the internal subset `[...]` of a `<!DOCTYPE...>`
+    /// string, skipping quoted strings, comments and processing
+    /// instructions.
+    fn internal_subset_bounds(syntax: &str) -> Option<(usize, usize)> {
+        let bytes = syntax.as_bytes();
+        let mut index = 0;
+        let mut quote: Option<u8> = None;
+        let mut start: Option<usize> = None;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if let Some(delimiter) = quote {
+                if byte == delimiter {
+                    quote = None;
+                }
+                index += 1;
+            } else if matches!(byte, b'\'' | b'"') {
+                quote = Some(byte);
+                index += 1;
+            } else if syntax[index..].starts_with("<!--") {
+                let end = syntax[index..].find("-->")? + 3;
+                index += end;
+            } else if syntax[index..].starts_with("<?") {
+                let end = syntax[index..].find("?>")? + 2;
+                index += end;
+            } else {
+                if byte == b'[' && start.is_none() {
+                    start = Some(index);
+                } else if byte == b']' && start.is_some() {
+                    return Some((start.unwrap(), index));
+                }
+                index += 1;
+            }
+        }
+        None
+    }
+
+    /// Whether the `<!DOCTYPE...>` header before any internal subset
+    /// declares an external subset id (`SYSTEM`/`PUBLIC`). When it does,
+    /// general entities may be declared there, so references to entities
+    /// missing from the internal subset are *skipped*, not errors.
+    fn external_subset_declared(header: &str) -> bool {
+        let mut quote = None;
+        let mut token = String::new();
+        for character in header.chars() {
+            if let Some(delimiter) = quote {
+                if character == delimiter {
+                    quote = None;
+                }
+            } else if matches!(character, '\'' | '"') {
+                quote = Some(character);
+            } else if character.is_whitespace() {
+                if matches!(token.as_str(), "SYSTEM" | "PUBLIC") {
+                    return true;
+                }
+                token.clear();
+            } else {
+                token.push(character);
+            }
+        }
+        matches!(token.as_str(), "SYSTEM" | "PUBLIC")
+    }
+
+    /// Sentinel characters delimiting synthetic entity markers injected in
+    /// place of entity references xml-rs cannot expand itself (external
+    /// parsed entities and references that may be declared in an unparsed
+    /// external subset). Both are valid XML characters but can never occur
+    /// in an XML name, so `marker.kind` + `marker.name` round-trip through
+    /// `Characters` events and attribute values unambiguously.
+    mod marker {
+        pub(super) const OPEN: char = '\u{E000}';
+        pub(super) const CLOSE: char = '\u{E001}';
+        /// External parsed entity: dispatch through `ExternalEntityRefHandler`.
+        pub(super) const EXTERNAL: char = 'E';
+        /// Entity possibly declared in the external subset: dispatch through
+        /// `SkippedEntityHandler`.
+        pub(super) const SKIPPED: char = 'S';
+    }
+
+    fn entity_marker(kind: char, name: &str) -> String {
+        format!("{}{kind}{name}{}", marker::OPEN, marker::CLOSE)
+    }
+
+    /// Drop skipped-entity markers from a string, approximating libexpat's
+    /// empty expansion of skipped entities (used for attribute values, where
+    /// no callback is issued).
+    fn remove_skipped_entity_markers(value: &str) -> String {
+        let mut output = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(start) = rest.find(marker::OPEN) {
+            output.push_str(&rest[..start]);
+            let after = &rest[start + marker::OPEN.len_utf8()..];
+            match after.find(marker::CLOSE) {
+                Some(end) => rest = &after[end + marker::CLOSE.len_utf8()..],
+                None => {
+                    output.push_str(&rest[start..]);
+                    return output;
+                }
+            }
+        }
+        output.push_str(rest);
+        output
+    }
+
+    /// Collect `&name;` general entity references inside a declaration
+    /// value or attribute default, so entities referenced *from*
+    /// declarations are also covered by the marker registration.
+    fn named_entity_references(value: &str) -> Vec<String> {
+        let mut references = Vec::new();
+        let mut rest = value;
+        while let Some(start) = rest.find('&') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(';') else {
+                break;
+            };
+            let name = &after[..end];
+            let is_name = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+            if is_name && !name.starts_with('#') {
+                references.push(name.to_owned());
+            }
+            rest = &after[end + 1..];
+        }
+        references
+    }
+
+    /// Build the `extra_entities` registrations for xml-rs: external parsed
+    /// general entities expand to an external-entity marker (their content
+    /// is not available to xml-rs), and references to entities that may be
+    /// declared in an unparsed external subset expand to a skipped-entity
+    /// marker instead of raising `UnexpectedEntity`. xml-rs consults these
+    /// replacements before its own DTD-declared entities and never
+    /// revalidates replacement text, so the markers surface verbatim in
+    /// `Characters` events and attribute values.
+    fn dtd_entity_replacements(syntax: &str, references: &[String]) -> Vec<(String, String)> {
+        let Some((subset_start, _)) = internal_subset_bounds(syntax) else {
+            return Vec::new();
+        };
+        let mut replacements = Vec::new();
+        let mut harvested: Vec<String> = references.to_vec();
+        let mut declared_general: Vec<String> = Vec::new();
+        for declaration in dtd_declarations(syntax) {
+            match declaration {
+                DtdDeclaration::Entity {
+                    name,
+                    parameter,
+                    value,
+                    system_id,
+                    public_id: _,
+                    notation,
+                } => {
+                    if !parameter {
+                        declared_general.push(name.clone());
+                        if is_external_parsed_entity(
+                            parameter,
+                            value.as_ref(),
+                            notation.as_ref(),
+                            system_id.as_ref(),
+                        ) {
+                            let replacement_marker = entity_marker(marker::EXTERNAL, &name);
+                            replacements.push((name, replacement_marker));
+                        }
+                    }
+                    if let Some(value) = value {
+                        harvested.extend(named_entity_references(&value));
+                    }
+                }
+                DtdDeclaration::Attlist(_, _, kind, default, _) => {
+                    harvested.extend(named_entity_references(&kind));
+                    if let Some(default) = default {
+                        harvested.extend(named_entity_references(&default));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let header = &syntax[..subset_start];
+        let external_subset = external_subset_declared(header);
+        if external_subset {
+            let predefined = ["amp", "lt", "gt", "apos", "quot"];
+            for name in harvested {
+                if name.starts_with('#')
+                    || predefined.contains(&name.as_str())
+                    || declared_general.contains(&name)
+                    || replacements
+                        .iter()
+                        .any(|(registered, _)| *registered == name)
+                {
+                    continue;
+                }
+                let replacement_marker = entity_marker(marker::SKIPPED, &name);
+                replacements.push((name, replacement_marker));
+            }
+        }
+        replacements
+    }
+
+    #[derive(Debug)]
+    struct ContentModel {
+        kind: i32,
+        quantifier: i32,
+        name: Option<String>,
+        children: Vec<Self>,
+    }
+
+    /// Parse an `<!ELEMENT ...>` content model into libexpat's nested tuple
+    /// representation (`(type, quantifier, name, children)`).
+    fn element_content_model(source: &str) -> Option<ContentModel> {
+        struct Parser<'a> {
+            source: &'a [u8],
+            index: usize,
+        }
+        impl Parser<'_> {
+            fn whitespace(&mut self) {
+                while self
+                    .source
+                    .get(self.index)
+                    .is_some_and(u8::is_ascii_whitespace)
+                {
+                    self.index += 1;
+                }
+            }
+
+            fn model(&mut self, depth: usize) -> Option<ContentModel> {
+                if depth > 128 {
+                    return None;
+                }
+                self.whitespace();
+                if self.source.get(self.index) == Some(&b'(') {
+                    self.index += 1;
+                    self.whitespace();
+                    let mixed =
+                        self.source.get(self.index..self.index + 7) == Some(b"#PCDATA" as &[u8]);
+                    let mut children = Vec::new();
+                    let mut separator = None;
+                    loop {
+                        self.whitespace();
+                        if self.source.get(self.index) == Some(&b')') {
+                            self.index += 1;
+                            break;
+                        }
+                        let is_pcdata = mixed
+                            && self.source.get(self.index..self.index + 7)
+                                == Some(b"#PCDATA" as &[u8]);
+                        if is_pcdata {
+                            self.index += 7;
+                        } else {
+                            children.push(self.model(depth + 1)?);
+                        }
+                        self.whitespace();
+                        let delimiter = *self.source.get(self.index)?;
+                        if delimiter == b')' {
+                            self.index += 1;
+                            break;
+                        }
+                        if !matches!(delimiter, b',' | b'|')
+                            || separator.is_some_and(|old| old != delimiter)
+                        {
+                            return None;
+                        }
+                        separator = Some(delimiter);
+                        self.index += 1;
+                    }
+                    let quantifier = self.quantifier();
+                    Some(ContentModel {
+                        kind: if mixed {
+                            3
+                        } else if separator == Some(b'|') {
+                            5
+                        } else {
+                            6
+                        },
+                        quantifier,
+                        name: None,
+                        children,
+                    })
+                } else {
+                    let start = self.index;
+                    while self.source.get(self.index).is_some_and(|byte| {
+                        !byte.is_ascii_whitespace()
+                            && !matches!(byte, b',' | b'|' | b')' | b'?' | b'*' | b'+')
+                    }) {
+                        self.index += 1;
+                    }
+                    if start == self.index {
+                        return None;
+                    }
+                    let name = core::str::from_utf8(&self.source[start..self.index])
+                        .ok()?
+                        .to_owned();
+                    Some(ContentModel {
+                        kind: 4,
+                        quantifier: self.quantifier(),
+                        name: Some(name),
+                        children: Vec::new(),
+                    })
+                }
+            }
+
+            fn quantifier(&mut self) -> i32 {
+                let quantifier = match self.source.get(self.index) {
+                    Some(b'?') => 1,
+                    Some(b'*') => 2,
+                    Some(b'+') => 3,
+                    _ => 0,
+                };
+                if quantifier != 0 {
+                    self.index += 1;
+                }
+                quantifier
+            }
+        }
+        let mut parser = Parser {
+            source: source.as_bytes(),
+            index: 0,
+        };
+        let model = parser.model(0)?;
+        parser.whitespace();
+        (parser.index == parser.source.len()).then_some(model)
+    }
+
+    fn content_model_exceeds_depth(source: &str) -> bool {
+        let mut depth = 0usize;
+        for byte in source.bytes() {
+            match byte {
+                b'(' => {
+                    depth += 1;
+                    if depth > 128 {
+                        return true;
+                    }
+                }
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn content_model_object(model: ContentModel, vm: &VirtualMachine) -> PyObjectRef {
+        let children = model
+            .children
+            .into_iter()
+            .map(|child| content_model_object(child, vm))
+            .collect();
+        vm.ctx
+            .new_tuple(vec![
+                vm.ctx.new_int(model.kind).into(),
+                vm.ctx.new_int(model.quantifier).into(),
+                model
+                    .name
+                    .map_or_else(|| vm.ctx.none(), |name| vm.ctx.new_str(name).into()),
+                vm.ctx.new_tuple(children).into(),
+            ])
+            .into()
     }
 
     fn is_incomplete(error: &xml::reader::Error) -> bool {
@@ -803,6 +1510,550 @@ mod _pyexpat {
         byte_index: i64,
     }
 
+    /// Byte-level pre-processor in the xml-rs reader chain. xml-rs consumes
+    /// the internal DTD subset without exposing it and raises
+    /// `UnexpectedEntity` on parameter-entity references it cannot expand,
+    /// so the whole `<!DOCTYPE...>` region is held back until it is
+    /// complete; at that point undeclared (or, with parameter-entity parsing
+    /// disabled, all) `%name;` references inside the subset are blanked out
+    /// -- replaced with spaces, preserving `\n`/`\r` so line positions
+    /// survive -- and the bytes read past the DOCTYPE are recorded for the
+    /// body-reference scan that arms skipped-entity markers. Never touches
+    /// the VM; runs on the parser thread (or the sync backend's calling
+    /// thread). UTF-16 input cannot be filtered at the byte level and is
+    /// passed through untouched.
+    struct DoctypeFilterState {
+        /// `XML_PARAM_ENTITY_PARSING_*` mode, frozen at backend creation
+        /// (`XML_SetParamEntityParsing` refuses mid-parse).
+        parameter_entity_parsing: i32,
+        phase: FilterPhase,
+        /// Bytes held back: a potential partial `<!DOCTYPE` prefix in the
+        /// preamble phase, then the whole accumulating DOCTYPE region.
+        hold: Vec<u8>,
+        /// Match position within `<!DOCTYPE` while in the preamble phase.
+        match_index: usize,
+        /// DOCTYPE-close scan progress: byte index into `hold` of the next
+        /// byte to inspect, plus the quote/subset scanner state at that
+        /// point, so each incoming chunk is only scanned once.
+        scan_cursor: usize,
+        scan_quote: Option<u8>,
+        scan_in_subset: bool,
+        external_subset: bool,
+        has_parameter_entity_reference: bool,
+        /// Bytes read past the DOCTYPE, for the skipped-entity reference
+        /// scan. Capped: the scan only arms markers for references xml-rs
+        /// has not reached yet, so unbounded growth is pointless.
+        reference_content: Vec<u8>,
+        /// First bytes, kept until UTF-16 can be ruled out.
+        first: Vec<u8>,
+        /// Whether the UTF-16 sniffing window has closed; `first` is only
+        /// filled for the first four bytes of the stream, never again.
+        sniffed: bool,
+        /// Where the DOCTYPE declaration ended, needed to report the
+        /// `EndDoctypeDeclHandler` position like libexpat (at the closing
+        /// `>`): length of the `<!DOCTYPE...>` region, number of newlines
+        /// inside it, and the closing `>`'s offset from its line start.
+        doctype_end: Option<(usize, usize, usize)>,
+        overflow: alloc::collections::VecDeque<u8>,
+    }
+
+    #[derive(Debug)]
+    enum FilterPhase {
+        /// Scanning for `<!DOCTYPE`.
+        Preamble,
+        /// Accumulating the DOCTYPE region.
+        Doctype,
+        /// Past the DOCTYPE: pass bytes through and record them.
+        Body,
+        /// UTF-16 input: pass everything through untouched.
+        Passthrough,
+    }
+
+    const FILTER_REFERENCE_CAP: usize = 1024 * 1024;
+
+    impl DoctypeFilterState {
+        fn new(parameter_entity_parsing: i32) -> Self {
+            Self {
+                parameter_entity_parsing,
+                phase: FilterPhase::Preamble,
+                hold: Vec::new(),
+                match_index: 0,
+                scan_cursor: 0,
+                scan_quote: None,
+                scan_in_subset: false,
+                external_subset: false,
+                has_parameter_entity_reference: false,
+                reference_content: Vec::new(),
+                first: Vec::new(),
+                sniffed: false,
+                doctype_end: None,
+                overflow: alloc::collections::VecDeque::new(),
+            }
+        }
+
+        /// Names of general entity references (`&name;`) in the bytes read
+        /// past the DOCTYPE, in both content and attribute values.
+        /// Comments, processing instructions and CDATA sections are skipped,
+        /// since references there are plain text.
+        fn reference_scan(&self) -> Vec<String> {
+            const PREDEFINED: [&str; 5] = ["amp", "lt", "gt", "apos", "quot"];
+            enum Scan {
+                Text,
+                Tag,
+                Comment,
+                Pi,
+                Cdata,
+            }
+            let bytes = &self.reference_content;
+            let mut references = Vec::new();
+            let mut index = 0;
+            let mut tag_quote: Option<u8> = None;
+            let mut state = Scan::Text;
+            while index < bytes.len() {
+                match state {
+                    Scan::Text => {
+                        if bytes[index..].starts_with(b"<!--") {
+                            state = Scan::Comment;
+                            index += 4;
+                        } else if bytes[index..].starts_with(b"<?") {
+                            state = Scan::Pi;
+                            index += 2;
+                        } else if bytes[index..].starts_with(b"<![CDATA[") {
+                            state = Scan::Cdata;
+                            index += 9;
+                        } else if bytes[index] == b'<' {
+                            state = Scan::Tag;
+                            tag_quote = None;
+                            index += 1;
+                        } else if bytes[index] == b'&' {
+                            let rest = &bytes[index + 1..];
+                            let Some(end) = rest.iter().position(|byte| {
+                                !byte.is_ascii_alphanumeric()
+                                    && !matches!(byte, b'_' | b'-' | b'.' | b':' | b'#')
+                            }) else {
+                                break;
+                            };
+                            if rest[end] == b';'
+                                && end > 0
+                                && let Ok(name) = core::str::from_utf8(&rest[..end])
+                                && !name.starts_with('#')
+                                && !PREDEFINED.contains(&name)
+                            {
+                                references.push(name.to_owned());
+                            }
+                            index += end + 2;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    Scan::Tag => {
+                        if let Some(delimiter) = tag_quote {
+                            if bytes[index] == delimiter {
+                                tag_quote = None;
+                            }
+                        } else if matches!(bytes[index], b'\'' | b'"') {
+                            tag_quote = Some(bytes[index]);
+                        } else if bytes[index] == b'>' {
+                            state = Scan::Text;
+                        }
+                        index += 1;
+                    }
+                    Scan::Comment => {
+                        match bytes[index..]
+                            .windows(3)
+                            .position(|window| window == b"-->")
+                        {
+                            Some(end) => {
+                                index += end + 3;
+                                state = Scan::Text;
+                            }
+                            None => break,
+                        }
+                    }
+                    Scan::Pi => {
+                        match bytes[index..].windows(2).position(|window| window == b"?>") {
+                            Some(end) => {
+                                index += end + 2;
+                                state = Scan::Text;
+                            }
+                            None => break,
+                        }
+                    }
+                    Scan::Cdata => {
+                        match bytes[index..]
+                            .windows(3)
+                            .position(|window| window == b"]]>")
+                        {
+                            Some(end) => {
+                                index += end + 3;
+                                state = Scan::Text;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            references
+        }
+
+        /// Blank `%name;` references at the top level of the internal
+        /// subset -- every reference when parameter-entity parsing is
+        /// disabled (xml-rs cannot expand any of them), otherwise only the
+        /// ones not declared as parameter entities. Operates on bytes,
+        /// replacing each reference byte with a space (newlines preserved),
+        /// so the subset structure and line layout survive for xml-rs.
+        /// Returns whether any top-level reference was seen.
+        fn blank_parameter_references(
+            bytes: &mut [u8],
+            blank_all: bool,
+            declared_params: &[String],
+        ) -> bool {
+            let bounds = core::str::from_utf8(bytes)
+                .ok()
+                .and_then(internal_subset_bounds);
+            let Some((subset_start, subset_end)) = bounds else {
+                return false;
+            };
+            let mut index = subset_start + 1;
+            let mut quote: Option<u8> = None;
+            let mut seen_reference = false;
+            while index < subset_end {
+                let byte = bytes[index];
+                if let Some(delimiter) = quote {
+                    if byte == delimiter {
+                        quote = None;
+                    }
+                    index += 1;
+                    continue;
+                }
+                if matches!(byte, b'\'' | b'"') {
+                    quote = Some(byte);
+                    index += 1;
+                    continue;
+                }
+                if bytes[index..].starts_with(b"<!--") {
+                    index += bytes[index..subset_end]
+                        .windows(3)
+                        .position(|window| window == b"-->")
+                        .map_or(subset_end - index, |position| position + 3);
+                    continue;
+                }
+                if bytes[index..].starts_with(b"<?") {
+                    index += bytes[index..subset_end]
+                        .windows(2)
+                        .position(|window| window == b"?>")
+                        .map_or(subset_end - index, |position| position + 2);
+                    continue;
+                }
+                if byte == b'<' {
+                    // Skip the whole declaration region: a `%name;` inside a
+                    // declaration (e.g. an entity value) is not a top-level
+                    // reference.
+                    let mut decl_quote: Option<u8> = None;
+                    let decl_end = loop {
+                        if index >= subset_end {
+                            break subset_end - 1;
+                        }
+                        let current = bytes[index];
+                        if let Some(delimiter) = decl_quote {
+                            if current == delimiter {
+                                decl_quote = None;
+                            }
+                        } else if matches!(current, b'\'' | b'"') {
+                            decl_quote = Some(current);
+                        } else if current == b'>' {
+                            break index;
+                        }
+                        index += 1;
+                    };
+                    index = decl_end + 1;
+                    continue;
+                }
+                if byte == b'%' {
+                    let rest = &bytes[index + 1..subset_end];
+                    let name_len = rest
+                        .iter()
+                        .position(|current| {
+                            !current.is_ascii_alphanumeric()
+                                && !matches!(current, b'_' | b'-' | b'.' | b':')
+                        })
+                        .unwrap_or(rest.len());
+                    if name_len > 0 && rest.get(name_len) == Some(&b';') {
+                        seen_reference = true;
+                        let declared = core::str::from_utf8(&rest[..name_len])
+                            .is_ok_and(|name| declared_params.iter().any(|item| item == name));
+                        if blank_all || !declared {
+                            for slot in &mut bytes[index..=index + name_len + 1] {
+                                if !matches!(slot, b'\n' | b'\r') {
+                                    *slot = b' ';
+                                }
+                            }
+                        }
+                        index += name_len + 2;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+            seen_reference
+        }
+
+        /// Consume one incoming chunk, appending output bytes to `overflow`.
+        fn process(&mut self, mut input: &[u8]) {
+            // Until UTF-16 can be ruled out (needs the first bytes of the
+            // stream), buffer the preamble without emitting.
+            if !self.sniffed {
+                let take = (4 - self.first.len()).min(input.len());
+                self.first.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if self.first.len() >= 4 {
+                    self.sniffed = true;
+                    if PreambleLayout::detect(&self.first).utf16.is_some() {
+                        self.phase = FilterPhase::Passthrough;
+                    }
+                    self.overflow.extend(core::mem::take(&mut self.first));
+                }
+                if input.is_empty() {
+                    return;
+                }
+            }
+            let mut rest = input;
+            loop {
+                match self.phase {
+                    FilterPhase::Preamble => {
+                        let Some(position) = rest.iter().position(|_| true) else {
+                            return;
+                        };
+                        // Process one byte at a time while matching the
+                        // `<!DOCTYPE` literal.
+                        let byte = rest[position];
+                        rest = &rest[position + 1..];
+                        const TARGET: &[u8] = b"<!DOCTYPE";
+                        if byte == TARGET[self.match_index] {
+                            self.hold.push(byte);
+                            self.match_index += 1;
+                            if self.match_index == TARGET.len() {
+                                self.phase = FilterPhase::Doctype;
+                            }
+                        } else {
+                            // The held prefix is ordinary text (a proper
+                            // prefix of `<!DOCTYPE` contains no other `<`).
+                            let held = core::mem::take(&mut self.hold);
+                            self.overflow.extend(held);
+                            self.match_index = 0;
+                            if byte == b'<' {
+                                self.hold.push(byte);
+                                self.match_index = 1;
+                            } else {
+                                self.overflow.push_back(byte);
+                            }
+                        }
+                    }
+                    FilterPhase::Doctype => {
+                        self.hold.extend_from_slice(rest);
+                        self.doctype_scan();
+                        return;
+                    }
+                    FilterPhase::Body | FilterPhase::Passthrough => {
+                        if self.phase_is_body()
+                            && self.reference_content.len() < FILTER_REFERENCE_CAP
+                        {
+                            self.reference_content.extend_from_slice(rest);
+                        }
+                        self.overflow.extend(rest.iter().copied());
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn phase_is_body(&self) -> bool {
+            matches!(self.phase, FilterPhase::Body)
+        }
+
+        /// Scan the accumulating DOCTYPE region (from `scan_cursor`, keeping
+        /// quote/subset scanner state across chunks) for the closing `>`
+        /// outside quotes, comments, processing instructions and the
+        /// internal subset. On completion: blank parameter references,
+        /// release the region, and route any bytes already read past the
+        /// closing `>` to the body phase.
+        fn doctype_scan(&mut self) {
+            let mut close_index = None;
+            let mut index = self.scan_cursor;
+            let mut quote = self.scan_quote;
+            let mut in_subset = self.scan_in_subset;
+            {
+                let bytes = self.hold.as_slice();
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if let Some(delimiter) = quote {
+                        if byte == delimiter {
+                            quote = None;
+                        }
+                    } else if matches!(byte, b'\'' | b'"') {
+                        quote = Some(byte);
+                    } else if bytes[index..].starts_with(b"<!--") {
+                        match bytes[index..]
+                            .windows(3)
+                            .position(|window| window == b"-->")
+                        {
+                            Some(end) => index += end + 2,
+                            None => break,
+                        }
+                    } else if bytes[index..].starts_with(b"<?") {
+                        match bytes[index..].windows(2).position(|window| window == b"?>") {
+                            Some(end) => index += end + 1,
+                            None => break,
+                        }
+                    } else if byte == b'[' && !in_subset {
+                        in_subset = true;
+                    } else if byte == b']' && in_subset {
+                        in_subset = false;
+                    } else if byte == b'>' && !in_subset {
+                        close_index = Some(index);
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            let Some(close_index) = close_index else {
+                self.scan_cursor = index.min(self.hold.len());
+                self.scan_quote = quote;
+                self.scan_in_subset = in_subset;
+                return;
+            };
+            let newlines = self.hold[..=close_index]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count();
+            let column_offset = match self.hold[..close_index]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+            {
+                Some(last_newline) => close_index - last_newline - 1,
+                None => close_index,
+            };
+            self.doctype_end = Some((close_index + 1, newlines, column_offset));
+            let mut region = self.hold.split_off(close_index + 1);
+            self.scan_cursor = 0;
+            let syntax = match core::str::from_utf8(&self.hold) {
+                Ok(syntax) => syntax.to_owned(),
+                Err(_) => {
+                    // Not decodable (unexpected: the filter runs on
+                    // UTF-8-mapped input); release as-is.
+                    self.overflow.extend(core::mem::take(&mut self.hold));
+                    self.overflow.extend(core::mem::take(&mut region));
+                    self.phase = FilterPhase::Body;
+                    return;
+                }
+            };
+            let (subset_start, _) =
+                internal_subset_bounds(&syntax).unwrap_or((syntax.len(), syntax.len()));
+            self.external_subset = external_subset_declared(&syntax[..subset_start]);
+            let blank_all = self.parameter_entity_parsing == XML_PARAM_ENTITY_PARSING_NEVER;
+            let declared_params = if blank_all {
+                Vec::new()
+            } else {
+                dtd_declarations(&syntax)
+                    .into_iter()
+                    .filter_map(|declaration| match declaration {
+                        DtdDeclaration::Entity {
+                            name, parameter, ..
+                        } if parameter => Some(name),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let mut bytes = syntax.into_bytes();
+            if Self::blank_parameter_references(&mut bytes, blank_all, &declared_params) {
+                self.has_parameter_entity_reference = true;
+            }
+            self.overflow.extend(bytes);
+            self.phase = FilterPhase::Body;
+            if !region.is_empty() {
+                if self.reference_content.len() < FILTER_REFERENCE_CAP {
+                    self.reference_content.extend_from_slice(&region);
+                }
+                self.overflow.extend(region);
+            }
+        }
+
+        /// Release held bytes at end of input. An unterminated DOCTYPE is
+        /// released as-is so xml-rs reports the syntax error, matching
+        /// libexpat's unclosed-token behaviour.
+        fn flush(&mut self) {
+            self.sniffed = true;
+            self.overflow.extend(core::mem::take(&mut self.first));
+            self.overflow.extend(core::mem::take(&mut self.hold));
+        }
+    }
+
+    /// `std::io::Read` wrapper driving `DoctypeFilterState` over any inner
+    /// reader.
+    struct DoctypeFilterReader<R> {
+        inner: R,
+        state: Rc<RefCell<DoctypeFilterState>>,
+        eof_flushed: bool,
+    }
+
+    impl<R: Read> DoctypeFilterReader<R> {
+        fn new(inner: R, state: Rc<RefCell<DoctypeFilterState>>) -> Self {
+            Self {
+                inner,
+                state,
+                eof_flushed: false,
+            }
+        }
+    }
+
+    impl<R: Read> Read for DoctypeFilterReader<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            let mut state = self.state.borrow_mut();
+            if !state.overflow.is_empty() {
+                let n = out.len().min(state.overflow.len());
+                for slot in &mut out[..n] {
+                    *slot = state.overflow.pop_front().unwrap();
+                }
+                return Ok(n);
+            }
+            loop {
+                match state.phase {
+                    FilterPhase::Passthrough | FilterPhase::Body => {
+                        return self.inner.read(out);
+                    }
+                    FilterPhase::Preamble | FilterPhase::Doctype => {}
+                }
+                let mut chunk = [0u8; 4096];
+                let n = self.inner.read(&mut chunk)?;
+                if n == 0 {
+                    if !self.eof_flushed {
+                        self.eof_flushed = true;
+                        state.flush();
+                        if !state.overflow.is_empty() {
+                            let n = out.len().min(state.overflow.len());
+                            for slot in &mut out[..n] {
+                                *slot = state.overflow.pop_front().unwrap();
+                            }
+                            return Ok(n);
+                        }
+                    }
+                    return Ok(0);
+                }
+                state.process(&chunk[..n]);
+                if !state.overflow.is_empty() {
+                    let n = out.len().min(state.overflow.len());
+                    for slot in &mut out[..n] {
+                        *slot = state.overflow.pop_front().unwrap();
+                    }
+                    return Ok(n);
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     enum ParserMsg {
         /// The parser thread's `Read` call is blocked waiting for more
@@ -811,7 +2062,7 @@ mod _pyexpat {
         /// can safely return control to Python. Carries the `FeedBuffer`
         /// push count observed when the buffer was found empty.
         NeedMore(u64),
-        Event(PreparedEvent),
+        Event(Box<PreparedEvent>),
         /// `EndDocument` was reached; the parser thread has exited.
         Finished,
         /// xml-rs reported a parse error, to be raised on the calling thread.
@@ -896,6 +2147,7 @@ mod _pyexpat {
         fn try_spawn(
             config: xml::ParserConfig,
             mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+            parameter_entity_parsing: i32,
         ) -> Option<Self> {
             ensure_atfork_hook_registered();
             if post_fork_child() {
@@ -906,7 +2158,9 @@ mod _pyexpat {
             let thread_buf = alloc::sync::Arc::clone(&buf);
             let thread = std::thread::Builder::new()
                 .name("pyexpat-parser".into())
-                .spawn(move || run_parser_thread(config, mapping, thread_buf, tx))
+                .spawn(move || {
+                    run_parser_thread(config, mapping, parameter_entity_parsing, thread_buf, tx)
+                })
                 .ok()?;
             Some(Self {
                 buf: core::mem::ManuallyDrop::new(buf),
@@ -963,19 +2217,25 @@ mod _pyexpat {
     fn run_parser_thread(
         config: xml::ParserConfig,
         mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        parameter_entity_parsing: i32,
         buf: alloc::sync::Arc<FeedBuffer>,
         tx: std::sync::mpsc::Sender<ParserMsg>,
     ) {
         let mut positions = LineTracker::new();
         positions.set_encoding(mapping.as_deref());
         let tracker = Rc::new(RefCell::new(positions));
+        let filter = Rc::new(RefCell::new(DoctypeFilterState::new(
+            parameter_entity_parsing,
+        )));
         let reader = FeedReader {
             buf,
             tracker: Rc::clone(&tracker),
             events_tx: tx.clone(),
         };
-        let mut parser =
-            config.create_reader(MappedReader::new(std::io::BufReader::new(reader), mapping));
+        let mut parser = config.create_reader(std::io::BufReader::new(DoctypeFilterReader::new(
+            MappedReader::new(reader, mapping),
+            Rc::clone(&filter),
+        )));
         loop {
             match parser.next() {
                 Ok(XmlEvent::EndDocument) => {
@@ -983,15 +2243,63 @@ mod _pyexpat {
                     break;
                 }
                 Ok(event) => {
+                    // Arm the marker replacements as soon as the DOCTYPE is
+                    // consumed: later references to external parsed entities
+                    // and to entities that may live in the unparsed external
+                    // subset must expand to markers instead of raising
+                    // `UnexpectedEntity` (or silently expanding to nothing).
+                    if let XmlEvent::Doctype { syntax } = &event {
+                        let (has_parameter_entity_reference, references) = {
+                            let state = filter.borrow();
+                            (state.has_parameter_entity_reference, state.reference_scan())
+                        };
+                        let replacements = dtd_entity_replacements(syntax, &references);
+                        let _ = parser.add_entities(replacements);
+                        let pos = parser.position();
+                        let byte_index = tracker.borrow_mut().byte_index_for(pos);
+                        let line = pos.row() as i64 + 1;
+                        let column = tracker.borrow().column_for(pos);
+                        let doctype = Doctype::from_reader(&parser, &event).map(|mut doctype| {
+                            doctype.has_parameter_entity_reference = has_parameter_entity_reference;
+                            if let Some((region_len, newlines, column_offset)) =
+                                filter.borrow().doctype_end
+                            {
+                                doctype.end_line = line + newlines as i64;
+                                doctype.end_column = if newlines > 0 {
+                                    column_offset as i64
+                                } else {
+                                    column + column_offset as i64
+                                };
+                                doctype.end_byte_index = byte_index + region_len as i64 - 1;
+                            } else {
+                                doctype.end_line = line;
+                                doctype.end_column = column;
+                                doctype.end_byte_index = byte_index;
+                            }
+                            doctype
+                        });
+                        let msg = ParserMsg::Event(Box::new(PreparedEvent {
+                            event,
+                            doctype,
+                            line,
+                            column,
+                            byte_index,
+                        }));
+                        if tx.send(msg).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let pos = parser.position();
                     let byte_index = tracker.borrow_mut().byte_index_for(pos);
-                    let msg = ParserMsg::Event(PreparedEvent {
-                        doctype: Doctype::from_reader(&parser, &event),
+                    let doctype = Doctype::from_reader(&parser, &event);
+                    let msg = ParserMsg::Event(Box::new(PreparedEvent {
                         event,
+                        doctype,
                         line: pos.row() as i64 + 1,
                         column: tracker.borrow().column_for(pos),
                         byte_index,
-                    });
+                    }));
                     if tx.send(msg).is_err() {
                         break;
                     }
@@ -1277,10 +2585,15 @@ mod _pyexpat {
         fn new(
             config: xml::ParserConfig,
             mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+            parameter_entity_parsing: i32,
         ) -> Self {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if let Some(stream) = ParserStream::try_spawn(config.clone(), mapping.clone()) {
+                if let Some(stream) = ParserStream::try_spawn(
+                    config.clone(),
+                    mapping.clone(),
+                    parameter_entity_parsing,
+                ) {
                     return Self::Threaded(stream);
                 }
             }
@@ -1325,6 +2638,7 @@ mod _pyexpat {
                 use_foreign_dtd: AtomicBool::new(false),
                 standalone: AtomicBool::new(false),
                 external_subset_handled: AtomicBool::new(false),
+                external_entities: PyRwLock::new(ExternalEntityMap::new()),
                 started: AtomicBool::new(false),
                 external_entity,
                 parent,
@@ -1583,6 +2897,7 @@ mod _pyexpat {
                         .transpose()?,
                 };
             }
+            *child.external_entities.write() = zelf.external_entities.read().clone();
             for (source, target) in [
                 (&zelf.namespace_prefixes, &child.namespace_prefixes),
                 (&zelf.ordered_attributes, &child.ordered_attributes),
@@ -1772,6 +3087,100 @@ mod _pyexpat {
             )
         }
 
+        /// Split synthetic entity markers out of a `Characters` event and
+        /// dispatch them as `ExternalEntityRefHandler`/`SkippedEntityHandler`
+        /// callbacks; the text between markers goes through the regular
+        /// (buffered) character-data path, so callback ordering matches the
+        /// document order of the references.
+        fn dispatch_character_data(&self, vm: &VirtualMachine, text: String) -> PyResult<()> {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find(marker::OPEN) {
+                if start != 0 {
+                    self.character_data(vm, rest[..start].to_owned())?;
+                }
+                let after_open = &rest[start + marker::OPEN.len_utf8()..];
+                let Some(end) = after_open.find(marker::CLOSE) else {
+                    // Unterminated marker: not produced by our own filter;
+                    // pass the rest through as-is.
+                    return self.character_data(vm, rest.to_owned());
+                };
+                let mut chars = after_open[..end].chars();
+                let kind = chars.next();
+                let name: String = chars.collect();
+                let recognized = match kind {
+                    Some(marker_kind) if marker_kind == marker::EXTERNAL => {
+                        self.external_entities.read().contains_key(&name)
+                    }
+                    Some(marker_kind) if marker_kind == marker::SKIPPED => {
+                        self.external_subset_handled.load(Ordering::Relaxed) && !name.is_empty()
+                    }
+                    _ => false,
+                };
+                if !recognized {
+                    // Should not happen for markers we injected; surface the
+                    // raw text rather than silently dropping content.
+                    self.character_data(vm, after_open[..=end].to_owned())?;
+                } else if kind == Some(marker::SKIPPED) && self.standalone.load(Ordering::Relaxed) {
+                    return Err(self.handler_error(vm, 11, "undefined entity")?);
+                } else if kind == Some(marker::EXTERNAL) {
+                    let ids = self.external_entities.read().get(&name).cloned();
+                    if let Some((system_id, public_id)) = ids {
+                        let base = self
+                            .base
+                            .read()
+                            .as_ref()
+                            .map(|base| vm.ctx.new_str(base.clone()));
+                        let context = vm.ctx.new_str(self.external_entity_context(&name));
+                        let system_id = system_id.map(|value| vm.ctx.new_str(value));
+                        let public_id = public_id.map(|value| vm.ctx.new_str(value));
+                        if self.invoke_buffered_int_handler(
+                            vm,
+                            &self.external_entity_ref,
+                            "ExternalEntityRef",
+                            (context, base, system_id, public_id),
+                        )? == Some(0)
+                        {
+                            return Err(self.handler_error(
+                                vm,
+                                21,
+                                "error in processing external entity reference",
+                            )?);
+                        }
+                    }
+                } else if !vm.is_none(&self.skipped_entity.read()) {
+                    let name = vm.ctx.new_str(name);
+                    self.invoke_buffered_handler(vm, &self.skipped_entity, (name, 0))?;
+                }
+                rest = &after_open[end + marker::CLOSE.len_utf8()..];
+            }
+            if !rest.is_empty() {
+                self.character_data(vm, rest.to_owned())?;
+            }
+            Ok(())
+        }
+
+        /// Reconstruct libexpat's open-internal-entities context string for
+        /// `ExternalEntityRefHandler`: the namespace bindings in effect,
+        /// then the entity name, joined with `'\x0c'`.
+        fn external_entity_context(&self, name: &str) -> String {
+            let mut bindings = Vec::new();
+            if self.namespace_separator.is_some() {
+                if let Some((namespace, _)) = self.namespace_stack.read().last() {
+                    for (prefix, uri) in namespace {
+                        if prefix == "xmlns" && uri == xml::namespace::NS_XMLNS_URI {
+                            continue;
+                        }
+                        bindings.push(format!("{prefix}={uri}"));
+                    }
+                }
+                if !bindings.iter().any(|binding| binding.starts_with("xml=")) {
+                    bindings.push(format!("xml={}", xml::namespace::NS_XML_URI));
+                }
+            }
+            bindings.push(name.to_owned());
+            bindings.join("\x0c")
+        }
+
         fn character_data(&self, vm: &VirtualMachine, text: String) -> PyResult<()> {
             if vm.is_none(&self.character_data.read()) {
                 return Ok(());
@@ -1924,7 +3333,7 @@ mod _pyexpat {
                     }
                     Ok(())
                 }
-                XmlEvent::Doctype { .. } => {
+                XmlEvent::Doctype { syntax } => {
                     if let Some(doctype) = doctype {
                         self.external_subset_handled.store(true, Ordering::Relaxed);
                         let parse_entities = self.parse_parameter_entities();
@@ -1957,10 +3366,197 @@ mod _pyexpat {
                                 i32::from(doctype.has_internal_subset),
                             ),
                         )?;
+                        // Replay the internal subset as libexpat declaration
+                        // callbacks, in document order. xml-rs consumed the
+                        // subset without exposing it; the declarations are
+                        // recovered from the Doctype event's `syntax` text.
+                        let mut seen_entity_declarations = std::collections::HashSet::new();
+                        for declaration in dtd_declarations(&syntax) {
+                            match declaration {
+                                DtdDeclaration::Comment(text) => {
+                                    let comment = PyStr::from(text).into_ref(&vm.ctx);
+                                    self.invoke_buffered_handler(vm, &self.comment, (comment,))?;
+                                }
+                                DtdDeclaration::ProcessingInstruction(target, data) => {
+                                    let target = PyStr::from(target).into_ref(&vm.ctx);
+                                    let data = PyStr::from(
+                                        data.trim_start_matches([' ', '\t', '\r', '\n']),
+                                    )
+                                    .into_ref(&vm.ctx);
+                                    self.invoke_buffered_handler(
+                                        vm,
+                                        &self.processing_instruction,
+                                        (target, data),
+                                    )?;
+                                }
+                                DtdDeclaration::Element(name, content_model) => {
+                                    let model = match content_model.as_str() {
+                                        "EMPTY" => content_model_object(
+                                            ContentModel {
+                                                kind: 1,
+                                                quantifier: 0,
+                                                name: None,
+                                                children: Vec::new(),
+                                            },
+                                            vm,
+                                        ),
+                                        "ANY" => content_model_object(
+                                            ContentModel {
+                                                kind: 2,
+                                                quantifier: 0,
+                                                name: None,
+                                                children: Vec::new(),
+                                            },
+                                            vm,
+                                        ),
+                                        _ => {
+                                            let Some(model) = element_content_model(&content_model)
+                                            else {
+                                                if content_model_exceeds_depth(&content_model) {
+                                                    return Err(vm.new_recursion_error(
+                                                        "content model is nested too deeply",
+                                                    ));
+                                                }
+                                                return Err(self.handler_error(
+                                                    vm,
+                                                    2,
+                                                    "syntax error",
+                                                )?);
+                                            };
+                                            content_model_object(model, vm)
+                                        }
+                                    };
+                                    let name = vm.ctx.new_str(name);
+                                    self.invoke_buffered_handler(
+                                        vm,
+                                        &self.element_decl,
+                                        (name, model),
+                                    )?;
+                                }
+                                DtdDeclaration::Attlist(element, name, kind, default, required) => {
+                                    let default = default
+                                        .map(|value| normalize_attlist_default(&value, &kind));
+                                    let element = vm.ctx.new_str(element);
+                                    let name = vm.ctx.new_str(name);
+                                    let kind = vm.ctx.new_str(kind);
+                                    let default = default.map(|value| vm.ctx.new_str(value));
+                                    self.invoke_buffered_handler(
+                                        vm,
+                                        &self.attlist_decl,
+                                        (element, name, kind, default, i32::from(required)),
+                                    )?;
+                                }
+                                DtdDeclaration::Notation(name, public_id, system_id) => {
+                                    let base = self
+                                        .base
+                                        .read()
+                                        .as_ref()
+                                        .map(|base| vm.ctx.new_str(base.clone()));
+                                    let name = vm.ctx.new_str(name);
+                                    let system_id = system_id.map(|value| vm.ctx.new_str(value));
+                                    let public_id = public_id.map(|value| vm.ctx.new_str(value));
+                                    self.invoke_buffered_handler(
+                                        vm,
+                                        &self.notation_decl,
+                                        (name, base, system_id, public_id),
+                                    )?;
+                                }
+                                DtdDeclaration::Entity {
+                                    name,
+                                    parameter,
+                                    value,
+                                    system_id,
+                                    public_id,
+                                    notation,
+                                } => {
+                                    if !seen_entity_declarations.insert((parameter, name.clone())) {
+                                        // libexpat keeps the first declaration
+                                        // of an entity and ignores redeclarations.
+                                        continue;
+                                    }
+                                    if is_external_parsed_entity(
+                                        parameter,
+                                        value.as_ref(),
+                                        notation.as_ref(),
+                                        system_id.as_ref(),
+                                    ) {
+                                        self.external_entities
+                                            .write()
+                                            .entry(name.clone())
+                                            .or_insert_with(|| {
+                                                (system_id.clone(), public_id.clone())
+                                            });
+                                    }
+                                    let base = self
+                                        .base
+                                        .read()
+                                        .as_ref()
+                                        .map(|base| vm.ctx.new_str(base.clone()));
+                                    if let Some(notation) = notation {
+                                        let name = vm.ctx.new_str(name);
+                                        let system_id =
+                                            system_id.map(|value| vm.ctx.new_str(value));
+                                        let public_id =
+                                            public_id.map(|value| vm.ctx.new_str(value));
+                                        let notation = vm.ctx.new_str(notation);
+                                        self.invoke_buffered_handler(
+                                            vm,
+                                            &self.unparsed_entity_decl,
+                                            (name, base, system_id, public_id, notation),
+                                        )?;
+                                    } else {
+                                        let args = vec![
+                                            vm.ctx.new_str(name).into(),
+                                            vm.ctx.new_int(i32::from(parameter)).into(),
+                                            value
+                                                .map(|value| {
+                                                    vm.ctx.new_str(decode_xml_entity_value(&value))
+                                                })
+                                                .map_or_else(|| vm.ctx.none(), Into::into),
+                                            base.map_or_else(|| vm.ctx.none(), |base| base.into()),
+                                            system_id
+                                                .map(|value| vm.ctx.new_str(value))
+                                                .map_or_else(|| vm.ctx.none(), Into::into),
+                                            public_id
+                                                .map(|value| vm.ctx.new_str(value))
+                                                .map_or_else(|| vm.ctx.none(), Into::into),
+                                            vm.ctx.none(),
+                                        ];
+                                        self.invoke_buffered_handler(vm, &self.entity_decl, args)?;
+                                    }
+                                }
+                            }
+                        }
+                        // An internal subset with parameter-entity
+                        // references (blanked out for xml-rs by the input
+                        // filter) may pull in declarations from the unparsed
+                        // external subset, so the document cannot be
+                        // standalone.
+                        if doctype.has_parameter_entity_reference
+                            && !parse_entities
+                            && !self.standalone.load(Ordering::Relaxed)
+                            && self.invoke_buffered_int_handler(
+                                vm,
+                                &self.not_standalone,
+                                "NotStandalone",
+                                (),
+                            )? == Some(0)
+                        {
+                            return Err(self.handler_error(
+                                vm,
+                                22,
+                                "document is not standalone",
+                            )?);
+                        }
                         if parse_entities
                             && (system_id.is_some() || self.use_foreign_dtd.load(Ordering::Relaxed))
                         {
                             self.handle_external_subset(vm, system_id, public_id)?;
+                        }
+                        if doctype.end_byte_index >= 0 {
+                            *self.current_line.write() = doctype.end_line;
+                            *self.current_column.write() = doctype.end_column;
+                            *self.current_byte_index.write() = doctype.end_byte_index;
                         }
                         self.invoke_buffered_handler(vm, &self.end_doctype_decl, ())?;
                     }
@@ -1968,9 +3564,37 @@ mod _pyexpat {
                 }
                 XmlEvent::StartElement {
                     name,
-                    attributes,
+                    mut attributes,
                     namespace,
                 } => {
+                    // libexpat refuses to expand external entity references
+                    // inside attribute values, and silently expands skipped
+                    // ones to nothing (or errors in a standalone document,
+                    // where skipped entities are not allowed).
+                    {
+                        let external_entities = self.external_entities.read();
+                        if attributes.iter().any(|attribute| {
+                            external_entities.keys().any(|entity| {
+                                attribute
+                                    .value
+                                    .contains(&entity_marker(marker::EXTERNAL, entity))
+                            })
+                        }) {
+                            return Err(self.handler_error(
+                                vm,
+                                16,
+                                "reference to external entity in attribute",
+                            )?);
+                        }
+                    }
+                    for attribute in &mut attributes {
+                        if self.standalone.load(Ordering::Relaxed)
+                            && attribute.value.contains(marker::OPEN)
+                        {
+                            return Err(self.handler_error(vm, 11, "undefined entity")?);
+                        }
+                        attribute.value = remove_skipped_entity_markers(&attribute.value);
+                    }
                     self.element_depth.fetch_add(1, Ordering::Relaxed);
                     if !self.external_subset_handled.swap(true, Ordering::Relaxed)
                         && self.parent.is_none()
@@ -2061,7 +3685,7 @@ mod _pyexpat {
                     }
                     Ok(())
                 }
-                XmlEvent::Characters(chars) => self.character_data(vm, chars),
+                XmlEvent::Characters(chars) => self.dispatch_character_data(vm, chars),
                 XmlEvent::ProcessingInstruction { name, data } => {
                     let name = PyStr::from(name).into_ref(&vm.ctx);
                     let data = data.unwrap_or_default();
@@ -2339,11 +3963,17 @@ mod _pyexpat {
             let mut positions = LineTracker::new();
             positions.set_encoding(mapping.as_deref());
             let tracker = Rc::new(RefCell::new(positions));
+            let filter = Rc::new(RefCell::new(DoctypeFilterState::new(
+                self.parameter_entity_parsing.load(Ordering::Relaxed),
+            )));
             let reader = TrackingReader {
                 inner: buffer.as_slice(),
                 tracker: Rc::clone(&tracker),
             };
-            let mut parser = config.create_reader(MappedReader::new(reader, mapping));
+            let mut parser = config.create_reader(DoctypeFilterReader::new(
+                MappedReader::new(reader, mapping),
+                Rc::clone(&filter),
+            ));
 
             let mut index = 0usize;
             let result = loop {
@@ -2365,17 +3995,54 @@ mod _pyexpat {
                     // `EndDocument` uncounted is always safe.
                     Ok(XmlEvent::EndDocument) => break Ok(()),
                     Ok(event) => {
+                        // Arm the marker replacements on every reparse, even
+                        // when this Doctype event itself is already
+                        // dispatched: later references in the grown buffer
+                        // still need them.
+                        let mut doctype = if let XmlEvent::Doctype { syntax } = &event {
+                            let (has_parameter_entity_reference, references) = {
+                                let state = filter.borrow();
+                                (state.has_parameter_entity_reference, state.reference_scan())
+                            };
+                            let _ =
+                                parser.add_entities(dtd_entity_replacements(syntax, &references));
+                            Doctype::from_reader(&parser, &event).map(|mut doctype| {
+                                doctype.has_parameter_entity_reference =
+                                    has_parameter_entity_reference;
+                                doctype
+                            })
+                        } else {
+                            Doctype::from_reader(&parser, &event)
+                        };
                         let this_index = index;
                         index += 1;
                         let pos = parser.position();
                         let byte_index = tracker.borrow_mut().byte_index_for(pos);
-                        *self.current_line.write() = pos.row() as i64 + 1;
-                        *self.current_column.write() = tracker.borrow().column_for(pos);
+                        let line = pos.row() as i64 + 1;
+                        let column = tracker.borrow().column_for(pos);
+                        if let Some(doctype) = &mut doctype {
+                            if let Some((region_len, newlines, column_offset)) =
+                                filter.borrow().doctype_end
+                            {
+                                doctype.end_line = line + newlines as i64;
+                                doctype.end_column = if newlines > 0 {
+                                    column_offset as i64
+                                } else {
+                                    column + column_offset as i64
+                                };
+                                doctype.end_byte_index = byte_index + region_len as i64 - 1;
+                            } else {
+                                doctype.end_line = line;
+                                doctype.end_column = column;
+                                doctype.end_byte_index = byte_index;
+                            }
+                        }
+                        *self.current_line.write() = line;
+                        *self.current_column.write() = column;
                         *self.current_byte_index.write() = byte_index;
                         if this_index < skip {
                             continue;
                         }
-                        let doctype = Doctype::from_reader(&parser, &event);
                         if let Err(e) = self.dispatch(vm, event, doctype) {
                             // The handler for `this_index` was invoked (it
                             // raised, but it ran), so don't replay it next
@@ -2613,7 +4280,11 @@ mod _pyexpat {
                 } else {
                     config
                 };
-                *self.backend.write() = Some(Backend::new(config, mapping));
+                *self.backend.write() = Some(Backend::new(
+                    config,
+                    mapping,
+                    self.parameter_entity_parsing.load(Ordering::Relaxed),
+                ));
             }
             let chunk = input.as_ref();
             #[cfg(not(target_arch = "wasm32"))]
