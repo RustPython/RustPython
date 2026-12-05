@@ -161,6 +161,9 @@ impl Default for StaticTypesState {
 
 impl Drop for StaticTypesState {
     fn drop(&mut self) {
+        // Plain embedding drop and bootstrap unwind need not run finalize_ex.
+        // Unlink across all buckets before any slot referenced by a node is freed.
+        self.clear_weakrefs();
         for (bucket, cell) in self.buckets.iter_mut().enumerate() {
             let ptr = *cell.get_mut();
             if !ptr.is_null() {
@@ -203,7 +206,7 @@ impl StaticTypesState {
         unsafe { &*ptr.add(offset) }
     }
 
-    fn for_each_slot(&self, mut f: impl FnMut(&ManagedStaticTypeState)) {
+    fn for_each_slot(&self, mut f: impl FnMut(usize, &ManagedStaticTypeState)) {
         for (bucket, cell) in self.buckets.iter().enumerate() {
             let ptr = cell.load(Ordering::Acquire);
             if ptr.is_null() {
@@ -212,8 +215,8 @@ impl StaticTypesState {
             let len = 1 << bucket;
             // SAFETY: the bucket is never freed until `StaticTypesState` drops.
             let slots = unsafe { core::slice::from_raw_parts(ptr, len) };
-            for slot in slots {
-                f(slot);
+            for (offset, slot) in slots.iter().enumerate() {
+                f(len - 1 + offset, slot);
             }
         }
     }
@@ -234,7 +237,7 @@ impl StaticTypesState {
     }
 
     pub(crate) fn clear_subclasses(&self) {
-        self.for_each_slot(|slot| {
+        self.for_each_slot(|_, slot| {
             slot.subclasses.write().clear();
         });
     }
@@ -253,8 +256,17 @@ impl StaticTypesState {
     /// `_PyStaticType_ClearWeakRefs`: unlink leftover weakrefs to static types
     /// without taking or running callbacks.
     pub(crate) fn clear_weakrefs(&self) {
-        self.for_each_slot(|slot| {
-            slot.weaklist.clear_refs_no_callbacks();
+        self.for_each_slot(|index, slot| {
+            if slot.weaklist.is_empty() {
+                return;
+            }
+            let typ = {
+                let table = managed_static_runtime().types.lock();
+                table[index]
+                    .typ
+                    .expect("a static weakref has a registered type")
+            };
+            slot.weaklist.clear_refs_no_callbacks(typ.as_object());
         });
     }
 }
@@ -4582,6 +4594,30 @@ fn mangle_name(class_name: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_type_state_drop_unlinks_only_its_weakrefs() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let typ = vm.ctx.types.int_type;
+            let live_ref = typ.as_object().downgrade(None, vm).unwrap();
+            let state = StaticTypesState::default();
+            let index = typ.static_type_index.load(Ordering::Relaxed);
+            let retired_ref = state.slot(index).weaklist.add(
+                typ.as_object(),
+                vm.ctx.types.weakref_type.to_owned(),
+                true,
+                false,
+                None,
+                None,
+            );
+            assert!(!retired_ref.is_dead());
+
+            drop(state);
+
+            assert!(retired_ref.is_dead());
+            assert!(!live_ref.is_dead());
+        });
+    }
 
     #[test]
     fn type_cache_rejects_invalidated_versions() {

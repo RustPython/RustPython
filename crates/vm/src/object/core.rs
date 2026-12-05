@@ -1010,24 +1010,13 @@ impl WeakRefList {
         callbacks
     }
 
-    /// `_PyStaticType_ClearWeakRefs` / `_PyWeakref_ClearRef`: unlink every
-    /// node and null `wr_object` without taking or running callbacks.
-    pub(crate) fn clear_refs_no_callbacks(&self) {
-        self.generic.store(ptr::null_mut(), Ordering::Relaxed);
-        let mut current = NonNull::new(self.head.load(Ordering::Relaxed));
-        while let Some(node) = current {
-            let next = unsafe { WeakLink::pointers(node).as_ref().get_next() };
-            let wr = unsafe { node.as_ref() };
-            unsafe { unlink_weakref(self, node) };
-            wr.payload
-                .wr_object
-                .store(ptr::null_mut(), Ordering::Release);
-            current = next;
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire).is_null()
     }
 
     /// Unlink remaining weakrefs without invoking or releasing callbacks.
-    fn clear_for_gc(&self, obj: &PyObject) {
+    /// Use the referent's stripe even for a per-interpreter static type list.
+    pub(crate) fn clear_refs_no_callbacks(&self, obj: &PyObject) {
         let _lock = weakref_lock::lock(obj as *const PyObject as usize);
         self.generic.store(ptr::null_mut(), Ordering::Relaxed);
         let mut current = NonNull::new(self.head.load(Ordering::Relaxed));
@@ -2465,7 +2454,7 @@ impl PyObject {
                 .is_none_or(|typ| typ.static_type_index.load(Ordering::Relaxed) == 0)
         );
         if let Some(wrl) = self.0.weakref_list_ref() {
-            wrl.clear_for_gc(self);
+            wrl.clear_refs_no_callbacks(self);
         }
     }
 
