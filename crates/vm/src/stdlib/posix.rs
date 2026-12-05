@@ -516,8 +516,6 @@ pub mod module {
             .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
-    // As of now, redox does not seems to support chown command (cf. https://gitlab.redox-os.org/redox-os/coreutils , last checked on 05/07/2020)
-    #[cfg(not(target_os = "redox"))]
     fn chown_inner(
         path: OsPathOrFd<'_>,
         uid: RawUid,
@@ -542,7 +540,6 @@ pub mod module {
         .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct ChownArgs<'a> {
         #[pyarg(any)]
@@ -557,7 +554,6 @@ pub mod module {
         follow_symlinks: ArgIntoBool,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn chown(args: ChownArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         let follow_symlinks = args.follow_symlinks.into_bool();
@@ -579,7 +575,6 @@ pub mod module {
         )
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct LchownArgs {
         #[pyarg(any)]
@@ -590,7 +585,6 @@ pub mod module {
         gid: RawGid,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn lchown(args: LchownArgs, vm: &VirtualMachine) -> PyResult<()> {
         let LchownArgs { path, uid, gid } = args;
@@ -604,7 +598,6 @@ pub mod module {
         )
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct FchownArgs<'a> {
         #[pyarg(any)]
@@ -615,7 +608,6 @@ pub mod module {
         gid: RawGid,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn fchown(args: FchownArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         let FchownArgs { fd, uid, gid } = args;
@@ -2443,11 +2435,8 @@ pub mod module {
             ),
             #[cfg(not(target_os = "redox"))]
             SupportFunc::new("chroot", Some(false), None, None),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("chown", Some(true), Some(true), Some(true)),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("lchown", None, None, None),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("fchown", Some(true), None, Some(true)),
             #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
             SupportFunc::new(

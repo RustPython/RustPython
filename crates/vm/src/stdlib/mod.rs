@@ -60,7 +60,7 @@ pub(crate) mod msvcrt;
 #[cfg(all(
     feature = "host_env",
     unix,
-    not(any(target_os = "ios", target_os = "wasi", target_os = "redox"))
+    not(any(target_os = "ios", target_os = "wasi"))
 ))]
 mod pwd;
 
@@ -159,7 +159,7 @@ pub fn builtin_module_defs(ctx: &Context) -> Vec<&'static PyModuleDef> {
         #[cfg(all(
             feature = "host_env",
             unix,
-            not(any(target_os = "ios", target_os = "wasi", target_os = "redox"))
+            not(any(target_os = "ios", target_os = "wasi"))
         ))]
         pwd::module_def(ctx),
         #[cfg(feature = "host_env")]
