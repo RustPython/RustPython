@@ -32,6 +32,22 @@ use itertools::Itertools;
 use malachite_bigint::BigInt;
 use num_traits::ToPrimitive;
 
+// Replacement branches compute the full output length before writing. Reserve
+// it once so subsequent pushes and slice copies cannot allocate.
+fn replace_output(capacity: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(capacity)
+        .map_err(|_| vm.no_memory_error())?;
+    Ok(result)
+}
+
+pub(crate) fn copy_replace_output(bytes: &[u8], vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let mut result = replace_output(bytes.len(), vm)?;
+    result.extend_from_slice(bytes);
+    Ok(result)
+}
+
 const STRING_WITHOUT_ENCODING: &str = "string argument without an encoding";
 const ENCODING_WITHOUT_STRING: &str = "encoding without a string argument";
 
@@ -1096,7 +1112,7 @@ impl PyBytesInner {
         let capacity = anystr::checked_replace_len(self.len(), 0, to.len(), insertions)
             .ok_or_else(|| vm.new_overflow_error("replace bytes is too long"))?;
         let count = insertions - 1;
-        let mut result = Vec::with_capacity(capacity);
+        let mut result = replace_output(capacity, vm)?;
         let to_slice = to.elements.as_slice();
         result.extend_from_slice(to_slice);
         for c in &self.elements[..count] {
@@ -1107,7 +1123,12 @@ impl PyBytesInner {
         Ok(result)
     }
 
-    fn replace_delete(&self, from: Self, max_count: Option<usize>) -> Cow<'_, [u8]> {
+    fn replace_delete(
+        &self,
+        from: Self,
+        max_count: Option<usize>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Cow<'_, [u8]>> {
         let count = count_substring(
             self.elements.as_slice(),
             from.elements.as_slice(),
@@ -1115,13 +1136,13 @@ impl PyBytesInner {
         );
         if count == 0 {
             // no matches
-            return Cow::Borrowed(&self.elements);
+            return Ok(Cow::Borrowed(&self.elements));
         }
 
         let result_len = self.len() - (count * from.len());
         debug_assert!(self.len() >= count * from.len());
 
-        let mut result = Vec::with_capacity(result_len);
+        let mut result = replace_output(result_len, vm)?;
         let mut last_end = 0;
         let mut count = count;
         for offset in self.elements.find_iter(&from.elements) {
@@ -1133,27 +1154,28 @@ impl PyBytesInner {
             }
         }
         result.extend_from_slice(&self.elements[last_end..]);
-        Cow::Owned(result)
+        Ok(Cow::Owned(result))
     }
 
-    pub fn replace_in_place(
+    fn replace_in_place(
         &self,
         from: Self,
         to: Self,
         max_count: Option<usize>,
-    ) -> Cow<'_, [u8]> {
+        vm: &VirtualMachine,
+    ) -> PyResult<Cow<'_, [u8]>> {
         let len = from.len();
         let mut iter = self.elements.find_iter(&from.elements);
 
         let mut new = if let Some(offset) = iter.next() {
-            let mut new = self.elements.clone();
+            let mut new = copy_replace_output(&self.elements, vm)?;
             new[offset..offset + len].clone_from_slice(to.elements.as_slice());
             if max_count == Some(1) {
-                return Cow::Owned(new);
+                return Ok(Cow::Owned(new));
             }
             new
         } else {
-            return Cow::Borrowed(&self.elements);
+            return Ok(Cow::Borrowed(&self.elements));
         };
 
         let mut count = max_count.unwrap_or(usize::MAX) - 1;
@@ -1164,7 +1186,7 @@ impl PyBytesInner {
                 break;
             }
         }
-        Cow::Owned(new)
+        Ok(Cow::Owned(new))
     }
 
     fn replace_general(
@@ -1190,7 +1212,7 @@ impl PyBytesInner {
         let result_len = anystr::checked_replace_len(self.len(), from.len(), to.len(), count)
             .ok_or_else(|| vm.new_overflow_error("replace bytes is too long"))?;
 
-        let mut result = Vec::with_capacity(result_len);
+        let mut result = replace_output(result_len, vm)?;
         let mut last_end = 0;
         let mut count = count;
         for offset in self.elements.find_iter(&from.elements) {
@@ -1206,6 +1228,7 @@ impl PyBytesInner {
         Ok(Cow::Owned(result))
     }
 
+    /// A borrowed result always denotes the entire unchanged input.
     pub fn replace(
         &self,
         args: ByteInnerReplaceOptions,
@@ -1250,10 +1273,10 @@ impl PyBytesInner {
 
         if to.elements.is_empty() {
             // delete all occurrences of 'from' bytes
-            Ok(self.replace_delete(from, max_count))
+            self.replace_delete(from, max_count, vm)
         } else if from.len() == to.len() {
             // Handle special case where both bytes have the same length
-            Ok(self.replace_in_place(from, to, max_count))
+            self.replace_in_place(from, to, max_count, vm)
         } else {
             // Otherwise use the more generic algorithms
             self.replace_general(from, to, max_count, vm)
@@ -1666,6 +1689,20 @@ mod repeat_tests {
             let err = bytes.imul(isize::MAX, vm).unwrap_err();
             assert!(err.class().is(vm.ctx.exceptions.memory_error));
             assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn replace_reservation_failure_returns_memory_error() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            // Vec rejects this capacity before asking the allocator for memory.
+            let err = replace_output(usize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
         });
     }
 }

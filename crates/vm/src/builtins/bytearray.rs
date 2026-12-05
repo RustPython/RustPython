@@ -1242,7 +1242,14 @@ impl Py<PyByteArray> {
         options: ByteInnerReplaceOptions,
         vm: &VirtualMachine,
     ) -> PyResult<PyByteArray> {
-        Ok(self.inner().replace(options, vm)?.into_owned().into())
+        let inner = self.inner();
+        let result = match inner.replace(options, vm)? {
+            alloc::borrow::Cow::Owned(result) => result,
+            alloc::borrow::Cow::Borrowed(result) => {
+                crate::bytes_inner::copy_replace_output(result, vm)?
+            }
+        };
+        Ok(result.into())
     }
 
     #[pymethod]
