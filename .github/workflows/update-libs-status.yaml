@@ -14,7 +14,7 @@ permissions:
   issues: write
 
 env:
-  ISSUE_ID: "9852"
+  ISSUE_ID: "10200"
   # Library source baseline, independent of the CI interpreter in .python-version.
   PYTHON_VERSION: "3.15.2"
 
@@ -60,6 +60,10 @@ jobs:
 
           Check \`scripts/update_lib\` for tools. As a note, the current latest Python version is \`${{ env.PYTHON_VERSION }}\`.
 
+          This tracker supersedes #9852. The checked boxes below describe source synchronization,
+          not full runtime parity. Existing TODO annotations identify remaining RustPython differences.
+          Keep unchecked entries visible, including intentional deviations and work requiring native support.
+
           Previous versions' issues as reference
           - 3.14: #6839
           - 3.13: #5529 
@@ -75,7 +79,7 @@ jobs:
 
           ## Details
 
-          ${{ steps.current_date.outputs.date }} (UTC)
+          ${{ steps.current_date.outputs.date }} (UTC) · RustPython source: \`${{ github.sha }}\`
           \`\`\`shell
           $ python3 scripts/update_lib todo --done
           \`\`\`
