@@ -1322,7 +1322,7 @@ fn one_type_argument<'a>(ty: &'a syn::Type, name: &str) -> Option<&'a syn::Type>
     }
 }
 
-fn is_string_slot_named_type(ty: &syn::Type, name: &str) -> bool {
+fn is_native_slot_named_type(ty: &syn::Type, name: &str) -> bool {
     matches!(ty, syn::Type::Path(ty)
     if ty.path.segments.last().is_some_and(|segment| {
         segment.ident == name && segment.arguments.is_none()
@@ -1330,22 +1330,25 @@ fn is_string_slot_named_type(ty: &syn::Type, name: &str) -> bool {
 }
 
 fn is_string_slot_ref(ty: &syn::Type) -> bool {
-    is_string_slot_named_type(ty, "PyStrRef")
-        || one_type_argument(ty, "PyRef").is_some_and(|ty| is_string_slot_named_type(ty, "PyStr"))
+    is_native_slot_named_type(ty, "PyStrRef")
+        || one_type_argument(ty, "PyRef").is_some_and(|ty| is_native_slot_named_type(ty, "PyStr"))
 }
 
-fn has_native_string_slot_signature(sig: &syn::Signature) -> bool {
+fn has_native_slot_signature(
+    sig: &syn::Signature,
+    return_matches: impl FnOnce(&syn::Type) -> bool,
+) -> bool {
     let mut args = sig.inputs.iter();
     let borrowed = |arg: Option<&syn::FnArg>, name| {
         matches!(arg, Some(syn::FnArg::Typed(arg)) if matches!(&*arg.ty,
             syn::Type::Reference(reference) if reference.mutability.is_none()
-                && is_string_slot_named_type(&reference.elem, name)))
+                && is_native_slot_named_type(&reference.elem, name)))
     };
     borrowed(args.next(), "PyObject")
         && borrowed(args.next(), "VirtualMachine")
         && args.next().is_none()
         && matches!(&sig.output, syn::ReturnType::Type(_, ty)
-            if one_type_argument(ty, "PyResult").is_some_and(is_string_slot_ref))
+            if one_type_argument(ty, "PyResult").is_some_and(return_matches))
 }
 
 struct ImplItemArgs<'a, Item: ItemLike> {
@@ -1381,16 +1384,26 @@ where
 
         // An exact native signature is sugar for #[pyslot]: register the
         // function itself. Do not change the meaning of ordinary methods.
-        if matches!(py_name.as_str(), "__str__" | "__repr__")
+        let string_slot = matches!(py_name.as_str(), "__str__" | "__repr__");
+        let native_slot = if string_slot {
+            has_native_slot_signature(func.sig(), is_string_slot_ref)
+        } else {
+            py_name == "__hash__"
+                && has_native_slot_signature(func.sig(), |ty| {
+                    is_native_slot_named_type(ty, "PyHash")
+                })
+        };
+        if native_slot
             && self.inner.attr_name == AttrName::Method
             && !coexist
             && !item_meta.raw()?
-            && has_native_string_slot_signature(func.sig())
         {
             let slot = py_name.trim_matches('_');
             let slot_ident = Ident::new(slot, ident.span());
-            args.context
-                .add_string_slot_doc(&py_name, args.attrs, args.cfgs);
+            if string_slot {
+                args.context
+                    .add_string_slot_doc(&py_name, args.attrs, args.cfgs);
+            }
             args.context.extend_slots_items.add_item(
                 ident.clone(),
                 vec![format!("(slot {slot})")],

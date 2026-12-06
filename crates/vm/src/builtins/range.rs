@@ -291,7 +291,6 @@ impl PyRange {
         AsMapping,
         AsNumber,
         AsSequence,
-        Hashable,
         Comparable,
         Iterable,
         Representable
@@ -302,6 +301,34 @@ impl PyRange {}
 
 #[pyclass]
 impl Py<PyRange> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyRange>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        zelf.hash_impl(vm)
+    }
+
+    fn hash_impl(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let length = self.compute_length();
+        let elements = if length.is_zero() {
+            [vm.ctx.new_int(length).into(), vm.ctx.none(), vm.ctx.none()]
+        } else if length.is_one() {
+            [
+                vm.ctx.new_int(length).into(),
+                self.start.clone().into(),
+                vm.ctx.none(),
+            ]
+        } else {
+            [
+                vm.ctx.new_int(length).into(),
+                self.start.clone().into(),
+                self.step.clone().into(),
+            ]
+        };
+        tuple_hash(&elements, vm)
+    }
+
     fn search_int<'a>(needle: &'a PyObject, vm: &VirtualMachine) -> Option<&'a Py<PyInt>> {
         // Other int subclasses may override equality and must be iterated.
         if needle.class().is(vm.ctx.types.bool_type) {
@@ -451,25 +478,10 @@ impl AsNumber for PyRange {
     }
 }
 
+// Keep the Rust trait API without using it to register tp_hash.
 impl Hashable for PyRange {
     fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let length = zelf.compute_length();
-        let elements = if length.is_zero() {
-            [vm.ctx.new_int(length).into(), vm.ctx.none(), vm.ctx.none()]
-        } else if length.is_one() {
-            [
-                vm.ctx.new_int(length).into(),
-                zelf.start.clone().into(),
-                vm.ctx.none(),
-            ]
-        } else {
-            [
-                vm.ctx.new_int(length).into(),
-                zelf.start.clone().into(),
-                zelf.step.clone().into(),
-            ]
-        };
-        tuple_hash(&elements, vm)
+        zelf.hash_impl(vm)
     }
 }
 

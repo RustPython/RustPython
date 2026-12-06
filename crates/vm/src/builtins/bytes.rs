@@ -249,7 +249,6 @@ impl PyBytes {
         PyRef,
         AsMapping,
         AsSequence,
-        Hashable,
         Comparable,
         AsBuffer,
         Iterable,
@@ -262,6 +261,20 @@ impl PyBytes {}
 
 #[pyclass]
 impl Py<PyBytes> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyBytes>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        zelf.hash_impl(vm)
+    }
+
+    #[inline]
+    fn hash_impl(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
+        Ok(self.payload.inner.hash(vm))
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.payload().as_bytes()
@@ -734,10 +747,11 @@ impl AsNumber for PyBytes {
     }
 }
 
+// Keep the Rust trait API without using it to register tp_hash.
 impl Hashable for PyBytes {
     #[inline]
     fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        Ok(zelf.payload.inner.hash(vm))
+        zelf.hash_impl(vm)
     }
 }
 
