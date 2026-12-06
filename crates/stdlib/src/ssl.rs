@@ -484,9 +484,9 @@ mod _ssl {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PySSLContext>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PySSLContext::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         fn invalidate_policy(&self) {
@@ -2153,8 +2153,8 @@ mod _ssl {
 
     impl PySSLContext {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<SSLContext(protocol={})>", zelf.protocol)
         }
     }
 
@@ -2420,9 +2420,9 @@ mod _ssl {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PySSLSocket>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PySSLSocket::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         // Call only for transport/protocol failures. User message callbacks
@@ -4309,8 +4309,8 @@ mod _ssl {
 
     impl PySSLSocket {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSocket>".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "<SSLSocket>".to_owned()
         }
     }
 
@@ -4839,9 +4839,9 @@ mod _ssl {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PySSLCertificate>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pymethod]
@@ -4902,7 +4902,7 @@ mod _ssl {
 
     impl PySSLCertificate {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             // Try to parse and show subject
             match zelf.parse() {
                 Ok(cert) => {
@@ -4913,9 +4913,9 @@ mod _ssl {
                         .next()
                         .and_then(|attr| attr.as_str().ok())
                         .unwrap_or("Unknown");
-                    Ok(format!("<Certificate(subject=CN={cn})>"))
+                    format!("<Certificate(subject=CN={cn})>")
                 }
-                Err(_) => Ok("<Certificate(invalid)>".to_owned()),
+                Err(_) => "<Certificate(invalid)>".to_owned(),
             }
         }
     }

@@ -4357,7 +4357,7 @@ mod _socket {
                     assert_eq!(PySocket::detach(&socket), -1);
                 }
                 assert_eq!(
-                    PySocket::repr_str(&socket, vm).unwrap(),
+                    PySocket::repr_str(&socket, vm),
                     "<socket object, fd=-1, family=0, type=0, proto=0>",
                 );
             });
