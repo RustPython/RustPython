@@ -7522,85 +7522,57 @@ impl<'warnings> Compiler<'warnings> {
             )));
         }
 
-        // Save the current pattern context.
-        let old_pc = pc.clone();
-        // Simulate Py_INCREF on pc.stores by cloning it.
-        pc.stores = pc.stores.clone();
-        let mut control: Option<Vec<Name>> = None; // Will hold the capture list of the first alternative.
-
-        // Process each alternative.
+        // The enclosing pattern's captures and failure targets stay in pc.
+        // Each alternative owns its own context, and the first supplies the
+        // capture order for the remaining alternatives.
+        let mut control = Vec::new();
         for (i, alt) in p.patterns.iter().enumerate() {
-            // Create a fresh empty store for this alternative.
-            pc.stores = Vec::new();
-            // An irrefutable subpattern must be last (if allowed).
-            pc.allow_irrefutable = (i == size - 1) && old_pc.allow_irrefutable;
-            // Reset failure targets and the on_top counter.
-            pc.fail_pop.clear();
-            pc.on_top = 0;
-            // Emit a COPY(1) instruction before compiling the alternative.
+            let mut alternative = PatternContext {
+                allow_irrefutable: i == size - 1 && pc.allow_irrefutable,
+                ..PatternContext::new()
+            };
             self.set_source_node(alt.range(), alt.node_index());
             emit!(self, Instruction::Copy { i: 1 });
-            self.compile_pattern(alt, pc)?;
+            self.compile_pattern(alt, &mut alternative)?;
 
-            let n_stores = pc.stores.len();
             if i == 0 {
-                // Save the captured names from the first alternative.
-                control = Some(pc.stores.clone());
+                control = mem::take(&mut alternative.stores);
             } else {
-                let control_vec = control.as_ref().unwrap();
-                if n_stores != control_vec.len() {
+                if alternative.stores.len() != control.len() {
                     return Err(
                         self.error_ranged(CodegenErrorType::ConflictingNameBindPattern, p.range())
                     );
-                } else if n_stores > 0 {
-                    // Check that the names occur in the same order.
-                    for i_control in (0..n_stores).rev() {
-                        let name = &control_vec[i_control];
-                        // Find the index of `name` in the current stores.
-                        let i_stores =
-                            pc.stores.iter().position(|n| n == name).ok_or_else(|| {
-                                self.error_ranged(
-                                    CodegenErrorType::ConflictingNameBindPattern,
-                                    p.range(),
-                                )
-                            })?;
-                        if i_control != i_stores {
-                            // The orders differ; we must reorder.
-                            assert!(i_stores < i_control, "expected i_stores < i_control");
-                            let rotations = i_stores + 1;
-                            // Rotate pc.stores: take a slice of the first `rotations` items...
-                            let rotated = pc.stores[0..rotations].to_vec();
-                            // Remove those elements.
-                            for _ in 0..rotations {
-                                pc.stores.remove(0);
-                            }
-                            // Insert the rotated slice at the appropriate index.
-                            let insert_pos = i_control - i_stores;
-                            for (j, elem) in rotated.into_iter().enumerate() {
-                                pc.stores.insert(insert_pos + j, elem);
-                            }
-                            // Also perform the same rotation on the evaluation stack.
-                            self.set_source_node(alt.range(), alt.node_index());
-                            for _ in 0..=i_stores {
-                                self.pattern_helper_rotate(self.node_span(alt), i_control + 1);
-                            }
+                }
+                // Captures are unique; later entries already match control.
+                for (expected, name) in control.iter().enumerate().rev() {
+                    let actual = alternative.stores[..=expected]
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .ok_or_else(|| {
+                            self.error_ranged(
+                                CodegenErrorType::ConflictingNameBindPattern,
+                                p.range(),
+                            )
+                        })?;
+                    if actual != expected {
+                        // CPython moves the prefix through the captured name
+                        // to the end of the prefix through its target index.
+                        // Mirror that on the stack with the same rotations.
+                        let rotations = actual + 1;
+                        alternative.stores[..=expected].rotate_left(rotations);
+                        self.set_source_node(alt.range(), alt.node_index());
+                        for _ in 0..rotations {
+                            self.pattern_helper_rotate(self.node_span(alt), expected + 1);
                         }
                     }
                 }
             }
-            // Emit a jump to the common end label and reset any failure jump targets.
+
             self.set_source_node(alt.range(), alt.node_index());
             emit!(self, PseudoInstruction::Jump { delta: end });
             self.set_source_node(alt.range(), alt.node_index());
-            self.emit_and_reset_fail_pop(pc, self.node_span(alt));
+            self.emit_and_reset_fail_pop(&mut alternative, self.node_span(alt));
         }
-
-        // Restore the original pattern context.
-        *pc = old_pc;
-        // Simulate Py_INCREF on pc.stores.
-        pc.stores = pc.stores.clone();
-        // In C, old_pc.fail_pop is set to NULL to avoid freeing it later.
-        // In Rust, old_pc is a local clone, so we need not worry about that.
 
         // No alternative matched: pop the subject and fail.
         self.set_source_node(p.range(), p.node_index());
@@ -7611,25 +7583,19 @@ impl<'warnings> Compiler<'warnings> {
         // CPython codegen_pattern_or() emits USE_LABEL(c, end).
         self.use_cpython_label_block(end);
 
-        // Adjust the final captures.
-        let n_stores = control.as_ref().unwrap().len();
-        let n_rots = n_stores + 1 + pc.on_top + pc.stores.len();
-        for i in 0..n_stores {
-            // Rotate the capture to its proper place.
+        let rotations = control.len() + 1 + pc.on_top + pc.stores.len();
+        for name in control {
             self.set_source_node(p.range(), p.node_index());
-            self.pattern_helper_rotate(self.node_span(p), n_rots);
-            let name = &control.as_ref().unwrap()[i];
-            // Check for duplicate binding.
-            if pc.stores.contains(name) {
+            self.pattern_helper_rotate(self.node_span(p), rotations);
+            if pc.stores.contains(&name) {
                 return Err(self.error_ranged(
                     CodegenErrorType::DuplicateStore(name.to_string()),
                     p.range(),
                 ));
             }
-            pc.stores.push(name.clone());
+            pc.stores.push(name);
         }
 
-        // Old context and control will be dropped automatically.
         // Finally, pop the copy of the subject.
         self.set_source_node(p.range(), p.node_index());
         emit!(self, Instruction::PopTop);
