@@ -392,7 +392,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         BinaryOperator::FloorDivide | BinaryOperator::InplaceFloorDivide,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().sdiv(a, b)),
+                    ) => JitValue::Int(self.compile_floordiv(a, b)),
                     (
                         BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide,
                         JitValue::Int(a),
@@ -416,7 +416,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         BinaryOperator::Remainder | BinaryOperator::InplaceRemainder,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().srem(a, b)),
+                    ) => JitValue::Int(self.compile_mod(a, b)),
                     (
                         BinaryOperator::Power | BinaryOperator::InplacePower,
                         JitValue::Int(a),
@@ -854,6 +854,51 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let (out, carry) = self.builder.ins().ssub_overflow(a, b);
         self.builder.ins().trapnz(carry, TrapCode::INTEGER_OVERFLOW);
         out
+    }
+
+    /// Used by `compile_floordiv` and `compile_mod`: Cranelift's `sdiv` and
+    /// `srem` follow C semantics. While C rounds towards zero, Python rounds
+    /// towards negative infinity. For `a // b` or `a % b`, the C result needs
+    /// to be adjusted to match the Python result if 1) the remainder of
+    /// `a / b` is non-zero and 2) `a` and `b` differ in sign. Note that the
+    /// passed-in remainder `r` has the same sign as `a`.
+    fn needs_floor_adjust(&mut self, r: Value, b: Value) -> Value {
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+
+        // `r` has the sign of `a`, so this compares the signs of `a` and `b`.
+        // (r ^ b) < 0 is a branch-free sign comparison. The top bit of an i64
+        // is its sign bit, and XOR sets a bit when the two inputs differ
+        // there. So the result's top bit is 1, which makes the value
+        // negative, exactly when r and b have different signs.
+        let signs = self.builder.ins().bxor(r, b);
+        let signs_differ = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+
+        // Both comparisons yield 0 or 1, so a bitwise AND acts as a logical
+        // AND, without a branch.
+        self.builder.ins().band(nonzero, signs_differ)
+    }
+
+    /// Python's `a // b`: `sdiv` rounds toward zero, so step down by one where
+    /// the remainder shows the quotient was rounded up.
+    fn compile_floordiv(&mut self, a: Value, b: Value) -> Value {
+        let q = self.builder.ins().sdiv(a, b);
+        let r = self.builder.ins().srem(a, b);
+        let adjust = self.needs_floor_adjust(r, b);
+        let adjust = self.builder.ins().uextend(types::I64, adjust);
+        self.builder.ins().isub(q, adjust)
+    }
+
+    /// Python's `a % b`: the result takes the divisor's sign, where `srem`'s
+    /// takes the dividend's.
+    fn compile_mod(&mut self, a: Value, b: Value) -> Value {
+        let r = self.builder.ins().srem(a, b);
+        let adjust = self.needs_floor_adjust(r, b);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let step = self.builder.ins().select(adjust, b, zero);
+        self.builder.ins().iadd(r, step)
     }
 
     /// Creates a double–double (DDValue) from a regular f64 constant.
