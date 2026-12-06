@@ -2777,7 +2777,7 @@ impl<'warnings> Compiler<'warnings> {
         stop_at_loop: bool,
         unwind_loc: &mut Option<CompilerSourceSpan>,
     ) -> CompileResult<Option<FBlockInfo>> {
-        let Some(top) = self.current_code_info().fblock.last().cloned() else {
+        let Some(top) = self.current_code_info().fblock.last() else {
             return Ok(None);
         };
         if matches!(top.fb_type, FBlockType::ExceptionGroupHandler) {
@@ -2792,7 +2792,7 @@ impl<'warnings> Compiler<'warnings> {
                 FBlockType::WhileLoop | FBlockType::ForLoop | FBlockType::AsyncForLoop
             )
         {
-            return Ok(Some(top));
+            return Ok(Some(top.clone()));
         }
 
         let copy = self
