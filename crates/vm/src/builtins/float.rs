@@ -13,7 +13,7 @@ use crate::{
         PyComparisonValue,
     },
     protocol::PyNumberMethods,
-    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp},
+    types::{AsNumber, Callable, Comparable, Constructor, PyComparisonOp},
 };
 
 use core::cell::Cell;
@@ -330,17 +330,23 @@ struct RoundArgs {
     ndigits: Option<ArgIndex>,
 }
 
-#[pyclass(
-    flags(BASETYPE, _MATCH_SELF),
-    with(Comparable, Hashable, Constructor, AsNumber)
-)]
+#[pyclass(flags(BASETYPE, _MATCH_SELF), with(Comparable, Constructor, AsNumber))]
 impl Py<PyFloat> {
     #[pymethod]
     #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyFloat>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(hash::hash_float(zelf.to_f64()).unwrap_or_else(|| hash::hash_object_id(zelf.get_id())))
+    }
+
+    #[pymethod]
+    #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyFloat>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -544,13 +550,6 @@ impl Comparable for PyFloat {
             return Ok(PyArithmeticValue::NotImplemented);
         };
         Ok(PyArithmeticValue::Implemented(ret))
-    }
-}
-
-impl Hashable for PyFloat {
-    #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(hash::hash_float(zelf.to_f64()).unwrap_or_else(|| hash::hash_object_id(zelf.get_id())))
     }
 }
 

@@ -16,8 +16,8 @@ use crate::{
     sequence::{OptionalRangeArgs, SequenceExt},
     sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
     types::{
-        AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, SelfIter,
+        AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp,
+        SelfIter,
     },
     utils::collection_repr,
     vm::VirtualMachine,
@@ -574,15 +574,27 @@ impl PyTuple {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, TUPLE_SUBCLASS),
-    with(AsMapping, AsSequence, Hashable, Comparable, Iterable, Constructor )
+    with(AsMapping, AsSequence, Comparable, Iterable, Constructor )
 )]
 impl Py<PyTuple> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = Radium::load(&zelf.hash, Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let hash = tuple_hash(zelf.as_slice(), vm)?;
+        Radium::store(&zelf.hash, hash, Ordering::Relaxed);
+        Ok(hash)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyTuple>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -689,19 +701,6 @@ impl AsSequence for PyTuple {
             ..PySequenceMethods::NOT_IMPLEMENTED
         });
         &AS_SEQUENCE
-    }
-}
-
-impl Hashable for PyTuple {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = Radium::load(&zelf.hash, Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let hash = tuple_hash(zelf.as_slice(), vm)?;
-        Radium::store(&zelf.hash, hash, Ordering::Relaxed);
-        Ok(hash)
     }
 }
 

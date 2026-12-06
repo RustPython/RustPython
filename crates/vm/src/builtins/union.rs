@@ -10,7 +10,7 @@ use crate::{
     function::PyComparisonValue,
     protocol::{PyMappingMethods, PyNumberMethods},
     stdlib::_typing::{TypeAliasType, call_typing_func_object, typing_type_repr},
-    types::{AsMapping, AsNumber, Comparable, GetAttr, Hashable, PyComparisonOp},
+    types::{AsMapping, AsNumber, Comparable, GetAttr, PyComparisonOp},
 };
 use alloc::fmt;
 
@@ -71,15 +71,36 @@ impl PyUnion {
 
 #[pyclass(
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Hashable, Comparable, AsMapping, AsNumber)
+    with(Comparable, AsMapping, AsNumber)
 )]
 impl Py<PyUnion> {
     #[pymethod]
     #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyUnion>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // If there are any unhashable args from creation time, the union is unhashable
+        if let Some(ref unhashable_args) = zelf.unhashable_args {
+            let n = unhashable_args.as_slice().len();
+            // Try to hash each previously unhashable arg to get an error
+            for arg in unhashable_args.as_slice() {
+                arg.hash(vm)?;
+            }
+            // All previously unhashable args somehow became hashable
+            // But still raise an error to maintain consistent hashing
+            return Err(vm.new_type_error(format!("union contains {n} unhashable elements")));
+        }
+
+        Ok(PyFrozenSet::hash_value(&zelf.hashable_args))
+    }
+
+    #[pymethod]
+    #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyUnion>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -402,25 +423,6 @@ impl Comparable for PyUnion {
 
             Ok(PyComparisonValue::Implemented(true))
         })
-    }
-}
-
-impl Hashable for PyUnion {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        // If there are any unhashable args from creation time, the union is unhashable
-        if let Some(ref unhashable_args) = zelf.unhashable_args {
-            let n = unhashable_args.as_slice().len();
-            // Try to hash each previously unhashable arg to get an error
-            for arg in unhashable_args.as_slice() {
-                arg.hash(vm)?;
-            }
-            // All previously unhashable args somehow became hashable
-            // But still raise an error to maintain consistent hashing
-            return Err(vm.new_type_error(format!("union contains {n} unhashable elements")));
-        }
-
-        PyFrozenSet::hash(&zelf.hashable_args, vm)
     }
 }
 

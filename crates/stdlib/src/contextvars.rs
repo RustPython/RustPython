@@ -16,9 +16,7 @@ mod _contextvars {
         },
         function::{FuncArgs, OptionalArg, PyComparisonValue},
         protocol::{PyMappingMethods, PySequenceMethods},
-        types::{
-            AsMapping, AsSequence, Comparable, Constructor, Hashable, Iterable, PyComparisonOp,
-        },
+        types::{AsMapping, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp},
     };
     use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use indexmap::IndexMap;
@@ -398,14 +396,20 @@ mod _contextvars {
         }
     }
 
-    #[pyclass(with(Constructor, Hashable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl ContextVar {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Ok(zelf.hash.load(Ordering::Relaxed))
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -546,13 +550,6 @@ mod _contextvars {
         }
     }
 
-    impl Hashable for ContextVar {
-        #[inline]
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            Ok(zelf.hash.load(Ordering::Relaxed))
-        }
-    }
-
     impl ContextVar {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = zelf.name.as_object().repr(vm)?;
@@ -583,10 +580,7 @@ mod _contextvars {
     impl ContextToken {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -674,10 +668,7 @@ mod _contextvars {
     impl ContextTokenMissing {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

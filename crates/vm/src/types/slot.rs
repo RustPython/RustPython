@@ -2340,7 +2340,14 @@ pub trait GetDescriptor: PyPayload {
     }
 }
 
+/// Legacy adapter for a native `__hash__` slot.
+///
+/// Define a fixed-signature `#[pymethod]` named `__hash__` instead.
+/// For Python-level dispatch from Rust, call `obj.hash(vm)`.
 #[pyclass]
+#[deprecated(
+    note = "Define a fixed-signature #[pymethod] fn __hash__ returning PyResult<PyHash> instead"
+)]
 pub trait Hashable: PyPayload {
     #[inline]
     #[pyslot]

@@ -19,7 +19,7 @@ pub(crate) mod _interpchannels {
         function::{ArgSpec, Either, FuncArgs, PyComparisonValue},
         protocol::{PyNumber, PyNumberMethods},
         stdlib::time::pytime,
-        types::{AsNumber, Constructor, Hashable, PyComparisonOp, PyStructSequence},
+        types::{AsNumber, Constructor, PyComparisonOp, PyStructSequence},
         vm::crossinterp::{Fallback, SharedValue, UnboundOp},
     };
     use alloc::collections::BTreeMap;
@@ -663,13 +663,6 @@ pub(crate) mod _interpchannels {
         }
     }
 
-    impl Hashable for ChannelID {
-        #[inline]
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<rustpython_common::hash::PyHash> {
-            vm.ctx.new_int(zelf.cid).as_object().hash(vm)
-        }
-    }
-
     impl AsNumber for ChannelID {
         fn as_number() -> &'static PyNumberMethods {
             static METHODS: PyNumberMethods = PyNumberMethods {
@@ -687,17 +680,26 @@ pub(crate) mod _interpchannels {
         }
     }
 
-    #[pyclass(
-        with(Hashable, AsNumber),
-        flags(BASETYPE, IMMUTABLETYPE, DISALLOW_INSTANTIATION)
-    )]
+    #[pyclass(with(AsNumber), flags(BASETYPE, IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
     impl Py<ChannelID> {
         #[pymethod]
         #[inline]
+        fn __hash__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<rustpython_common::hash::PyHash> {
+            let zelf = zelf
+                .downcast_ref::<ChannelID>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            vm.ctx.new_int(zelf.cid).as_object().hash(vm)
+        }
+
+        #[pymethod]
+        #[inline]
         fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<ChannelID>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

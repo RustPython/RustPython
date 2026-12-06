@@ -19,7 +19,7 @@ use crate::{
         ArgumentError, FromArgs, FuncArgs, KwArgs, NameChanges, OptionalArg, Param, PosArgs,
     },
     object::{Traverse, TraverseFn},
-    types::{Comparable, Constructor, Hashable},
+    types::{Comparable, Constructor},
 };
 use alloc::fmt;
 use core::{
@@ -1095,55 +1095,6 @@ impl Comparable for PyCode {
     }
 }
 
-impl Hashable for PyCode {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<crate::common::hash::PyHash> {
-        use crate::common::hash::{self, PyHash, PyUHash};
-
-        let code = &zelf.code;
-        let mut hash: PyUHash = 20_221_211;
-        let mut scramble = |value: PyUHash| {
-            hash = (hash ^ value).wrapping_mul(hash::MULTIPLIER as PyUHash);
-        };
-
-        // Hash the retained Python objects in code_hash order: subclass hooks
-        // and exceptions must be observed before reading the instruction stream.
-        for field in [
-            zelf.co_name.as_object(),
-            Self::co_consts(zelf).as_object(),
-            zelf.co_names.as_object(),
-            zelf.co_localsplusnames.as_object(),
-            zelf.co_linetable.as_object(),
-            zelf.co_exceptiontable.as_object(),
-        ] {
-            scramble(field.hash(vm)? as PyUHash);
-        }
-        for value in [
-            code.arg_count as PyUHash,
-            code.posonlyarg_count as PyUHash,
-            code.kwonlyarg_count as PyUHash,
-            code.flags.bits() as PyUHash,
-            code.first_line_number.map_or(0, |n| n.get()) as PyUHash,
-            code.instructions.len() as PyUHash,
-        ] {
-            scramble(value);
-        }
-
-        // Share co_code's original instruction and cache traversal, without hashing
-        // adaptive counters or holding the monitoring lock across Python calls.
-        let monitoring_data = zelf.monitoring_data.lock();
-        let instructions = code.instructions.original_instructions_with(|i, op| {
-            monitoring_data
-                .as_ref()
-                .map_or(op, |data| data.original_opcode(i, op))
-        });
-        for unit in instructions {
-            scramble(u8::from(unit.op) as PyUHash);
-            scramble(u8::from(unit.arg) as PyUHash);
-        }
-        Ok(hash::fix_sentinel(hash as PyHash))
-    }
-}
-
 // Arguments for code object constructor
 #[derive(FromArgs)]
 pub struct PyCodeNewArgs {
@@ -1444,16 +1395,64 @@ impl PyCode {
 
 #[pyclass(
     itemsize = core::mem::size_of::<u16>(),
-    with(Constructor, Comparable, Hashable),
+    with(Constructor, Comparable),
     flags(HAS_WEAKREF)
 )]
 impl Py<PyCode> {
     #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<crate::common::hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyCode>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        use crate::common::hash::{self, PyHash, PyUHash};
+
+        let code = &zelf.code;
+        let mut hash: PyUHash = 20_221_211;
+        let mut scramble = |value: PyUHash| {
+            hash = (hash ^ value).wrapping_mul(hash::MULTIPLIER as PyUHash);
+        };
+
+        // Hash the retained Python objects in code_hash order: subclass hooks
+        // and exceptions must be observed before reading the instruction stream.
+        for field in [
+            zelf.co_name.as_object(),
+            PyCode::co_consts(zelf).as_object(),
+            zelf.co_names.as_object(),
+            zelf.co_localsplusnames.as_object(),
+            zelf.co_linetable.as_object(),
+            zelf.co_exceptiontable.as_object(),
+        ] {
+            scramble(field.hash(vm)? as PyUHash);
+        }
+        for value in [
+            code.arg_count as PyUHash,
+            code.posonlyarg_count as PyUHash,
+            code.kwonlyarg_count as PyUHash,
+            code.flags.bits() as PyUHash,
+            code.first_line_number.map_or(0, |n| n.get()) as PyUHash,
+            code.instructions.len() as PyUHash,
+        ] {
+            scramble(value);
+        }
+
+        // Share co_code's original instruction and cache traversal, without hashing
+        // adaptive counters or holding the monitoring lock across Python calls.
+        let monitoring_data = zelf.monitoring_data.lock();
+        let instructions = code.instructions.original_instructions_with(|i, op| {
+            monitoring_data
+                .as_ref()
+                .map_or(op, |data| data.original_opcode(i, op))
+        });
+        for unit in instructions {
+            scramble(u8::from(unit.op) as PyUHash);
+            scramble(u8::from(unit.arg) as PyUHash);
+        }
+        Ok(hash::fix_sentinel(hash as PyHash))
+    }
+
+    #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyCode>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

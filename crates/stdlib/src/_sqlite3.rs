@@ -77,7 +77,7 @@ mod _sqlite3 {
         sliceable::{SaturatedSliceIter, SliceableSequenceOp},
         types::{
             AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Destructor,
-            Hashable, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+            Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
         },
         utils::ToCString,
     };
@@ -3176,10 +3176,18 @@ mod _sqlite3 {
     }
 
     #[pyclass(
-        with(Constructor, Hashable, Comparable, Iterable, AsMapping, AsSequence),
+        with(Constructor, Comparable, Iterable, AsMapping, AsSequence),
         flags(BASETYPE)
     )]
     impl Row {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Ok(zelf.description.as_object().hash(vm)? | zelf.data.as_object().hash(vm)?)
+        }
+
         #[pymethod]
         fn keys(zelf: &Py<Self>, _vm: &VirtualMachine) -> Vec<PyObjectRef> {
             zelf.description
@@ -3238,12 +3246,6 @@ mod _sqlite3 {
                 .unwrap_or_else(|| vm.ctx.empty_tuple.clone());
 
             Ok(Self { data, description })
-        }
-    }
-
-    impl Hashable for Row {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            Ok(zelf.description.as_object().hash(vm)? | zelf.data.as_object().hash(vm)?)
         }
     }
 

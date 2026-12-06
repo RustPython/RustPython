@@ -9,7 +9,7 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     class::PyClassImpl,
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
-    types::{Callable, Comparable, Constructor, Hashable, Initializer, PyComparisonOp},
+    types::{Callable, Comparable, Constructor, Initializer, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -122,17 +122,36 @@ impl Comparable for PyWeak {
     }
 }
 
-#[pyclass(
-    with(Callable, Comparable, Hashable, Constructor, Initializer),
-    flags(BASETYPE)
-)]
+#[pyclass(with(Callable, Comparable, Constructor, Initializer), flags(BASETYPE))]
 impl Py<PyWeak> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyWeak>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = zelf.hash.load(Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let obj = zelf
+            .upgrade()
+            .ok_or_else(|| vm.new_type_error("weak object has gone away"))?;
+        let result = obj.hash(vm).map(hash::fix_sentinel);
+        // A recursive hash may have filled the cache. The outer call still
+        // replaces it, or clears it on failure, before releasing the referent.
+        zelf.hash.store(
+            result.as_ref().copied().unwrap_or(hash::SENTINEL),
+            Ordering::Relaxed,
+        );
+        result
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyWeak>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -151,26 +170,6 @@ impl Py<PyWeak> {
         vm: &VirtualMachine,
     ) -> PyResult<PyGenericAlias> {
         PyGenericAlias::from_args(cls, object, vm)
-    }
-}
-
-impl Hashable for PyWeak {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = zelf.hash.load(Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let obj = zelf
-            .upgrade()
-            .ok_or_else(|| vm.new_type_error("weak object has gone away"))?;
-        let result = obj.hash(vm).map(hash::fix_sentinel);
-        // A recursive hash may have filled the cache. The outer call still
-        // replaces it, or clears it on failure, before releasing the referent.
-        zelf.hash.store(
-            result.as_ref().copied().unwrap_or(hash::SENTINEL),
-            Ordering::Relaxed,
-        );
-        result
     }
 }
 

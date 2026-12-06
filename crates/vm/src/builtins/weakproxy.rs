@@ -4,12 +4,11 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     atomic_func,
     class::PyClassImpl,
-    common::hash::PyHash,
     function::{Either, FuncArgs, PyArithmeticValue, PyComparisonValue, PySetterValue},
     protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     types::{
-        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, GetAttr, Hashable,
-        IterNext, Iterable, PyComparisonOp, SetAttr,
+        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, GetAttr, IterNext,
+        Iterable, PyComparisonOp, SetAttr,
     },
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
@@ -179,10 +178,7 @@ impl Comparable for PyWeakProxy {
 impl Py<PyWeakProxy> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyWeakProxy>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -434,10 +430,4 @@ impl PyWeakProxy {
 pub(crate) fn init(context: &'static Context) {
     PyWeakProxy::extend_class(context, context.types.weakproxy_type);
     PyWeakCallableProxy::extend_class(context, context.types.weakcallableproxy_type);
-}
-
-impl Hashable for PyWeakProxy {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        zelf.try_upgrade(vm)?.hash(vm)
-    }
 }

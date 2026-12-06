@@ -15,7 +15,7 @@ mod _sre {
         function::{ArgCallable, DefaultRepr, PosArgs, PyComparisonValue},
         protocol::{BufferFlags, PyBuffer, PyCallable, PyMappingMethods},
         stdlib::sys,
-        types::{AsMapping, Comparable, Hashable},
+        types::{AsMapping, Comparable},
     };
     use core::str;
     use crossbeam_utils::atomic::AtomicCell;
@@ -603,16 +603,26 @@ mod _sre {
 
     #[pyclass(
         itemsize = core::mem::size_of::<u32>(),
-        with(Hashable, Comparable ),
+        with(Comparable ),
         flags(HAS_WEAKREF)
     )]
     impl Py<Pattern> {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Pattern>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let hash = zelf.pattern.hash(vm)?;
+            let (_, code, _) = unsafe { zelf.code.align_to::<u8>() };
+            let hash = hash ^ crate::vm::hash_secret().hash_bytes(code);
+            let hash = hash ^ (zelf.flags as PyHash);
+            let hash = hash ^ (zelf.isbytes as PyHash);
+            Ok(hash)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Pattern>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -850,17 +860,6 @@ mod _sre {
         }
     }
 
-    impl Hashable for Pattern {
-        fn hash(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let hash = zelf.pattern.hash(vm)?;
-            let (_, code, _) = unsafe { zelf.code.align_to::<u8>() };
-            let hash = hash ^ crate::vm::hash_secret().hash_bytes(code);
-            let hash = hash ^ (zelf.flags as PyHash);
-            let hash = hash ^ (zelf.isbytes as PyHash);
-            Ok(hash)
-        }
-    }
-
     impl Comparable for Pattern {
         fn cmp(
             zelf: &crate::Py<Self>,
@@ -1066,10 +1065,7 @@ mod _sre {
     impl Py<Match> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Match>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

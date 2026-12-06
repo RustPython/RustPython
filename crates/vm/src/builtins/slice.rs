@@ -12,13 +12,13 @@ use crate::{
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
     iter::PyExactSizeIterator,
     sliceable::SaturatedSlice,
-    types::{Comparable, Constructor, Hashable, PyComparisonOp},
+    types::{Comparable, Constructor, PyComparisonOp},
     utils::collection_repr,
 };
 use malachite_bigint::{BigInt, ToBigInt};
 use num_traits::{One, Signed, Zero};
 
-#[pyclass(module = false, name = "slice", unhashable = true, traverse = "manual")]
+#[pyclass(module = false, name = "slice", traverse = "manual")]
 #[derive(Debug)]
 pub struct PySlice {
     #[pymember]
@@ -201,14 +201,54 @@ impl PySlice {
     }
 }
 
-#[pyclass(with(Comparable, Hashable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Comparable), flags(IMMUTABLETYPE))]
 impl Py<PySlice> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PySlice>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        const XXPRIME_1: PyUHash = if cfg!(target_pointer_width = "64") {
+            11400714785074694791u64 as PyUHash
+        } else {
+            2654435761
+        };
+        const XXPRIME_2: PyUHash = if cfg!(target_pointer_width = "64") {
+            14029467366897019727u64 as PyUHash
+        } else {
+            2246822519
+        };
+        const XXPRIME_5: PyUHash = if cfg!(target_pointer_width = "64") {
+            2870177450012600261u64 as PyUHash
+        } else {
+            374761393
+        };
+        const ROTATE: u32 = if cfg!(target_pointer_width = "64") {
+            31
+        } else {
+            13
+        };
+
+        let mut acc = XXPRIME_5;
+        for part in &[zelf.start_ref(vm), &zelf.stop, zelf.step_ref(vm)] {
+            let lane = part.hash(vm)? as PyUHash;
+            if lane == u64::MAX as PyUHash {
+                return Ok(-1 as PyHash);
+            }
+            acc = acc.wrapping_add(lane.wrapping_mul(XXPRIME_2));
+            acc = acc.rotate_left(ROTATE);
+            acc = acc.wrapping_mul(XXPRIME_1);
+        }
+        if acc == u64::MAX as PyUHash {
+            return Ok(1546275796 as PyHash);
+        }
+        Ok(acc as PyHash)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PySlice>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -285,47 +325,6 @@ impl Py<PySlice> {
 impl Py<PySlice> {
     pub fn to_saturated(&self, vm: &VirtualMachine) -> PyResult<SaturatedSlice> {
         SaturatedSlice::with_slice(self, vm)
-    }
-}
-
-impl Hashable for PySlice {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        const XXPRIME_1: PyUHash = if cfg!(target_pointer_width = "64") {
-            11400714785074694791u64 as PyUHash
-        } else {
-            2654435761
-        };
-        const XXPRIME_2: PyUHash = if cfg!(target_pointer_width = "64") {
-            14029467366897019727u64 as PyUHash
-        } else {
-            2246822519
-        };
-        const XXPRIME_5: PyUHash = if cfg!(target_pointer_width = "64") {
-            2870177450012600261u64 as PyUHash
-        } else {
-            374761393
-        };
-        const ROTATE: u32 = if cfg!(target_pointer_width = "64") {
-            31
-        } else {
-            13
-        };
-
-        let mut acc = XXPRIME_5;
-        for part in &[zelf.start_ref(vm), &zelf.stop, zelf.step_ref(vm)] {
-            let lane = part.hash(vm)? as PyUHash;
-            if lane == u64::MAX as PyUHash {
-                return Ok(-1 as PyHash);
-            }
-            acc = acc.wrapping_add(lane.wrapping_mul(XXPRIME_2));
-            acc = acc.rotate_left(ROTATE);
-            acc = acc.wrapping_mul(XXPRIME_1);
-        }
-        if acc == u64::MAX as PyUHash {
-            return Ok(1546275796 as PyHash);
-        }
-        Ok(acc as PyHash)
     }
 }
 
@@ -409,10 +408,7 @@ impl Constructor for PyEllipsis {
 impl Py<PyEllipsis> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyEllipsis>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

@@ -19,7 +19,7 @@ use crate::{
     recursion::ReprGuard,
     types::{
         AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, DefaultConstructor,
-        Hashable, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+        Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -873,10 +873,7 @@ impl PyDict {
 impl PyDict {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1525,7 +1522,6 @@ impl Constructor for PyFrozenDict {
         Py,
         PyRef,
         Constructor,
-        Hashable,
         Comparable,
         Iterable,
         AsMapping,
@@ -1536,11 +1532,32 @@ impl Constructor for PyFrozenDict {
 )]
 impl PyFrozenDict {
     #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = zelf.hash.load(Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
+        let mut position = 0;
+        while let Some((next, _key, value, key_hash)) =
+            zelf.dict.entries.next_entry_with_hash(position)
+        {
+            position = next;
+            // next_entry releases the table lock before invoking arbitrary Python __hash__.
+            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
+            hasher.add(pair_hash);
+        }
+        let result = hasher.finish();
+        zelf.hash.store(result, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1697,27 +1714,6 @@ impl Comparable for PyFrozenDict {
                 .compare_entries(other.as_dict(), PyComparisonOp::Eq, true, vm),
             None => Ok(PyComparisonValue::NotImplemented),
         })
-    }
-}
-impl Hashable for PyFrozenDict {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = zelf.hash.load(Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
-        let mut position = 0;
-        while let Some((next, _key, value, key_hash)) =
-            zelf.dict.entries.next_entry_with_hash(position)
-        {
-            position = next;
-            // next_entry releases the table lock before invoking arbitrary Python __hash__.
-            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
-            hasher.add(pair_hash);
-        }
-        let result = hasher.finish();
-        zelf.hash.store(result, Ordering::Relaxed);
-        Ok(result)
     }
 }
 impl PyFrozenDict {
@@ -2235,10 +2231,7 @@ impl ViewSetOps for PyDictKeys {}
 impl PyDictKeys {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2303,10 +2296,7 @@ impl ViewSetOps for PyDictItems {}
 impl PyDictItems {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2377,10 +2367,7 @@ impl AsNumber for PyDictItems {
 impl PyDictValues {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
