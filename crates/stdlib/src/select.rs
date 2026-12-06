@@ -864,9 +864,13 @@ mod decl {
                 vm: &::rustpython_vm::VirtualMachine,
             ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
                 let zelf = zelf
-                    .downcast_ref::<PyKevent>()
+                    .downcast_ref::<Self>()
                     .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-                Ok(vm.ctx.new_str(PyKevent::repr_str(zelf, vm)?))
+                let e = zelf.event();
+                Ok(vm.ctx.new_str(format!(
+                    "<select.kevent ident={} filter={} flags=0x{:x} fflags=0x{:x} data=0x{:x} udata={:p}>",
+                    e.ident, e.filter, e.flags, e.fflags, e.data, e.udata as *const (),
+                )))
             }
 
             pub(super) fn event(&self) -> host_select::kqueue::Event {
@@ -911,16 +915,6 @@ mod decl {
                     .then_with(|| a.data.cmp(&b.data))
                     .then_with(|| a.udata.cmp(&b.udata));
                 Ok(PyComparisonValue::Implemented(op.eval_ord(ord)))
-            }
-        }
-
-        impl PyKevent {
-            fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-                let e = zelf.event();
-                Ok(format!(
-                    "<select.kevent ident={} filter={} flags=0x{:x} fflags=0x{:x} data=0x{:x} udata={:p}>",
-                    e.ident, e.filter, e.flags, e.fflags, e.data, e.udata as *const (),
-                ))
             }
         }
 
