@@ -73,9 +73,9 @@ impl PyCoroutine {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyCoroutine>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCoroutine::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
     }
 }
 
@@ -185,8 +185,8 @@ impl Py<PyCoroutine> {
 
 impl PyCoroutine {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 

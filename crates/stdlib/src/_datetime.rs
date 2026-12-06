@@ -867,7 +867,7 @@ mod _datetime {
     }
 
     impl PyDelta {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let mut args = Vec::new();
             if zelf.days != 0 {
                 args.push(format!("days={}", zelf.days));
@@ -883,7 +883,7 @@ mod _datetime {
             } else {
                 args.join(", ")
             };
-            Ok(format!("{}({args})", type_name(zelf.as_object())))
+            format!("{}({args})", type_name(zelf.as_object()))
         }
     }
 
@@ -896,9 +896,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyDelta>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyDelta::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pymethod]
@@ -1970,9 +1970,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyDate>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyDate::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pyclassmethod]
@@ -2294,14 +2294,14 @@ mod _datetime {
     }
 
     impl PyDate {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "{}({}, {}, {})",
                 type_name(zelf.as_object()),
                 zelf.year,
                 zelf.month,
                 zelf.day
-            ))
+            )
         }
     }
 
@@ -2362,9 +2362,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyIsoCalendarDate>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyIsoCalendarDate::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
         }
 
         #[pygetset]
@@ -2621,9 +2621,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyTimeZone>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyTimeZone::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
         }
 
         #[pymethod]
@@ -2968,9 +2968,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyTime>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyTime::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
         }
 
         #[pyclassmethod]
@@ -3827,9 +3827,9 @@ mod _datetime {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyDateTime>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyDateTime::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
         }
 
         #[pyclassmethod]

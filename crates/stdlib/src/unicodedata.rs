@@ -132,9 +132,9 @@ mod unicodedata {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<Segment>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(Segment::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pygetset]
@@ -155,8 +155,8 @@ mod unicodedata {
 
     impl Segment {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<Segment {}:{}>", zelf.start, zelf.end))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<Segment {}:{}>", zelf.start, zelf.end)
         }
     }
 

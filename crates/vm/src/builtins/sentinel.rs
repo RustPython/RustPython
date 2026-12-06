@@ -88,9 +88,9 @@ impl PySentinel {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PySentinel>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PySentinel::repr(zelf, vm)
+        Ok(Self::repr(zelf, vm))
     }
 
     #[pymethod]
@@ -110,8 +110,8 @@ impl PySentinel {
 }
 
 impl PySentinel {
-    fn repr(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(zelf.repr.as_ref().unwrap_or(&zelf.name).clone())
+    fn repr(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyStrRef {
+        zelf.repr.as_ref().unwrap_or(&zelf.name).clone()
     }
 }
 

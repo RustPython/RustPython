@@ -145,7 +145,7 @@ impl Py<PyMethodDescriptor> {
         let zelf = zelf
             .downcast_ref::<PyMethodDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyMethodDescriptor::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyMethodDescriptor::repr_str(zelf, vm)))
     }
 
     #[pygetset]
@@ -179,12 +179,12 @@ impl Py<PyMethodDescriptor> {
 
 impl PyMethodDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method '{}' of '{}' objects>",
             zelf.method.name,
             zelf.common.typ.slot_name()
-        ))
+        )
     }
 }
 
@@ -305,7 +305,7 @@ impl Py<PyClassMethodDescriptor> {
         let zelf = zelf
             .downcast_ref::<PyClassMethodDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyClassMethodDescriptor::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyClassMethodDescriptor::repr_str(zelf, vm)))
     }
 
     #[pygetset]
@@ -327,12 +327,12 @@ impl Py<PyClassMethodDescriptor> {
 
 impl PyClassMethodDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method '{}' of '{}' objects>",
             zelf.method.name,
             zelf.common.typ.name()
-        ))
+        )
     }
 }
 
@@ -867,7 +867,7 @@ impl Py<PyMemberDescriptor> {
         let zelf = zelf
             .downcast_ref::<PyMemberDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyMemberDescriptor::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyMemberDescriptor::repr_str(zelf, vm)))
     }
 
     #[pygetset]
@@ -1545,12 +1545,12 @@ fn member_ulonglong_value(
 
 impl PyMemberDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<member '{}' of '{}' objects>",
             zelf.common.name,
             zelf.common.typ.slot_name(),
-        ))
+        )
     }
 }
 
@@ -2124,7 +2124,7 @@ impl Py<PyWrapper> {
         let zelf = zelf
             .downcast_ref::<PyWrapper>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyWrapper::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyWrapper::repr_str(zelf, vm)))
     }
 
     #[pymethod]
@@ -2162,12 +2162,12 @@ impl Py<PyWrapper> {
 
 impl PyWrapper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<slot wrapper '{}' of '{}' objects>",
             zelf.name.as_str(),
             zelf.typ.name()
-        ))
+        )
     }
 }
 
@@ -2217,7 +2217,7 @@ impl Py<PyMethodWrapper> {
         let zelf = zelf
             .downcast_ref::<PyMethodWrapper>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyMethodWrapper::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyMethodWrapper::repr_str(zelf, vm)))
     }
 
     #[pygetset]
@@ -2272,13 +2272,13 @@ impl Py<PyMethodWrapper> {
 
 impl PyMethodWrapper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method-wrapper '{}' of {} object at {:#x}>",
             zelf.wrapper.name.as_str(),
             zelf.obj.class().name(),
             zelf.obj.get_id()
-        ))
+        )
     }
 }
 

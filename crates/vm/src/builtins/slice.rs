@@ -416,7 +416,7 @@ impl Py<PyEllipsis> {
         let zelf = zelf
             .downcast_ref::<PyEllipsis>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyEllipsis::repr(zelf, vm)
+        Ok(PyEllipsis::repr(zelf, vm))
     }
 
     #[pymethod]
@@ -427,8 +427,8 @@ impl Py<PyEllipsis> {
 
 impl PyEllipsis {
     #[inline]
-    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(vm.ctx.names.Ellipsis.to_owned())
+    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
+        vm.ctx.names.Ellipsis.to_owned()
     }
 }
 

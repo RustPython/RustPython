@@ -266,7 +266,7 @@ mod _symtable {
             let zelf = zelf
                 .downcast_ref::<PySymbolTable>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PySymbolTable::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(PySymbolTable::repr_str(zelf, vm)))
         }
 
         #[pygetset]
@@ -329,14 +329,14 @@ mod _symtable {
 
     impl PySymbolTable {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+            format!(
                 "<{} {}({}), line {}>",
                 Self::class(&vm.ctx).name(),
                 zelf.symtable.name,
                 zelf.id(),
                 zelf.symtable.line_number
-            ))
+            )
         }
     }
 }

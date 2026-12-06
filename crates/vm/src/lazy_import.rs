@@ -229,7 +229,7 @@ impl Py<PyLazyImport> {
         let zelf = zelf
             .downcast_ref::<PyLazyImport>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyLazyImport::repr_wtf8(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyLazyImport::repr_wtf8(zelf, vm)))
     }
 
     /// Resolve this import and return its value without changing a containing dictionary.
@@ -261,8 +261,8 @@ impl GetAttr for PyLazyImport {
 }
 
 impl PyLazyImport {
-    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        Ok(wtf8_concat!("<lazy_import '", zelf.display_name(), "'>"))
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+        wtf8_concat!("<lazy_import '", zelf.display_name(), "'>")
     }
 }
 

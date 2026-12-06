@@ -226,7 +226,7 @@ mod _functools {
             let zelf = zelf
                 .downcast_ref::<PyPlaceholderType>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyPlaceholderType::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(PyPlaceholderType::repr_str(zelf, vm)))
         }
 
         #[pymethod]
@@ -242,8 +242,8 @@ mod _functools {
 
     impl PyPlaceholderType {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("Placeholder".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "Placeholder".to_owned()
         }
     }
 
@@ -295,9 +295,9 @@ mod _functools {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyPartial>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyPartial::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
 
         #[pyslot]

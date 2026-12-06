@@ -130,7 +130,7 @@ impl Py<PyGetSet> {
         let zelf = zelf
             .downcast_ref::<PyGetSet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyGetSet::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyGetSet::repr_str(zelf, vm)))
     }
 
     // Descriptor methods
@@ -167,17 +167,17 @@ impl Py<PyGetSet> {
 
 impl PyGetSet {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
         let class = &zelf.class;
         // Special case for object type
         if class.is(vm.ctx.types.object_type) {
-            Ok(format!("<attribute '{}'>", zelf.name.as_str()))
+            format!("<attribute '{}'>", zelf.name.as_str())
         } else {
-            Ok(format!(
+            format!(
                 "<attribute '{}' of '{}' objects>",
                 zelf.name.as_str(),
                 class.name()
-            ))
+            )
         }
     }
 }

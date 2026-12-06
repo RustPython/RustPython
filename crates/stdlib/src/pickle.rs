@@ -98,9 +98,9 @@ mod _pickle {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyPickleBuffer>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyPickleBuffer::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         fn get(&self, vm: &VirtualMachine) -> PyResult<PyBuffer> {
@@ -138,8 +138,8 @@ mod _pickle {
     }
 
     impl PyPickleBuffer {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<PickleBuffer object at {:#x}>", zelf.get_id()))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<PickleBuffer object at {:#x}>", zelf.get_id())
         }
     }
 

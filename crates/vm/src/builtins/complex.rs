@@ -447,7 +447,7 @@ impl Py<PyComplex> {
         let zelf = zelf
             .downcast_ref::<PyComplex>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyComplex::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyComplex::repr_str(zelf, vm)))
     }
 
     #[pymethod]
@@ -654,11 +654,11 @@ impl AsNumber for PyComplex {
 
 impl PyComplex {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         // TODO: when you fix this, move it to rustpython_common::complex::repr and update
         //       ast/src/unparse.rs + impl Display for Constant in ast/src/constant.rs
         let Complex64 { re, im } = zelf.as_complex();
-        Ok(rustpython_literal::complex::to_string(re, im))
+        rustpython_literal::complex::to_string(re, im)
     }
 }
 

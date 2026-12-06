@@ -219,9 +219,9 @@ impl PySuper {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PySuper>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PySuper::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
     }
 
     #[extend_class]
@@ -315,20 +315,19 @@ impl GetDescriptor for PySuper {
 
 impl PySuper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let type_name = match zelf.typ.load_owned() {
             Some(ty) => ty.slot_name().to_owned(),
             None => "NULL".to_owned(),
         };
-        let repr = match zelf.obj_type.load_owned() {
+        match zelf.obj_type.load_owned() {
             Some(ty) => format!(
                 "<super: <class '{}'>, <{} object>>",
                 type_name,
                 ty.slot_name()
             ),
             None => format!("<super: <class '{type_name}'>, NULL>"),
-        };
-        Ok(repr)
+        }
     }
 }
 

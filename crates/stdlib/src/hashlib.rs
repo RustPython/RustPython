@@ -639,9 +639,9 @@ pub(crate) mod _hashlib {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyHmac>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyHmac::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pyslot]
@@ -691,11 +691,11 @@ pub(crate) mod _hashlib {
     }
 
     impl PyHmac {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} HMAC object @ {:#x}>",
                 zelf.algo_name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 
@@ -759,9 +759,9 @@ pub(crate) mod _hashlib {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyHasher>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyHasher::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         fn new(name: &str, ctx: HashCtx, digest_size: usize) -> Self {
@@ -840,11 +840,11 @@ pub(crate) mod _hashlib {
     }
 
     impl PyHasher {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} _hashlib.HASH object @ {:#x}>",
                 zelf.name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 
@@ -871,9 +871,9 @@ pub(crate) mod _hashlib {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyHasherXof>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyHasherXof::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         fn new(name: &str, ctx: HashCtx) -> Self {
@@ -955,11 +955,11 @@ pub(crate) mod _hashlib {
     }
 
     impl PyHasherXof {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} _hashlib.HASHXOF object @ {:#x}>",
                 zelf.name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 

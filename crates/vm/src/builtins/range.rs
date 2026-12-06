@@ -297,9 +297,14 @@ impl PyRange {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyRange>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyRange::repr_str(zelf, vm)?))
+        let repr = if zelf.step.as_bigint().is_one() {
+            format!("range({}, {})", zelf.start, zelf.stop)
+        } else {
+            format!("range({}, {}, {})", zelf.start, zelf.stop, zelf.step)
+        };
+        Ok(vm.ctx.new_str(repr))
     }
 }
 
@@ -508,18 +513,6 @@ impl Comparable for PyRange {
 impl Iterable for PyRange {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(zelf.iterator(false, vm))
-    }
-}
-
-impl PyRange {
-    #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        let repr = if zelf.step.as_bigint().is_one() {
-            format!("range({}, {})", zelf.start, zelf.stop)
-        } else {
-            format!("range({}, {}, {})", zelf.start, zelf.stop, zelf.step)
-        };
-        Ok(repr)
     }
 }
 

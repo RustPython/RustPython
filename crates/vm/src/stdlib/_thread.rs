@@ -321,7 +321,7 @@ pub(crate) mod _thread {
             let zelf = zelf
                 .downcast_ref::<RLock>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(RLock::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(RLock::repr_str(zelf, vm)))
         }
 
         #[pyslot]
@@ -461,20 +461,20 @@ pub(crate) mod _thread {
 
     impl RLock {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let count = zelf.count.load(core::sync::atomic::Ordering::Relaxed);
             let status = if zelf.mu.is_locked() {
                 "locked"
             } else {
                 "unlocked"
             };
-            Ok(format!(
+            format!(
                 "<{} {} object count={} at {:#x}>",
                 status,
                 zelf.class().name(),
                 count,
                 zelf.get_id()
-            ))
+            )
         }
     }
 
@@ -1990,7 +1990,7 @@ pub(crate) mod _thread {
             let zelf = zelf
                 .downcast_ref::<ThreadHandle>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ThreadHandle::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(ThreadHandle::repr_str(zelf, vm)))
         }
 
         #[pygetset]
@@ -2043,12 +2043,9 @@ pub(crate) mod _thread {
     }
 
     impl ThreadHandle {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let ident = zelf.inner.lock().ident;
-            Ok(format!(
-                "<{} object: ident={ident}>",
-                zelf.class().slot_name()
-            ))
+            format!("<{} object: ident={ident}>", zelf.class().slot_name())
         }
     }
 

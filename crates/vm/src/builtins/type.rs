@@ -2435,9 +2435,9 @@ impl PyType {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyType>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyType::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
     }
 }
 
@@ -4001,7 +4001,7 @@ impl AsNumber for PyType {
 
 impl PyType {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
         // A missing `__module__` is not an error here.
         let module = zelf.__module__(vm).ok();
         let module = module
@@ -4009,7 +4009,7 @@ impl PyType {
             .and_then(|m| m.downcast_ref::<PyStr>())
             .map(|m| m.as_wtf8());
 
-        let repr = match module {
+        match module {
             Some(module) if module != "builtins" => {
                 let qualname = zelf.__qualname__(vm);
                 let qualname = qualname.downcast_ref::<PyStr>().map(|n| n.as_wtf8());
@@ -4018,8 +4018,7 @@ impl PyType {
                 format!("<class '{module}.{qualname}'>")
             }
             _ => format!("<class '{}'>", zelf.slot_name()),
-        };
-        Ok(repr)
+        }
     }
 }
 

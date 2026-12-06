@@ -344,7 +344,7 @@ impl Py<PyFloat> {
         let zelf = zelf
             .downcast_ref::<PyFloat>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyFloat::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyFloat::repr_str(zelf, vm)))
     }
 
     #[pymethod]
@@ -601,8 +601,8 @@ impl AsNumber for PyFloat {
 
 impl PyFloat {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(crate::literal::float::to_string(zelf.to_f64()))
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        crate::literal::float::to_string(zelf.to_f64())
     }
 }
 

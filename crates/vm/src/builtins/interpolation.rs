@@ -131,9 +131,9 @@ impl PyInterpolation {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyInterpolation>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyInterpolation::repr_wtf8(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
     }
 
     #[pyattr]

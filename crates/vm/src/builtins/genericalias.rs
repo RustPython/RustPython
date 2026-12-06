@@ -753,7 +753,7 @@ impl Py<PyGenericAliasIterator> {
         let zelf = zelf
             .downcast_ref::<PyGenericAliasIterator>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyGenericAliasIterator::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyGenericAliasIterator::repr_str(zelf, vm)))
     }
 
     #[pymethod]
@@ -773,8 +773,8 @@ impl Py<PyGenericAliasIterator> {
 }
 
 impl PyGenericAliasIterator {
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok("<generic_alias_iterator>".to_owned())
+    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        "<generic_alias_iterator>".to_owned()
     }
 }
 

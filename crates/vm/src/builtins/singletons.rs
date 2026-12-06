@@ -62,16 +62,16 @@ impl PyNone {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyNone>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyNone::repr(zelf, vm)
+        Ok(Self::repr(zelf, vm))
     }
 }
 
 impl PyNone {
     #[inline]
-    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(vm.ctx.names.None.to_owned())
+    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
+        vm.ctx.names.None.to_owned()
     }
 }
 
@@ -140,7 +140,7 @@ impl Py<PyNotImplemented> {
         let zelf = zelf
             .downcast_ref::<PyNotImplemented>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyNotImplemented::repr(zelf, vm)
+        Ok(PyNotImplemented::repr(zelf, vm))
     }
 
     #[pymethod]
@@ -163,8 +163,8 @@ impl AsNumber for PyNotImplemented {
 
 impl PyNotImplemented {
     #[inline]
-    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(vm.ctx.names.NotImplemented.to_owned())
+    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
+        vm.ctx.names.NotImplemented.to_owned()
     }
 }
 

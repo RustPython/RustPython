@@ -1012,7 +1012,7 @@ impl Py<PyFunction> {
         let zelf = zelf
             .downcast_ref::<PyFunction>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyFunction::repr_wtf8(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyFunction::repr_wtf8(zelf, vm)))
     }
 
     #[pygetset]
@@ -1346,13 +1346,13 @@ impl Callable for PyFunction {
 
 impl PyFunction {
     #[inline]
-    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
         let qualname = zelf.__qualname__();
-        Ok(wtf8_concat!(
+        wtf8_concat!(
             "<function ",
             qualname.as_wtf8(),
             format!(" at {:#x}>", zelf.get_id()),
-        ))
+        )
     }
 }
 
@@ -1740,7 +1740,7 @@ impl Py<PyCell> {
         let zelf = zelf
             .downcast_ref::<PyCell>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCell::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyCell::repr_str(zelf, vm)))
     }
 
     #[pyslot]
@@ -1784,9 +1784,9 @@ impl Py<PyCell> {
 
 impl PyCell {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let id = zelf.get_id();
-        Ok(match zelf.get() {
+        match zelf.get() {
             Some(value) => {
                 let type_name = value.class().slot_name();
                 // CPython renders the type name with "%.80s", which reads at
@@ -1802,7 +1802,7 @@ impl PyCell {
                 )
             }
             None => format!("<cell at {id:#x}: empty>"),
-        })
+        }
     }
 }
 

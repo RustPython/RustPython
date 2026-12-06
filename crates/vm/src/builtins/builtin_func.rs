@@ -119,20 +119,20 @@ impl Comparable for PyNativeFunction {
 // meth_repr in CPython
 impl PyNativeFunction {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
         if let Some(bound) = zelf
             .zelf
             .as_deref()
             .filter(|b| !b.class().is_subtype(vm.ctx.types.module_type))
         {
-            Ok(format!(
+            format!(
                 "<built-in method {} of {} object at {:#x}>",
                 zelf.value.name,
                 bound.class().name(),
                 bound.get_id()
-            ))
+            )
         } else {
-            Ok(format!("<built-in function {}>", zelf.value.name))
+            format!("<built-in function {}>", zelf.value.name)
         }
     }
 }
@@ -146,9 +146,9 @@ impl PyNativeFunction {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyNativeFunction>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyNativeFunction::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
     }
 
     #[pygetset]

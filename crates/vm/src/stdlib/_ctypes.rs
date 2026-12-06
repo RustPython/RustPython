@@ -148,7 +148,7 @@ pub(crate) mod _ctypes {
 
     impl CArgObject {
         // PyCArg_repr - use tag and value fields directly
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             use rustpython_host_env::ctypes::{FfiValue, ffi_value_from_type_code};
 
             let tag_char = zelf.tag as char;
@@ -177,7 +177,7 @@ pub(crate) mod _ctypes {
                         FfiValue::I64(v) => v,
                         _ => 0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({n})>"))
+                    format!("<cparam '{tag_char}' ({n})>")
                 }
                 b'B' | b'H' | b'I' | b'L' | b'Q' => {
                     // Unsigned integers
@@ -188,7 +188,7 @@ pub(crate) mod _ctypes {
                         FfiValue::U64(v) => v,
                         _ => 0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({n})>"))
+                    format!("<cparam '{tag_char}' ({n})>")
                 }
                 b'f' => {
                     let v = match ffi_val {
@@ -196,7 +196,7 @@ pub(crate) mod _ctypes {
                         _ => 0.0,
                     };
                     let v = crate::literal::float::to_string(v);
-                    Ok(format!("<cparam '{tag_char}' ({v})>"))
+                    format!("<cparam '{tag_char}' ({v})>")
                 }
                 b'd' => {
                     let v = match ffi_val {
@@ -205,7 +205,7 @@ pub(crate) mod _ctypes {
                         _ => 0.0,
                     };
                     let v = crate::literal::float::to_string(v);
-                    Ok(format!("<cparam '{tag_char}' ({v})>"))
+                    format!("<cparam '{tag_char}' ({v})>")
                 }
                 b'c' => {
                     // c_char - single byte
@@ -215,9 +215,9 @@ pub(crate) mod _ctypes {
                         _ => 0,
                     };
                     if is_literal_char(byte) {
-                        Ok(format!("<cparam '{}' ('{}')>", tag_char, byte as char))
+                        format!("<cparam '{}' ('{}')>", tag_char, byte as char)
                     } else {
-                        Ok(format!("<cparam '{tag_char}' ('\\x{byte:02x}')>"))
+                        format!("<cparam '{tag_char}' ('\\x{byte:02x}')>")
                     }
                 }
                 b'z' | b'Z' | b'P' => {
@@ -227,18 +227,18 @@ pub(crate) mod _ctypes {
                         _ => 0,
                     };
                     if ptr == 0 {
-                        Ok(format!("<cparam '{tag_char}' (nil)>"))
+                        format!("<cparam '{tag_char}' (nil)>")
                     } else {
-                        Ok(format!("<cparam '{tag_char}' ({ptr:#x})>"))
+                        format!("<cparam '{tag_char}' ({ptr:#x})>")
                     }
                 }
                 _ => {
                     // Default fallback
                     let addr = zelf.get_id();
                     if is_literal_char(zelf.tag) {
-                        Ok(format!("<cparam '{tag_char}' at {addr:#x}>"))
+                        format!("<cparam '{tag_char}' at {addr:#x}>")
                     } else {
-                        Ok(format!("<cparam {:#04x} at {:#x}>", zelf.tag, addr))
+                        format!("<cparam {:#04x} at {:#x}>", zelf.tag, addr)
                     }
                 }
             }
@@ -256,7 +256,7 @@ pub(crate) mod _ctypes {
             let zelf = zelf
                 .downcast_ref::<CArgObject>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(CArgObject::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(CArgObject::repr_str(zelf, vm)))
         }
 
         #[pygetset]

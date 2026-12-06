@@ -137,7 +137,7 @@ impl Py<PyAsyncGen> {
         let zelf = zelf
             .downcast_ref::<PyAsyncGen>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyAsyncGen::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyAsyncGen::repr_str(zelf, vm)))
     }
 
     #[pygetset]
@@ -267,8 +267,8 @@ impl PyRef<PyAsyncGen> {
 
 impl PyAsyncGen {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 

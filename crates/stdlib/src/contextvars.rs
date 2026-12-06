@@ -407,9 +407,9 @@ mod _contextvars {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<ContextVar>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ContextVar::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
 
         #[pymethod]
@@ -588,9 +588,9 @@ mod _contextvars {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<ContextToken>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ContextToken::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
 
         #[pyattr(name = "MISSING")]
@@ -679,15 +679,15 @@ mod _contextvars {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<ContextTokenMissing>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ContextTokenMissing::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
     }
 
     impl ContextTokenMissing {
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<Token.MISSING>".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "<Token.MISSING>".to_owned()
         }
     }
 

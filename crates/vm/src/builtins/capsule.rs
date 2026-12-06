@@ -32,9 +32,9 @@ impl PyCapsule {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyCapsule>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCapsule::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
     }
 
     pub fn new(
@@ -79,8 +79,8 @@ impl PyCapsule {
 
 impl PyCapsule {
     #[inline]
-    fn repr_str(_zelf: &Py<Self>, _vm: &crate::VirtualMachine) -> PyResult<String> {
-        Ok("<capsule object>".to_string())
+    fn repr_str(_zelf: &Py<Self>, _vm: &crate::VirtualMachine) -> String {
+        "<capsule object>".to_string()
     }
 }
 

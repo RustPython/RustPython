@@ -119,7 +119,10 @@ impl Py<PyBool> {
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        let name = if get_value(zelf.as_object()) {
+        let value = zelf
+            .downcast_ref::<PyBool>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        let name = if !value.0.as_bigint().is_zero() {
             vm.ctx.names.True
         } else {
             vm.ctx.names.False

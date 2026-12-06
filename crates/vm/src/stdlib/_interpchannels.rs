@@ -653,13 +653,13 @@ pub(crate) mod _interpchannels {
 
     impl ChannelID {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let name = zelf.class().name().to_string();
-            Ok(match zelf.end {
+            match zelf.end {
                 ChannelEnd::Send => format!("{name}({}, send=True)", zelf.cid),
                 ChannelEnd::Recv => format!("{name}({}, recv=True)", zelf.cid),
                 ChannelEnd::Both => format!("{name}({})", zelf.cid),
-            })
+            }
         }
     }
 
@@ -701,7 +701,7 @@ pub(crate) mod _interpchannels {
             let zelf = zelf
                 .downcast_ref::<ChannelID>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ChannelID::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(ChannelID::repr_str(zelf, vm)))
         }
 
         // `channelid_richcompare`.

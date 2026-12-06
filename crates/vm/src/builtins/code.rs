@@ -961,7 +961,7 @@ impl PyPayload for PyCode {
 
 impl PyCode {
     #[inline]
-    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
         let code = &zelf.code;
         let mut repr = Wtf8Buf::from(format!(
             "<code object {} at {:#x}, file \"",
@@ -973,7 +973,7 @@ impl PyCode {
             "\", line {}>",
             code.first_line_number.map_or(-1, |n| n.get() as i32)
         ));
-        Ok(repr)
+        repr
     }
 }
 
@@ -1457,7 +1457,7 @@ impl Py<PyCode> {
         let zelf = zelf
             .downcast_ref::<PyCode>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCode::repr_wtf8(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyCode::repr_wtf8(zelf, vm)))
     }
 
     #[pygetset]

@@ -7507,15 +7507,15 @@ mod winconsoleio {
 
     impl WindowsConsoleIO {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let type_name = zelf.class().slot_name();
             let fd = zelf.fd.load();
             if fd < 0 {
-                return Ok(format!("<{type_name} [closed]>"));
+                return format!("<{type_name} [closed]>");
             }
             let mode = if zelf.readable.load() { "rb" } else { "wb" };
             let closefd = if zelf.closefd.load() { "True" } else { "False" };
-            Ok(format!("<{type_name} mode='{mode}' closefd={closefd}>"))
+            format!("<{type_name} mode='{mode}' closefd={closefd}>")
         }
     }
 
@@ -7593,7 +7593,7 @@ mod winconsoleio {
             let zelf = zelf
                 .downcast_ref::<WindowsConsoleIO>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(WindowsConsoleIO::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(WindowsConsoleIO::repr_str(zelf, vm)))
         }
 
         #[pygetset]

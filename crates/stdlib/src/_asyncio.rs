@@ -178,9 +178,9 @@ pub(crate) mod _asyncio {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyFuture>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyFuture::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
         }
 
         fn new_empty() -> Self {
@@ -1250,9 +1250,9 @@ pub(crate) mod _asyncio {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyTask>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyTask::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)))
         }
 
         fn py_init(zelf: &Py<Self>, args: TaskInitArgs, vm: &VirtualMachine) -> PyResult<()> {
@@ -1877,7 +1877,7 @@ pub(crate) mod _asyncio {
     }
 
     impl PyTask {
-        fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> Wtf8Buf {
             let class_name = zelf.class().name().to_string();
 
             if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
@@ -1885,7 +1885,7 @@ pub(crate) mod _asyncio {
                 if let Ok(info) = get_task_repr_info(zelf.as_object(), vm)
                     && info.as_bytes() != b"state=unknown"
                 {
-                    return Ok(wtf8_concat!("<", class_name, " ", info, ">"));
+                    return wtf8_concat!("<", class_name, " ", info, ">");
                 }
 
                 // Fallback: build repr from task properties directly
@@ -1896,11 +1896,11 @@ pub(crate) mod _asyncio {
                 let coro_repr = coro_repr
                     .as_ref()
                     .map_or_else(|| "?".as_ref(), |s| s.as_wtf8());
-                Ok(wtf8_concat!(
+                wtf8_concat!(
                     "<", class_name, " ", state, " name='", name, "' coro=", coro_repr, ">"
-                ))
+                )
             } else {
-                Ok(Wtf8Buf::from(format!("<{class_name} ...>")))
+                Wtf8Buf::from(format!("<{class_name} ...>"))
             }
         }
     }
@@ -2829,9 +2829,9 @@ pub(crate) mod _asyncio {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<TaskStepMethWrapper>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(TaskStepMethWrapper::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         #[pyslot]
@@ -2872,12 +2872,8 @@ pub(crate) mod _asyncio {
     }
 
     impl TaskStepMethWrapper {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
-                "<{} object at {:#x}>",
-                zelf.class().name(),
-                zelf.get_id()
-            ))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<{} object at {:#x}>", zelf.class().name(), zelf.get_id())
         }
     }
 
@@ -2898,9 +2894,9 @@ pub(crate) mod _asyncio {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<TaskWakeupMethWrapper>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(TaskWakeupMethWrapper::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
         }
 
         fn new(task: PyObjectRef) -> Self {
@@ -2930,12 +2926,8 @@ pub(crate) mod _asyncio {
     }
 
     impl TaskWakeupMethWrapper {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
-                "<{} object at {:#x}>",
-                zelf.class().name(),
-                zelf.get_id()
-            ))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<{} object at {:#x}>", zelf.class().name(), zelf.get_id())
         }
     }
 

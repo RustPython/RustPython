@@ -133,7 +133,7 @@ pub(crate) mod decl {
             let zelf = zelf
                 .downcast_ref::<NoDefault>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(NoDefault::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(NoDefault::repr_str(zelf, vm)))
         }
 
         #[pymethod]
@@ -157,8 +157,8 @@ pub(crate) mod decl {
 
     impl NoDefault {
         #[inline(always)]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("typing.NoDefault".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "typing.NoDefault".to_owned()
         }
     }
 
@@ -178,9 +178,9 @@ pub(crate) mod decl {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<ConstEvaluator>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(ConstEvaluator::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
     }
 
@@ -407,7 +407,7 @@ pub(crate) mod decl {
             let zelf = zelf
                 .downcast_ref::<TypeAliasType>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(TypeAliasType::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(TypeAliasType::repr_wtf8(zelf, vm)))
         }
 
         #[pygetset]
@@ -538,8 +538,8 @@ pub(crate) mod decl {
     }
 
     impl TypeAliasType {
-        fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            Ok(zelf.qualname.as_wtf8().to_owned())
+        fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+            zelf.qualname.as_wtf8().to_owned()
         }
     }
 

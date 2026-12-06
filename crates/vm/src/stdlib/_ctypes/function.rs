@@ -1974,11 +1974,11 @@ impl Callable for PyCFuncPtr {
 
 // PyCFuncPtr_repr
 impl PyCFuncPtr {
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let type_name = zelf.class().name();
         // Use object id, not function pointer address
         let addr = zelf.get_id();
-        Ok(format!("<{type_name} object at {addr:#x}>"))
+        format!("<{type_name} object at {addr:#x}>")
     }
 }
 
@@ -2015,7 +2015,7 @@ impl Py<PyCFuncPtr> {
         let zelf = zelf
             .downcast_ref::<PyCFuncPtr>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCFuncPtr::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyCFuncPtr::repr_str(zelf, vm)))
     }
 
     // restype getter/setter

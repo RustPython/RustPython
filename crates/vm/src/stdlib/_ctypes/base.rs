@@ -3621,22 +3621,22 @@ impl Constructor for PyCField {
 }
 
 impl PyCField {
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         // Get type name from proto (which is always PyTypeRef)
         let tp_name = zelf.proto.name().to_string();
 
         // Bitfield: <Field type=TYPE, ofs=OFFSET:BIT_OFFSET, bits=NUM_BITS>
         // Regular:  <Field type=TYPE, ofs=OFFSET, size=SIZE>
         if zelf.bitfield_size > 0 {
-            Ok(format!(
+            format!(
                 "<Field type={}, ofs={}:{}, bits={}>",
                 tp_name, zelf.offset, zelf.bit_offset_val, zelf.bitfield_size
-            ))
+            )
         } else {
-            Ok(format!(
+            format!(
                 "<Field type={}, ofs={}, size={}>",
                 tp_name, zelf.offset, zelf.byte_size_val
-            ))
+            )
         }
     }
 }
@@ -3755,7 +3755,7 @@ impl Py<PyCField> {
         let zelf = zelf
             .downcast_ref::<PyCField>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyCField::repr_str(zelf, vm)?))
+        Ok(vm.ctx.new_str(PyCField::repr_str(zelf, vm)))
     }
 
     // PyCField_set

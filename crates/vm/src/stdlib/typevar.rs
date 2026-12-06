@@ -764,7 +764,7 @@ pub(crate) mod typevar {
             let zelf = zelf
                 .downcast_ref::<TypeVarTuple>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(TypeVarTuple::repr_wtf8(zelf, vm)?))
+            Ok(vm.ctx.new_str(TypeVarTuple::repr_wtf8(zelf, vm)))
         }
 
         #[pygetset]
@@ -887,7 +887,7 @@ pub(crate) mod typevar {
 
     impl TypeVarTuple {
         #[inline(always)]
-        fn repr_wtf8(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        fn repr_wtf8(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
             let name = zelf
                 .name
                 .downcast_ref::<crate::builtins::PyStr>()
@@ -903,7 +903,7 @@ pub(crate) mod typevar {
             };
             let mut result = Wtf8Buf::from(prefix);
             result.push_wtf8(name.as_wtf8());
-            Ok(result)
+            result
         }
     }
 

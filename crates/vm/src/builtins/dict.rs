@@ -878,9 +878,9 @@ impl PyDict {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyDict>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyDict::repr(zelf, vm)
+        Self::repr(zelf, vm)
     }
 }
 
@@ -1542,9 +1542,9 @@ impl PyFrozenDict {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyFrozenDict>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyFrozenDict::repr(zelf, vm)
+        Self::repr(zelf, vm)
     }
 
     fn __len__(&self) -> usize {
@@ -2240,9 +2240,9 @@ impl PyDictKeys {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyDictKeys>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyDictKeys::repr(zelf, vm)
+        Self::repr(zelf, vm)
     }
 
     fn __contains__(zelf: &PyObject, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
@@ -2308,9 +2308,9 @@ impl PyDictItems {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyDictItems>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyDictItems::repr(zelf, vm)
+        Self::repr(zelf, vm)
     }
 
     fn __contains__(zelf: &PyObject, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
@@ -2382,9 +2382,9 @@ impl PyDictValues {
         vm: &::rustpython_vm::VirtualMachine,
     ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
-            .downcast_ref::<PyDictValues>()
+            .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        PyDictValues::repr(zelf, vm)
+        Self::repr(zelf, vm)
     }
 
     #[pygetset]
