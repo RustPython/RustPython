@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // sliceobject.{h,c} in CPython
 // spell-checker:ignore sliceobject
 use core::cell::Cell;

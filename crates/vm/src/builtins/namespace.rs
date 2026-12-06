@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::{PyStr, PyTupleRef, PyType, tuple::IntoPyTuple};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Native `_datetime`, the accelerator `datetime.py` prefers over `_pydatetime`.
 //!
 //! A port of CPython's `Modules/_datetimemodule.c`; function names follow it.

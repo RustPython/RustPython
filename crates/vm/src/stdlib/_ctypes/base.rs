@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
 #![allow(unreachable_pub)]
 
 use crate::builtins::{

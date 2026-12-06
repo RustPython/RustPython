@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 /*
  * Builtin set type with a sequence of unique items.
  */

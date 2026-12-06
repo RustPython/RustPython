@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! The `FrameLocalsProxy` type returned by `frame.f_locals` for optimized
 //! (function) frames and for unoptimized frames that currently have PEP 709
 //! hidden comprehension locals. Implements PEP 667 write-through semantics on

@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker:disable
 #![allow(unreachable_pub)]
 

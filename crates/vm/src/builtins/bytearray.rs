@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Implementation of the python bytearray object.
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{

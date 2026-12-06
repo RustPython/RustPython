@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Infamous code object. The python class `code`
 
 mod const_cache;

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! _asyncio module - provides native asyncio support
 //!
 //! This module provides native implementations of Future and Task classes,

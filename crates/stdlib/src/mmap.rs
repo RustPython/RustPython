@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker:disable
 //! mmap module
 pub(crate) use mmap::module_def;

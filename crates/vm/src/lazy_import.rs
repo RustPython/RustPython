@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Native PEP 810 deferred bindings. Dictionaries themselves always expose raw values.
 
 use crate::{

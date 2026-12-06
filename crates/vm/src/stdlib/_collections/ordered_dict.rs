@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // OrderedDict implementation
 // cspell:ignore odict
 

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Implementation of the _thread module
 
 #[cfg(all(unix, feature = "threading", feature = "host_env"))]

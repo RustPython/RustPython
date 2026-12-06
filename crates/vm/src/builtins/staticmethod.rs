@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::{
     PyGenericAlias, PyStr, PyType, PyTypeRef,
     classmethod::{

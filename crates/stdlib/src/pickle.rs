@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // spell-checker:ignore picklebuffer unframer unpickler pickler picklers
 pub(crate) use _pickle::module_def;
 

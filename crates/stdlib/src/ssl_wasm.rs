@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
 // cspell: ignore sigalgs
 
 //! Wasm `_ssl` on the rustls-free `rustpython_host_env::ssl` surface.

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 pub(crate) use _symtable::module_def;
 
 #[pymodule]

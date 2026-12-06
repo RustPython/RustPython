@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 pub(crate) use _contextvars::PyContext;
 pub(crate) use _contextvars::module_def;
 

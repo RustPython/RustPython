@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // spell-checker:ignore usedforsecurity HASHXOF hashopenssl dklen fanout maxmem scrypt blake2b blake2s
 // NOTE: Function names like `openssl_md5` match `_hashopenssl.c` interface
 // for compatibility, but the implementation uses the rustpython-common

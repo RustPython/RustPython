@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker: ignore ssleof aesccm aesgcm capath getblocking setblocking ENDTLS TLSEXT ktls sigalgs rsae mldsa
 
 //! Pure Rust SSL/TLS implementation using rustls

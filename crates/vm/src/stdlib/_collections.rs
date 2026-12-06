@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // cspell:ignore odict
 
 pub(crate) use _collections::module_def;

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 /* Access to the unicode database.
    See also: https://docs.python.org/3/library/unicodedata.html
 */

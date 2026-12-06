@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use self::types::{PyBaseException, PyBaseExceptionRef, PyException, PyMemoryError};
 pub use super::exception_group::exception_group;
 use crate::common::{lock::PyRwLock, wtf8::Wtf8Buf};

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Python struct module.
 //!
 //! Docs: <https://docs.python.org/3/library/struct.html>

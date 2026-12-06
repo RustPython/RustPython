@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{PyGenericAlias, PyInt, PyList, PyStrRef, PyType, PyTypeRef, iter::builtins_iter};
 use crate::common::atomic::{Ordering, PyAtomic, Radium};

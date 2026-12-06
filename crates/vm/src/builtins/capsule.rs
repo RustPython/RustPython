@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::PyType;
 use crate::{
     AsObject, Context, Py, PyObject, PyPayload, PyResult, VirtualMachine,

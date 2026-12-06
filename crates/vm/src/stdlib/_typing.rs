@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // spell-checker:ignore typevarobject funcobj typevartuples
 use crate::{
     AsObject, Context, PyObject, PyResult, VirtualMachine,

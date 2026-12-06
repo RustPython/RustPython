@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::{PyGenericAlias, PyType, PyTypeRef};
 #[cfg(not(feature = "threading"))]
 use crate::common::atomic::Radium;

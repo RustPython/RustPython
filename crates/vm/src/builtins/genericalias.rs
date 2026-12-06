@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use rustpython_common::wtf8::wtf8_concat;
 // spell-checker:ignore iparam gaiterobject
 use crate::common::lock::{LazyLock, PyMutex};

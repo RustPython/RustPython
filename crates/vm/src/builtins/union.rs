@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::{dict::contextualize_hash_error, genericalias};
 use crate::common::lock::{LazyLock, PyMutex};
 use crate::{

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 // spell-checker:ignore typecode tofile tolist fromfile
 
 pub(crate) use array::module_def;

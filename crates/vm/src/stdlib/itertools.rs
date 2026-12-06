@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 pub(crate) use decl::module_def;
 
 #[pymodule(name = "itertools")]

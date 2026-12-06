@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{
     PyGenericAlias, PyTupleRef, PyType, PyTypeRef,

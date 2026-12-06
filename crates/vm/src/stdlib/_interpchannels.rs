@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Low-level cross-interpreter channels (`_interpchannels`).
 //!
 //! Mirrors CPython `Modules/_interpchannelsmodule.c`.

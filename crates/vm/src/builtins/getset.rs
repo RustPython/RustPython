@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Python `attribute` descriptor class. (PyGetSet)
 
 use super::PyType;

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! Native `_zoneinfo`.
 //!
 //! TZif bytes are decoded by `zoneinfo._common.load_data`. Transition rules,

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 #[cfg(feature = "jit")]
 mod jit;
 

@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 //! `_elementtree`, the accelerator behind `xml.etree.ElementTree`.
 //!
 //! `Lib/xml/etree/ElementTree.py` ends with `from _elementtree import *`, so

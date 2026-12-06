@@ -1,3 +1,5 @@
+#![allow(deprecated, reason = "legacy Representable implementations")]
+
 use super::_ctypes::CArgObject;
 use super::array::PyCArray;
 use super::base::{
