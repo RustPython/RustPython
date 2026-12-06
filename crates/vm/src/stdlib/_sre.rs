@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 pub(crate) use _sre::module_def;
 
 #[pymodule]
@@ -17,7 +15,7 @@ mod _sre {
         function::{ArgCallable, DefaultRepr, PosArgs, PyComparisonValue},
         protocol::{BufferFlags, PyBuffer, PyCallable, PyMappingMethods},
         stdlib::sys,
-        types::{AsMapping, Comparable, Hashable, Representable},
+        types::{AsMapping, Comparable, Hashable},
     };
     use core::str;
     use crossbeam_utils::atomic::AtomicCell;
@@ -605,10 +603,22 @@ mod _sre {
 
     #[pyclass(
         itemsize = core::mem::size_of::<u32>(),
-        with(Hashable, Comparable, Representable),
+        with(Hashable, Comparable ),
         flags(HAS_WEAKREF)
     )]
     impl Py<Pattern> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Pattern>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Pattern::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __copy__(zelf: PyRef<Pattern>) -> PyRef<Pattern> {
             zelf
@@ -876,7 +886,7 @@ mod _sre {
         }
     }
 
-    impl Representable for Pattern {
+    impl Pattern {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let flag_names = [
@@ -1050,10 +1060,22 @@ mod _sre {
 
     #[pyclass(
         itemsize = core::mem::size_of::<isize>(),
-        with(AsMapping, Representable),
+        with(AsMapping ),
         flags(DISALLOW_INSTANTIATION)
     )]
     impl Py<Match> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Match>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Match::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __copy__(zelf: PyRef<Match>) -> PyRef<Match> {
             zelf
@@ -1220,7 +1242,7 @@ mod _sre {
         }
     }
 
-    impl Representable for Match {
+    impl Match {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             with_sre_str!(zelf.pattern, &zelf.string, vm, |str_drive| {

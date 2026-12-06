@@ -1,4 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
 #![allow(unreachable_pub)]
 
 use crate::builtins::{
@@ -11,7 +10,7 @@ use crate::dict_inner::DictKey;
 use crate::function::{ArgBytesLike, ArgStrictInt, OptionalArg, PySetterValue};
 use crate::object::{Traverse, TraverseFn};
 use crate::protocol::{BufferMethods, PyBuffer};
-use crate::types::{Constructor, GetDescriptor, Representable};
+use crate::types::{Constructor, GetDescriptor};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
 };
@@ -3621,7 +3620,7 @@ impl Constructor for PyCField {
     }
 }
 
-impl Representable for PyCField {
+impl PyCField {
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         // Get type name from proto (which is always PyTypeRef)
         let tp_name = zelf.proto.name().to_string();
@@ -3745,8 +3744,20 @@ impl PyCField {
     }
 }
 
-#[pyclass(flags(IMMUTABLETYPE), with(Representable, GetDescriptor, Constructor))]
+#[pyclass(flags(IMMUTABLETYPE), with(GetDescriptor, Constructor))]
 impl Py<PyCField> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCField>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCField::repr_str(zelf, vm)?))
+    }
+
     // PyCField_set
     #[pyslot]
     fn descr_set(

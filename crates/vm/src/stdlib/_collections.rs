@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // cspell:ignore odict
 
 pub(crate) use _collections::module_def;
@@ -30,8 +28,7 @@ mod _collections {
         sliceable::SequenceIndexOp,
         types::{
             AsMapping, AsNumber, AsSequence, Comparable, Constructor, DefaultConstructor,
-            GetDescriptor, Initializer, IterNext, Iterable, PyComparisonOp, Representable,
-            SelfIter,
+            GetDescriptor, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
         },
         utils::collection_repr,
         vm::{MAX_MEMORY_SIZE, thread::PyOperation},
@@ -501,17 +498,21 @@ mod _collections {
 
     #[pyclass(
         flags(BASETYPE, HAS_WEAKREF),
-        with(
-            Constructor,
-            Initializer,
-            AsNumber,
-            AsSequence,
-            Comparable,
-            Iterable,
-            Representable
-        )
+        with(Constructor, Initializer, AsNumber, AsSequence, Comparable, Iterable)
     )]
     impl Py<PyDeque> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyDeque>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            PyDeque::repr(zelf, vm)
+        }
+
         #[pymethod]
         fn append(&self, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
             self.operation.with(vm, || {
@@ -1011,7 +1012,7 @@ mod _collections {
         Ok(elements)
     }
 
-    impl Representable for PyDeque {
+    impl PyDeque {
         #[inline]
         fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
             let Some(guard) = ReprGuard::enter(vm, zelf.as_object()) else {
@@ -1041,10 +1042,6 @@ mod _collections {
             drop(guard);
             elements.into_iter().rev().for_each(drop);
             result
-        }
-
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            unreachable!("repr() is overridden directly")
         }
     }
 
@@ -1317,10 +1314,22 @@ mod _collections {
     }
 
     #[pyclass(
-        with(AsMapping, AsNumber, Constructor, Initializer, Representable),
+        with(AsMapping, AsNumber, Constructor, Initializer),
         flags(BASETYPE, MAPPING, HAS_DICT)
     )]
     impl Py<PyDefaultDict> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyDefaultDict>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyDefaultDict::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __missing__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             let factory = self
@@ -1446,7 +1455,7 @@ mod _collections {
         }
     }
 
-    impl Representable for PyDefaultDict {
+    impl PyDefaultDict {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let default_factory = zelf.default_factory.load_owned();
 
@@ -1461,7 +1470,7 @@ mod _collections {
                 None => String::from("None"),
             };
 
-            let dict_repr = Representable::repr(&zelf.dict.copy().into_ref(&vm.ctx), vm)?;
+            let dict_repr = PyDict::repr(&zelf.dict.copy().into_ref(&vm.ctx), vm)?;
 
             Ok(format!(
                 "{}({}, {})",
@@ -1559,8 +1568,20 @@ mod _collections {
         }
     }
 
-    #[pyclass(with(Constructor, GetDescriptor, Representable))]
+    #[pyclass(with(Constructor, GetDescriptor))]
     impl PyTupleGetter {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyTupleGetter>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyTupleGetter::repr_str(zelf, vm)?))
+        }
+
         fn doc(&self, vm: &VirtualMachine) -> PyObjectRef {
             self.doc.load_owned().unwrap_or_else(|| vm.ctx.none())
         }
@@ -1610,7 +1631,7 @@ mod _collections {
         }
     }
 
-    impl Representable for PyTupleGetter {
+    impl PyTupleGetter {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let doc = zelf.doc(vm).repr(vm)?;
             Ok(format!("{}({}, {})", zelf.class().name(), zelf.index, doc))

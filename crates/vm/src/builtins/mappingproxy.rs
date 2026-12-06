@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyDict, PyDictRef, PyGenericAlias, PyList, PyStrRef, PyTuple, PyType, PyTypeRef};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
@@ -11,10 +9,7 @@ use crate::{
     object::{Traverse, TraverseFn},
     protocol::{PyMappingMethods, PyNumberMethods, PySequenceMethods},
     stdlib::PyOrderedDict,
-    types::{
-        AsMapping, AsNumber, AsSequence, Constructor, Hashable, Iterable, PyComparisonOp,
-        Representable,
-    },
+    types::{AsMapping, AsNumber, AsSequence, Constructor, Hashable, Iterable, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -153,18 +148,22 @@ impl PyMappingProxy {
 }
 
 #[pyclass(
-    with(
-        AsMapping,
-        Iterable,
-        Constructor,
-        AsSequence,
-        Hashable,
-        AsNumber,
-        Representable
-    ),
+    with(AsMapping, Iterable, Constructor, AsSequence, Hashable, AsNumber),
     flags(IMMUTABLETYPE)
 )]
 impl Py<PyMappingProxy> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMappingProxy::repr_wtf8(zelf, vm)?))
+    }
+
     #[pyslot]
     fn slot_richcompare(
         zelf: &PyObject,
@@ -337,7 +336,7 @@ impl Iterable for PyMappingProxy {
     }
 }
 
-impl Representable for PyMappingProxy {
+impl PyMappingProxy {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let obj = zelf.to_object(vm)?;

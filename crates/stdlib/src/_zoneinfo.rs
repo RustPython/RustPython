@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Native `_zoneinfo`.
 //!
 //! TZif bytes are decoded by `zoneinfo._common.load_data`. Transition rules,
@@ -27,7 +25,7 @@ mod _zoneinfo {
         function::{ArgIndex, FuncArgs, IntoFuncArgs, KwArgs},
         object::{Traverse, TraverseFn},
         protocol::{PyIter, PyIterReturn},
-        types::{Constructor, Representable},
+        types::Constructor,
     };
 
     const EPOCHORDINAL: i64 = 719_163;
@@ -1226,7 +1224,7 @@ mod _zoneinfo {
         }
     }
 
-    impl Representable for ZoneInfo {
+    impl ZoneInfo {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = zelf.class().fully_qualified_name(vm)?;
             if vm.is_none(&zelf.key) {
@@ -1242,10 +1240,22 @@ mod _zoneinfo {
     }
 
     #[pyclass(
-        with(Constructor, Representable),
+        with(Constructor),
         flags(BASETYPE, HAS_WEAKREF, IMMUTABLETYPE, HEAPTYPE)
     )]
     impl ZoneInfo {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ZoneInfo>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ZoneInfo::repr_wtf8(zelf, vm)?))
+        }
+
         #[pyclassmethod]
         fn clear_cache(cls: PyTypeRef, args: ClearCacheArgs, vm: &VirtualMachine) -> PyResult<()> {
             let weak = get_weak_cache(&cls, vm)?;
@@ -1432,7 +1442,7 @@ mod _zoneinfo {
                     zelf.key.class().slot_name()
                 )));
             }
-            Self::repr(zelf, vm)
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
     }
 

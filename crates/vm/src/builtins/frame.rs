@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 /*! The python `frame` type.
 
 */
@@ -10,7 +8,6 @@ use crate::{
     class::PyClassImpl,
     frame::{FrameObject, FrameOwner},
     function::PySetterValue,
-    types::Representable,
 };
 use core::sync::atomic::Ordering::Relaxed;
 #[allow(unused_imports)]
@@ -446,7 +443,7 @@ pub(crate) fn init(context: &'static Context) {
     FrameObject::extend_class(context, context.types.frame_type);
 }
 
-impl Representable for FrameObject {
+impl FrameObject {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let code = zelf.iframe().code();
         let file_repr = code.source_path().to_owned().as_object().repr(vm)?;
@@ -505,9 +502,21 @@ impl FrameObject {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION),
-    with(Py, Representable)
+    with(Py )
 )]
-impl FrameObject {}
+impl FrameObject {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<FrameObject>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(FrameObject::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<FrameObject> {

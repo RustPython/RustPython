@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 pub(super) use ssl_cert::{PySSLCertificate, cert_to_certificate, cert_to_py, obj2txt};
 
 // Certificate type for SSL module
@@ -13,7 +11,7 @@ pub(crate) mod ssl_cert {
             class_or_notimplemented,
             convert::{ToPyException, ToPyObject},
             function::{FsPath, PyComparisonValue},
-            types::{Comparable, Hashable, PyComparisonOp, Representable},
+            types::{Comparable, Hashable, PyComparisonOp},
         },
     };
     use foreign_types_shared::ForeignTypeRef;
@@ -77,9 +75,21 @@ pub(crate) mod ssl_cert {
 
     #[pyclass(
         flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
+        with(Comparable, Hashable)
     )]
     impl PySSLCertificate {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLCertificate>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn public_bytes(
             zelf: &Py<Self>,
@@ -152,7 +162,7 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             // Build subject string like "CN=localhost, O=Python"
             let subject = zelf.cert.subject_name();

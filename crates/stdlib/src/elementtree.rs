@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! `_elementtree`, the accelerator behind `xml.etree.ElementTree`.
 //!
 //! `Lib/xml/etree/ElementTree.py` ends with `from _elementtree import *`, so
@@ -34,7 +32,7 @@ pub(crate) mod _elementtree {
         sliceable::{NameElement, SequenceIndex, SliceableSequenceOp},
         types::{
             AsMapping, AsNumber, AsSequence, Constructor, DefaultConstructor, Initializer,
-            IterNext, Iterable, Representable, SelfIter,
+            IterNext, Iterable, SelfIter,
         },
     };
     use rustpython_common::{lock::PyRwLock, wtf8::Wtf8Buf};
@@ -492,17 +490,22 @@ pub(crate) mod _elementtree {
     }
 
     #[pyclass(
-        with(
-            Constructor,
-            Initializer,
-            AsMapping,
-            AsSequence,
-            AsNumber,
-            Representable
-        ),
+        with(Constructor, Initializer, AsMapping, AsSequence, AsNumber),
         flags(BASETYPE, HAS_WEAKREF)
     )]
     impl PyElement {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyElement>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyElement::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn tag(zelf: &Py<Self>) -> PyObjectRef {
             zelf.inner.read().tag.clone()
@@ -1311,7 +1314,7 @@ pub(crate) mod _elementtree {
         }
     }
 
-    impl Representable for PyElement {
+    impl PyElement {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let tag = zelf.tag_obj();
             Ok(format!(

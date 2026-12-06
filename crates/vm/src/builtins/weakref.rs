@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyGenericAlias, PyType, PyTypeRef};
 #[cfg(not(feature = "threading"))]
 use crate::common::atomic::Radium;
@@ -11,9 +9,7 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     class::PyClassImpl,
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
-    types::{
-        Callable, Comparable, Constructor, Hashable, Initializer, PyComparisonOp, Representable,
-    },
+    types::{Callable, Comparable, Constructor, Hashable, Initializer, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -127,17 +123,22 @@ impl Comparable for PyWeak {
 }
 
 #[pyclass(
-    with(
-        Callable,
-        Comparable,
-        Hashable,
-        Constructor,
-        Initializer,
-        Representable
-    ),
+    with(Callable, Comparable, Hashable, Constructor, Initializer),
     flags(BASETYPE)
 )]
 impl Py<PyWeak> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyWeak>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyWeak::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __callback__(&self, vm: &VirtualMachine) -> PyObjectRef {
         vm.unwrap_or_none(self.get_callback())
@@ -186,7 +187,7 @@ fn instance_name(obj: &PyObject, vm: &VirtualMachine) -> PyResult<Option<Wtf8Buf
         .map(|name| name.as_wtf8().to_owned()))
 }
 
-impl Representable for PyWeak {
+impl PyWeak {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let id = zelf.get_id();

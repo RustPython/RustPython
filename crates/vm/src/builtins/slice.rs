@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // sliceobject.{h,c} in CPython
 // spell-checker:ignore sliceobject
 use core::cell::Cell;
@@ -14,7 +12,7 @@ use crate::{
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
     iter::PyExactSizeIterator,
     sliceable::SaturatedSlice,
-    types::{Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{Comparable, Constructor, Hashable, PyComparisonOp},
     utils::collection_repr,
 };
 use malachite_bigint::{BigInt, ToBigInt};
@@ -203,8 +201,20 @@ impl PySlice {
     }
 }
 
-#[pyclass(with(Comparable, Representable, Hashable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Comparable, Hashable), flags(IMMUTABLETYPE))]
 impl Py<PySlice> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PySlice>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PySlice::repr_wtf8(zelf, vm)?))
+    }
+
     #[pyclassmethod]
     fn __class_getitem__(
         cls: PyTypeRef,
@@ -357,7 +367,7 @@ impl Comparable for PySlice {
     }
 }
 
-impl Representable for PySlice {
+impl PySlice {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         collection_repr(
@@ -395,23 +405,30 @@ impl Constructor for PyEllipsis {
     }
 }
 
-#[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
 impl Py<PyEllipsis> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyEllipsis>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyEllipsis::repr(zelf, vm)
+    }
+
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyStrRef {
         vm.ctx.names.Ellipsis.to_owned()
     }
 }
 
-impl Representable for PyEllipsis {
+impl PyEllipsis {
     #[inline]
     fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         Ok(vm.ctx.names.Ellipsis.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyStrRef, PyType, PyTypeRef};
 use crate::{
     Context, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
@@ -8,7 +6,7 @@ use crate::{
     convert::ToPyObject,
     function::{FuncArgs, PyComparisonValue},
     protocol::PyNumberMethods,
-    types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp},
 };
 
 #[pyclass(module = false, name = "NoneType")]
@@ -53,20 +51,27 @@ impl Constructor for PyNone {
 }
 
 #[pyclass(
-    with(Constructor, AsNumber, Comparable, Hashable, Representable),
+    with(Constructor, AsNumber, Comparable, Hashable),
     flags(IMMUTABLETYPE)
 )]
-impl PyNone {}
+impl PyNone {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyNone>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyNone::repr(zelf, vm)
+    }
+}
 
-impl Representable for PyNone {
+impl PyNone {
     #[inline]
     fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         Ok(vm.ctx.names.None.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 
@@ -124,8 +129,20 @@ impl Constructor for PyNotImplemented {
     }
 }
 
-#[pyclass(with(Constructor, AsNumber, Representable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Constructor, AsNumber), flags(IMMUTABLETYPE))]
 impl Py<PyNotImplemented> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyNotImplemented>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyNotImplemented::repr(zelf, vm)
+    }
+
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyStrRef {
         vm.ctx.names.NotImplemented.to_owned()
@@ -144,15 +161,10 @@ impl AsNumber for PyNotImplemented {
     }
 }
 
-impl Representable for PyNotImplemented {
+impl PyNotImplemented {
     #[inline]
     fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         Ok(vm.ctx.names.NotImplemented.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use self::types::{PyBaseException, PyBaseExceptionRef, PyException, PyMemoryError};
 pub use super::exception_group::exception_group;
 use crate::common::{lock::PyRwLock, wtf8::Wtf8Buf};
@@ -17,7 +15,7 @@ use crate::{
     py_io::{self, Write},
     stdlib::sys,
     suggestion::offer_suggestions,
-    types::{Callable, Constructor, Initializer, Representable},
+    types::{Callable, Constructor, Initializer},
 };
 use core::fmt::{self, Display, Formatter};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -848,10 +846,22 @@ impl PyBaseException {
 }
 
 #[pyclass(
-    with(Py, PyRef, Constructor, Initializer, Representable),
+    with(Py, PyRef, Constructor, Initializer),
     flags(BASETYPE, HAS_DICT, BASE_EXC_SUBCLASS)
 )]
-impl PyBaseException {}
+impl PyBaseException {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyBaseException>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyBaseException::repr_wtf8(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyBaseException> {
@@ -1073,7 +1083,7 @@ impl Initializer for PyBaseException {
     }
 }
 
-impl Representable for PyBaseException {
+impl PyBaseException {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         // Both the type name and args may change while an argument is rendered.
@@ -1982,7 +1992,7 @@ pub(super) mod types {
         },
         convert::ToPyResult,
         function::{ArgBytesLike, ArgSpec, FuncArgs, PySetterValue},
-        types::{Constructor, Initializer, Representable},
+        types::{Constructor, Initializer},
     };
     use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use crossbeam_utils::atomic::AtomicCell;
@@ -2376,7 +2386,7 @@ pub(super) mod types {
         }
     }
 
-    impl Representable for PyImportError {
+    impl PyImportError {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let base: &Py<PyBaseException> = zelf
                 .as_object()
@@ -2404,8 +2414,20 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer, Representable))]
+    #[pyexception(with(Constructor, Initializer))]
     impl PyImportError {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyImportError>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyImportError::repr_wtf8(zelf, vm)?))
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let exc: &Py<Self> = zelf

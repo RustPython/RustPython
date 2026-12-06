@@ -1,4 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker:disable
 #![allow(unreachable_pub)]
 
@@ -247,10 +246,7 @@ pub(super) mod _os {
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
         protocol::PyIterReturn,
         recursion::ReprGuard,
-        types::{
-            Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, Representable,
-            SelfIter,
-        },
+        types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
     use core::hint::cold_path;
@@ -920,8 +916,20 @@ pub(super) mod _os {
         }
     }
 
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Representable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION))]
     impl Py<DirEntry> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<DirEntry>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(DirEntry::repr_wtf8(zelf, vm)?))
+        }
+
         #[pygetset]
         fn name(&self, vm: &VirtualMachine) -> PyResult {
             self.mode.process_path(&self.file_name, vm)
@@ -1086,7 +1094,7 @@ pub(super) mod _os {
         }
     }
 
-    impl Representable for DirEntry {
+    impl DirEntry {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = match zelf.as_object().get_attr("name", vm) {

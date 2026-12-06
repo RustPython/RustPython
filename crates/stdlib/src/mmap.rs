@@ -1,4 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker:disable
 //! mmap module
 pub(crate) use mmap::module_def;
@@ -20,7 +19,7 @@ mod mmap {
             BufferDescriptor, BufferMethods, PyBuffer, PyMappingMethods, PySequenceMethods,
         },
         sliceable::{NameMmap, SaturatedSlice, SequenceIndex, SequenceIndexOp},
-        types::{AsBuffer, AsMapping, AsSequence, Constructor, Representable},
+        types::{AsBuffer, AsMapping, AsSequence, Constructor},
     };
     use core::ops::{Deref, DerefMut};
     use crossbeam_utils::atomic::AtomicCell;
@@ -708,10 +707,22 @@ mod mmap {
     }
 
     #[pyclass(
-        with(Constructor, AsMapping, AsSequence, AsBuffer, Representable),
+        with(Constructor, AsMapping, AsSequence, AsBuffer),
         flags(BASETYPE, HAS_WEAKREF)
     )]
     impl PyMmap {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyMmap>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyMmap::repr_str(zelf, vm)?))
+        }
+
         fn as_bytes_mut(&self) -> BorrowedValueMut<'_, [u8]> {
             PyMutexGuard::map(self.mmap.lock(), |m| {
                 match m.as_mut().expect("mmap closed or invalid") {
@@ -1577,7 +1588,7 @@ mod mmap {
         }
     }
 
-    impl Representable for PyMmap {
+    impl PyMmap {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             let mmap = zelf.mmap.lock();

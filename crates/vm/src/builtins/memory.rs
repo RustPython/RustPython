@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{
     PositionIterInternal, PyBytes, PyBytesRef, PyGenericAlias, PyInt, PyListRef, PySlice, PyStr,
     PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, iter::IterStatus,
@@ -28,7 +26,7 @@ use crate::{
     sliceable::SequenceIndexOp,
     types::{
         AsBuffer, AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        PyComparisonOp, SelfIter,
     },
 };
 use core::{cmp::Ordering, fmt::Debug, ops::Range};
@@ -850,12 +848,24 @@ impl PyMemoryView {
         AsMapping,
         AsSequence,
         Constructor,
-        Iterable,
-        Representable
+        Iterable
+
     ),
     flags(SEQUENCE, HAS_WEAKREF)
 )]
-impl PyMemoryView {}
+impl PyMemoryView {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMemoryView>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMemoryView::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyMemoryView> {
@@ -1500,7 +1510,7 @@ impl PyPayload for PyMemoryView {
     }
 }
 
-impl Representable for PyMemoryView {
+impl PyMemoryView {
     #[inline]
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         let repr = if zelf.released.load() {

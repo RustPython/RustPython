@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Implementation of the _thread module
 
 #[cfg(all(unix, feature = "threading", feature = "host_env"))]
@@ -34,7 +32,7 @@ pub(crate) mod _thread {
         },
         object::{Traverse, TraverseFn},
         stdlib::time::pytime,
-        types::{Constructor, GetAttr, PyStructSequence, Representable, SetAttr},
+        types::{Constructor, GetAttr, PyStructSequence, SetAttr},
     };
 
     use alloc::sync::{Arc, Weak};
@@ -221,8 +219,20 @@ pub(crate) mod _thread {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(HAS_WEAKREF))]
     impl Py<Lock> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Lock>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Lock::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         #[pymethod(name = "acquire_lock")]
         fn acquire(&self, args: AcquireArgs, vm: &VirtualMachine) -> PyResult<bool> {
@@ -278,7 +288,7 @@ pub(crate) mod _thread {
         }
     }
 
-    impl Representable for Lock {
+    impl Lock {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             repr_lock_impl!(zelf)
@@ -300,8 +310,20 @@ pub(crate) mod _thread {
         }
     }
 
-    #[pyclass(with(Representable), flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl Py<RLock> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<RLock>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(RLock::repr_str(zelf, vm)?))
+        }
+
         #[pyslot]
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             let rlock_type = RLock::class(&vm.ctx);
@@ -437,7 +459,7 @@ pub(crate) mod _thread {
         }
     }
 
-    impl Representable for RLock {
+    impl RLock {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             let count = zelf.count.load(core::sync::atomic::Ordering::Relaxed);
@@ -1957,8 +1979,20 @@ pub(crate) mod _thread {
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass(with())]
     impl Py<ThreadHandle> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ThreadHandle>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ThreadHandle::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn ident(&self) -> u64 {
             self.inner.lock().ident
@@ -2008,7 +2042,7 @@ pub(crate) mod _thread {
         }
     }
 
-    impl Representable for ThreadHandle {
+    impl ThreadHandle {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             let ident = zelf.inner.lock().ident;
             Ok(format!(

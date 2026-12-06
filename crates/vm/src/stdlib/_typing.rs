@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // spell-checker:ignore typevarobject funcobj typevartuples
 use crate::{
     AsObject, Context, PyObject, PyResult, VirtualMachine,
@@ -102,7 +100,7 @@ pub(crate) mod decl {
         function::{FuncArgs, OptionalArg, PySetterValue},
         object::{Traverse, TraverseFn},
         protocol::{PyMappingMethods, PyNumberMethods},
-        types::{AsMapping, AsNumber, Callable, Constructor, Iterable, Representable},
+        types::{AsMapping, AsNumber, Callable, Constructor, Iterable},
     };
 
     #[pyfunction]
@@ -124,8 +122,20 @@ pub(crate) mod decl {
     #[derive(Debug, PyPayload)]
     pub struct NoDefault;
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl Py<NoDefault> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<NoDefault>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(NoDefault::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __reduce__(&self, _vm: &VirtualMachine) -> String {
             "NoDefault".to_owned()
@@ -145,7 +155,7 @@ pub(crate) mod decl {
         }
     }
 
-    impl Representable for NoDefault {
+    impl NoDefault {
         #[inline(always)]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("typing.NoDefault".to_owned())
@@ -159,8 +169,20 @@ pub(crate) mod decl {
         value: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Callable, Representable), flags(IMMUTABLETYPE))]
-    impl ConstEvaluator {}
+    #[pyclass(with(Constructor, Callable), flags(IMMUTABLETYPE))]
+    impl ConstEvaluator {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ConstEvaluator>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ConstEvaluator::repr_wtf8(zelf, vm)?))
+        }
+    }
 
     impl Constructor for ConstEvaluator {
         type Args = FuncArgs;
@@ -209,7 +231,7 @@ pub(crate) mod decl {
         Ok(vm.ctx.new_str(repr).into())
     }
 
-    impl Representable for ConstEvaluator {
+    impl ConstEvaluator {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut repr = Wtf8Buf::from("<constevaluator ");
             repr.push_wtf8(zelf.value.repr(vm)?.as_wtf8());
@@ -374,11 +396,20 @@ pub(crate) mod decl {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Representable, AsMapping, AsNumber, Iterable),
-        flags(IMMUTABLETYPE)
-    )]
+    #[pyclass(with(Constructor, AsMapping, AsNumber, Iterable), flags(IMMUTABLETYPE))]
     impl Py<TypeAliasType> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeAliasType>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeAliasType::repr_wtf8(zelf, vm)?))
+        }
+
         #[pygetset]
         fn __value__(&self, vm: &VirtualMachine) -> PyResult {
             let cached = self.cached_value.lock().clone();
@@ -506,7 +537,7 @@ pub(crate) mod decl {
         }
     }
 
-    impl Representable for TypeAliasType {
+    impl TypeAliasType {
         fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             Ok(zelf.qualname.as_wtf8().to_owned())
         }

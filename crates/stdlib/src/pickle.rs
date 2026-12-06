@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // spell-checker:ignore picklebuffer unframer unpickler pickler picklers
 pub(crate) use _pickle::module_def;
 
@@ -19,7 +17,7 @@ mod _pickle {
         function::{ArgIntoBool, FuncArgs, OptionalArg, PySetterValue},
         object::{Traverse, TraverseFn},
         protocol::{PyBuffer, PyIter, PyIterReturn},
-        types::{AsBuffer, Constructor, Initializer, Representable},
+        types::{AsBuffer, Constructor, Initializer},
         utils::ToCString,
     };
     use alloc::collections::TryReserveError;
@@ -91,11 +89,20 @@ mod _pickle {
         }
     }
 
-    #[pyclass(
-        with(Constructor, AsBuffer, Representable),
-        flags(BASETYPE, HAS_WEAKREF)
-    )]
+    #[pyclass(with(Constructor, AsBuffer), flags(BASETYPE, HAS_WEAKREF))]
     impl PyPickleBuffer {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyPickleBuffer>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyPickleBuffer::repr_str(zelf, vm)?))
+        }
+
         fn get(&self, vm: &VirtualMachine) -> PyResult<PyBuffer> {
             self.buffer.read().clone().ok_or_else(|| {
                 vm.new_value_error("operation forbidden on released PickleBuffer object")
@@ -130,7 +137,7 @@ mod _pickle {
         }
     }
 
-    impl Representable for PyPickleBuffer {
+    impl PyPickleBuffer {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!("<PickleBuffer object at {:#x}>", zelf.get_id()))
         }

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // spell-checker:disable
 
 mod array;
@@ -112,7 +110,6 @@ pub(crate) mod _ctypes {
     #[cfg(windows)]
     use crate::function::PosArgs;
     use crate::function::{ArgStrictInt, Either, OptionalArg};
-    use crate::types::Representable;
     #[cfg(windows)]
     use crate::types::{Constructor, Initializer};
     use crate::{AsObject, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine};
@@ -149,7 +146,7 @@ pub(crate) mod _ctypes {
         c < 128 && c.is_ascii_graphic() && c != b'\\' && c != b'\''
     }
 
-    impl Representable for CArgObject {
+    impl CArgObject {
         // PyCArg_repr - use tag and value fields directly
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             use rustpython_host_env::ctypes::{FfiValue, ffi_value_from_type_code};
@@ -248,8 +245,20 @@ pub(crate) mod _ctypes {
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass(with())]
     impl Py<CArgObject> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<CArgObject>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(CArgObject::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn _obj(&self) -> PyObjectRef {
             self.obj.clone()

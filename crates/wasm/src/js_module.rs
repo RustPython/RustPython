@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 pub(crate) use _js::{PyJsValue, PyPromise};
 
 #[pymodule]
@@ -17,7 +15,7 @@ mod _js {
         convert::{IntoObject, ToPyObject},
         function::{ArgCallable, OptionalArg, PosArgs},
         protocol::PyIterReturn,
-        types::{IterNext, Representable, SelfIter},
+        types::{IterNext, SelfIter},
     };
     use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -99,8 +97,20 @@ mod _js {
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass]
     impl PyJsValue {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyJsValue>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyJsValue::repr_str(zelf, vm)?))
+        }
+
         #[inline]
         pub(crate) fn new(value: impl Into<JsValue>) -> Self {
             let value = value.into();
@@ -286,7 +296,7 @@ mod _js {
         }
     }
 
-    impl Representable for PyJsValue {
+    impl PyJsValue {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!("{:?}", zelf.value))

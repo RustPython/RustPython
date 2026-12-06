@@ -1,12 +1,10 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyStrRef, PyType, union_};
 use crate::{
     Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     class::PyClassImpl,
     object::{PyAtomicRef, Traverse, TraverseFn},
     protocol::PyNumberMethods,
-    types::{AsNumber, Constructor, Representable},
+    types::{AsNumber, Constructor},
 };
 
 /// Create a unique sentinel object with the given name.
@@ -81,8 +79,20 @@ impl Constructor for PySentinel {
     }
 }
 
-#[pyclass(with(Constructor, Representable, AsNumber), flags(HAVE_GC))]
+#[pyclass(with(Constructor, AsNumber), flags(HAVE_GC))]
 impl PySentinel {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PySentinel>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PySentinel::repr(zelf, vm)
+    }
+
     #[pymethod]
     fn __copy__(zelf: PyRef<Self>) -> PyRef<Self> {
         zelf
@@ -99,7 +109,7 @@ impl PySentinel {
     }
 }
 
-impl Representable for PySentinel {
+impl PySentinel {
     fn repr(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyStrRef> {
         Ok(zelf.repr.as_ref().unwrap_or(&zelf.name).clone())
     }

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Low-level cross-interpreter channels (`_interpchannels`).
 //!
 //! Mirrors CPython `Modules/_interpchannelsmodule.c`.
@@ -21,7 +19,7 @@ pub(crate) mod _interpchannels {
         function::{ArgSpec, Either, FuncArgs, PyComparisonValue},
         protocol::{PyNumber, PyNumberMethods},
         stdlib::time::pytime,
-        types::{AsNumber, Constructor, Hashable, PyComparisonOp, PyStructSequence, Representable},
+        types::{AsNumber, Constructor, Hashable, PyComparisonOp, PyStructSequence},
         vm::crossinterp::{Fallback, SharedValue, UnboundOp},
     };
     use alloc::collections::BTreeMap;
@@ -653,7 +651,7 @@ pub(crate) mod _interpchannels {
         }
     }
 
-    impl Representable for ChannelID {
+    impl ChannelID {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             let name = zelf.class().name().to_string();
@@ -690,10 +688,22 @@ pub(crate) mod _interpchannels {
     }
 
     #[pyclass(
-        with(Representable, Hashable, AsNumber),
+        with(Hashable, AsNumber),
         flags(BASETYPE, IMMUTABLETYPE, DISALLOW_INSTANTIATION)
     )]
     impl Py<ChannelID> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ChannelID>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ChannelID::repr_str(zelf, vm)?))
+        }
+
         // `channelid_richcompare`.
         #[pyslot]
         fn slot_richcompare(

@@ -38,6 +38,43 @@ for cls, expected in [(bytes, "b'abc'"), (bytearray, "bytearray(b'abc')")]:
     del Subclass.__str__
     assert str(value) == expected
 
+# The migrated native repr slots keep their wrapper descriptors and results.
+for value in (
+    True,
+    False,
+    b"abc",
+    bytearray(b"abc"),
+    [1],
+    (1,),
+    {"a": 1},
+    range(2),
+    chr(0xD800),
+):
+    cls = type(value)
+    descriptor = cls.__dict__["__repr__"]
+    assert type(descriptor) is WrapperDescriptorType
+    assert descriptor.__objclass__ is cls
+    assert descriptor.__text_signature__ == "($self, /)"
+    assert repr(value) == descriptor(value) == value.__repr__()
+    with assert_raises(TypeError):
+        descriptor(object())
+
+
+class ReprList(list):
+    pass
+
+
+values = ReprList([1])
+values.__repr__ = lambda: "instance shadow"
+assert values.__repr__() == "instance shadow"
+assert repr(values) == "[1]"
+ReprList.__repr__ = lambda self: "class override"
+assert repr(values) == "class override"
+assert list.__repr__(values) == "[1]"
+del ReprList.__repr__
+assert repr(values) == "[1]"
+
+
 # The native __repr__ method is installed as tp_repr, not as a method entry.
 descriptor = BaseExceptionGroup.__dict__["__repr__"]
 assert type(descriptor) is WrapperDescriptorType

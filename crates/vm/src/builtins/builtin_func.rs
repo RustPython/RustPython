@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyStrInterned, PyStrRef, PyType, type_};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
@@ -7,7 +5,7 @@ use crate::{
     common::wtf8::Wtf8,
     convert::TryFromObject,
     function::{Callee, FuncArgs, PyComparisonValue, PyMethodDef, PyMethodFlags, PyNativeFn},
-    types::{Callable, Comparable, PyComparisonOp, Representable},
+    types::{Callable, Comparable, PyComparisonOp},
 };
 use alloc::fmt;
 
@@ -119,7 +117,7 @@ impl Comparable for PyNativeFunction {
 }
 
 // meth_repr in CPython
-impl Representable for PyNativeFunction {
+impl PyNativeFunction {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         if let Some(bound) = zelf
@@ -139,11 +137,20 @@ impl Representable for PyNativeFunction {
     }
 }
 
-#[pyclass(
-    with(Callable, Comparable, Representable),
-    flags(HAS_WEAKREF, DISALLOW_INSTANTIATION)
-)]
+#[pyclass(with(Callable, Comparable), flags(HAS_WEAKREF, DISALLOW_INSTANTIATION))]
 impl PyNativeFunction {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyNativeFunction>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyNativeFunction::repr_str(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __name__(zelf: NativeFunctionOrMethod) -> &'static str {
         zelf.0.value.name

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! _asyncio module - provides native asyncio support
 //!
 //! This module provides native implementations of Future and Task classes,
@@ -22,10 +20,7 @@ pub(crate) mod _asyncio {
             function::{FuncArgs, KwArgs, OptionalArg, PySetterValue},
             protocol::PyIterReturn,
             recursion::ReprGuard,
-            types::{
-                Callable, Constructor, Destructor, Initializer, IterNext, Iterable, Representable,
-                SelfIter,
-            },
+            types::{Callable, Constructor, Destructor, Initializer, IterNext, Iterable, SelfIter},
             warn,
         },
     };
@@ -173,9 +168,21 @@ pub(crate) mod _asyncio {
 
     #[pyclass(
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Initializer, Destructor, Representable, Iterable)
+        with(Constructor, Initializer, Destructor, Iterable)
     )]
     impl PyFuture {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyFuture>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyFuture::repr_str(zelf, vm)?))
+        }
+
         fn new_empty() -> Self {
             Self {
                 fut_loop: PyRwLock::new(None),
@@ -892,7 +899,7 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Representable for PyFuture {
+    impl PyFuture {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let class_name = zelf.class().name().to_string();
             if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
@@ -1233,9 +1240,21 @@ pub(crate) mod _asyncio {
 
     #[pyclass(
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Initializer, Destructor, Representable, Iterable)
+        with(Constructor, Initializer, Destructor, Iterable)
     )]
     impl PyTask {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyTask>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyTask::repr_wtf8(zelf, vm)?))
+        }
+
         fn py_init(zelf: &Py<Self>, args: TaskInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             if zelf.base.fut_loop.read().is_some() {
                 return Err(vm.new_runtime_error(wtf8_concat!(
@@ -1857,7 +1876,7 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Representable for PyTask {
+    impl PyTask {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let class_name = zelf.class().name().to_string();
 
@@ -2801,8 +2820,20 @@ pub(crate) mod _asyncio {
         task: PyRwLock<Option<PyObjectRef>>,
     }
 
-    #[pyclass(with(Callable, Representable), flags(HEAPTYPE))]
+    #[pyclass(with(Callable), flags(HEAPTYPE))]
     impl TaskStepMethWrapper {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TaskStepMethWrapper>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TaskStepMethWrapper::repr_str(zelf, vm)?))
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) -> PyResult {
             alloc_default::<Self>(cls, nitems, vm)
@@ -2840,7 +2871,7 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Representable for TaskStepMethWrapper {
+    impl TaskStepMethWrapper {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!(
                 "<{} object at {:#x}>",
@@ -2858,8 +2889,20 @@ pub(crate) mod _asyncio {
         task: PyRwLock<Option<PyObjectRef>>,
     }
 
-    #[pyclass(with(Callable, Representable))]
+    #[pyclass(with(Callable))]
     impl TaskWakeupMethWrapper {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TaskWakeupMethWrapper>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TaskWakeupMethWrapper::repr_str(zelf, vm)?))
+        }
+
         fn new(task: PyObjectRef) -> Self {
             Self {
                 task: PyRwLock::new(Some(task)),
@@ -2886,7 +2929,7 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Representable for TaskWakeupMethWrapper {
+    impl TaskWakeupMethWrapper {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!(
                 "<{} object at {:#x}>",

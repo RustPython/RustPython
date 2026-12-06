@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{
     PyStr, PyTupleRef, PyType, PyTypeRef, genericalias::PyGenericAlias,
     interpolation::PyInterpolation,
@@ -11,7 +9,7 @@ use crate::{
     common::lock::LazyLock,
     function::FuncArgs,
     protocol::{PyIterReturn, PySequenceMethods},
-    types::{AsSequence, Constructor, IterNext, Iterable, Representable, SelfIter},
+    types::{AsSequence, Constructor, IterNext, Iterable, SelfIter},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -165,8 +163,20 @@ impl PyTemplate {
     }
 }
 
-#[pyclass(with(Constructor, Iterable, Representable, AsSequence))]
+#[pyclass(with(Constructor, Iterable, AsSequence))]
 impl Py<PyTemplate> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyTemplate>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyTemplate::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn values(&self, vm: &VirtualMachine) -> PyTupleRef {
         let values: Vec<PyObjectRef> = self
@@ -228,7 +238,7 @@ impl Iterable for PyTemplate {
     }
 }
 
-impl Representable for PyTemplate {
+impl PyTemplate {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let strings_repr = zelf.strings.as_object().repr(vm)?;

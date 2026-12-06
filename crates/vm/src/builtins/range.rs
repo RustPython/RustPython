@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{
     PyGenericAlias, PyInt, PyIntRef, PySlice, PyTupleRef, PyType, PyTypeRef, builtins_iter,
     tuple::tuple_hash,
@@ -14,7 +12,7 @@ use crate::{
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     types::{
         AsMapping, AsNumber, AsSequence, Comparable, Hashable, IterNext, Iterable, PyComparisonOp,
-        Representable, SelfIter,
+        SelfIter,
     },
 };
 use core::cell::Cell;
@@ -288,19 +286,22 @@ impl PyRange {
 }
 
 #[pyclass(
-    with(
-        Py,
-        AsMapping,
-        AsNumber,
-        AsSequence,
-        Hashable,
-        Comparable,
-        Iterable,
-        Representable
-    ),
+    with(Py, AsMapping, AsNumber, AsSequence, Hashable, Comparable, Iterable),
     flags(SEQUENCE)
 )]
-impl PyRange {}
+impl PyRange {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyRange>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyRange::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyRange> {
@@ -510,7 +511,7 @@ impl Iterable for PyRange {
     }
 }
 
-impl Representable for PyRange {
+impl PyRange {
     #[inline]
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         let repr = if zelf.step.as_bigint().is_one() {

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Python `attribute` descriptor class. (PyGetSet)
 
 use super::PyType;
@@ -11,7 +9,7 @@ use crate::{
         plain_doc,
     },
     object::{Traverse, TraverseFn},
-    types::{GetDescriptor, Representable},
+    types::GetDescriptor,
 };
 
 #[pyclass(module = false, name = "getset_descriptor", traverse = "manual")]
@@ -121,8 +119,20 @@ impl PyGetSet {
     }
 }
 
-#[pyclass(flags(DISALLOW_INSTANTIATION), with(GetDescriptor, Representable))]
+#[pyclass(flags(DISALLOW_INSTANTIATION), with(GetDescriptor))]
 impl Py<PyGetSet> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyGetSet>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyGetSet::repr_str(zelf, vm)?))
+    }
+
     // Descriptor methods
 
     #[pyslot]
@@ -155,7 +165,7 @@ impl Py<PyGetSet> {
     }
 }
 
-impl Representable for PyGetSet {
+impl PyGetSet {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let class = &zelf.class;

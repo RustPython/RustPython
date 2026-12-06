@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 pub(crate) use _contextvars::PyContext;
 pub(crate) use _contextvars::module_def;
 
@@ -20,7 +18,6 @@ mod _contextvars {
         protocol::{PyMappingMethods, PySequenceMethods},
         types::{
             AsMapping, AsSequence, Comparable, Constructor, Hashable, Iterable, PyComparisonOp,
-            Representable,
         },
     };
     use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -401,8 +398,20 @@ mod _contextvars {
         }
     }
 
-    #[pyclass(with(Constructor, Hashable, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor, Hashable), flags(IMMUTABLETYPE))]
     impl ContextVar {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ContextVar>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ContextVar::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn get(
             zelf: &Py<Self>,
@@ -544,7 +553,7 @@ mod _contextvars {
         }
     }
 
-    impl Representable for ContextVar {
+    impl ContextVar {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = zelf.name.as_object().repr(vm)?;
             let id = zelf.get_id();
@@ -570,8 +579,20 @@ mod _contextvars {
         used: AtomicBool,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl ContextToken {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ContextToken>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ContextToken::repr_wtf8(zelf, vm)?))
+        }
+
         #[pyattr(name = "MISSING")]
         fn missing(_ctx: &crate::vm::Context) -> PyObjectRef {
             ContextTokenMissing::make_static_type().into()
@@ -628,7 +649,7 @@ mod _contextvars {
         }
     }
 
-    impl Representable for ContextToken {
+    impl ContextToken {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let used = if zelf.used.load(Ordering::Acquire) {
@@ -636,7 +657,7 @@ mod _contextvars {
             } else {
                 ""
             };
-            let var = Representable::repr_wtf8(&zelf.var, vm)?;
+            let var = ContextVar::repr_wtf8(&zelf.var, vm)?;
             let ptr = zelf.as_object().get_id() as *const u8;
             let mut result = Wtf8Buf::from(format!("<Token{used} var="));
             result.push_wtf8(&var);
@@ -649,10 +670,22 @@ mod _contextvars {
     #[derive(Debug, PyPayload)]
     pub(super) struct ContextTokenMissing {}
 
-    #[pyclass(with(Representable))]
-    impl ContextTokenMissing {}
+    #[pyclass]
+    impl ContextTokenMissing {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ContextTokenMissing>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ContextTokenMissing::repr_str(zelf, vm)?))
+        }
+    }
 
-    impl Representable for ContextTokenMissing {
+    impl ContextTokenMissing {
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<Token.MISSING>".to_owned())
         }

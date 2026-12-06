@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 #[cfg(feature = "jit")]
 mod jit;
 
@@ -19,10 +17,7 @@ use crate::{
     frame::{FrameObject, FrameObjectRef},
     function::{Either, FuncArgs, OptionalArg, PyComparisonValue, PySetterValue},
     scope::Scope,
-    types::{
-        Callable, Comparable, Constructor, GetAttr, GetDescriptor, Hashable, PyComparisonOp,
-        Representable,
-    },
+    types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, Hashable, PyComparisonOp},
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
@@ -1004,10 +999,22 @@ impl PyPayload for PyFunction {
 }
 
 #[pyclass(
-    with(GetDescriptor, Callable, Representable, Constructor),
+    with(GetDescriptor, Callable, Constructor),
     flags(HAS_DICT, HAS_WEAKREF, METHOD_DESCRIPTOR)
 )]
 impl Py<PyFunction> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyFunction>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyFunction::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __code__(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyCode>> {
         vm.audit("object.__getattr__", || (self.to_owned(), "__code__"))?;
@@ -1337,7 +1344,7 @@ impl Callable for PyFunction {
     }
 }
 
-impl Representable for PyFunction {
+impl PyFunction {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let qualname = zelf.__qualname__();
@@ -1596,18 +1603,22 @@ impl PyBoundMethod {
 }
 
 #[pyclass(
-    with(
-        Callable,
-        Comparable,
-        Hashable,
-        GetAttr,
-        GetDescriptor,
-        Constructor,
-        Representable
-    ),
+    with(Callable, Comparable, Hashable, GetAttr, GetDescriptor, Constructor),
     flags(IMMUTABLETYPE, HAS_WEAKREF)
 )]
 impl Py<PyBoundMethod> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyBoundMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyBoundMethod::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod]
     fn __reduce__(
         &self,
@@ -1651,7 +1662,7 @@ impl PyPayload for PyBoundMethod {
     }
 }
 
-impl Representable for PyBoundMethod {
+impl PyBoundMethod {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let func_name = if let Some(qname) =
@@ -1718,8 +1729,20 @@ impl PyCell {
     }
 }
 
-#[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
 impl Py<PyCell> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCell>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCell::repr_str(zelf, vm)?))
+    }
+
     #[pyslot]
     fn slot_richcompare(
         zelf: &PyObject,
@@ -1759,7 +1782,7 @@ impl Py<PyCell> {
     }
 }
 
-impl Representable for PyCell {
+impl PyCell {
     #[inline]
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         let id = zelf.get_id();

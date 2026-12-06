@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // spell-checker:disable
 
 pub(crate) use _socket::module_def;
@@ -33,7 +31,7 @@ mod _socket {
             ArgBytesLike, ArgIndex, ArgIntoFloat, ArgMemoryBuffer, ArgSpec, ArgStrOrBytesLike,
             FsPath, FuncArgs, OptionalArg,
         },
-        types::{Constructor, DefaultConstructor, Destructor, Initializer, Representable},
+        types::{Constructor, DefaultConstructor, Destructor, Initializer},
         utils::ToCString,
     };
     use rustpython_common::wtf8::wtf8_concat;
@@ -1988,7 +1986,7 @@ mod _socket {
         }
     }
 
-    impl Representable for PySocket {
+    impl PySocket {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!(
@@ -2020,11 +2018,20 @@ mod _socket {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Initializer, Representable, Destructor),
-        flags(BASETYPE, HEAPTYPE)
-    )]
+    #[pyclass(with(Constructor, Initializer, Destructor), flags(BASETYPE, HEAPTYPE))]
     impl PySocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySocket>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySocket::repr_str(zelf, vm)?))
+        }
+
         fn _init(
             zelf: &Py<Self>,
             args: <Self as Initializer>::Args,

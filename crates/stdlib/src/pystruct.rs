@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Python struct module.
 //!
 //! Docs: <https://docs.python.org/3/library/struct.html>
@@ -21,7 +19,7 @@ pub(crate) mod _struct {
         match_class,
         protocol::PyIterReturn,
         stdlib::_warnings,
-        types::{Constructor, Initializer, IterNext, Iterable, Representable, SelfIter},
+        types::{Constructor, Initializer, IterNext, Iterable, SelfIter},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
@@ -424,8 +422,20 @@ pub(crate) mod _struct {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
     impl PyStruct {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyStruct>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyStruct::repr_wtf8(zelf, vm)?))
+        }
+
         // Hold an owned snapshot while conversions and warning hooks can reenter.
         fn ready(&self, vm: &VirtualMachine) -> PyResult<StructSpec> {
             let inner = self.inner.read().clone();
@@ -514,7 +524,7 @@ pub(crate) mod _struct {
         }
     }
 
-    impl Representable for PyStruct {
+    impl PyStruct {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             Ok(wtf8_concat!(

@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! Native PEP 810 deferred bindings. Dictionaries themselves always expose raw values.
 
 use crate::{
@@ -13,7 +11,7 @@ use crate::{
         wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
     },
     frame,
-    types::{Constructor, GetAttr, Representable},
+    types::{Constructor, GetAttr},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
@@ -220,8 +218,20 @@ impl PyLazyImport {
     }
 }
 
-#[pyclass(with(Constructor, GetAttr, Representable), flags(IMMUTABLETYPE))]
+#[pyclass(with(Constructor, GetAttr), flags(IMMUTABLETYPE))]
 impl Py<PyLazyImport> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyLazyImport>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyLazyImport::repr_wtf8(zelf, vm)?))
+    }
+
     /// Resolve this import and return its value without changing a containing dictionary.
     #[pymethod]
     fn resolve(&self, vm: &VirtualMachine) -> PyResult {
@@ -250,7 +260,7 @@ impl GetAttr for PyLazyImport {
     }
 }
 
-impl Representable for PyLazyImport {
+impl PyLazyImport {
     fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         Ok(wtf8_concat!("<lazy_import '", zelf.display_name(), "'>"))
     }

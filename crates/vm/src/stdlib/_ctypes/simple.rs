@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::_ctypes::CArgObject;
 use super::array::PyCArray;
 use super::base::{
@@ -13,7 +11,7 @@ use crate::class::StaticType;
 use crate::convert::{ToPyObject, TryFromObject};
 use crate::function::{ArgIntoFloat, Either, FuncArgs, KwArgs, OptionalArg};
 use crate::protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods};
-use crate::types::{AsBuffer, AsNumber, AsSequence, Constructor, Initializer, Representable};
+use crate::types::{AsBuffer, AsNumber, AsSequence, Constructor, Initializer};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine, set_attrs,
 };
@@ -752,7 +750,7 @@ impl Initializer for PyCSimple {
 }
 
 // Simple_repr
-impl Representable for PyCSimple {
+impl PyCSimple {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let cls = zelf.class();
         let type_name = cls.name();
@@ -774,11 +772,20 @@ impl Representable for PyCSimple {
     }
 }
 
-#[pyclass(
-    flags(BASETYPE),
-    with(Constructor, Initializer, AsBuffer, AsNumber, Representable)
-)]
+#[pyclass(flags(BASETYPE), with(Constructor, Initializer, AsBuffer, AsNumber))]
 impl Py<PyCSimple> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCSimple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCSimple::repr_str(zelf, vm)?))
+    }
+
     #[pygetset]
     fn _b0_(&self) -> Option<PyObjectRef> {
         self.0.base.read().clone()

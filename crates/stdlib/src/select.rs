@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 // spell-checker:disable
 
 pub(crate) use decl::module_def;
@@ -781,7 +779,7 @@ mod decl {
             common::lock::PyRwLock,
             convert::{IntoPyException, ToPyObject},
             function::PyComparisonValue,
-            types::{Comparable, Constructor, Destructor, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, Destructor, PyComparisonOp},
         };
         use alloc::sync::Arc;
         use core::sync::atomic::{
@@ -857,8 +855,20 @@ mod decl {
             }
         }
 
-        #[pyclass(with(Constructor, Comparable, Representable))]
+        #[pyclass(with(Constructor, Comparable))]
         impl PyKevent {
+            #[pymethod]
+            #[inline]
+            fn __repr__(
+                zelf: &::rustpython_vm::PyObject,
+                vm: &::rustpython_vm::VirtualMachine,
+            ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+                let zelf = zelf
+                    .downcast_ref::<PyKevent>()
+                    .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+                Ok(vm.ctx.new_str(PyKevent::repr_str(zelf, vm)?))
+            }
+
             pub(super) fn event(&self) -> host_select::kqueue::Event {
                 host_select::kqueue::Event {
                     ident: self.ident.load(Ordering::Relaxed) as usize,
@@ -904,7 +914,7 @@ mod decl {
             }
         }
 
-        impl Representable for PyKevent {
+        impl PyKevent {
             fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
                 let e = zelf.event();
                 Ok(format!(

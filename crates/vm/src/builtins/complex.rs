@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 use super::{PyFloat, PyInt, PyStr, PyType, PyTypeRef, float};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
@@ -11,7 +9,7 @@ use crate::{
     function::{ArgIntoComplex, ArgIntoFloat, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::PyNumberMethods,
     stdlib::_warnings,
-    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp},
 };
 use core::cell::Cell;
 use core::num::Wrapping;
@@ -437,9 +435,21 @@ impl PyComplex {
 
 #[pyclass(
     flags(BASETYPE),
-    with(PyRef, Comparable, Hashable, Constructor, AsNumber, Representable)
+    with(PyRef, Comparable, Hashable, Constructor, AsNumber)
 )]
 impl Py<PyComplex> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyComplex>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyComplex::repr_str(zelf, vm)?))
+    }
+
     #[pymethod]
     fn conjugate(&self) -> Complex64 {
         self.value.conj()
@@ -642,7 +652,7 @@ impl AsNumber for PyComplex {
     }
 }
 
-impl Representable for PyComplex {
+impl PyComplex {
     #[inline]
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         // TODO: when you fix this, move it to rustpython_common::complex::repr and update

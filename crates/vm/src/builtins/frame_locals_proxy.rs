@@ -1,5 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
-
 //! The `FrameLocalsProxy` type returned by `frame.f_locals` for optimized
 //! (function) frames and for unoptimized frames that currently have PEP 709
 //! hidden comprehension locals. Implements PEP 667 write-through semantics on
@@ -15,10 +13,7 @@ use crate::{
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
-    types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp,
-        Representable,
-    },
+    types::{AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp},
 };
 use rustpython_common::lock::LazyLock;
 use rustpython_common::wtf8::Wtf8Buf;
@@ -228,18 +223,22 @@ impl Comparable for FrameLocalsProxy {
 }
 
 #[pyclass(
-    with(
-        Constructor,
-        AsMapping,
-        AsSequence,
-        AsNumber,
-        Comparable,
-        Iterable,
-        Representable
-    ),
+    with(Constructor, AsMapping, AsSequence, AsNumber, Comparable, Iterable),
     flags(IMMUTABLETYPE)
 )]
 impl Py<FrameLocalsProxy> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<FrameLocalsProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(FrameLocalsProxy::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod]
     fn keys(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         Ok(vm.ctx.new_list(self.keys_vec(vm)?).into())
@@ -390,7 +389,7 @@ impl Iterable for FrameLocalsProxy {
     }
 }
 
-impl Representable for FrameLocalsProxy {
+impl FrameLocalsProxy {
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
             let dict = zelf.snapshot(vm)?;

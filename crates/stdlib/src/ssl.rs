@@ -1,4 +1,3 @@
-#![allow(deprecated, reason = "legacy Representable implementations")]
 // spell-checker: ignore ssleof aesccm aesgcm capath getblocking setblocking ENDTLS TLSEXT ktls sigalgs rsae mldsa
 
 //! Pure Rust SSL/TLS implementation using rustls
@@ -70,7 +69,7 @@ mod _ssl {
                 PySetterValue,
             },
             stdlib::_warnings,
-            types::{Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, Hashable, PyComparisonOp},
         },
     };
 
@@ -476,8 +475,20 @@ mod _ssl {
         binary_form: ArgIntoBool,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLContext {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLContext>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLContext::repr_str(zelf, vm)?))
+        }
+
         fn invalidate_policy(&self) {
             // Old SSLSession configurations must never override later policy.
             // Replace the identity after mutation so concurrent snapshots also
@@ -2140,7 +2151,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLContext {
+    impl PySSLContext {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
@@ -2400,8 +2411,20 @@ mod _ssl {
         deferred_cert_error: Arc<ParkingRwLock<Option<String>>>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLSocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLSocket>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLSocket::repr_str(zelf, vm)?))
+        }
+
         // Call only for transport/protocol failures. User message callbacks
         // may raise SSLEOFError without closing the connection.
         fn remember_eof(
@@ -4284,7 +4307,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLSocket {
+    impl PySSLSocket {
         #[inline]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<SSLSocket>".to_owned())
@@ -4382,13 +4405,6 @@ mod _ssl {
         }
     }
 
-    impl Representable for PyMemoryBIO {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<MemoryBIO>".to_owned())
-        }
-    }
-
     impl Constructor for PyMemoryBIO {
         type Args = ();
 
@@ -4469,13 +4485,6 @@ mod _ssl {
                     Ok(PyComparisonValue::NotImplemented)
                 }
             })
-        }
-    }
-
-    impl Representable for PySSLSession {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSession>".to_owned())
         }
     }
 
@@ -4820,9 +4829,21 @@ mod _ssl {
 
     #[pyclass(
         flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
+        with(Comparable, Hashable)
     )]
     impl PySSLCertificate {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLCertificate>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn public_bytes(
             zelf: &Py<Self>,
@@ -4879,8 +4900,7 @@ mod _ssl {
         }
     }
 
-    // Implement Representable trait for PySSLCertificate
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             // Try to parse and show subject
