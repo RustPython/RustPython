@@ -601,6 +601,15 @@ jobs:
       - name: build rustpython
         run: cargo build --locked --release --verbose --features=threading,jit ${{ env.CARGO_ARGS }}
 
+      - name: Stage the Windows venv console launcher
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p rustpython-venvlauncher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force Lib/venv/scripts/nt | Out-Null
+          Copy-Item target/release/venvlaunchert.exe Lib/venv/scripts/nt/venvlaunchert.exe
+
       - name: run snippets
         run: python -m pip install -r requirements.txt && pytest -v
         working-directory: ./extra_tests

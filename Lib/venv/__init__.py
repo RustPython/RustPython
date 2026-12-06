@@ -384,6 +384,17 @@ class EnvBuilder:
                     f'pythonw{exe_t}{exe_d}.exe': pythonw_exe,
                 }
 
+            # XXX: RustPython ships its console executable as rustpython.exe.
+            # Keep that entry point as well as the standard Python aliases.
+            base_name = os.path.basename(context.executable)
+            if (sys.implementation.name == 'rustpython'
+                    and base_name.lower() == 'rustpython.exe'):
+                for name in link_sources:
+                    if not name.startswith('pythonw'):
+                        link_sources[name] = context.executable
+                link_sources[base_name] = context.executable
+                copy_sources[base_name] = copy_sources['python.exe']
+
             do_copies = True
             if self.symlinks:
                 do_copies = False
