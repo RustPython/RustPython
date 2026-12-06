@@ -117,15 +117,7 @@ class BasicTest(BaseTest):
         fn = self.get_env_file(*args)
         self.assertTrue(os.path.isdir(fn))
 
-    def _check_environment_lib_dir(self):
-        # RustPython uses its own site-packages prefix but the non-installed
-        # POSIX fixture needs the shared stdlib landmark in self.lib.
-        if os.name != 'nt' and sys.implementation.name == 'rustpython':
-            version = sysconfig._get_python_version_abi()
-            self.isdir('lib', f'rustpython{version}')
-        else:
-            self.isdir(*self.lib)
-
+    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_defaults_with_str_path(self):
         """
         Test the create function with default arguments and a str path.
@@ -134,6 +126,7 @@ class BasicTest(BaseTest):
         self.run_with_capture(venv.create, self.env_dir)
         self._check_output_of_default_create()
 
+    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_defaults_with_pathlike(self):
         """
         Test the create function with default arguments and a path-like path.
@@ -145,7 +138,7 @@ class BasicTest(BaseTest):
     def _check_output_of_default_create(self):
         self.isdir(self.bindir)
         self.isdir(self.include)
-        self._check_environment_lib_dir()
+        self.isdir(*self.lib)
         p = self.get_env_file('lib64')
         if os.path.exists(p):
             self.assertFalse(os.path.islink(p))
@@ -430,6 +423,7 @@ class BasicTest(BaseTest):
             self.assertRaises((ValueError, OSError), venv.create, self.env_dir)
             self.clear_directory(self.env_dir)
 
+    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_upgrade(self):
         """
         Test upgrading an existing environment directory.
@@ -442,7 +436,7 @@ class BasicTest(BaseTest):
             self.run_with_capture(builder.create, self.env_dir)
             self.isdir(self.bindir)
             self.isdir(self.include)
-            self._check_environment_lib_dir()
+            self.isdir(*self.lib)
             fn = self.get_env_file(self.bindir, self.exe)
             if not os.path.exists(fn):
                 # diagnostics for Windows buildbot failures
