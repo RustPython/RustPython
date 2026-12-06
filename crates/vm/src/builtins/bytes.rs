@@ -309,8 +309,8 @@ impl Py<PyBytes> {
         size_of::<PyBytes>() + self.len() * size_of::<u8>()
     }
 
-    #[pyslot]
-    fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    #[pymethod]
+    fn __str__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf.downcast_ref::<PyBytes>().expect("expected bytes");
         PyBytesInner::warn_on_str("str() on a bytes instance", vm)?;
         Ok(vm.ctx.new_str(zelf.payload.inner.repr_bytes(vm)?))

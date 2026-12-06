@@ -29,7 +29,7 @@ struct NativeOperator {
 }
 
 impl NativeOperators {
-    fn capture<T: PyClassDef>(ctx: &Context, class: &'static Py<PyType>) -> Self {
+    fn capture<T: PyClassImpl>(ctx: &Context, class: &'static Py<PyType>) -> Self {
         let unhashable =
             class.slots().hash.load().is_some_and(|h| {
                 fn_addr(h) == fn_addr(hash_not_implemented as crate::types::HashFunc)
@@ -67,10 +67,17 @@ impl NativeOperators {
                 #[cfg(not(feature = "doc"))]
                 let (plain_off, plain_len) =
                     (0, u32::from(attr_name_present(T::ATTR_DOCS, def.name)));
+                let explicit_doc = if matches!(def.name, "__str__" | "__repr__") {
+                    T::explicit_string_slot_internal_doc(def.name)
+                } else {
+                    None
+                };
+                let (doc, plain_off, plain_len) =
+                    explicit_doc.map_or((def.doc, plain_off, plain_len), |doc| (doc, 0, 0));
                 Some(NativeOperator {
                     name: def.name,
                     wrapped,
-                    doc: def.doc,
+                    doc,
                     plain_off,
                     plain_len,
                 })
@@ -333,6 +340,12 @@ pub trait PyClassImpl: PyClassDef {
     fn impl_extend_class(ctx: &'static Context, class: &'static Py<PyType>);
 
     fn extend_slots(slots: &mut PyTypeSlots);
+
+    #[doc(hidden)]
+    #[must_use]
+    fn explicit_string_slot_internal_doc(_name: &str) -> Option<&'static str> {
+        None
+    }
 
     /// Run-once slot inheritance and native-operator capture. Static types
     /// store the dict-fill recipe on the process-wide managed-static record.

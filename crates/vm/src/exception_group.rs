@@ -152,8 +152,9 @@ pub(super) mod types {
             Ok(vm.ctx.new_str(result))
         }
 
-        #[pyslot]
-        fn slot_repr(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        /// Return repr(self).
+        #[pymethod]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<PyBaseExceptionGroup>()
                 .expect("exception group must be BaseExceptionGroup");
