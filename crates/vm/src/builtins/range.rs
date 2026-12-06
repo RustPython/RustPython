@@ -11,8 +11,7 @@ use crate::{
     function::{ArgIndex, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Hashable, IterNext, Iterable, PyComparisonOp,
-        Representable, SelfIter,
+        AsMapping, AsNumber, AsSequence, Comparable, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use core::cell::Cell;
@@ -286,18 +285,22 @@ impl PyRange {
 }
 
 #[pyclass(
-    with(
-        Py,
-        AsMapping,
-        AsNumber,
-        AsSequence,
-        Comparable,
-        Iterable,
-        Representable
-    ),
+    with(Py, AsMapping, AsNumber, AsSequence, Comparable, Iterable),
     flags(SEQUENCE)
 )]
-impl PyRange {}
+impl PyRange {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyRange>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyRange::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyRange> {
@@ -306,24 +309,20 @@ impl Py<PyRange> {
         let zelf = zelf
             .downcast_ref::<PyRange>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
-        zelf.hash_impl(vm)
-    }
-
-    fn hash_impl(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let length = self.compute_length();
+        let length = zelf.compute_length();
         let elements = if length.is_zero() {
             [vm.ctx.new_int(length).into(), vm.ctx.none(), vm.ctx.none()]
         } else if length.is_one() {
             [
                 vm.ctx.new_int(length).into(),
-                self.start.clone().into(),
+                zelf.start.clone().into(),
                 vm.ctx.none(),
             ]
         } else {
             [
                 vm.ctx.new_int(length).into(),
-                self.start.clone().into(),
-                self.step.clone().into(),
+                zelf.start.clone().into(),
+                zelf.step.clone().into(),
             ]
         };
         tuple_hash(&elements, vm)
@@ -478,13 +477,6 @@ impl AsNumber for PyRange {
     }
 }
 
-// Keep the Rust trait API without using it to register tp_hash.
-impl Hashable for PyRange {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        zelf.hash_impl(vm)
-    }
-}
-
 impl Comparable for PyRange {
     fn cmp(
         zelf: &Py<Self>,
@@ -520,7 +512,7 @@ impl Iterable for PyRange {
     }
 }
 
-impl Representable for PyRange {
+impl PyRange {
     #[inline]
     fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
         let repr = if zelf.step.as_bigint().is_one() {
