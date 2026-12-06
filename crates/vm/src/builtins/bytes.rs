@@ -26,7 +26,7 @@ use crate::{
     sliceable::{NameByte, SequenceIndex, SliceableSequenceOp},
     types::{
         AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Hashable,
-        IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+        IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
@@ -255,10 +255,21 @@ impl PyBytes {
         Iterable,
         Constructor,
         AsNumber,
-        Representable,
     )
 )]
-impl PyBytes {}
+impl PyBytes {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyBytes> {
@@ -775,7 +786,7 @@ impl Iterable for PyBytes {
     }
 }
 
-impl Representable for PyBytes {
+impl PyBytes {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         zelf.payload.inner.repr_bytes(vm)

@@ -11,7 +11,7 @@ use crate::{
     class::PyClassImpl,
     function::{FuncArgs, IntoFuncArgs, OptionalArg},
     object::PyAtomicRef,
-    types::{Callable, Constructor, GetAttr, GetDescriptor, Initializer, Representable},
+    types::{Callable, Constructor, GetAttr, GetDescriptor, Initializer},
 };
 
 #[pyclass(module = false, name = "super", traverse)]
@@ -208,10 +208,22 @@ class C(B):
 ";
 
 #[pyclass(
-    with(GetAttr, GetDescriptor, Constructor, Initializer, Representable),
+    with(GetAttr, GetDescriptor, Constructor, Initializer),
     flags(BASETYPE)
 )]
 impl PySuper {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+
     #[extend_class]
     fn extend_pyclass(ctx: &Context, class: &'static Py<PyType>) {
         class.set_attr(ctx.intern_str("__doc__"), ctx.new_str(SUPER_DOC).into());
@@ -301,22 +313,21 @@ impl GetDescriptor for PySuper {
     }
 }
 
-impl Representable for PySuper {
+impl PySuper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let type_name = match zelf.typ.load_owned() {
             Some(ty) => ty.slot_name().to_owned(),
             None => "NULL".to_owned(),
         };
-        let repr = match zelf.obj_type.load_owned() {
+        match zelf.obj_type.load_owned() {
             Some(ty) => format!(
                 "<super: <class '{}'>, <{} object>>",
                 type_name,
                 ty.slot_name()
             ),
             None => format!("<super: <class '{type_name}'>, NULL>"),
-        };
-        Ok(repr)
+        }
     }
 }
 

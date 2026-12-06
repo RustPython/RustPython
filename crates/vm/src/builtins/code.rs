@@ -19,7 +19,7 @@ use crate::{
         ArgumentError, FromArgs, FuncArgs, KwArgs, NameChanges, OptionalArg, Param, PosArgs,
     },
     object::{Traverse, TraverseFn},
-    types::{Comparable, Constructor, Hashable, Representable},
+    types::{Comparable, Constructor, Hashable},
 };
 use alloc::fmt;
 use core::{
@@ -959,9 +959,9 @@ impl PyPayload for PyCode {
     }
 }
 
-impl Representable for PyCode {
+impl PyCode {
     #[inline]
-    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
         let code = &zelf.code;
         let mut repr = Wtf8Buf::from(format!(
             "<code object {} at {:#x}, file \"",
@@ -973,7 +973,7 @@ impl Representable for PyCode {
             "\", line {}>",
             code.first_line_number.map_or(-1, |n| n.get() as i32)
         ));
-        Ok(repr)
+        repr
     }
 }
 
@@ -1444,10 +1444,22 @@ impl PyCode {
 
 #[pyclass(
     itemsize = core::mem::size_of::<u16>(),
-    with(Representable, Constructor, Comparable, Hashable),
+    with(Constructor, Comparable, Hashable),
     flags(HAS_WEAKREF)
 )]
 impl Py<PyCode> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCode>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCode::repr_wtf8(zelf, vm)))
+    }
+
     #[pygetset]
     pub fn co_cellvars(&self, vm: &VirtualMachine) -> PyTupleRef {
         self.co_cached

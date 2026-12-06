@@ -24,7 +24,7 @@ mod _datetime {
             ArgCInt, ArgumentError, FromArgs, FuncArgs, OptionalArg, Param, PyComparisonValue,
         },
         protocol::{PyNumber, PyNumberMethods},
-        types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+        types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use malachite_bigint::{BigInt, ToBigInt};
@@ -866,8 +866,8 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyDelta {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    impl PyDelta {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let mut args = Vec::new();
             if zelf.days != 0 {
                 args.push(format!("days={}", zelf.days));
@@ -883,15 +883,24 @@ mod _datetime {
             } else {
                 args.join(", ")
             };
-            Ok(format!("{}({args})", type_name(zelf.as_object())))
+            format!("{}({args})", type_name(zelf.as_object()))
         }
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
     impl PyDelta {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn total_seconds(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
             let us = vm.ctx.new_bigint(&zelf.to_microseconds_big());
@@ -1952,11 +1961,20 @@ mod _datetime {
         Ok(if fold { u1.min(u2) } else { u1.max(u2) })
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
     impl PyDate {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pyclassmethod]
         fn fromtimestamp(cls: PyTypeRef, timestamp: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             let t = object_to_time_t(&timestamp, vm)?;
@@ -2275,15 +2293,15 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyDate {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+    impl PyDate {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "{}({}, {}, {})",
                 type_name(zelf.as_object()),
                 zelf.year,
                 zelf.month,
                 zelf.day
-            ))
+            )
         }
     }
 
@@ -2323,7 +2341,7 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyIsoCalendarDate {
+    impl PyIsoCalendarDate {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!(
                 "{}(year={}, week={}, weekday={})",
@@ -2335,8 +2353,20 @@ mod _datetime {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl PyIsoCalendarDate {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn year(zelf: &Py<Self>) -> PyObjectRef {
             zelf.item(0)
@@ -2568,7 +2598,7 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyTimeZone {
+    impl PyTimeZone {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             if zelf.is(utc()) {
@@ -2582,11 +2612,20 @@ mod _datetime {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Comparable, Hashable, Representable),
-        flags(IMMUTABLETYPE)
-    )]
+    #[pyclass(with(Constructor, Comparable, Hashable), flags(IMMUTABLETYPE))]
     impl PyTimeZone {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn tzname(zelf: &Py<Self>, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let dt = object;
@@ -2920,11 +2959,20 @@ mod _datetime {
         })
     }
 
-    #[pyclass(
-        with(Constructor, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, Comparable, Hashable), flags(BASETYPE))]
     impl PyTime {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pyclassmethod]
         fn strptime(
             cls: PyTypeRef,
@@ -3191,7 +3239,7 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyTime {
+    impl PyTime {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             let (h, m, s, us) = (zelf.hour, zelf.minute, zelf.second, zelf.microsecond);
@@ -3770,11 +3818,20 @@ mod _datetime {
         8
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
     impl PyDateTime {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pyclassmethod]
         fn now(cls: PyTypeRef, args: NowArgs, vm: &VirtualMachine) -> PyResult {
             let tz = args.tz.unwrap_or_else(|| vm.ctx.none());
@@ -4406,7 +4463,7 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyDateTime {
+    impl PyDateTime {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             let (y, mo, d, h, mi, s, us) = zelf.fields();

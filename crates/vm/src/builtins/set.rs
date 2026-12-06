@@ -28,7 +28,7 @@ use crate::{
     types::AsNumber,
     types::{
         AsSequence, Comparable, Constructor, DefaultConstructor, Hashable, Initializer, IterNext,
-        Iterable, PyComparisonOp, Representable, SelfIter,
+        Iterable, PyComparisonOp, SelfIter,
     },
     utils::collection_repr,
     vm::VirtualMachine,
@@ -933,18 +933,22 @@ impl PySet {
 }
 
 #[pyclass(
-    with(
-        Constructor,
-        Initializer,
-        AsSequence,
-        Comparable,
-        Iterable,
-        AsNumber,
-        Representable
-    ),
+    with(Constructor, Initializer, AsSequence, Comparable, Iterable, AsNumber),
     flags(BASETYPE, _MATCH_SELF, HAS_WEAKREF)
 )]
 impl Py<PySet> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PySet>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PySet::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod(coexist)]
     fn __contains__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
         self.contains(&object, vm)
@@ -1265,7 +1269,7 @@ impl AsNumber for PySet {
     }
 }
 
-impl Representable for PySet {
+impl PySet {
     #[inline]
     fn repr_wtf8(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let class = zelf.class();
@@ -1441,17 +1445,21 @@ impl PyFrozenSet {
 
 #[pyclass(
     flags(BASETYPE, _MATCH_SELF, HAS_WEAKREF),
-    with(
-        Constructor,
-        AsSequence,
-        Hashable,
-        Comparable,
-        Iterable,
-        AsNumber,
-        Representable
-    )
+    with(Constructor, AsSequence, Hashable, Comparable, Iterable, AsNumber)
 )]
 impl Py<PyFrozenSet> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyFrozenSet>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyFrozenSet::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod(coexist)]
     fn __contains__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
         self.contains(&object, vm)
@@ -1668,7 +1676,7 @@ impl AsNumber for PyFrozenSet {
     }
 }
 
-impl Representable for PyFrozenSet {
+impl PyFrozenSet {
     #[inline]
     fn repr_wtf8(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let inner = &zelf.inner;

@@ -37,8 +37,7 @@ use crate::{
     },
     types::{
         AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor,
-        DefaultConstructor, Initializer, IterNext, Iterable, PyComparisonOp, Representable,
-        SelfIter,
+        DefaultConstructor, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
@@ -625,11 +624,22 @@ impl PyByteArray {
         AsMapping,
         AsSequence,
         AsNumber,
-        Iterable,
-        Representable
+        Iterable
     )
 )]
-impl PyByteArray {}
+impl PyByteArray {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[derive(FromArgs)]
 struct ByteArrayReduceExArgs {
@@ -1575,7 +1585,7 @@ impl Iterable for PyByteArray {
     }
 }
 
-impl Representable for PyByteArray {
+impl PyByteArray {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let class = zelf.class();

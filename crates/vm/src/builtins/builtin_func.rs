@@ -5,7 +5,7 @@ use crate::{
     common::wtf8::Wtf8,
     convert::TryFromObject,
     function::{Callee, FuncArgs, PyComparisonValue, PyMethodDef, PyMethodFlags, PyNativeFn},
-    types::{Callable, Comparable, PyComparisonOp, Representable},
+    types::{Callable, Comparable, PyComparisonOp},
 };
 use alloc::fmt;
 
@@ -117,31 +117,40 @@ impl Comparable for PyNativeFunction {
 }
 
 // meth_repr in CPython
-impl Representable for PyNativeFunction {
+impl PyNativeFunction {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
         if let Some(bound) = zelf
             .zelf
             .as_deref()
             .filter(|b| !b.class().is_subtype(vm.ctx.types.module_type))
         {
-            Ok(format!(
+            format!(
                 "<built-in method {} of {} object at {:#x}>",
                 zelf.value.name,
                 bound.class().name(),
                 bound.get_id()
-            ))
+            )
         } else {
-            Ok(format!("<built-in function {}>", zelf.value.name))
+            format!("<built-in function {}>", zelf.value.name)
         }
     }
 }
 
-#[pyclass(
-    with(Callable, Comparable, Representable),
-    flags(HAS_WEAKREF, DISALLOW_INSTANTIATION)
-)]
+#[pyclass(with(Callable, Comparable), flags(HAS_WEAKREF, DISALLOW_INSTANTIATION))]
 impl PyNativeFunction {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __name__(zelf: NativeFunctionOrMethod) -> &'static str {
         zelf.0.value.name

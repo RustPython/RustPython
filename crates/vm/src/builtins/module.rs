@@ -9,7 +9,7 @@ use crate::{
         get_spec_file_origin, is_possibly_shadowing_path, is_spec_initializing,
         is_stdlib_module_name,
     },
-    types::{GetAttr, Initializer, Representable},
+    types::{GetAttr, Initializer},
 };
 use rustpython_common::wtf8::wtf8_concat;
 
@@ -341,11 +341,20 @@ impl Py<PyModule> {
     }
 }
 
-#[pyclass(
-    with(GetAttr, Initializer, Representable),
-    flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
-)]
+#[pyclass(with(GetAttr, Initializer), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
 impl PyModule {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn load_dict(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
         zelf.as_object()
             .get_attr(identifier!(vm, __dict__), vm)?
@@ -501,7 +510,7 @@ impl GetAttr for PyModule {
     }
 }
 
-impl Representable for PyModule {
+impl PyModule {
     #[inline]
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         // Use cached importlib reference (like interp->importlib)
@@ -509,11 +518,6 @@ impl Representable for PyModule {
         let repr = module_repr.call((zelf.to_owned(),), vm)?;
         repr.downcast()
             .map_err(|_| vm.new_type_error("_module_repr did not return a string"))
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 

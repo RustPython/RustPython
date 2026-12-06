@@ -10,7 +10,7 @@ use crate::{
     class::{PyClassDef, PyClassImpl},
     function::{FuncArgs, PySetterValue},
     object::PyAtomicRef,
-    types::{Callable, Constructor, GetDescriptor, Initializer, Representable},
+    types::{Callable, Constructor, GetDescriptor, Initializer},
 };
 
 #[pyclass(module = false, name = "staticmethod", traverse)]
@@ -95,10 +95,22 @@ impl Initializer for PyStaticMethod {
 }
 
 #[pyclass(
-    with(Callable, GetDescriptor, Constructor, Initializer, Representable),
+    with(Callable, GetDescriptor, Constructor, Initializer),
     flags(BASETYPE, HAS_DICT)
 )]
 impl Py<PyStaticMethod> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyStaticMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyStaticMethod::repr_str(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __annotations__(zelf: &Self, vm: &VirtualMachine) -> PyResult {
         let callable = zelf.callable.load_owned();
@@ -167,7 +179,7 @@ impl Callable for PyStaticMethod {
     }
 }
 
-impl Representable for PyStaticMethod {
+impl PyStaticMethod {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let callable = zelf.callable.load_owned().repr(vm)?;
         let class = Self::class(&vm.ctx);

@@ -7,7 +7,7 @@ use crate::{
     class::PyClassImpl,
     convert::ToPyObject,
     function::{ArgSpec, FuncArgs},
-    types::{Constructor, Representable},
+    types::Constructor,
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -122,8 +122,20 @@ impl Constructor for PyInterpolation {
     }
 }
 
-#[pyclass(with(Constructor, Representable))]
+#[pyclass(with(Constructor))]
 impl PyInterpolation {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+    }
+
     #[pyattr]
     fn __match_args__(ctx: &Context) -> PyTupleRef {
         ctx.new_tuple(vec![
@@ -156,7 +168,7 @@ impl PyInterpolation {
     }
 }
 
-impl Representable for PyInterpolation {
+impl PyInterpolation {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let mut result = Wtf8Buf::from("Interpolation(");

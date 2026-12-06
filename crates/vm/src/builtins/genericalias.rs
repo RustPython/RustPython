@@ -15,7 +15,7 @@ use crate::{
     stdlib::_typing::typing_type_repr,
     types::{
         AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, Hashable, IterNext,
-        Iterable, PyComparisonOp, Representable,
+        Iterable, PyComparisonOp,
     },
 };
 use alloc::fmt;
@@ -205,12 +205,23 @@ impl PyGenericAlias {
         Constructor,
         GetAttr,
         Hashable,
-        Iterable,
-        Representable
+        Iterable
     ),
     flags(BASETYPE, HAS_WEAKREF)
 )]
 impl Py<PyGenericAlias> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAlias>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyGenericAlias::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __parameters__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         self.parameters(vm)
@@ -708,7 +719,7 @@ impl GetAttr for PyGenericAlias {
     }
 }
 
-impl Representable for PyGenericAlias {
+impl PyGenericAlias {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         zelf.repr(vm)
@@ -731,8 +742,20 @@ pub(crate) struct PyGenericAliasIterator {
     obj: crate::common::lock::PyMutex<Option<PyObjectRef>>,
 }
 
-#[pyclass(with(Representable, Iterable, IterNext))]
+#[pyclass(with(Iterable, IterNext))]
 impl Py<PyGenericAliasIterator> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAliasIterator>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyGenericAliasIterator::repr_str(zelf, vm)))
+    }
+
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let iter_fn = vm.builtins.get_attr("iter", vm)?;
@@ -749,9 +772,9 @@ impl Py<PyGenericAliasIterator> {
     }
 }
 
-impl Representable for PyGenericAliasIterator {
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok("<generic_alias_iterator>".to_owned())
+impl PyGenericAliasIterator {
+    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        "<generic_alias_iterator>".to_owned()
     }
 }
 

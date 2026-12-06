@@ -10,7 +10,7 @@ use crate::{
     function::PyComparisonValue,
     protocol::{PyMappingMethods, PyNumberMethods},
     stdlib::_typing::{TypeAliasType, call_typing_func_object, typing_type_repr},
-    types::{AsMapping, AsNumber, Comparable, GetAttr, Hashable, PyComparisonOp, Representable},
+    types::{AsMapping, AsNumber, Comparable, GetAttr, Hashable, PyComparisonOp},
 };
 use alloc::fmt;
 
@@ -71,9 +71,21 @@ impl PyUnion {
 
 #[pyclass(
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Hashable, Comparable, AsMapping, AsNumber, Representable)
+    with(Hashable, Comparable, AsMapping, AsNumber)
 )]
 impl Py<PyUnion> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyUnion>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyUnion::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __name__(&self, vm: &VirtualMachine) -> PyObjectRef {
         vm.ctx.new_str("Union").into()
@@ -423,7 +435,7 @@ impl GetAttr for PyUnion {
     }
 }
 
-impl Representable for PyUnion {
+impl PyUnion {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         zelf.repr(vm)

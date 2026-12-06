@@ -5,9 +5,7 @@ use crate::{
     class::PyClassImpl,
     function::{KwArgs, NameChanges, OptionalArg, PyComparisonValue},
     recursion::ReprGuard,
-    types::{
-        Comparable, Constructor, DefaultConstructor, Initializer, PyComparisonOp, Representable,
-    },
+    types::{Comparable, Constructor, DefaultConstructor, Initializer, PyComparisonOp},
 };
 use rustpython_common::wtf8::Wtf8Buf;
 
@@ -27,11 +25,20 @@ impl PyPayload for PyNamespace {
 
 impl DefaultConstructor for PyNamespace {}
 
-#[pyclass(
-    flags(BASETYPE, HAS_DICT),
-    with(Constructor, Initializer, Comparable, Representable)
-)]
+#[pyclass(flags(BASETYPE, HAS_DICT), with(Constructor, Initializer, Comparable))]
 impl PyNamespace {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod]
     fn __reduce__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyTupleRef {
         let dict = zelf.as_object().dict().unwrap();
@@ -147,7 +154,7 @@ impl Comparable for PyNamespace {
     }
 }
 
-impl Representable for PyNamespace {
+impl PyNamespace {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let o = zelf.as_object();

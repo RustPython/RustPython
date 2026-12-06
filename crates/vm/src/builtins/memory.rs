@@ -26,7 +26,7 @@ use crate::{
     sliceable::SequenceIndexOp,
     types::{
         AsBuffer, AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        PyComparisonOp, SelfIter,
     },
 };
 use core::{cmp::Ordering, fmt::Debug, ops::Range};
@@ -848,12 +848,24 @@ impl PyMemoryView {
         AsMapping,
         AsSequence,
         Constructor,
-        Iterable,
-        Representable
+        Iterable
+
     ),
     flags(SEQUENCE, HAS_WEAKREF)
 )]
-impl PyMemoryView {}
+impl PyMemoryView {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 #[pyclass]
 impl Py<PyMemoryView> {
@@ -1498,15 +1510,14 @@ impl PyPayload for PyMemoryView {
     }
 }
 
-impl Representable for PyMemoryView {
+impl PyMemoryView {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        let repr = if zelf.released.load() {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        if zelf.released.load() {
             format!("<released memory at {:#x}>", zelf.get_id())
         } else {
             format!("<memory at {:#x}>", zelf.get_id())
-        };
-        Ok(repr)
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
         PyComparisonValue,
     },
     protocol::PyNumberMethods,
-    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp},
 };
 
 use core::cell::Cell;
@@ -332,9 +332,21 @@ struct RoundArgs {
 
 #[pyclass(
     flags(BASETYPE, _MATCH_SELF),
-    with(Comparable, Hashable, Constructor, AsNumber, Representable)
+    with(Comparable, Hashable, Constructor, AsNumber)
 )]
 impl Py<PyFloat> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyFloat>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyFloat::repr_str(zelf, vm)))
+    }
+
     #[pymethod]
     fn __format__(
         zelf: &Self,
@@ -587,10 +599,10 @@ impl AsNumber for PyFloat {
     }
 }
 
-impl Representable for PyFloat {
+impl PyFloat {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(crate::literal::float::to_string(zelf.to_f64()))
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        crate::literal::float::to_string(zelf.to_f64())
     }
 }
 

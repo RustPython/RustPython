@@ -31,7 +31,7 @@ mod _socket {
             ArgBytesLike, ArgIndex, ArgIntoFloat, ArgMemoryBuffer, ArgSpec, ArgStrOrBytesLike,
             FsPath, FuncArgs, OptionalArg,
         },
-        types::{Constructor, DefaultConstructor, Destructor, Initializer, Representable},
+        types::{Constructor, DefaultConstructor, Destructor, Initializer},
         utils::ToCString,
     };
     use rustpython_common::wtf8::wtf8_concat;
@@ -1986,16 +1986,16 @@ mod _socket {
         }
     }
 
-    impl Representable for PySocket {
+    impl PySocket {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<socket object, fd={}, family={}, type={}, proto={}>",
                 Self::fileno(zelf),
                 zelf.family.load(Ordering::Relaxed),
                 zelf.kind.load(Ordering::Relaxed),
                 zelf.proto.load(Ordering::Relaxed),
-            ))
+            )
         }
     }
 
@@ -2018,11 +2018,20 @@ mod _socket {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Initializer, Representable, Destructor),
-        flags(BASETYPE, HEAPTYPE)
-    )]
+    #[pyclass(with(Constructor, Initializer, Destructor), flags(BASETYPE, HEAPTYPE))]
     impl PySocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn _init(
             zelf: &Py<Self>,
             args: <Self as Initializer>::Args,
@@ -4348,7 +4357,7 @@ mod _socket {
                     assert_eq!(PySocket::detach(&socket), -1);
                 }
                 assert_eq!(
-                    PySocket::repr_str(&socket, vm).unwrap(),
+                    PySocket::repr_str(&socket, vm),
                     "<socket object, fd=-1, family=0, type=0, proto=0>",
                 );
             });
