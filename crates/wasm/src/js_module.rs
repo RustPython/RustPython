@@ -106,9 +106,9 @@ mod _js {
             vm: &::rustpython_vm::VirtualMachine,
         ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
             let zelf = zelf
-                .downcast_ref::<PyJsValue>()
+                .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-            Ok(vm.ctx.new_str(PyJsValue::repr_str(zelf, vm)?))
+            Ok(vm.ctx.new_str(format!("{:?}", zelf.value)))
         }
 
         #[inline]
@@ -293,13 +293,6 @@ mod _js {
         #[pymethod]
         fn instanceof(zelf: &Py<Self>, rhs: PyJsValueRef, vm: &VirtualMachine) -> PyResult<bool> {
             instance_of(&zelf.value, &rhs.value).map_err(|err| new_js_error(vm, err))
-        }
-    }
-
-    impl PyJsValue {
-        #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("{:?}", zelf.value))
         }
     }
 
