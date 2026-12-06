@@ -211,10 +211,7 @@ impl PyGenericAlias {
 impl Py<PyGenericAlias> {
     #[pymethod]
     #[inline]
-    fn __hash__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> PyResult<hash::PyHash> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
         let zelf = zelf
             .downcast_ref::<PyGenericAlias>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
@@ -224,9 +221,9 @@ impl Py<PyGenericAlias> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyGenericAlias>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -751,9 +748,9 @@ impl Py<PyGenericAliasIterator> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyGenericAliasIterator>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

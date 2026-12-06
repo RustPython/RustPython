@@ -6,7 +6,7 @@ pub use typevar::*;
 pub(crate) mod typevar {
     use crate::{
         AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef, make_union},
+        builtins::{PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, make_union},
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         function::{FromArgs, FuncArgs, OptionalArg, PosArgs, PyComparisonValue},
         object::{Traverse, TraverseFn},
@@ -198,10 +198,7 @@ pub(crate) mod typevar {
     impl Py<TypeVar> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<TypeVar>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -532,10 +529,7 @@ pub(crate) mod typevar {
     impl Py<ParamSpec> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<ParamSpec>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -757,10 +751,7 @@ pub(crate) mod typevar {
     impl Py<TypeVarTuple> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<TypeVarTuple>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -933,10 +924,7 @@ pub(crate) mod typevar {
     impl Py<ParamSpecArgs> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<ParamSpecArgs>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1010,10 +998,7 @@ pub(crate) mod typevar {
     impl Py<ParamSpecKwargs> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<ParamSpecKwargs>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

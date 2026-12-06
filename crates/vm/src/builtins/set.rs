@@ -108,12 +108,7 @@ impl PySet {
     }
 }
 
-#[pyclass(
-    module = false,
-    name = "frozenset",
-    unhashable = true,
-    traverse = "manual"
-)]
+#[pyclass(module = false, name = "frozenset", traverse = "manual")]
 pub struct PyFrozenSet {
     inner: PySetInner,
     hash: PyAtomic<PyHash>,
@@ -940,9 +935,9 @@ impl Py<PySet> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PySet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1450,10 +1445,7 @@ impl PyFrozenSet {
 impl Py<PyFrozenSet> {
     #[pymethod]
     #[inline]
-    fn __hash__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> PyResult<PyHash> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
         let zelf = zelf
             .downcast_ref::<PyFrozenSet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
@@ -1463,9 +1455,9 @@ impl Py<PyFrozenSet> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyFrozenSet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

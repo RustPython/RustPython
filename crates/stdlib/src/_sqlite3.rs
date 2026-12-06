@@ -3181,10 +3181,7 @@ mod _sqlite3 {
     )]
     impl Row {
         #[pymethod]
-        fn __hash__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> PyResult<PyHash> {
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;

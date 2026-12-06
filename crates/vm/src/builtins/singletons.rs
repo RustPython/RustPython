@@ -1,6 +1,6 @@
 use super::{PyStrRef, PyType, PyTypeRef};
 use crate::{
-    Context, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+    Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     class::{PyClassDef, PyClassImpl},
     common::hash::PyHash,
     convert::ToPyObject,
@@ -53,10 +53,7 @@ impl Constructor for PyNone {
 #[pyclass(with(Constructor, AsNumber, Comparable), flags(IMMUTABLETYPE))]
 impl PyNone {
     #[pymethod]
-    fn __hash__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> PyResult<PyHash> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
         let _zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
@@ -65,10 +62,7 @@ impl PyNone {
 
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -135,10 +129,7 @@ impl Constructor for PyNotImplemented {
 impl Py<PyNotImplemented> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyNotImplemented>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

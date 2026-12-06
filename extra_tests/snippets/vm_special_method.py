@@ -1,3 +1,4 @@
+from collections.abc import Hashable
 from types import MethodWrapperType, WrapperDescriptorType
 
 from testutils import assert_raises
@@ -161,3 +162,46 @@ class UnhashableElement:
 
 with assert_raises(LookupError):
     hash((UnhashableElement(),))
+
+# A disabled slot and an enabled slot that rejects a contained value differ.
+for value in ([], {}, set()):
+    assert type(value).__hash__ is None
+    assert not isinstance(value, Hashable)
+    with assert_raises(TypeError):
+        hash(value)
+
+for value in (slice(1, 5, 2), frozenset({1, 2})):
+    descriptor = type(value).__dict__["__hash__"]
+    assert type(descriptor) is WrapperDescriptorType
+    assert isinstance(value, Hashable)
+    assert hash(value) == descriptor(value)
+
+value = slice([], None)
+assert isinstance(value, Hashable)
+with assert_raises(TypeError):
+    hash(value)
+
+
+class InitiallyUnhashable(frozenset):
+    __hash__ = None
+
+
+value = InitiallyUnhashable({1, 2})
+assert InitiallyUnhashable.__dict__["__hash__"] is None
+assert not isinstance(value, Hashable)
+with assert_raises(TypeError):
+    hash(value)
+del InitiallyUnhashable.__hash__
+assert hash(value) == frozenset.__hash__(value)
+
+
+class ExplicitHash(frozenset):
+    def __eq__(self, other):
+        return super().__eq__(other)
+
+    __hash__ = frozenset.__hash__
+
+
+value = ExplicitHash({1, 2})
+assert isinstance(value, Hashable)
+assert hash(value) == frozenset.__hash__(value)

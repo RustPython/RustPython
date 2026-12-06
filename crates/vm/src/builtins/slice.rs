@@ -18,7 +18,7 @@ use crate::{
 use malachite_bigint::{BigInt, ToBigInt};
 use num_traits::{One, Signed, Zero};
 
-#[pyclass(module = false, name = "slice", unhashable = true, traverse = "manual")]
+#[pyclass(module = false, name = "slice", traverse = "manual")]
 #[derive(Debug)]
 pub struct PySlice {
     #[pymember]
@@ -205,10 +205,7 @@ impl PySlice {
 impl Py<PySlice> {
     #[pymethod]
     #[inline]
-    fn __hash__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> PyResult<PyHash> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
         let zelf = zelf
             .downcast_ref::<PySlice>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
@@ -251,10 +248,7 @@ impl Py<PySlice> {
 
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PySlice>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -414,10 +408,7 @@ impl Constructor for PyEllipsis {
 impl Py<PyEllipsis> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyEllipsis>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

@@ -1400,10 +1400,7 @@ impl PyCode {
 )]
 impl Py<PyCode> {
     #[pymethod]
-    fn __hash__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> PyResult<crate::common::hash::PyHash> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<crate::common::hash::PyHash> {
         let zelf = zelf
             .downcast_ref::<PyCode>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
@@ -1455,10 +1452,7 @@ impl Py<PyCode> {
 
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyCode>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
