@@ -16,8 +16,8 @@ use crate::{
     sequence::{OptionalRangeArgs, SequenceExt},
     sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
     types::{
-        AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp,
+        SelfIter,
     },
     utils::collection_repr,
     vm::VirtualMachine,
@@ -574,9 +574,39 @@ impl PyTuple {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, TUPLE_SUBCLASS),
-    with(AsMapping, AsSequence, Hashable, Comparable, Iterable, Constructor, Representable)
+    with(AsMapping, AsSequence, Comparable, Iterable, Constructor )
 )]
 impl Py<PyTuple> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = Radium::load(&zelf.hash, Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let hash = tuple_hash(zelf.as_slice(), vm)?;
+        Radium::store(&zelf.hash, hash, Ordering::Relaxed);
+        Ok(hash)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyTuple::repr(zelf, vm)
+    }
+
     #[pymethod]
     fn count(&self, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<usize> {
         let mut count: usize = 0;
@@ -680,19 +710,6 @@ impl AsSequence for PyTuple {
     }
 }
 
-impl Hashable for PyTuple {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = Radium::load(&zelf.hash, Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let hash = tuple_hash(zelf.as_slice(), vm)?;
-        Radium::store(&zelf.hash, hash, Ordering::Relaxed);
-        Ok(hash)
-    }
-}
-
 impl Iterable for PyTuple {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyTupleIterator {
@@ -738,7 +755,7 @@ impl Comparable for PyTuple {
     }
 }
 
-impl Representable for PyTuple {
+impl PyTuple {
     #[inline]
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let s = if zelf.as_slice().is_empty() {
@@ -761,11 +778,6 @@ impl Representable for PyTuple {
             vm.ctx.intern_str("(...)").to_owned()
         };
         Ok(s)
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 

@@ -16,7 +16,7 @@ use crate::{
         PyComparisonValue, int_as_ssize,
     },
     protocol::{PyNumberMethods, handle_bytes_to_int_err, numeric_literal_from_str},
-    types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Comparable, Constructor, PyComparisonOp},
 };
 use alloc::fmt;
 use core::cell::Cell;
@@ -562,9 +562,33 @@ struct RoundArgs {
 #[pyclass(
     itemsize = 4,
     flags(BASETYPE, _MATCH_SELF, LONG_SUBCLASS),
-    with(PyRef, Comparable, Hashable, Constructor, AsNumber, Representable)
+    with(PyRef, Comparable, Constructor, AsNumber)
 )]
 impl Py<PyInt> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyInt>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(hash::hash_bigint(zelf.as_bigint()))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyInt>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyInt::repr_str(zelf, vm)?))
+    }
+
     #[pymethod]
     fn __round__(zelf: PyRef<PyInt>, args: RoundArgs, vm: &VirtualMachine) -> PyRef<PyInt> {
         if let Some(ndigits) = args.ndigits {
@@ -870,18 +894,11 @@ pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> Py
     Ok(())
 }
 
-impl Representable for PyInt {
+impl PyInt {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    pub fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         check_int_to_str_digits(zelf.as_bigint(), vm)?;
         Ok(zelf.to_str_radix_10())
-    }
-}
-
-impl Hashable for PyInt {
-    #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(hash::hash_bigint(zelf.as_bigint()))
     }
 }
 

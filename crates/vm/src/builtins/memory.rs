@@ -25,8 +25,8 @@ use crate::{
     },
     sliceable::SequenceIndexOp,
     types::{
-        AsBuffer, AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        AsBuffer, AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable,
+        PyComparisonOp, SelfIter,
     },
 };
 use core::{cmp::Ordering, fmt::Debug, ops::Range};
@@ -842,18 +842,62 @@ impl PyMemoryView {
     itemsize = core::mem::size_of::<isize>(),
     with(
         Py,
-        Hashable,
         Comparable,
         AsBuffer,
         AsMapping,
         AsSequence,
         Constructor,
-        Iterable,
-        Representable
+        Iterable
+
     ),
     flags(SEQUENCE, HAS_WEAKREF)
 )]
-impl PyMemoryView {}
+impl PyMemoryView {
+    #[pymethod]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        if let Some(val) = zelf.hash.get() {
+            return Ok(*val);
+        }
+        zelf.try_not_released(vm)?;
+        if !zelf.desc.readonly {
+            return Err(vm.new_value_error("cannot hash writable memoryview object"));
+        }
+        // The hash is over the bytes, so it agrees with the hash of the same
+        // bytes only where an item is a byte.
+        if !Self::native_fmtchar(&zelf.desc.format).is_some_and(is_byte_fmtchar) {
+            return Err(
+                vm.new_value_error("memoryview: hashing is restricted to formats 'B', 'b' or 'c'")
+            );
+        }
+        // A view is no more hashable than what it looks at, and asking that runs
+        // Python, which must not release the memory the hash is taken over.
+        // memory_hash
+        if !zelf.buffer.obj.downcastable::<PyBufferWindow>() {
+            zelf.while_exported(|| zelf.buffer.obj.hash(vm))?;
+        }
+        let val = zelf.contiguous_or_collect(|bytes| crate::vm::hash_secret().hash_bytes(bytes));
+        let _ = zelf.hash.set(val);
+        Ok(*zelf.hash.get().unwrap())
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 #[pyclass]
 impl Py<PyMemoryView> {
@@ -1463,34 +1507,6 @@ impl Comparable for PyMemoryView {
     }
 }
 
-impl Hashable for PyMemoryView {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        if let Some(val) = zelf.hash.get() {
-            return Ok(*val);
-        }
-        zelf.try_not_released(vm)?;
-        if !zelf.desc.readonly {
-            return Err(vm.new_value_error("cannot hash writable memoryview object"));
-        }
-        // The hash is over the bytes, so it agrees with the hash of the same
-        // bytes only where an item is a byte.
-        if !Self::native_fmtchar(&zelf.desc.format).is_some_and(is_byte_fmtchar) {
-            return Err(
-                vm.new_value_error("memoryview: hashing is restricted to formats 'B', 'b' or 'c'")
-            );
-        }
-        // A view is no more hashable than what it looks at, and asking that runs
-        // Python, which must not release the memory the hash is taken over.
-        // memory_hash
-        if !zelf.buffer.obj.downcastable::<PyBufferWindow>() {
-            zelf.while_exported(|| zelf.buffer.obj.hash(vm))?;
-        }
-        let val = zelf.contiguous_or_collect(|bytes| crate::vm::hash_secret().hash_bytes(bytes));
-        let _ = zelf.hash.set(val);
-        Ok(*zelf.hash.get().unwrap())
-    }
-}
-
 impl PyPayload for PyMemoryView {
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
@@ -1498,15 +1514,14 @@ impl PyPayload for PyMemoryView {
     }
 }
 
-impl Representable for PyMemoryView {
+impl PyMemoryView {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        let repr = if zelf.released.load() {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        if zelf.released.load() {
             format!("<released memory at {:#x}>", zelf.get_id())
         } else {
             format!("<memory at {:#x}>", zelf.get_id())
-        };
-        Ok(repr)
+        }
     }
 }
 

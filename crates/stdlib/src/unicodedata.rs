@@ -32,7 +32,7 @@ mod unicodedata {
         common::lock::PyMutex,
         function::OptionalArg,
         protocol::PyIterReturn,
-        types::{IterNext, Iterable, Representable, SelfIter},
+        types::{IterNext, Iterable, SelfIter},
     };
     use itertools::Itertools;
     use rustpython_common::wtf8::{CodePoint, Wtf8Buf};
@@ -123,8 +123,20 @@ mod unicodedata {
         bytes: core::ops::Range<usize>,
     }
 
-    #[pyclass(with(Representable), flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
     impl Segment {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn start(zelf: &Py<Self>) -> usize {
             zelf.start
@@ -141,10 +153,10 @@ mod unicodedata {
         }
     }
 
-    impl Representable for Segment {
+    impl Segment {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<Segment {}:{}>", zelf.start, zelf.end))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<Segment {}:{}>", zelf.start, zelf.end)
         }
     }
 

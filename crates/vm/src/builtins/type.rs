@@ -27,8 +27,7 @@ use crate::{
     protocol::{PyIterReturn, PyNumberMethods},
     types::{
         AsNumber, CSlots, Callable, Constructor, GetAttr, Initializer, OwnedCSlots, PyTypeFlags,
-        PyTypeSlots, Representable, SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot,
-        VectorCallFunc,
+        PyTypeSlots, SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot, VectorCallFunc,
     },
 };
 use core::{
@@ -2423,12 +2422,24 @@ impl Py<PyType> {
         GetAttr,
         SetAttr,
         Callable,
-        AsNumber,
-        Representable
+        AsNumber
+
     ),
     flags(BASETYPE, HAS_DICT, HAS_WEAKREF, TYPE_SUBCLASS)
 )]
-impl PyType {}
+impl PyType {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 /// Accepts and ignores any arguments.
 struct PrepareArgs;
@@ -3988,9 +3999,9 @@ impl AsNumber for PyType {
     }
 }
 
-impl Representable for PyType {
+impl PyType {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
         // A missing `__module__` is not an error here.
         let module = zelf.__module__(vm).ok();
         let module = module
@@ -3998,7 +4009,7 @@ impl Representable for PyType {
             .and_then(|m| m.downcast_ref::<PyStr>())
             .map(|m| m.as_wtf8());
 
-        let repr = match module {
+        match module {
             Some(module) if module != "builtins" => {
                 let qualname = zelf.__qualname__(vm);
                 let qualname = qualname.downcast_ref::<PyStr>().map(|n| n.as_wtf8());
@@ -4007,8 +4018,7 @@ impl Representable for PyType {
                 format!("<class '{module}.{qualname}'>")
             }
             _ => format!("<class '{}'>", zelf.slot_name()),
-        };
-        Ok(repr)
+        }
     }
 }
 

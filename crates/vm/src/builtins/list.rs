@@ -24,7 +24,7 @@ use crate::{
     sorting::timsort,
     types::{
         AsMapping, AsSequence, Comparable, Constructor, Initializer, IterNext, Iterable,
-        PyComparisonOp, Representable, RichCompareFunc, SelfIter,
+        PyComparisonOp, RichCompareFunc, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -445,18 +445,22 @@ impl PyList {
 }
 
 #[pyclass(
-    with(
-        Constructor,
-        Initializer,
-        AsMapping,
-        Iterable,
-        Comparable,
-        AsSequence,
-        Representable
-    ),
+    with(Constructor, Initializer, AsMapping, Iterable, Comparable, AsSequence),
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, LIST_SUBCLASS)
 )]
 impl Py<PyList> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyList>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyList::repr(zelf, vm)
+    }
+
     #[pymethod]
     pub(crate) fn append(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         let mut elements = self.payload.try_grow(1, vm)?;
@@ -921,7 +925,7 @@ impl Comparable for PyList {
     }
 }
 
-impl Representable for PyList {
+impl PyList {
     #[inline]
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
         if zelf.__len__() == 0 {
@@ -959,10 +963,6 @@ impl Representable for PyList {
         } else {
             Ok(vm.ctx.intern_str("[...]").to_owned())
         }
-    }
-
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("repr() is overridden directly")
     }
 }
 

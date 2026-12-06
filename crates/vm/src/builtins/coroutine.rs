@@ -7,7 +7,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, Representable, SelfIter},
+    types::{Destructor, IterNext, Iterable, SelfIter},
 };
 use crossbeam_utils::atomic::AtomicCell;
 
@@ -63,9 +63,21 @@ impl PyCoroutine {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Py, Representable, Destructor)
+    with(Py , Destructor)
 )]
-impl PyCoroutine {}
+impl PyCoroutine {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 #[pyclass]
 impl Py<PyCoroutine> {
@@ -171,10 +183,10 @@ impl Py<PyCoroutine> {
     }
 }
 
-impl Representable for PyCoroutine {
+impl PyCoroutine {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 

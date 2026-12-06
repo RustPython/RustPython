@@ -27,8 +27,8 @@ use crate::{
     sequence::repeat_byte_slice,
     sliceable::{SequenceIndex, SliceableSequenceOp},
     types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        AsMapping, AsNumber, AsSequence, Comparable, Constructor, IterNext, Iterable,
+        PyComparisonOp, SelfIter,
     },
 };
 use alloc::{borrow::Cow, fmt};
@@ -914,18 +914,33 @@ impl PyStr {
 
 #[pyclass(
     flags(BASETYPE, _MATCH_SELF, UNICODE_SUBCLASS),
-    with(
-        AsMapping,
-        AsNumber,
-        AsSequence,
-        Representable,
-        Hashable,
-        Comparable,
-        Iterable,
-        Constructor
-    )
+    with(AsMapping, AsNumber, AsSequence, Comparable, Iterable, Constructor)
 )]
 impl Py<PyStr> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.hash(vm))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyStr::repr_str(zelf, vm)?))
+    }
+
     // `part` is a slice of this string. A full-length slice needs no copy,
     // except when the operation must return a base str for a subclass.
     fn result_from_slice(&self, part: &Wtf8, vm: &VirtualMachine) -> PyStrRef {
@@ -1738,17 +1753,10 @@ impl crate::common::format::CharLen for CharLenStr<'_> {
     }
 }
 
-impl Representable for PyStr {
+impl PyStr {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         zelf.repr(vm)
-    }
-}
-
-impl Hashable for PyStr {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(zelf.hash(vm))
     }
 }
 

@@ -69,7 +69,7 @@ mod _ssl {
                 PySetterValue,
             },
             stdlib::_warnings,
-            types::{Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, PyComparisonOp},
         },
     };
 
@@ -475,8 +475,20 @@ mod _ssl {
         binary_form: ArgIntoBool,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLContext {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn invalidate_policy(&self) {
             // Old SSLSession configurations must never override later policy.
             // Replace the identity after mutation so concurrent snapshots also
@@ -2139,10 +2151,10 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLContext {
+    impl PySSLContext {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<SSLContext(protocol={})>", zelf.protocol)
         }
     }
 
@@ -2399,8 +2411,20 @@ mod _ssl {
         deferred_cert_error: Arc<ParkingRwLock<Option<String>>>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLSocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         // Call only for transport/protocol failures. User message callbacks
         // may raise SSLEOFError without closing the connection.
         fn remember_eof(
@@ -4283,10 +4307,10 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLSocket {
+    impl PySSLSocket {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSocket>".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "<SSLSocket>".to_owned()
         }
     }
 
@@ -4381,13 +4405,6 @@ mod _ssl {
         }
     }
 
-    impl Representable for PyMemoryBIO {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<MemoryBIO>".to_owned())
-        }
-    }
-
     impl Constructor for PyMemoryBIO {
         type Args = ();
 
@@ -4468,13 +4485,6 @@ mod _ssl {
                     Ok(PyComparisonValue::NotImplemented)
                 }
             })
-        }
-    }
-
-    impl Representable for PySSLSession {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSession>".to_owned())
         }
     }
 
@@ -4817,11 +4827,33 @@ mod _ssl {
         format: i32,
     }
 
-    #[pyclass(
-        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
-    )]
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
+        #[pymethod]
+        fn __hash__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let mut hasher = DefaultHasher::new();
+            zelf.der_bytes.hash(&mut hasher);
+            Ok(hasher.finish() as PyHash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn public_bytes(
             zelf: &Py<Self>,
@@ -4869,19 +4901,9 @@ mod _ssl {
         }
     }
 
-    // Implement Hashable trait for PySSLCertificate
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            let mut hasher = DefaultHasher::new();
-            zelf.der_bytes.hash(&mut hasher);
-            Ok(hasher.finish() as PyHash)
-        }
-    }
-
-    // Implement Representable trait for PySSLCertificate
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             // Try to parse and show subject
             match zelf.parse() {
                 Ok(cert) => {
@@ -4892,9 +4914,9 @@ mod _ssl {
                         .next()
                         .and_then(|attr| attr.as_str().ok())
                         .unwrap_or("Unknown");
-                    Ok(format!("<Certificate(subject=CN={cn})>"))
+                    format!("<Certificate(subject=CN={cn})>")
                 }
-                Err(_) => Ok("<Certificate(invalid)>".to_owned()),
+                Err(_) => "<Certificate(invalid)>".to_owned(),
             }
         }
     }

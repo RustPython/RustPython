@@ -19,7 +19,7 @@ mod mmap {
             BufferDescriptor, BufferMethods, PyBuffer, PyMappingMethods, PySequenceMethods,
         },
         sliceable::{NameMmap, SaturatedSlice, SequenceIndex, SequenceIndexOp},
-        types::{AsBuffer, AsMapping, AsSequence, Constructor, Representable},
+        types::{AsBuffer, AsMapping, AsSequence, Constructor},
     };
     use core::ops::{Deref, DerefMut};
     use crossbeam_utils::atomic::AtomicCell;
@@ -707,10 +707,22 @@ mod mmap {
     }
 
     #[pyclass(
-        with(Constructor, AsMapping, AsSequence, AsBuffer, Representable),
+        with(Constructor, AsMapping, AsSequence, AsBuffer),
         flags(BASETYPE, HAS_WEAKREF)
     )]
     impl PyMmap {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn as_bytes_mut(&self) -> BorrowedValueMut<'_, [u8]> {
             PyMutexGuard::map(self.mmap.lock(), |m| {
                 match m.as_mut().expect("mmap closed or invalid") {
@@ -1576,13 +1588,13 @@ mod mmap {
         }
     }
 
-    impl Representable for PyMmap {
+    impl PyMmap {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let mmap = zelf.mmap.lock();
 
             if mmap.is_none() {
-                return Ok("<mmap.mmap closed=True>".to_owned());
+                return "<mmap.mmap closed=True>".to_owned();
             }
 
             let access_str = match zelf.access {
@@ -1600,7 +1612,7 @@ mod mmap {
                 zelf.offset
             );
 
-            Ok(repr)
+            repr
         }
     }
 }

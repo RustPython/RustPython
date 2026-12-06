@@ -12,7 +12,7 @@ mod _operator {
         },
         protocol::PyIter,
         recursion::ReprGuard,
-        types::{Callable, Constructor, PyComparisonOp, Representable},
+        types::{Callable, Constructor, PyComparisonOp},
     };
     use constant_time_eq::constant_time_eq;
 
@@ -393,8 +393,20 @@ mod _operator {
         }
     }
 
-    #[pyclass(with(Callable, Constructor, Representable), instance_text_signature)]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyAttrGetter> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyAttrGetter>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyAttrGetter::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __reduce__(zelf: PyRef<PyAttrGetter>, vm: &VirtualMachine) -> (PyTypeRef, PyTupleRef) {
             let attrs = vm.ctx.new_tuple(
@@ -479,7 +491,7 @@ mod _operator {
         }
     }
 
-    impl Representable for PyAttrGetter {
+    impl PyAttrGetter {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.attrgetter(");
@@ -507,8 +519,20 @@ mod _operator {
         items: Vec<PyObjectRef>,
     }
 
-    #[pyclass(with(Callable, Constructor, Representable), instance_text_signature)]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyItemGetter> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyItemGetter>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyItemGetter::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __reduce__(zelf: PyRef<PyItemGetter>, vm: &VirtualMachine) -> PyObjectRef {
             let items = vm.ctx.new_tuple(zelf.items.to_vec());
@@ -556,7 +580,7 @@ mod _operator {
         }
     }
 
-    impl Representable for PyItemGetter {
+    impl PyItemGetter {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.itemgetter(");
@@ -585,8 +609,20 @@ mod _operator {
         args: FuncArgs,
     }
 
-    #[pyclass(with(Callable, Constructor, Representable), instance_text_signature)]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyMethodCaller> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyMethodCaller>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyMethodCaller::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __reduce__(zelf: PyRef<PyMethodCaller>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
             // With no kwargs, return (type(obj), (name, *args)) tuple.
@@ -659,7 +695,7 @@ mod _operator {
         }
     }
 
-    impl Representable for PyMethodCaller {
+    impl PyMethodCaller {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.methodcaller(");

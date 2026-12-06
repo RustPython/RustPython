@@ -12,7 +12,7 @@ mod winreg {
     use crate::function::PyComparisonValue;
     use crate::object::AsObject;
     use crate::protocol::PyNumberMethods;
-    use crate::types::{AsNumber, Comparable, Hashable, PyComparisonOp};
+    use crate::types::{AsNumber, Comparable, PyComparisonOp};
     use crate::{Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine};
     use core::ptr;
     use crossbeam_utils::atomic::AtomicCell;
@@ -184,8 +184,20 @@ mod winreg {
         }
     }
 
-    #[pyclass(with(AsNumber, Comparable, Hashable))]
+    #[pyclass(with(AsNumber, Comparable))]
     impl Py<PyHkey> {
+        #[pymethod]
+        // CPython uses PyObject_GenericHash which hashes the object's address
+        fn __hash__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<PyHkey>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Ok(zelf.get_id() as PyHash)
+        }
+
         #[pygetset]
         fn handle(&self) -> usize {
             self.hkey.load() as usize
@@ -262,13 +274,6 @@ mod winreg {
                 }
                 Ok(PyComparisonValue::NotImplemented)
             })
-        }
-    }
-
-    impl Hashable for PyHkey {
-        // CPython uses PyObject_GenericHash which hashes the object's address
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            Ok(zelf.get_id() as PyHash)
         }
     }
 

@@ -13,7 +13,7 @@ use crate::{
         PyComparisonValue,
     },
     protocol::PyNumberMethods,
-    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Callable, Comparable, Constructor, PyComparisonOp},
 };
 
 use core::cell::Cell;
@@ -330,11 +330,32 @@ struct RoundArgs {
     ndigits: Option<ArgIndex>,
 }
 
-#[pyclass(
-    flags(BASETYPE, _MATCH_SELF),
-    with(Comparable, Hashable, Constructor, AsNumber, Representable)
-)]
+#[pyclass(flags(BASETYPE, _MATCH_SELF), with(Comparable, Constructor, AsNumber))]
 impl Py<PyFloat> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyFloat>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(hash::hash_float(zelf.to_f64()).unwrap_or_else(|| hash::hash_object_id(zelf.get_id())))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyFloat>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyFloat::repr_str(zelf, vm)))
+    }
+
     #[pymethod]
     fn __format__(
         zelf: &Self,
@@ -535,13 +556,6 @@ impl Comparable for PyFloat {
     }
 }
 
-impl Hashable for PyFloat {
-    #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(hash::hash_float(zelf.to_f64()).unwrap_or_else(|| hash::hash_object_id(zelf.get_id())))
-    }
-}
-
 impl AsNumber for PyFloat {
     fn as_number() -> &'static PyNumberMethods {
         static AS_NUMBER: PyNumberMethods = PyNumberMethods {
@@ -587,10 +601,10 @@ impl AsNumber for PyFloat {
     }
 }
 
-impl Representable for PyFloat {
+impl PyFloat {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(crate::literal::float::to_string(zelf.to_f64()))
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        crate::literal::float::to_string(zelf.to_f64())
     }
 }
 

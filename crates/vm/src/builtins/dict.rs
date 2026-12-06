@@ -19,7 +19,7 @@ use crate::{
     recursion::ReprGuard,
     types::{
         AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, DefaultConstructor,
-        Hashable, Initializer, IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+        Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -866,12 +866,23 @@ impl PyDict {
         Iterable,
         AsSequence,
         AsNumber,
-        AsMapping,
-        Representable
+        AsMapping
     ),
     flags(BASETYPE, MAPPING, _MATCH_SELF, DICT_SUBCLASS)
 )]
-impl PyDict {}
+impl PyDict {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+}
 
 #[pyclass]
 impl Py<PyDict> {
@@ -1085,9 +1096,9 @@ impl Iterable for PyDict {
     }
 }
 
-impl Representable for PyDict {
+impl PyDict {
     #[inline]
-    fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    pub(crate) fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let s = if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
             let mut result = Wtf8Buf::from("{");
             let mut first = true;
@@ -1106,11 +1117,6 @@ impl Representable for PyDict {
             vm.ctx.intern_str("{...}").to_owned()
         };
         Ok(s)
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 
@@ -1519,17 +1525,54 @@ impl Constructor for PyFrozenDict {
         Py,
         PyRef,
         Constructor,
-        Hashable,
         Comparable,
         Iterable,
         AsMapping,
         AsSequence,
-        AsNumber,
-        Representable
+        AsNumber
     ),
     flags(BASETYPE, MAPPING, _MATCH_SELF)
 )]
 impl PyFrozenDict {
+    #[pymethod]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = zelf.hash.load(Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
+        let mut position = 0;
+        while let Some((next, _key, value, key_hash)) =
+            zelf.dict.entries.next_entry_with_hash(position)
+        {
+            position = next;
+            // next_entry releases the table lock before invoking arbitrary Python __hash__.
+            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
+            hasher.add(pair_hash);
+        }
+        let result = hasher.finish();
+        zelf.hash.store(result, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __len__(&self) -> usize {
         self.dict.__len__()
     }
@@ -1682,28 +1725,7 @@ impl Comparable for PyFrozenDict {
         })
     }
 }
-impl Hashable for PyFrozenDict {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = zelf.hash.load(Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
-        let mut position = 0;
-        while let Some((next, _key, value, key_hash)) =
-            zelf.dict.entries.next_entry_with_hash(position)
-        {
-            position = next;
-            // next_entry releases the table lock before invoking arbitrary Python __hash__.
-            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
-            hasher.add(pair_hash);
-        }
-        let result = hasher.finish();
-        zelf.hash.store(result, Ordering::Relaxed);
-        Ok(result)
-    }
-}
-impl Representable for PyFrozenDict {
+impl PyFrozenDict {
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let name = zelf.class().name();
         if zelf.dict.is_empty() {
@@ -1726,9 +1748,6 @@ impl Representable for PyFrozenDict {
         }
         result.push_str(")");
         Ok(vm.ctx.new_str(result))
-    }
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 
@@ -1825,7 +1844,7 @@ impl ExactSizeIterator for DictIter<'_> {
 }
 
 #[pyclass]
-trait DictView: PyPayload + PyClassDef + Iterable + Representable {
+trait DictView: PyPayload + PyClassDef + Iterable {
     type ReverseIter: PyPayload + core::fmt::Debug;
 
     fn dict(&self) -> &PyAnyDict;
@@ -2057,7 +2076,7 @@ macro_rules! dict_view {
             }
         }
 
-        impl Representable for $name {
+        impl $name {
             #[inline]
             fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
                 let s = if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
@@ -2078,11 +2097,6 @@ macro_rules! dict_view {
                     vm.ctx.intern_str("...").to_owned()
                 };
                 Ok(s)
-            }
-
-            #[cold]
-            fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-                unreachable!("use repr instead")
             }
         }
 
@@ -2221,17 +2235,21 @@ impl ViewSetOps for PyDictKeys {}
 
 #[pyclass(
     flags(DISALLOW_INSTANTIATION),
-    with(
-        DictView,
-        Comparable,
-        Iterable,
-        ViewSetOps,
-        AsSequence,
-        AsNumber,
-        Representable
-    )
+    with(DictView, Comparable, Iterable, ViewSetOps, AsSequence, AsNumber)
 )]
 impl PyDictKeys {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __contains__(zelf: &PyObject, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
         zelf.sequence_unchecked().contains(key, vm)
     }
@@ -2285,17 +2303,21 @@ impl AsNumber for PyDictKeys {
 impl ViewSetOps for PyDictItems {}
 #[pyclass(
     flags(DISALLOW_INSTANTIATION),
-    with(
-        DictView,
-        Comparable,
-        Iterable,
-        ViewSetOps,
-        AsSequence,
-        AsNumber,
-        Representable
-    )
+    with(DictView, Comparable, Iterable, ViewSetOps, AsSequence, AsNumber)
 )]
 impl PyDictItems {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __contains__(zelf: &PyObject, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
         zelf.sequence_unchecked().contains(needle, vm)
     }
@@ -2356,11 +2378,20 @@ impl AsNumber for PyDictItems {
     }
 }
 
-#[pyclass(
-    flags(DISALLOW_INSTANTIATION),
-    with(DictView, Iterable, AsSequence, Representable)
-)]
+#[pyclass(flags(DISALLOW_INSTANTIATION), with(DictView, Iterable, AsSequence))]
 impl PyDictValues {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     #[pygetset]
     fn mapping(zelf: PyRef<Self>) -> PyMappingProxy {
         PyMappingProxy::from_any_dict(zelf.dict().to_owned())

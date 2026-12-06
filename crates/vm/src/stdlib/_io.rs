@@ -183,7 +183,6 @@ mod _io {
         recursion::ReprGuard,
         types::{
             Callable, Constructor, DefaultConstructor, Destructor, Initializer, IterNext, Iterable,
-            Representable,
         },
         vm::VirtualMachine,
     };
@@ -3771,17 +3770,22 @@ mod _io {
     }
 
     #[pyclass(
-        with(
-            Constructor,
-            Initializer,
-            Destructor,
-            Iterable,
-            IterNext,
-            Representable
-        ),
+        with(Constructor, Initializer, Destructor, Iterable, IterNext),
         flags(BASETYPE, HAS_WEAKREF)
     )]
     impl Py<TextIOWrapper> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TextIOWrapper>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            TextIOWrapper::repr(zelf, vm)
+        }
+
         fn check_position_open(&self, vm: &VirtualMachine) -> PyResult<()> {
             let buffer = self.initialized_buffer(vm)?;
             let closed = if self.class().is(TextIOWrapper::class(&vm.ctx)) {
@@ -4844,7 +4848,7 @@ mod _io {
         }
     }
 
-    impl Representable for TextIOWrapper {
+    impl TextIOWrapper {
         #[inline]
         fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
             let type_name = zelf.class().slot_name();
@@ -4900,10 +4904,6 @@ mod _io {
             result.push_wtf8("'>".as_ref());
 
             Ok(vm.ctx.new_str(result))
-        }
-
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            unreachable!("repr() is overridden directly")
         }
     }
 
@@ -6695,7 +6695,7 @@ mod fileio {
         exceptions::ToOSErrorBuilder,
         function::{ArgBytesLike, ArgMemoryBuffer},
         ospath::OsPath,
-        types::{Constructor, DefaultConstructor, Destructor, Initializer, Representable},
+        types::{Constructor, DefaultConstructor, Destructor, Initializer},
     };
 
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -6865,7 +6865,7 @@ mod fileio {
         }
     }
 
-    impl Representable for FileIO {
+    impl FileIO {
         #[inline]
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = zelf.class().slot_name();
@@ -6929,10 +6929,22 @@ mod fileio {
     }
 
     #[pyclass(
-        with(Constructor, Initializer, Representable, Destructor),
+        with(Constructor, Initializer, Destructor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<FileIO> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<FileIO>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(FileIO::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn closed(&self) -> bool {
             self.fd.load() < 0
@@ -7245,7 +7257,7 @@ mod winconsoleio {
         convert::{IntoPyException, ToPyException},
         exceptions::nul_char_error,
         function::{ArgBytesLike, ArgMemoryBuffer, FsPath, OptionalArg},
-        types::{Constructor, DefaultConstructor, Destructor, Initializer, Representable},
+        types::{Constructor, DefaultConstructor, Destructor, Initializer},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_host_env::io as host_io;
@@ -7493,17 +7505,17 @@ mod winconsoleio {
         }
     }
 
-    impl Representable for WindowsConsoleIO {
+    impl WindowsConsoleIO {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let type_name = zelf.class().slot_name();
             let fd = zelf.fd.load();
             if fd < 0 {
-                return Ok(format!("<{type_name} [closed]>"));
+                return format!("<{type_name} [closed]>");
             }
             let mode = if zelf.readable.load() { "rb" } else { "wb" };
             let closefd = if zelf.closefd.load() { "True" } else { "False" };
-            Ok(format!("<{type_name} mode='{mode}' closefd={closefd}>"))
+            format!("<{type_name} mode='{mode}' closefd={closefd}>")
         }
     }
 
@@ -7568,10 +7580,22 @@ mod winconsoleio {
     }
 
     #[pyclass(
-        with(Constructor, Initializer, Representable, Destructor),
+        with(Constructor, Initializer, Destructor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<WindowsConsoleIO> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<WindowsConsoleIO>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(WindowsConsoleIO::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn closed(&self) -> bool {
             self.fd.load() < 0

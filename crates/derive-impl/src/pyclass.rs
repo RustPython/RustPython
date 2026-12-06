@@ -1418,11 +1418,16 @@ where
         // These are exposed as wrapper_descriptor via NativeOperators from SLOT_DEFS
         // unless the method is METH_COEXIST.
         if !args.context.is_trait && !coexist {
+            if py_name == "__repr__" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "`#[pymethod] __repr__` requires `fn(&PyObject, &VirtualMachine) -> PyResult<PyStrRef>` to register the repr slot directly.",
+                ));
+            }
             const FORBIDDEN_SLOT_METHODS: &[(&str, &str)] = &[
                 // Constructor/Initializer traits
                 ("__new__", "Constructor"),
                 ("__init__", "Initializer"),
-                ("__repr__", "Representable"),
                 // ("__str__", "???"), // allow __str__
                 // Hashable trait
                 ("__hash__", "Hashable"),

@@ -1,5 +1,4 @@
 // spell-checker:disable
-#![allow(unreachable_pub)]
 
 use crate::object::{Traverse, TraverseFn};
 
@@ -15,7 +14,7 @@ use crate::{
     class::StaticType,
     function::{FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods},
-    types::{AsBuffer, AsNumber, AsSequence, Callable, Constructor, Initializer, Representable},
+    types::{AsBuffer, AsNumber, AsSequence, Callable, Constructor, Initializer},
     vm::thread::{PyOperation, with_current_vm},
 };
 #[cfg(windows)]
@@ -427,33 +426,33 @@ impl PyCFuncPtrType {
 )]
 #[repr(C)]
 pub(super) struct PyCFuncPtr {
-    pub _base: PyCData,
+    pub(super) _base: PyCData,
     /// Thunk for callbacks (keeps thunk alive)
-    pub thunk: PyRwLock<Option<PyRef<PyCThunk>>>,
+    pub(super) thunk: PyRwLock<Option<PyRef<PyCThunk>>>,
     /// Original Python callable (for callbacks)
-    pub callable: PyRwLock<Option<PyObjectRef>>,
+    pub(super) callable: PyRwLock<Option<PyObjectRef>>,
     /// Converters cache
-    pub converters: PyRwLock<Option<PyObjectRef>>,
+    pub(super) converters: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level argtypes override
-    pub argtypes: PyRwLock<Option<PyObjectRef>>,
+    pub(super) argtypes: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level restype override
-    pub restype: PyRwLock<Option<PyObjectRef>>,
+    pub(super) restype: PyRwLock<Option<PyObjectRef>>,
     /// Serialize restype updates while allowing Python finalizers to re-enter.
     restype_operation: PyOperation,
     /// Checker function
-    pub checker: PyRwLock<Option<PyObjectRef>>,
+    pub(super) checker: PyRwLock<Option<PyObjectRef>>,
     /// Error checking function
-    pub errcheck: PyRwLock<Option<PyObjectRef>>,
+    pub(super) errcheck: PyRwLock<Option<PyObjectRef>>,
     /// COM method vtable index
     /// When set, the function reads the function pointer from the vtable at call time
     #[cfg(windows)]
-    pub index: PyRwLock<Option<usize>>,
+    pub(super) index: PyRwLock<Option<usize>>,
     /// COM method IID (interface ID) for error handling
     #[cfg(windows)]
-    pub iid: PyRwLock<Option<PyObjectRef>>,
+    pub(super) iid: PyRwLock<Option<PyObjectRef>>,
     /// Parameter flags for COM methods (direction: IN=1, OUT=2, IN|OUT=4)
     /// Each element is (direction, name, default) tuple
-    pub paramflags: PyRwLock<Option<PyObjectRef>>,
+    pub(super) paramflags: PyRwLock<Option<PyObjectRef>>,
 }
 
 // SAFETY: each stored reference is an independent strong edge, including
@@ -1974,12 +1973,12 @@ impl Callable for PyCFuncPtr {
 }
 
 // PyCFuncPtr_repr
-impl Representable for PyCFuncPtr {
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+impl PyCFuncPtr {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let type_name = zelf.class().name();
         // Use object id, not function pointer address
         let addr = zelf.get_id();
-        Ok(format!("<{type_name} object at {addr:#x}>"))
+        format!("<{type_name} object at {addr:#x}>")
     }
 }
 
@@ -2005,11 +2004,20 @@ impl AsBuffer for PyCFuncPtr {
     }
 }
 
-#[pyclass(
-    flags(BASETYPE),
-    with(Callable, Constructor, AsNumber, Representable, AsBuffer)
-)]
+#[pyclass(flags(BASETYPE), with(Callable, Constructor, AsNumber, AsBuffer))]
 impl Py<PyCFuncPtr> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCFuncPtr>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCFuncPtr::repr_str(zelf, vm)))
+    }
+
     // restype getter/setter
     #[pygetset]
     fn restype(zelf: &Self, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
@@ -2136,9 +2144,9 @@ struct ThunkUserData {
     /// Argument types for conversion
     arg_types: Vec<PyTypeRef>,
     /// Result type for conversion (None means void)
-    pub res_type: Option<PyTypeRef>,
+    res_type: Option<PyTypeRef>,
     /// Function flags (FUNCFLAG_USE_ERRNO, etc.)
-    pub flags: u32,
+    flags: u32,
 }
 
 /// Check if ty is a subclass of a simple type (like MyInt(c_int)).
@@ -2362,7 +2370,7 @@ impl Debug for PyCThunk {
 }
 
 impl PyCThunk {
-    pub fn new(
+    pub(super) fn new(
         callable: PyObjectRef,
         arg_types: Option<&PyObject>,
         res_type: Option<&PyObject>,
@@ -2422,7 +2430,7 @@ impl PyCThunk {
         })
     }
 
-    pub fn code_ptr(&self) -> FfiCodePtr {
+    pub(super) fn code_ptr(&self) -> FfiCodePtr {
         self.code_ptr
     }
 }

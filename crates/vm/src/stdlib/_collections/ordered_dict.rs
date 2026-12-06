@@ -21,7 +21,7 @@ pub(crate) mod ordered_dict {
         recursion::ReprGuard,
         types::{
             AsMapping, AsNumber, AsSequence, Comparable, Constructor, DefaultConstructor,
-            Initializer, IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+            Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
         },
     };
     use std::collections::HashMap;
@@ -350,12 +350,23 @@ pub(crate) mod ordered_dict {
             Comparable,
             Constructor,
             Initializer,
-            Iterable,
-            Representable
+            Iterable
         ),
         flags(BASETYPE, MAPPING, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<PyOrderedDict> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyOrderedDict>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyOrderedDict::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn clear(&self) {
             self.dict.clear();
@@ -627,7 +638,7 @@ pub(crate) mod ordered_dict {
         }
     }
 
-    impl Representable for PyOrderedDict {
+    impl PyOrderedDict {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             if zelf.dict.__len__() == 0 {
                 return Ok(format!("{}()", zelf.class().name()));

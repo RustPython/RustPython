@@ -27,7 +27,7 @@ mod _ssl {
                 PyComparisonValue, PySetterValue,
             },
             stdlib::_warnings,
-            types::{Comparable, Constructor, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, PyComparisonOp},
         },
     };
     use rustpython_host_env::ssl::oid;
@@ -216,8 +216,20 @@ mod _ssl {
         keylog_filename: PyRwLock<Option<PyObjectRef>>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLContext {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLContext>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLContext::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn check_hostname(zelf: &Py<Self>) -> bool {
             *zelf.check_hostname.read()
@@ -597,7 +609,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLContext {
+    impl PySSLContext {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
@@ -713,8 +725,20 @@ mod _ssl {
         inner: PyMutex<rustpython_host_env::ssl::MemoryBio>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PyMemoryBIO {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyMemoryBIO>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyMemoryBIO::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn read(
             zelf: &Py<Self>,
@@ -765,7 +789,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PyMemoryBIO {
+    impl PyMemoryBIO {
         #[inline]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<MemoryBIO>".to_owned())
@@ -791,8 +815,20 @@ mod _ssl {
         has_ticket: bool,
     }
 
-    #[pyclass(flags(BASETYPE), with(Comparable, Representable))]
+    #[pyclass(flags(BASETYPE), with(Comparable))]
     impl PySSLSession {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLSession>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLSession::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn time(_zelf: &Py<Self>) -> i64 {
             0
@@ -836,7 +872,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLSession {
+    impl PySSLSession {
         #[inline]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<SSLSession>".to_owned())

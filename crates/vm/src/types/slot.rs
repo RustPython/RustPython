@@ -2340,7 +2340,14 @@ pub trait GetDescriptor: PyPayload {
     }
 }
 
+/// Legacy adapter for a native `__hash__` slot.
+///
+/// Define a fixed-signature `#[pymethod]` named `__hash__` instead.
+/// For Python-level dispatch from Rust, call `obj.hash(vm)`.
 #[pyclass]
+#[deprecated(
+    note = "Define a fixed-signature #[pymethod] fn __hash__ returning PyResult<PyHash> instead"
+)]
 pub trait Hashable: PyPayload {
     #[inline]
     #[pyslot]
@@ -2354,7 +2361,36 @@ pub trait Hashable: PyPayload {
     fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash>;
 }
 
+/// Legacy adapter for the Python `__repr__` slot.
+///
+/// Remove `Representable` from `#[pyclass(with(...))]` and define
+/// `#[pymethod] fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef>`
+/// in the class's `#[pyclass]` implementation instead. Downcast `zelf` to the
+/// concrete payload there and return a Python string directly. If the existing
+/// implementation returns a `String` or `Wtf8Buf`, construct the result with
+/// `vm.ctx.new_str`; propagate any exception with `?`.
+///
+/// For example, given a payload `MyType` with an existing `format_repr`
+/// helper that returns `PyResult<String>`:
+///
+/// ```ignore
+/// #[pyclass]
+/// impl MyType {
+///     #[pymethod]
+///     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+///         let zelf = zelf
+///             .downcast_ref::<Self>()
+///             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+///         Ok(vm.ctx.new_str(zelf.format_repr(vm)?))
+///     }
+/// }
+/// ```
+///
+/// For Rust callers that want Python-level dispatch, call `obj.repr(vm)`.
 #[pyclass]
+#[deprecated(
+    note = "Define a fixed-signature #[pymethod] fn __repr__ returning PyResult<PyStrRef> instead"
+)]
 pub trait Representable: PyPayload {
     #[inline]
     #[pyslot]

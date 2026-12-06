@@ -12,7 +12,7 @@ pub(crate) mod typevar {
         object::{Traverse, TraverseFn},
         protocol::PyNumberMethods,
         stdlib::_typing::{call_typing_func_object, decl::const_evaluator_alloc},
-        types::{AsNumber, Comparable, Constructor, Iterable, PyComparisonOp, Representable},
+        types::{AsNumber, Comparable, Constructor, Iterable, PyComparisonOp},
     };
 
     // Bind raw objects first: Clinic rejects the complete argument layout before
@@ -194,11 +194,20 @@ pub(crate) mod typevar {
         }
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(AsNumber, Constructor, Representable)
-    )]
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(AsNumber, Constructor))]
     impl Py<TypeVar> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeVar>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeVar::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of TypeVar"))
@@ -370,7 +379,7 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for TypeVar {
+    impl TypeVar {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let name = zelf.name.str_utf8(vm)?;
@@ -519,11 +528,20 @@ pub(crate) mod typevar {
         }
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(AsNumber, Constructor, Representable)
-    )]
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(AsNumber, Constructor))]
     impl Py<ParamSpec> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpec>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpec::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of ParamSpec"))
@@ -663,7 +681,7 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpec {
+    impl ParamSpec {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let name = zelf.name.str_utf8(vm)?;
@@ -735,11 +753,20 @@ pub(crate) mod typevar {
         }
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Representable, Iterable)
-    )]
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(Constructor, Iterable))]
     impl Py<TypeVarTuple> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeVarTuple>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeVarTuple::repr_wtf8(zelf, vm)))
+        }
+
         #[pygetset]
         fn __default__(&self, vm: &VirtualMachine) -> PyResult {
             {
@@ -858,9 +885,9 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for TypeVarTuple {
+    impl TypeVarTuple {
         #[inline(always)]
-        fn repr_wtf8(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        fn repr_wtf8(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
             let name = zelf
                 .name
                 .downcast_ref::<crate::builtins::PyStr>()
@@ -876,7 +903,7 @@ pub(crate) mod typevar {
             };
             let mut result = Wtf8Buf::from(prefix);
             result.push_wtf8(name.as_wtf8());
-            Ok(result)
+            result
         }
     }
 
@@ -902,8 +929,20 @@ pub(crate) mod typevar {
         __origin__: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Representable, Comparable), flags(HAS_WEAKREF))]
+    #[pyclass(with(Constructor, Comparable), flags(HAS_WEAKREF))]
     impl Py<ParamSpecArgs> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpecArgs>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpecArgs::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of ParamSpecArgs"))
@@ -919,7 +958,7 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpecArgs {
+    impl ParamSpecArgs {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             // A ParamSpec origin is named; anything else is shown by its repr,
@@ -967,8 +1006,20 @@ pub(crate) mod typevar {
         __origin__: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Representable, Comparable), flags(HAS_WEAKREF))]
+    #[pyclass(with(Constructor, Comparable), flags(HAS_WEAKREF))]
     impl Py<ParamSpecKwargs> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpecKwargs>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpecKwargs::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of ParamSpecKwargs"))
@@ -984,7 +1035,7 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpecKwargs {
+    impl ParamSpecKwargs {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             // A ParamSpec origin is named; anything else is shown by its repr,

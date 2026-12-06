@@ -9,10 +9,7 @@ use crate::{
     object::{Traverse, TraverseFn},
     protocol::{PyMappingMethods, PyNumberMethods, PySequenceMethods},
     stdlib::PyOrderedDict,
-    types::{
-        AsMapping, AsNumber, AsSequence, Constructor, Hashable, Iterable, PyComparisonOp,
-        Representable,
-    },
+    types::{AsMapping, AsNumber, AsSequence, Constructor, Iterable, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -151,18 +148,36 @@ impl PyMappingProxy {
 }
 
 #[pyclass(
-    with(
-        AsMapping,
-        Iterable,
-        Constructor,
-        AsSequence,
-        Hashable,
-        AsNumber,
-        Representable
-    ),
+    with(AsMapping, Iterable, Constructor, AsSequence, AsNumber),
     flags(IMMUTABLETYPE)
 )]
 impl Py<PyMappingProxy> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // Delegate hash to the underlying mapping
+        let obj = zelf.to_object(vm)?;
+        obj.hash(vm)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMappingProxy::repr_wtf8(zelf, vm)?))
+    }
+
     #[pyslot]
     fn slot_richcompare(
         zelf: &PyObject,
@@ -260,15 +275,6 @@ impl Py<PyMappingProxy> {
     }
 }
 
-impl Hashable for PyMappingProxy {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        // Delegate hash to the underlying mapping
-        let obj = zelf.to_object(vm)?;
-        obj.hash(vm)
-    }
-}
-
 impl AsMapping for PyMappingProxy {
     fn as_mapping() -> &'static PyMappingMethods {
         static AS_MAPPING: LazyLock<PyMappingMethods> = LazyLock::new(|| PyMappingMethods {
@@ -335,7 +341,7 @@ impl Iterable for PyMappingProxy {
     }
 }
 
-impl Representable for PyMappingProxy {
+impl PyMappingProxy {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let obj = zelf.to_object(vm)?;

@@ -17,7 +17,7 @@ mod _functools {
         protocol::PyIter,
         pyclass,
         recursion::ReprGuard,
-        types::{Callable, Constructor, GetDescriptor, PyComparisonOp, Representable},
+        types::{Callable, Constructor, GetDescriptor, PyComparisonOp},
     };
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use parking_lot::lock_api::RawReentrantMutex as GenericRawReentrantMutex;
@@ -215,8 +215,20 @@ mod _functools {
         }
     }
 
-    #[pyclass(with(Constructor, Representable))]
+    #[pyclass(with(Constructor))]
     impl Py<PyPlaceholderType> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyPlaceholderType>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyPlaceholderType::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn __reduce__(&self) -> &'static str {
             "Placeholder"
@@ -228,10 +240,10 @@ mod _functools {
         }
     }
 
-    impl Representable for PyPlaceholderType {
+    impl PyPlaceholderType {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("Placeholder".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "Placeholder".to_owned()
         }
     }
 
@@ -272,10 +284,22 @@ mod _functools {
     }
 
     #[pyclass(
-        with(Constructor, Callable, GetDescriptor, Representable),
+        with(Constructor, Callable, GetDescriptor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl PyPartial {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+
         #[pyslot]
         fn vectorcall(
             zelf: &PyObject,
@@ -637,7 +661,7 @@ mod _functools {
         }
     }
 
-    impl Representable for PyPartial {
+    impl PyPartial {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             // Check for recursive repr

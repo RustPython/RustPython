@@ -11,7 +11,7 @@ pub(crate) mod ssl_cert {
             class_or_notimplemented,
             convert::{ToPyException, ToPyObject},
             function::{FsPath, PyComparisonValue},
-            types::{Comparable, Hashable, PyComparisonOp, Representable},
+            types::{Comparable, PyComparisonOp},
         },
     };
     use foreign_types_shared::ForeignTypeRef;
@@ -73,11 +73,33 @@ pub(crate) mod ssl_cert {
         format: i32,
     }
 
-    #[pyclass(
-        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
-    )]
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
+        #[pymethod]
+        fn __hash__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            // Use subject name hash as certificate hash
+            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
+            Ok(hash as PyHash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLCertificate>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn public_bytes(
             zelf: &Py<Self>,
@@ -142,15 +164,7 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            // Use subject name hash as certificate hash
-            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
-            Ok(hash as PyHash)
-        }
-    }
-
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             // Build subject string like "CN=localhost, O=Python"
             let subject = zelf.cert.subject_name();

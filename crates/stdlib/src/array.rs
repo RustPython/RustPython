@@ -39,7 +39,7 @@ pub mod array {
             stdlib::_warnings,
             types::{
                 AsBuffer, AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable,
-                PyComparisonOp, Representable, SelfIter,
+                PyComparisonOp, SelfIter,
             },
         },
     };
@@ -973,17 +973,21 @@ pub mod array {
 
     #[pyclass(
         flags(BASETYPE, HAS_WEAKREF),
-        with(
-            Comparable,
-            AsBuffer,
-            AsMapping,
-            AsSequence,
-            Iterable,
-            Constructor,
-            Representable
-        )
+        with(Comparable, AsBuffer, AsMapping, AsSequence, Iterable, Constructor)
     )]
     impl PyArray {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         fn read(&self) -> PyRwLockReadGuard<'_, ArrayContentType> {
             self.array.read()
         }
@@ -1729,7 +1733,7 @@ pub mod array {
         }
     }
 
-    impl Representable for PyArray {
+    impl PyArray {
         #[inline]
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let class = zelf.class();

@@ -6,7 +6,7 @@ use crate::{
     class::{PyClassDef, PyClassImpl},
     function::{FuncArgs, PySetterValue},
     object::PyAtomicRef,
-    types::{Constructor, GetDescriptor, Initializer, Representable},
+    types::{Constructor, GetDescriptor, Initializer},
 };
 
 #[pyclass(module = false, name = "classmethod", traverse)]
@@ -89,10 +89,22 @@ impl PyClassMethod {
 }
 
 #[pyclass(
-    with(GetDescriptor, Constructor, Initializer, Representable),
+    with(GetDescriptor, Constructor, Initializer),
     flags(BASETYPE, HAS_DICT)
 )]
 impl Py<PyClassMethod> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &::rustpython_vm::VirtualMachine,
+    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyClassMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyClassMethod::repr_str(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __annotations__(zelf: &Self, vm: &VirtualMachine) -> PyResult {
         let callable = zelf.callable.load_owned();
@@ -152,7 +164,7 @@ impl Py<PyClassMethod> {
     }
 }
 
-impl Representable for PyClassMethod {
+impl PyClassMethod {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let callable = zelf.callable.load_owned().repr(vm)?;

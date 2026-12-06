@@ -15,7 +15,7 @@ pub(crate) mod _hashlib {
         },
         class::StaticType,
         function::{ArgBytesLike, ArgCInt, ArgIntoBool, ArgStrOrBytesLike, FuncArgs, OptionalArg},
-        types::{Constructor, Representable},
+        types::Constructor,
     };
     use core::mem::MaybeUninit;
     use rustpython_common::hashlib as backend;
@@ -630,8 +630,20 @@ pub(crate) mod _hashlib {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl PyHmac {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pyslot]
         fn slot_new(_cls: PyTypeRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot create '_hashlib.HMAC' instances"))
@@ -678,12 +690,12 @@ pub(crate) mod _hashlib {
         }
     }
 
-    impl Representable for PyHmac {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+    impl PyHmac {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} HMAC object @ {:#x}>",
                 zelf.algo_name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 
@@ -738,8 +750,20 @@ pub(crate) mod _hashlib {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl PyHasher {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn new(name: &str, ctx: HashCtx, digest_size: usize) -> Self {
             Self {
                 name: name.to_owned(),
@@ -815,12 +839,12 @@ pub(crate) mod _hashlib {
         }
     }
 
-    impl Representable for PyHasher {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+    impl PyHasher {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} _hashlib.HASH object @ {:#x}>",
                 zelf.name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 
@@ -838,8 +862,20 @@ pub(crate) mod _hashlib {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl PyHasherXof {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &::rustpython_vm::VirtualMachine,
+        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn new(name: &str, ctx: HashCtx) -> Self {
             Self {
                 name: name.to_owned(),
@@ -918,12 +954,12 @@ pub(crate) mod _hashlib {
         }
     }
 
-    impl Representable for PyHasherXof {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+    impl PyHasherXof {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<{} _hashlib.HASHXOF object @ {:#x}>",
                 zelf.name, zelf as *const _ as usize
-            ))
+            )
         }
     }
 
