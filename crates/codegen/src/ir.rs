@@ -3924,6 +3924,7 @@ pub struct CodeInfo {
     // PEP 649: Next index for conditional annotation tracking
     // u_next_conditional_annotation_index
     pub next_conditional_annotation_index: u32,
+    pub(crate) deferred_annotations: Vec<(crate::compile::DeferredAnnotationKey, Option<u32>)>,
 }
 
 impl CodeInfo {
@@ -7575,6 +7576,7 @@ mod tests {
             nparams: 0,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
         }
     }
 
