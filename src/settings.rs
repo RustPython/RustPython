@@ -292,7 +292,7 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
         };
     }
 
-    if let Some(val) = get_env("PYTHON_CPU_COUNT") {
+    if let Some(val) = get_env("PYTHON_CPU_COUNT").filter(|val| !val.is_empty()) {
         settings.cpu_count = match parse_cpu_count(val.to_str()) {
             Ok(cpu_count) => cpu_count,
             Err(()) => {
@@ -323,12 +323,29 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
             parse_frozen_modules(Some(&value.to_string_lossy()), "PYTHON_FROZEN_MODULES");
     }
 
+    if let Some(val) = get_env("PYTHON_THREAD_INHERIT_CONTEXT").filter(|val| !val.is_empty()) {
+        settings.thread_inherit_context = match val.to_str().and_then(parse_thread_inherit_context)
+        {
+            Some(enabled) => enabled,
+            _ => {
+                error!(
+                    "Fatal Python error: config_init_thread_inherit_context: \
+                     PYTHON_THREAD_INHERIT_CONTEXT=N: N is missing or invalid\n\
+                     Python runtime state: preinitialized"
+                );
+                std::process::exit(1);
+            }
+        };
+    }
+
     // CPython uses the first occurrence of these -X options.
     let mut lazy_imports_option_seen = false;
     let mut import_time_option_seen = false;
     let mut frozen_modules_option_seen = false;
     let mut utf8_option_seen = false;
     let mut pycache_prefix_option_seen = false;
+    let mut thread_inherit_context_option_seen = false;
+    let mut cpu_count_option_seen = false;
     let xopts = args.implementation_option.into_iter().map(|s| {
         let (name, value) = match s.split_once('=') {
             Some((name, value)) => (name.to_owned(), Some(value)),
@@ -373,7 +390,7 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
                 settings.lazy_imports = parse_lazy_imports(value, "-X lazy_imports");
                 lazy_imports_option_seen = true;
             }
-            "cpu_count" => {
+            "cpu_count" if !cpu_count_option_seen => {
                 settings.cpu_count = match parse_cpu_count(value) {
                     Ok(cpu_count) => cpu_count,
                     Err(()) => {
@@ -386,6 +403,7 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
                         std::process::exit(1);
                     }
                 };
+                cpu_count_option_seen = true;
             }
             "int_max_str_digits" => {
                 settings.int_max_str_digits = match value.and_then(|value| value.parse().ok()) {
@@ -401,10 +419,10 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
                     }
                 };
             }
-            "thread_inherit_context" => {
-                settings.thread_inherit_context = match value {
-                    Some("1") => true,
-                    Some("0") => false,
+            "thread_inherit_context" if !thread_inherit_context_option_seen => {
+                settings.thread_inherit_context = match value.and_then(parse_thread_inherit_context)
+                {
+                    Some(enabled) => enabled,
                     _ => {
                         error!(
                             "Fatal Python error: config_init_thread_inherit_context: \
@@ -414,6 +432,7 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
                         std::process::exit(1);
                     }
                 };
+                thread_inherit_context_option_seen = true;
             }
             _ => {}
         }
@@ -467,21 +486,6 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
     if env_bool("PYTHONNODEBUGRANGES") {
         settings.code_debug_ranges = false;
     }
-    if let Some(val) = get_env("PYTHON_THREAD_INHERIT_CONTEXT") {
-        settings.thread_inherit_context = match val.to_str() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                error!(
-                    "Fatal Python error: config_init_thread_inherit_context: \
-                     PYTHON_THREAD_INHERIT_CONTEXT=N: N is missing or invalid\n\
-                     Python runtime state: preinitialized"
-                );
-                std::process::exit(1);
-            }
-        };
-    }
-
     // Parse PYTHONIOENCODING=encoding[:errors]
     if let Some(val) = get_env("PYTHONIOENCODING")
         && let Some(val_str) = val.to_str()
@@ -564,12 +568,33 @@ fn parse_cpu_count(value: Option<&str>) -> Result<Option<NonZeroI32>, ()> {
     match value {
         None => Err(()),
         Some("default") => Ok(None),
-        Some(number) => number
-            .parse()
-            .ok()
-            .filter(|count: &NonZeroI32| count.get() > 0)
+        Some(number) => parse_startup_decimal(number)
+            .filter(|count| *count > 0)
+            .and_then(NonZeroI32::new)
             .map(Some)
             .ok_or(()),
+    }
+}
+
+// CPython uses strtol/wcstol here: signed decimal, leading C whitespace,
+// and no trailing input. An empty -X value is parsed as zero; an empty
+// environment variable is ignored before it reaches this helper.
+fn parse_startup_decimal(value: &str) -> Option<i32> {
+    if value.is_empty() {
+        Some(0)
+    } else {
+        value
+            .trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+            .parse()
+            .ok()
+    }
+}
+
+fn parse_thread_inherit_context(value: &str) -> Option<bool> {
+    match parse_startup_decimal(value)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
     }
 }
 
