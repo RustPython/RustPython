@@ -203,7 +203,7 @@ fn standard_aggregate_argtype<'a>(
     ]
     .into_iter()
     .any(|meta| {
-        meta.get_direct_attr(from_param_name)
+        meta.get_direct_attr(from_param_name, vm)
             .and_then(|attr| attr.downcast::<PyMethodDescriptor>().ok())
             .is_some_and(|descr| core::ptr::eq(native.value, descr.method))
     });
