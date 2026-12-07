@@ -13,9 +13,11 @@ repos:
     rev: v0.17.6
     hooks:
       - id: ruff-format
+        exclude: '^Parser/asdl\.py$'
         priority: 0
 
       - id: ruff-check
+        exclude: '^Parser/asdl\.py$'
         args: [--select, I, --fix, --exit-non-zero-on-fix]
         types_or: [python]
         require_serial: true
