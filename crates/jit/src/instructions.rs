@@ -885,7 +885,12 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
     /// the remainder shows the quotient was rounded up.
     fn compile_floordiv(&mut self, a: Value, b: Value) -> Value {
         let q = self.builder.ins().sdiv(a, b);
-        let r = self.builder.ins().srem(a, b);
+        // Derive the remainder from `q` rather than emitting `srem`, which
+        // Cranelift would lower to a second division. `q * b` can't
+        // overflow: `|q * b| <= |a|`, and `i64::MIN / -1` already trapped in
+        // `sdiv`.
+        let qb = self.builder.ins().imul(q, b);
+        let r = self.builder.ins().isub(a, qb);
         let adjust = self.needs_floor_adjust(r, b);
         let adjust = self.builder.ins().uextend(types::I64, adjust);
         self.builder.ins().isub(q, adjust)
