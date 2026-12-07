@@ -4307,6 +4307,7 @@ dependencies = [
  "rustpython-ruff_text_size",
  "rustpython-sre_engine",
  "rustpython-unicode",
+ "rustpython-wasi-host",
  "scopeguard",
  "serde_core",
  "static_assertions",
@@ -4324,6 +4325,7 @@ name = "rustpython-wasi-host"
 version = "0.6.1"
 dependencies = [
  "cap-std",
+ "libc",
 ]
 
 [[package]]
