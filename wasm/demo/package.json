@@ -9,7 +9,7 @@
         "@xterm/xterm": "^6.0.0",
         "codemirror": "^6.0.2",
         "upgrade": "^1.1.0",
-        "xterm-readline": "^1.3.1"
+        "xterm-readline": "^2.0.0"
     },
     "devDependencies": {
         "@wasm-tool/wasm-pack-plugin": "^1.7.0",
