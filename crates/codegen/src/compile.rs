@@ -5275,20 +5275,8 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(false);
         };
 
-        // Count annotations
-        let parameters_iter = parameters
-            .posonlyargs
-            .iter()
-            .map(|x| &x.parameter)
-            .chain(parameters.args.iter().map(|x| &x.parameter))
-            .chain(parameters.vararg.as_deref())
-            .chain(parameters.kwonlyargs.iter().map(|x| &x.parameter))
-            .chain(parameters.kwarg.as_deref());
-
-        let num_annotations =
-            u32::try_from(parameters_iter.filter(|p| p.annotation.is_some()).count())
-                .expect("too many annotations")
-                + u32::from(returns.is_some());
+        // Count entries as they are emitted, as in codegen_argannotation.
+        let mut num_annotations = 0usize;
 
         // Compile annotations inside the annotation scope
         let parameters_iter = parameters
@@ -5307,6 +5295,7 @@ impl<'warnings> Compiler<'warnings> {
                     value: self.mangle(param.name.id()).as_str().into(),
                 });
                 self.compile_annotation(annotation)?;
+                num_annotations += 1;
             }
         }
 
@@ -5317,6 +5306,7 @@ impl<'warnings> Compiler<'warnings> {
                 value: "return".into(),
             });
             self.compile_annotation(annotation)?;
+            num_annotations += 1;
         }
 
         // Build the map and return it
@@ -5324,7 +5314,7 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             Instruction::BuildMap {
-                count: num_annotations,
+                count: u32::try_from(num_annotations).expect("too many annotations"),
             }
         );
         emit!(self, Instruction::ReturnValue);
@@ -30808,6 +30798,36 @@ class C:
             Instruction::LoadFastCheck { var_num }
                 if usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg))))) == 0
         )));
+    }
+
+    #[test]
+    fn function_annotation_map_counts_only_emitted_pairs_like_cpython() {
+        for future in ["", "from __future__ import annotations\n"] {
+            let code = compile_exec(&format!(
+                "{future}def f(a: A, skip1, /, b: B, skip2, *c: C, skip3, d: D, **e: E) -> R: pass\n"
+            ));
+            let annotate = find_code(&code, "__annotate__").expect("missing __annotate__ code");
+            let names: Vec<_> = annotate
+                .instructions
+                .iter()
+                .filter_map(|unit| match unit.op {
+                    Instruction::LoadConst { consti } => {
+                        let arg = OpArg::new(u32::from(u8::from(unit.arg)));
+                        match &annotate.constants[consti.get(arg)] {
+                            ConstantData::Str { value } => value.as_str().ok(),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .filter(|name| matches!(*name, "a" | "b" | "c" | "d" | "e" | "return"))
+                .collect();
+            assert_eq!(names, ["a", "b", "c", "d", "e", "return"]);
+            assert_eq!(
+                full_opargs_for(annotate, |op| matches!(op, Instruction::BuildMap { .. })),
+                [6]
+            );
+        }
     }
 
     #[test]
