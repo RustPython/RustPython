@@ -27,8 +27,8 @@ use crate::{
     recursion::ReprGuard,
     types::AsNumber,
     types::{
-        AsSequence, Comparable, Constructor, DefaultConstructor, Hashable, Initializer, IterNext,
-        Iterable, PyComparisonOp, SelfIter,
+        AsSequence, Comparable, Constructor, DefaultConstructor, Initializer, IterNext, Iterable,
+        PyComparisonOp, SelfIter,
     },
     utils::collection_repr,
     vm::VirtualMachine,
@@ -108,12 +108,7 @@ impl PySet {
     }
 }
 
-#[pyclass(
-    module = false,
-    name = "frozenset",
-    unhashable = true,
-    traverse = "manual"
-)]
+#[pyclass(module = false, name = "frozenset", traverse = "manual")]
 pub struct PyFrozenSet {
     inner: PySetInner,
     hash: PyAtomic<PyHash>,
@@ -940,9 +935,9 @@ impl Py<PySet> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PySet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1445,15 +1440,24 @@ impl PyFrozenSet {
 
 #[pyclass(
     flags(BASETYPE, _MATCH_SELF, HAS_WEAKREF),
-    with(Constructor, AsSequence, Hashable, Comparable, Iterable, AsNumber)
+    with(Constructor, AsSequence, Comparable, Iterable, AsNumber)
 )]
 impl Py<PyFrozenSet> {
     #[pymethod]
     #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyFrozenSet>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(PyFrozenSet::hash_value(zelf))
+    }
+
+    #[pymethod]
+    #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyFrozenSet>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1574,10 +1578,10 @@ impl AsSequence for PyFrozenSet {
     }
 }
 
-impl Hashable for PyFrozenSet {
+impl PyFrozenSet {
     #[inline]
-    fn hash(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-        let hash = match zelf.hash.load(Ordering::Relaxed) {
+    pub(super) fn hash_value(zelf: &crate::Py<Self>) -> PyHash {
+        match zelf.hash.load(Ordering::Relaxed) {
             hash::SENTINEL => {
                 let hash = zelf.inner.hash();
                 match Radium::compare_exchange(
@@ -1592,8 +1596,7 @@ impl Hashable for PyFrozenSet {
                 }
             }
             hash => hash,
-        };
-        Ok(hash)
+        }
     }
 }
 

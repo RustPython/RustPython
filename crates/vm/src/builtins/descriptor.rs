@@ -11,10 +11,9 @@ use crate::{
     protocol::{PyNumberBinaryFunc, PyNumberTernaryFunc, PyNumberUnaryFunc},
     types::{
         Callable, Comparable, DelFunc, DescrGetFunc, DescrSetFunc, GenericMethod, GetDescriptor,
-        GetattroFunc, HashFunc, Hashable, InitFunc, IterFunc, IterNextFunc, MapAssSubscriptFunc,
-        MapLenFunc, MapSubscriptFunc, PyComparisonOp, RichCompareFunc, SeqAssItemFunc,
-        SeqConcatFunc, SeqContainsFunc, SeqItemFunc, SeqLenFunc, SeqRepeatFunc, SetattroFunc,
-        StringifyFunc,
+        GetattroFunc, HashFunc, InitFunc, IterFunc, IterNextFunc, MapAssSubscriptFunc, MapLenFunc,
+        MapSubscriptFunc, PyComparisonOp, RichCompareFunc, SeqAssItemFunc, SeqConcatFunc,
+        SeqContainsFunc, SeqItemFunc, SeqLenFunc, SeqRepeatFunc, SetattroFunc, StringifyFunc,
     },
 };
 use core::mem::{align_of, size_of};
@@ -139,9 +138,9 @@ impl Py<PyMethodDescriptor> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyMethodDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -299,9 +298,9 @@ impl Py<PyClassMethodDescriptor> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyClassMethodDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -861,9 +860,9 @@ impl Py<PyMemberDescriptor> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyMemberDescriptor>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2118,9 +2117,9 @@ impl Py<PyWrapper> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyWrapper>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2206,14 +2205,28 @@ impl Callable for PyMethodWrapper {
     }
 }
 
-#[pyclass(with(Callable, Hashable, Comparable), flags(DISALLOW_INSTANTIATION))]
+#[pyclass(with(Callable, Comparable), flags(DISALLOW_INSTANTIATION))]
 impl Py<PyMethodWrapper> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyMethodWrapper>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // wrapperobject_hash: pointer hash of descr xor self
+        let mut hash =
+            (zelf.wrapper.as_object().get_id() as PyHash) ^ (zelf.obj.get_id() as PyHash);
+        if hash == -1 {
+            hash = -2;
+        }
+        Ok(hash)
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyMethodWrapper>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2279,18 +2292,6 @@ impl PyMethodWrapper {
             zelf.obj.class().name(),
             zelf.obj.get_id()
         )
-    }
-}
-
-impl Hashable for PyMethodWrapper {
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-        // wrapperobject_hash: pointer hash of descr xor self
-        let mut hash =
-            (zelf.wrapper.as_object().get_id() as PyHash) ^ (zelf.obj.get_id() as PyHash);
-        if hash == -1 {
-            hash = -2;
-        }
-        Ok(hash)
     }
 }
 

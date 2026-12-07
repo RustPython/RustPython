@@ -9,7 +9,7 @@ use crate::{
     object::{Traverse, TraverseFn},
     protocol::{PyMappingMethods, PyNumberMethods, PySequenceMethods},
     stdlib::PyOrderedDict,
-    types::{AsMapping, AsNumber, AsSequence, Constructor, Hashable, Iterable, PyComparisonOp},
+    types::{AsMapping, AsNumber, AsSequence, Constructor, Iterable, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -148,16 +148,24 @@ impl PyMappingProxy {
 }
 
 #[pyclass(
-    with(AsMapping, Iterable, Constructor, AsSequence, Hashable, AsNumber),
+    with(AsMapping, Iterable, Constructor, AsSequence, AsNumber),
     flags(IMMUTABLETYPE)
 )]
 impl Py<PyMappingProxy> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // Delegate hash to the underlying mapping
+        let obj = zelf.to_object(vm)?;
+        obj.hash(vm)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyMappingProxy>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -258,15 +266,6 @@ impl Py<PyMappingProxy> {
             identifier!(vm, __reversed__).as_str(),
             (),
         )
-    }
-}
-
-impl Hashable for PyMappingProxy {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        // Delegate hash to the underlying mapping
-        let obj = zelf.to_object(vm)?;
-        obj.hash(vm)
     }
 }
 

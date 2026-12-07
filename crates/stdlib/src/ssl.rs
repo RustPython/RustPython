@@ -69,7 +69,7 @@ mod _ssl {
                 PySetterValue,
             },
             stdlib::_warnings,
-            types::{Comparable, Constructor, Hashable, PyComparisonOp},
+            types::{Comparable, Constructor, PyComparisonOp},
         },
     };
 
@@ -479,10 +479,7 @@ mod _ssl {
     impl PySSLContext {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2415,10 +2412,7 @@ mod _ssl {
     impl PySSLSocket {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -4827,17 +4821,21 @@ mod _ssl {
         format: i32,
     }
 
-    #[pyclass(
-        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable)
-    )]
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let mut hasher = DefaultHasher::new();
+            zelf.der_bytes.hash(&mut hasher);
+            Ok(hasher.finish() as PyHash)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -4888,15 +4886,6 @@ mod _ssl {
                     Ok(PyComparisonValue::NotImplemented)
                 }
             })
-        }
-    }
-
-    // Implement Hashable trait for PySSLCertificate
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            let mut hasher = DefaultHasher::new();
-            zelf.der_bytes.hash(&mut hasher);
-            Ok(hasher.finish() as PyHash)
         }
     }
 

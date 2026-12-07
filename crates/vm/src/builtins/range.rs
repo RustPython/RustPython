@@ -11,8 +11,7 @@ use crate::{
     function::{ArgIndex, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Hashable, IterNext, Iterable, PyComparisonOp,
-        SelfIter,
+        AsMapping, AsNumber, AsSequence, Comparable, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use core::cell::Cell;
@@ -286,16 +285,16 @@ impl PyRange {
 }
 
 #[pyclass(
-    with(Py, AsMapping, AsNumber, AsSequence, Hashable, Comparable, Iterable),
+    with(Py, AsMapping, AsNumber, AsSequence, Comparable, Iterable),
     flags(SEQUENCE)
 )]
 impl PyRange {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -310,6 +309,30 @@ impl PyRange {
 
 #[pyclass]
 impl Py<PyRange> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyRange>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let length = zelf.compute_length();
+        let elements = if length.is_zero() {
+            [vm.ctx.new_int(length).into(), vm.ctx.none(), vm.ctx.none()]
+        } else if length.is_one() {
+            [
+                vm.ctx.new_int(length).into(),
+                zelf.start.clone().into(),
+                vm.ctx.none(),
+            ]
+        } else {
+            [
+                vm.ctx.new_int(length).into(),
+                zelf.start.clone().into(),
+                zelf.step.clone().into(),
+            ]
+        };
+        tuple_hash(&elements, vm)
+    }
+
     fn search_int<'a>(needle: &'a PyObject, vm: &VirtualMachine) -> Option<&'a Py<PyInt>> {
         // Other int subclasses may override equality and must be iterated.
         if needle.class().is(vm.ctx.types.bool_type) {
@@ -456,28 +479,6 @@ impl AsNumber for PyRange {
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
-    }
-}
-
-impl Hashable for PyRange {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let length = zelf.compute_length();
-        let elements = if length.is_zero() {
-            [vm.ctx.new_int(length).into(), vm.ctx.none(), vm.ctx.none()]
-        } else if length.is_one() {
-            [
-                vm.ctx.new_int(length).into(),
-                zelf.start.clone().into(),
-                vm.ctx.none(),
-            ]
-        } else {
-            [
-                vm.ctx.new_int(length).into(),
-                zelf.start.clone().into(),
-                zelf.step.clone().into(),
-            ]
-        };
-        tuple_hash(&elements, vm)
     }
 }
 

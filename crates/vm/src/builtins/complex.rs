@@ -9,7 +9,7 @@ use crate::{
     function::{ArgIntoComplex, ArgIntoFloat, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::PyNumberMethods,
     stdlib::_warnings,
-    types::{AsNumber, Callable, Comparable, Constructor, Hashable, PyComparisonOp},
+    types::{AsNumber, Callable, Comparable, Constructor, PyComparisonOp},
 };
 use core::cell::Cell;
 use core::num::Wrapping;
@@ -433,17 +433,32 @@ impl PyComplex {
     }
 }
 
-#[pyclass(
-    flags(BASETYPE),
-    with(PyRef, Comparable, Hashable, Constructor, AsNumber)
-)]
+#[pyclass(flags(BASETYPE), with(PyRef, Comparable, Constructor, AsNumber))]
 impl Py<PyComplex> {
     #[pymethod]
     #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyComplex>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let value = zelf.as_complex();
+
+        let re_hash =
+            hash::hash_float(value.re).unwrap_or_else(|| hash::hash_object_id(zelf.get_id()));
+
+        let im_hash =
+            hash::hash_float(value.im).unwrap_or_else(|| hash::hash_object_id(zelf.get_id()));
+
+        let Wrapping(ret) = Wrapping(re_hash) + Wrapping(im_hash) * Wrapping(hash::IMAG);
+        Ok(hash::fix_sentinel(ret))
+    }
+
+    #[pymethod]
+    #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyComplex>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -534,22 +549,6 @@ impl Comparable for PyComplex {
             };
             Ok(PyComparisonValue::Implemented(result))
         })
-    }
-}
-
-impl Hashable for PyComplex {
-    #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        let value = zelf.as_complex();
-
-        let re_hash =
-            hash::hash_float(value.re).unwrap_or_else(|| hash::hash_object_id(zelf.get_id()));
-
-        let im_hash =
-            hash::hash_float(value.im).unwrap_or_else(|| hash::hash_object_id(zelf.get_id()));
-
-        let Wrapping(ret) = Wrapping(re_hash) + Wrapping(im_hash) * Wrapping(hash::IMAG);
-        Ok(hash::fix_sentinel(ret))
     }
 }
 

@@ -126,10 +126,7 @@ pub(crate) mod decl {
     impl Py<NoDefault> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<NoDefault>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -173,10 +170,7 @@ pub(crate) mod decl {
     impl ConstEvaluator {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -400,10 +394,7 @@ pub(crate) mod decl {
     impl Py<TypeAliasType> {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<TypeAliasType>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

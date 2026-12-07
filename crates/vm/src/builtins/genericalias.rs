@@ -14,8 +14,8 @@ use crate::{
     protocol::{PyMappingMethods, PyNumberMethods},
     stdlib::_typing::typing_type_repr,
     types::{
-        AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, Hashable, IterNext,
-        Iterable, PyComparisonOp,
+        AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, IterNext, Iterable,
+        PyComparisonOp,
     },
 };
 use alloc::fmt;
@@ -204,7 +204,6 @@ impl PyGenericAlias {
         Comparable,
         Constructor,
         GetAttr,
-        Hashable,
         Iterable
     ),
     flags(BASETYPE, HAS_WEAKREF)
@@ -212,10 +211,19 @@ impl PyGenericAlias {
 impl Py<PyGenericAlias> {
     #[pymethod]
     #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAlias>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.origin.hash(vm)? ^ zelf.args.as_object().hash(vm)?)
+    }
+
+    #[pymethod]
+    #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyGenericAlias>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -695,13 +703,6 @@ impl Comparable for PyGenericAlias {
     }
 }
 
-impl Hashable for PyGenericAlias {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(zelf.origin.hash(vm)? ^ zelf.args.as_object().hash(vm)?)
-    }
-}
-
 impl GetAttr for PyGenericAlias {
     fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         let attr_str = attr.as_wtf8();
@@ -747,9 +748,9 @@ impl Py<PyGenericAliasIterator> {
     #[pymethod]
     #[inline]
     fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyGenericAliasIterator>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

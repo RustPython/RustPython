@@ -24,7 +24,7 @@ mod _datetime {
             ArgCInt, ArgumentError, FromArgs, FuncArgs, OptionalArg, Param, PyComparisonValue,
         },
         protocol::{PyNumber, PyNumberMethods},
-        types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp},
+        types::{AsNumber, Comparable, Constructor, PyComparisonOp},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use malachite_bigint::{BigInt, ToBigInt};
@@ -854,8 +854,8 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyDelta {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
+    impl PyDelta {
+        fn hash_delta(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
             let cached = zelf.hashcode.load();
             if cached != -1 {
                 return Ok(cached);
@@ -887,14 +887,19 @@ mod _datetime {
         }
     }
 
-    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDelta {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Self::hash_delta(zelf, vm)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1961,14 +1966,29 @@ mod _datetime {
         Ok(if fold { u1.min(u2) } else { u1.max(u2) })
     }
 
-    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDate {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            let hash = vm
+                .ctx
+                .new_bytes(zelf.state_bytes().to_vec())
+                .as_object()
+                .hash(vm)?;
+            zelf.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2277,22 +2297,6 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyDate {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            let hash = vm
-                .ctx
-                .new_bytes(zelf.state_bytes().to_vec())
-                .as_object()
-                .hash(vm)?;
-            zelf.hashcode.store(hash);
-            Ok(hash)
-        }
-    }
-
     impl PyDate {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             format!(
@@ -2357,10 +2361,7 @@ mod _datetime {
     impl PyIsoCalendarDate {
         #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2592,12 +2593,6 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyTimeZone {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            <PyDelta as Hashable>::hash(&zelf.offset, vm)
-        }
-    }
-
     impl PyTimeZone {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
@@ -2612,14 +2607,19 @@ mod _datetime {
         }
     }
 
-    #[pyclass(with(Constructor, Comparable, Hashable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor, Comparable), flags(IMMUTABLETYPE))]
     impl PyTimeZone {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            PyDelta::hash_delta(&zelf.offset, vm)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -2959,14 +2959,46 @@ mod _datetime {
         })
     }
 
-    #[pyclass(with(Constructor, Comparable, Hashable), flags(BASETYPE))]
+    #[pyclass(with(Constructor, Comparable), flags(BASETYPE))]
     impl PyTime {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            // `time.utcoffset()` passes None to the tzinfo, so fold cannot change it.
+            let offset = call_utcoffset(zelf.tzinfo.as_ref(), &vm.ctx.none(), vm)?;
+            let hash = match offset {
+                None => vm
+                    .ctx
+                    .new_bytes(zelf.state_bytes(0).to_vec())
+                    .as_object()
+                    .hash(vm)?,
+                Some(offset) => {
+                    let seconds = i64::from(zelf.hour) * 3600
+                        + i64::from(zelf.minute) * 60
+                        + i64::from(zelf.second);
+                    let delta = PyDelta::new_ref(
+                        -i64::from(offset.days),
+                        seconds - i64::from(offset.seconds),
+                        i64::from(zelf.microsecond) - i64::from(offset.microseconds),
+                        true,
+                        vm,
+                    )?;
+                    PyDelta::hash_delta(&delta, vm)?
+                }
+            };
+            zelf.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -3203,39 +3235,6 @@ mod _datetime {
                     }
                 },
             }
-        }
-    }
-
-    impl Hashable for PyTime {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            // `time.utcoffset()` passes None to the tzinfo, so fold cannot change it.
-            let offset = call_utcoffset(zelf.tzinfo.as_ref(), &vm.ctx.none(), vm)?;
-            let hash = match offset {
-                None => vm
-                    .ctx
-                    .new_bytes(zelf.state_bytes(0).to_vec())
-                    .as_object()
-                    .hash(vm)?,
-                Some(offset) => {
-                    let seconds = i64::from(zelf.hour) * 3600
-                        + i64::from(zelf.minute) * 60
-                        + i64::from(zelf.second);
-                    let delta = PyDelta::new_ref(
-                        -i64::from(offset.days),
-                        seconds - i64::from(offset.seconds),
-                        i64::from(zelf.microsecond) - i64::from(offset.microseconds),
-                        true,
-                        vm,
-                    )?;
-                    <PyDelta as Hashable>::hash(&delta, vm)?
-                }
-            };
-            zelf.hashcode.store(hash);
-            Ok(hash)
         }
     }
 
@@ -3818,14 +3817,62 @@ mod _datetime {
         8
     }
 
-    #[pyclass(with(Constructor, AsNumber, Comparable, Hashable), flags(BASETYPE))]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDateTime {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.date.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            let self0: PyRef<Self> = if zelf.fold != 0 {
+                let (y, mo, d, h, mi, s, us) = zelf.fields();
+                new_datetime(
+                    y,
+                    mo,
+                    d,
+                    h,
+                    mi,
+                    s,
+                    us,
+                    zelf.tzinfo.load_owned(),
+                    0,
+                    zelf.class(),
+                    vm,
+                )?
+            } else {
+                zelf.to_owned()
+            };
+            let hash = match Self::utcoffset_of(&self0, vm)? {
+                None => vm
+                    .ctx
+                    .new_bytes(zelf.state_bytes(0).to_vec())
+                    .as_object()
+                    .hash(vm)?,
+                Some(offset) => {
+                    let (_, _, _, h, mi, s, us) = zelf.fields();
+                    let days = i64::from(zelf.date.ordinal());
+                    let seconds = i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s);
+                    let delta = PyDelta::new_ref(
+                        days - i64::from(offset.days),
+                        seconds - i64::from(offset.seconds),
+                        i64::from(us) - i64::from(offset.microseconds),
+                        true,
+                        vm,
+                    )?;
+                    PyDelta::hash_delta(&delta, vm)?
+                }
+            };
+            zelf.date.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
         #[inline]
-        fn __repr__(
-            zelf: &::rustpython_vm::PyObject,
-            vm: &::rustpython_vm::VirtualMachine,
-        ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let zelf = zelf
                 .downcast_ref::<Self>()
                 .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -4411,55 +4458,6 @@ mod _datetime {
                     Err(vm.new_type_error("can't compare offset-naive and offset-aware datetimes"))
                 }
             }
-        }
-    }
-
-    impl Hashable for PyDateTime {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.date.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            let self0: PyRef<Self> = if zelf.fold != 0 {
-                let (y, mo, d, h, mi, s, us) = zelf.fields();
-                new_datetime(
-                    y,
-                    mo,
-                    d,
-                    h,
-                    mi,
-                    s,
-                    us,
-                    zelf.tzinfo.load_owned(),
-                    0,
-                    zelf.class(),
-                    vm,
-                )?
-            } else {
-                zelf.to_owned()
-            };
-            let hash = match Self::utcoffset_of(&self0, vm)? {
-                None => vm
-                    .ctx
-                    .new_bytes(zelf.state_bytes(0).to_vec())
-                    .as_object()
-                    .hash(vm)?,
-                Some(offset) => {
-                    let (_, _, _, h, mi, s, us) = zelf.fields();
-                    let days = i64::from(zelf.date.ordinal());
-                    let seconds = i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s);
-                    let delta = PyDelta::new_ref(
-                        days - i64::from(offset.days),
-                        seconds - i64::from(offset.seconds),
-                        i64::from(us) - i64::from(offset.microseconds),
-                        true,
-                        vm,
-                    )?;
-                    <PyDelta as Hashable>::hash(&delta, vm)?
-                }
-            };
-            zelf.date.hashcode.store(hash);
-            Ok(hash)
         }
     }
 

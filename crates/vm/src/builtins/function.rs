@@ -17,7 +17,7 @@ use crate::{
     frame::{FrameObject, FrameObjectRef},
     function::{Either, FuncArgs, OptionalArg, PyComparisonValue, PySetterValue},
     scope::Scope,
-    types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, Hashable, PyComparisonOp},
+    types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, PyComparisonOp},
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
@@ -1005,10 +1005,7 @@ impl PyPayload for PyFunction {
 impl Py<PyFunction> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyFunction>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1522,14 +1519,6 @@ impl Comparable for PyBoundMethod {
     }
 }
 
-impl Hashable for PyBoundMethod {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let self_hash = crate::common::hash::hash_object_id_raw(zelf.object.get_id());
-        let func_hash = zelf.function.hash(vm)?;
-        Ok(crate::common::hash::fix_sentinel(self_hash ^ func_hash))
-    }
-}
-
 impl GetAttr for PyBoundMethod {
     fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         let class_attr = vm
@@ -1603,16 +1592,23 @@ impl PyBoundMethod {
 }
 
 #[pyclass(
-    with(Callable, Comparable, Hashable, GetAttr, GetDescriptor, Constructor),
+    with(Callable, Comparable, GetAttr, GetDescriptor, Constructor),
     flags(IMMUTABLETYPE, HAS_WEAKREF)
 )]
 impl Py<PyBoundMethod> {
     #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyBoundMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let self_hash = crate::common::hash::hash_object_id_raw(zelf.object.get_id());
+        let func_hash = zelf.function.hash(vm)?;
+        Ok(crate::common::hash::fix_sentinel(self_hash ^ func_hash))
+    }
+
+    #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyBoundMethod>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -1733,10 +1729,7 @@ impl PyCell {
 impl Py<PyCell> {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyCell>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;

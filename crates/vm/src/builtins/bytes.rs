@@ -25,8 +25,8 @@ use crate::{
     },
     sliceable::{NameByte, SequenceIndex, SliceableSequenceOp},
     types::{
-        AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Hashable,
-        IterNext, Iterable, PyComparisonOp, SelfIter,
+        AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, IterNext,
+        Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
@@ -249,7 +249,6 @@ impl PyBytes {
         PyRef,
         AsMapping,
         AsSequence,
-        Hashable,
         Comparable,
         AsBuffer,
         Iterable,
@@ -260,10 +259,7 @@ impl PyBytes {
 impl PyBytes {
     #[pymethod]
     #[inline]
-    fn __repr__(
-        zelf: &::rustpython_vm::PyObject,
-        vm: &::rustpython_vm::VirtualMachine,
-    ) -> ::rustpython_vm::PyResult<::rustpython_vm::builtins::PyStrRef> {
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
@@ -273,6 +269,15 @@ impl PyBytes {
 
 #[pyclass]
 impl Py<PyBytes> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyBytes>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.payload.inner.hash(vm))
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.payload().as_bytes()
@@ -742,13 +747,6 @@ impl AsNumber for PyBytes {
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
-    }
-}
-
-impl Hashable for PyBytes {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        Ok(zelf.payload.inner.hash(vm))
     }
 }
 
