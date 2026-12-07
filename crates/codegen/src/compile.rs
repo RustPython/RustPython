@@ -384,20 +384,6 @@ enum ComprehensionLoopControl {
     },
 }
 
-fn validate_duplicate_params(params: &ast::Parameters) -> Result<(), CodegenErrorType> {
-    let mut seen_params = IndexSet::default();
-    for param in params {
-        let param_name = param.name().as_str();
-        if !seen_params.insert(param_name) {
-            return Err(CodegenErrorType::SyntaxError(format!(
-                r#"Duplicate parameter "{param_name}""#
-            )));
-        }
-    }
-
-    Ok(())
-}
-
 /// Compile an Mod produced from ruff parser
 pub fn compile_top(
     ast: ruff_python_ast::Mod,
@@ -3124,7 +3110,6 @@ impl<'warnings> Compiler<'warnings> {
                     is_async,
                     ..
                 }) => {
-                    validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
                     self.compile_function_def(
                         name.id(),
                         parameters,
@@ -3782,20 +3767,16 @@ impl<'warnings> Compiler<'warnings> {
                 type_params,
                 is_async,
                 ..
-            }) => {
-                validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
-
-                self.compile_function_def(
-                    name.id(),
-                    parameters,
-                    body,
-                    decorator_list,
-                    returns.as_deref(),
-                    *is_async,
-                    type_params.as_deref(),
-                    false,
-                )?
-            }
+            }) => self.compile_function_def(
+                name.id(),
+                parameters,
+                body,
+                decorator_list,
+                returns.as_deref(),
+                *is_async,
+                type_params.as_deref(),
+                false,
+            )?,
             ast::Stmt::ClassDef(ast::StmtClassDef {
                 name,
                 body,
@@ -9004,8 +8985,6 @@ impl<'warnings> Compiler<'warnings> {
             }) => {
                 let default_params = ast::Parameters::default();
                 let params = parameters.as_deref().unwrap_or(&default_params);
-                validate_duplicate_params(params).map_err(|e| self.error(e))?;
-
                 let prev_ctx = self.ctx;
                 let name = "<lambda>".to_owned();
 
@@ -14174,6 +14153,71 @@ mod tests {
             )),
             "missing folded slice constant for public ast.Constant bound"
         );
+    }
+
+    #[test]
+    fn duplicate_formals_are_rejected_by_the_symbol_table_in_each_mode() {
+        use ruff_python_parser::{Mode as ParseMode, parse_unchecked};
+
+        for (source, parse_mode, mode, name, span) in [
+            (
+                "def f(a, /, *, a): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "a",
+                (1, 16, 1, 17),
+            ),
+            (
+                "async def f(a, **a):\n    pass\n",
+                ParseMode::Module,
+                Mode::Single,
+                "a",
+                (1, 18, 1, 19),
+            ),
+            (
+                "def f(*a, a): pass",
+                ParseMode::Module,
+                Mode::BlockExpr,
+                "a",
+                (1, 8, 1, 9),
+            ),
+            (
+                "lambda a, a: a",
+                ParseMode::Expression,
+                Mode::Eval,
+                "a",
+                (1, 11, 1, 12),
+            ),
+            (
+                "class C:\n    def f(__x, _C__x): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "_C__x",
+                (2, 16, 2, 21),
+            ),
+        ] {
+            let file = SourceFileBuilder::new("source_path", source).finish();
+            let ast = parse_unchecked(file.source_text(), parse_mode.into()).into_syntax();
+            let error = compile_top(ast, file, mode, CompileOpts::default())
+                .expect_err("duplicate parameter accepted");
+            assert_eq!(
+                error.error.to_string(),
+                format!("duplicate parameter '{name}' in function definition"),
+                "{source}",
+            );
+            let start = error.location.expect("missing start location");
+            let end = error.end_location.expect("missing end location");
+            assert_eq!(
+                (
+                    start.line.get(),
+                    start.character_offset.get(),
+                    end.line.get(),
+                    end.character_offset.get()
+                ),
+                span,
+                "{source}",
+            );
+        }
     }
 
     #[test]
