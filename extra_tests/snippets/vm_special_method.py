@@ -205,3 +205,31 @@ class ExplicitHash(frozenset):
 value = ExplicitHash({1, 2})
 assert isinstance(value, Hashable)
 assert hash(value) == frozenset.__hash__(value)
+
+
+# Native initializers use tp_init and its slot wrapper.
+assert list.__text_signature__ == "(iterable=(), /)"
+init_descriptor = list.__dict__["__init__"]
+assert type(init_descriptor) is WrapperDescriptorType
+assert init_descriptor.__objclass__ is list
+assert init_descriptor.__text_signature__ == "($self, /, *args, **kwargs)"
+items = [0]
+assert type(items.__init__) is MethodWrapperType
+assert init_descriptor(items, [1]) is None
+assert items == [1]
+with assert_raises(TypeError):
+    init_descriptor(object())
+
+
+class InheritedListInit(list):
+    pass
+
+
+assert InheritedListInit((1, 2)) == [1, 2]
+with assert_raises(TypeError):
+    InheritedListInit(iterable=(1, 2))
+
+InheritedListInit.__init__ = lambda self, value: list.__init__(self, [value])
+assert InheritedListInit(3) == [3]
+del InheritedListInit.__init__
+assert InheritedListInit((4, 5)) == [4, 5]

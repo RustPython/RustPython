@@ -16,15 +16,18 @@ use crate::{
     },
     class::{PyClassDef, PyClassImpl},
     convert::{IntoPyException, ToPyObject},
-    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
+    function::{
+        Either, FuncArgs, OptionalArg, PositionalIterable, PyArithmeticValue, PyComparisonValue,
+        PySsize,
+    },
     protocol::{PyIterReturn, PyMappingMethods, PySequenceMethods},
     recursion::ReprGuard,
     sequence::{MutObjectSequenceOp, OptionalRangeArgs, SequenceExt, SequenceMutExt},
     sliceable::{NameList, SaturatedSlice, SequenceIndex, SliceableSequenceOp},
     sorting::timsort,
     types::{
-        AsMapping, AsSequence, Comparable, Constructor, Initializer, IterNext, Iterable,
-        PyComparisonOp, RichCompareFunc, SelfIter,
+        AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp,
+        RichCompareFunc, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -445,10 +448,43 @@ impl PyList {
 }
 
 #[pyclass(
-    with(Constructor, Initializer, AsMapping, Iterable, Comparable, AsSequence),
+    with(Constructor, AsMapping, Iterable, Comparable, AsSequence),
+    init_args(PositionalIterable),
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, LIST_SUBCLASS)
 )]
 impl Py<PyList> {
+    #[pymethod]
+    fn __init__(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let list_type = vm.ctx.types.list_type;
+        let cls = zelf.class();
+        let uses_list_new = {
+            let cls_new = cls.slots.new.load().map(crate::types::fn_addr);
+            let list_new = list_type.slots.new.load().map(crate::types::fn_addr);
+            cls_new == list_new
+        };
+        let args: PositionalIterable = if cls.is(list_type) || uses_list_new {
+            args.bind_for(vm, PyList::NAME)?
+        } else {
+            match args.args.as_slice() {
+                [] => PositionalIterable {
+                    iterable: OptionalArg::Missing,
+                },
+                [iterable] => PositionalIterable {
+                    iterable: OptionalArg::Present(iterable.clone()),
+                },
+                slice => {
+                    return Err(vm.new_arity_type_error(PyList::NAME, 0..=1, slice.len()));
+                }
+            }
+        };
+        let zelf = zelf.try_to_ref::<PyList>(vm)?;
+        zelf.clear();
+        if let OptionalArg::Present(iterable) = args.iterable {
+            zelf.extend(iterable, vm)?;
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(
@@ -740,44 +776,6 @@ impl Constructor for PyList {
 
     fn py_new(_cls: &Py<PyType>, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<Self> {
         Ok(Self::default())
-    }
-}
-
-impl Initializer for PyList {
-    type Args = crate::function::PositionalIterable;
-
-    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let list_type = vm.ctx.types.list_type;
-        let cls = zelf.class();
-        let uses_list_new = {
-            let cls_new = cls.slots.new.load().map(crate::types::fn_addr);
-            let list_new = list_type.slots.new.load().map(crate::types::fn_addr);
-            cls_new == list_new
-        };
-        let iterable = if cls.is(list_type) || uses_list_new {
-            args.bind_for(vm, Self::NAME)?
-        } else {
-            match args.args.as_slice() {
-                [] => Self::Args {
-                    iterable: OptionalArg::Missing,
-                },
-                [iterable] => Self::Args {
-                    iterable: OptionalArg::Present(iterable.clone()),
-                },
-                slice => {
-                    return Err(vm.new_arity_type_error(Self::NAME, 0..=1, slice.len()));
-                }
-            }
-        };
-        Self::init(zelf.try_to_ref(vm)?, iterable, vm)
-    }
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        zelf.clear();
-        if let OptionalArg::Present(iterable) = args.iterable {
-            zelf.extend(iterable, vm)?;
-        }
-        Ok(())
     }
 }
 
@@ -1310,7 +1308,7 @@ fn vectorcall_list(
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyList::default().into_ref_with_type(vm, zelf.to_owned())?;
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
-    PyList::slot_init(obj.as_object(), func_args, vm)?;
+    Py::<PyList>::__init__(obj.as_object(), func_args, vm)?;
     Ok(obj.into())
 }
 
