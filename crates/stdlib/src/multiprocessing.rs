@@ -43,29 +43,22 @@ impl crate::vm::builtins::descriptor::MemberLayout for SemHandleWord {
 #[cfg(any(unix, windows))]
 fn semlock_name(
     name: Option<String>,
-) -> (
-    Option<alloc::ffi::CString>,
-    crate::vm::builtins::descriptor::CStrMember,
-) {
+) -> Result<
+    (
+        Option<alloc::ffi::CString>,
+        crate::vm::builtins::descriptor::CStrMember,
+    ),
+    alloc::ffi::NulError,
+> {
     let Some(name) = name else {
-        return (
+        return Ok((
             None,
             crate::vm::builtins::descriptor::CStrMember::new(core::ptr::null()),
-        );
+        ));
     };
-    let owner = match alloc::ffi::CString::new(name) {
-        Ok(owner) => owner,
-        Err(err) => {
-            let bytes: Vec<u8> = err
-                .into_vec()
-                .into_iter()
-                .filter(|byte| *byte != 0)
-                .collect();
-            alloc::ffi::CString::new(bytes).unwrap_or_default()
-        }
-    };
+    let owner = alloc::ffi::CString::new(name)?;
     let member = crate::vm::builtins::descriptor::CStrMember::new(owner.as_ptr());
-    (Some(owner), member)
+    Ok((Some(owner), member))
 }
 
 #[cfg(windows)]
@@ -293,7 +286,8 @@ mod _multiprocessing {
             vm: &VirtualMachine,
         ) -> PyResult {
             // On Windows, _rebuild receives the handle directly (no sem_open)
-            let (name_owner, name_member) = super::semlock_name(name);
+            let (name_owner, name_member) =
+                super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle: super::SemHandleWord(SemHandle::from_raw(
                     handle as host_multiprocessing::RawHandle,
@@ -375,7 +369,8 @@ mod _multiprocessing {
                 SemHandle::create(args.value, args.maxvalue).map_err(|e| e.to_pyexception(vm))?,
             );
             let (name_owner, name) =
-                super::semlock_name(if args.unlink { None } else { Some(args.name) });
+                super::semlock_name(if args.unlink { None } else { Some(args.name) })
+                    .map_err(|e| e.to_pyexception(vm))?;
 
             Ok(Self {
                 handle,
@@ -762,7 +757,7 @@ mod _multiprocessing {
                 SemHandle::open_existing(name_str).map_err(|err| os_error(vm, err))?,
             );
             // return newsemlockobject(type, handle, kind, maxvalue, name_copy);
-            let (name_owner, name) = super::semlock_name(name);
+            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle,
                 kind,
@@ -891,7 +886,7 @@ mod _multiprocessing {
                 })?;
 
             // return newsemlockobject(type, handle, kind, maxvalue, name_copy);
-            let (name_owner, name) = super::semlock_name(name);
+            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             Ok(Self {
                 handle: super::SemHandleWord(handle),
                 kind: args.kind,
