@@ -252,7 +252,7 @@ libffi = "5"
 libloading = "0.9"
 xz = "0.4.6-rc.0"
 xz-sys = "0.4.6-rc.0"
-libsqlite3-sys = "0.38"
+libsqlite3-sys = "0.40"
 libz-rs-sys = "0.6"
 zlib-rs = { version = "=0.6.8", default-features = false, features = ["rust-allocator", "__internal-api"] }
 lock_api = "0.4"
