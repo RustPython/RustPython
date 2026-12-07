@@ -2893,8 +2893,9 @@ impl Blocks {
             let old_index = *item as usize;
             debug_assert!(i <= old_index && old_index < nconsts);
             if i != old_index {
-                let value = consts.constants[old_index].clone();
-                consts.constants[i] = value;
+                // CPython retains the existing object here. Move our owned
+                // constant instead of cloning its heap-backed payload.
+                consts.constants.swap(i, old_index);
             }
         }
 
@@ -7963,6 +7964,46 @@ mod tests {
             seq.label_map_allocation,
             INITIAL_INSTR_SEQUENCE_LABELS_MAP_SIZE * 2
         );
+    }
+
+    #[test]
+    fn compact_constants_moves_payloads_and_remaps_live_loads() {
+        let bytes = vec![b'x'; 256];
+        let allocation = bytes.as_ptr();
+        let retained = ConstantData::Bytes { value: bytes };
+        let mut consts = ConstantPool {
+            constants: vec![
+                ConstantData::None, // Preserve slot zero even without a load.
+                ConstantData::Ellipsis,
+                retained,
+                ConstantData::Boolean { value: true },
+                ConstantData::Integer { value: 1024.into() },
+            ],
+        };
+        let mut block = Block::default();
+        for index in [4, 2, 4] {
+            let mut load = test_instr(Opcode::LoadConst.into(), 1);
+            load.arg = OpArg::new(index);
+            test_block_push(&mut block, load);
+        }
+        let mut blocks = Blocks::from([block]);
+        blocks.remove_unused_consts(&mut consts).unwrap();
+
+        assert_eq!(consts.len(), 3);
+        assert_eq!(consts.constants[0], ConstantData::None);
+        let ConstantData::Bytes { value } = &consts.constants[1] else {
+            panic!("the first retained payload changed order");
+        };
+        assert_eq!(value.as_ptr(), allocation);
+        assert_eq!(
+            consts.constants[2],
+            ConstantData::Integer { value: 1024.into() }
+        );
+        let indices = blocks[0].instructions[..3]
+            .iter()
+            .map(|instr| u32::from(instr.arg))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, [2, 1, 2]);
     }
 
     #[test]
