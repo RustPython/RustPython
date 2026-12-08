@@ -3310,6 +3310,7 @@ dependencies = [
  "libc",
  "libm",
  "malachite-bigint",
+ "num-bigint",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -3877,15 +3878,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustpython-bigint"
+version = "0.6.1"
+dependencies = [
+ "malachite-base",
+ "malachite-bigint",
+ "malachite-q",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "rustpython-capi"
 version = "0.6.1"
 dependencies = [
  "bitflags 2.13.2",
  "itertools 0.15.0",
  "libc",
- "malachite-bigint",
  "num-complex",
  "pyo3",
+ "rustpython-bigint",
  "rustpython-pylib",
  "rustpython-stdlib",
  "rustpython-vm",
@@ -3900,12 +3913,12 @@ dependencies = [
  "indexmap",
  "itertools 0.15.0",
  "log",
- "malachite-bigint",
  "memchr",
  "num-complex",
  "num-integer",
  "num-traits",
  "rapidhash",
+ "rustpython-bigint",
  "rustpython-compiler-core",
  "rustpython-literal",
  "rustpython-ruff_python_ast",
@@ -3931,15 +3944,13 @@ dependencies = [
  "libc",
  "libz-rs-sys",
  "lock_api",
- "malachite-base",
- "malachite-bigint",
- "malachite-q",
  "md-5",
  "memchr",
  "num-complex",
  "num-traits",
  "parking_lot",
  "radium",
+ "rustpython-bigint",
  "rustpython-literal",
  "rustpython-unicode",
  "rustpython-wtf8",
@@ -3976,9 +3987,9 @@ dependencies = [
  "bitflagset",
  "itertools 0.15.0",
  "lz4_flex",
- "malachite-bigint",
  "num-complex",
  "num-traits",
+ "rustpython-bigint",
  "rustpython-ruff_source_file",
  "rustpython-wtf8",
 ]
@@ -4078,11 +4089,9 @@ dependencies = [
  "hexf-parse",
  "is-macro",
  "lexical-parse-float",
- "malachite-base",
- "malachite-bigint",
- "malachite-q",
  "num-traits",
  "rand 0.10.4",
+ "rustpython-bigint",
  "rustpython-unicode",
  "rustpython-wtf8",
 ]
@@ -4203,7 +4212,6 @@ dependencies = [
  "itertools 0.15.0",
  "libc",
  "libsqlite3-sys",
- "malachite-bigint",
  "memchr",
  "mt19937",
  "num-complex",
@@ -4220,6 +4228,7 @@ dependencies = [
  "rapidhash",
  "rustls",
  "rustls-pemfile",
+ "rustpython-bigint",
  "rustpython-common",
  "rustpython-derive",
  "rustpython-host_env",
@@ -4280,7 +4289,6 @@ dependencies = [
  "jiff 1.0.3",
  "libc",
  "log",
- "malachite-bigint",
  "memchr",
  "num-complex",
  "num-integer",
@@ -4293,6 +4301,7 @@ dependencies = [
  "psm",
  "rapidhash",
  "result-like",
+ "rustpython-bigint",
  "rustpython-codegen",
  "rustpython-common",
  "rustpython-compiler",

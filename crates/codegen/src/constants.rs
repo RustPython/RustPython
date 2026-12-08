@@ -1,5 +1,5 @@
 use alloc::borrow::Cow;
-use malachite_bigint::BigInt;
+use rustpython_bigint::BigInt;
 use rustpython_compiler_core::bytecode::ConstantData;
 
 /// Python numeric value equality, not the compiler's typed constant-key equality.

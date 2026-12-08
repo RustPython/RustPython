@@ -11,7 +11,9 @@ license.workspace = true
 
 [features]
 capi = ["dep:rustpython-capi", "threading"]
-default = ["threading", "stdlib", "stdio", "importlib", "ssl-rustls-aws-lc", "host_env", "mimalloc", "doc", "ucd_3_2_0"]
+default = ["malachite-bigint", "threading", "stdlib", "stdio", "importlib", "ssl-rustls-aws-lc", "host_env", "mimalloc", "doc", "ucd_3_2_0"]
+malachite-bigint = ["rustpython-capi?/malachite-bigint", "rustpython-pylib?/malachite-bigint", "rustpython-stdlib?/malachite-bigint", "rustpython-vm/malachite-bigint", "rustpython-compiler/malachite-bigint"]
+num-bigint = ["rustpython-capi?/num-bigint", "rustpython-pylib?/num-bigint", "rustpython-stdlib?/num-bigint", "rustpython-vm/num-bigint", "rustpython-compiler/num-bigint"]
 doc = ["rustpython-vm/doc", "rustpython-stdlib?/doc"]
 mimalloc = ["dep:mimalloc"]
 host_env = ["rustpython-vm/host_env", "rustpython-stdlib?/host_env"]
@@ -183,18 +185,19 @@ repository = "https://github.com/RustPython/RustPython"
 license = "MIT"
 
 [workspace.dependencies]
-rustpython-capi = { path = "crates/capi", version = "0.6.1" }
-rustpython-compiler-core = { path = "crates/compiler-core", version = "0.6.1" }
-rustpython-compiler = { path = "crates/compiler", version = "0.6.1" }
-rustpython-codegen = { path = "crates/codegen", version = "0.6.1" }
-rustpython-common = { path = "crates/common", version = "0.6.1" }
+rustpython-bigint = { path = "crates/bigint", version = "0.6.1", default-features = false }
+rustpython-capi = { path = "crates/capi", version = "0.6.1", default-features = false }
+rustpython-compiler-core = { path = "crates/compiler-core", version = "0.6.1", default-features = false }
+rustpython-compiler = { path = "crates/compiler", version = "0.6.1", default-features = false }
+rustpython-codegen = { path = "crates/codegen", version = "0.6.1", default-features = false }
+rustpython-common = { path = "crates/common", version = "0.6.1", default-features = false }
 rustpython-host_env = { path = "crates/host_env", version = "0.6.1" }
-rustpython-derive = { path = "crates/derive", version = "0.6.1" }
-rustpython-derive-impl = { path = "crates/derive-impl", version = "0.6.1" }
-rustpython-jit = { path = "crates/jit", version = "0.6.1" }
-rustpython-literal = { path = "crates/literal", version = "0.6.1" }
+rustpython-derive = { path = "crates/derive", version = "0.6.1", default-features = false }
+rustpython-derive-impl = { path = "crates/derive-impl", version = "0.6.1", default-features = false }
+rustpython-jit = { path = "crates/jit", version = "0.6.1", default-features = false }
+rustpython-literal = { path = "crates/literal", version = "0.6.1", default-features = false }
 rustpython-vm = { path = "crates/vm", default-features = false, version = "0.6.1" }
-rustpython-pylib = { path = "crates/pylib", version = "0.6.1" }
+rustpython-pylib = { path = "crates/pylib", version = "0.6.1", default-features = false }
 rustpython-stdlib = { path = "crates/stdlib", default-features = false, version = "0.6.1" }
 rustpython-sre_engine = { path = "crates/sre_engine", version = "0.6.1" }
 rustpython-unicode = { path = "crates/unicode", default-features = false, version = "0.6.1" }
@@ -261,6 +264,7 @@ lz4_flex = "0.14"
 nix = { version = "0.32", features = ["fs", "user", "process", "term", "time", "signal", "ioctl", "socket", "sched", "zerocopy", "dir", "hostname", "net", "poll"] }
 mac_address = "1.2.1"
 mach2 = "0.7.0"
+num-bigint = "0.4"
 malachite-bigint = "0.15.0"
 malachite-q = "0.15.0"
 malachite-base = "0.15.0"
@@ -284,7 +288,7 @@ pem-rfc7468 = "1.0"
 pkcs8 = "0.11"
 proc-macro2 = "1.0.105"
 psm = "0.1"
-pymath = { git = "https://github.com/RustPython/pymath.git", rev = "6992bbfc853707545d0fb4b91931a2f36df89abe", features = ["mul_add", "malachite-bigint", "complex"] }
+pymath = { git = "https://github.com/RustPython/pymath.git", rev = "6992bbfc853707545d0fb4b91931a2f36df89abe", features = ["mul_add", "complex"] }
 pyo3 = "0.30"
 quote = "1.0.45"
 radium = "1.1.1"

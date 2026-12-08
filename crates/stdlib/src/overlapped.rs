@@ -222,7 +222,7 @@ mod _overlapped {
         let int = obj
             .downcast_ref::<PyInt>()
             .ok_or_else(|| vm.new_type_error("an integer is required"))?;
-        if int.as_bigint().sign() == malachite_bigint::Sign::Minus {
+        if int.as_bigint().sign() == rustpython_bigint::Sign::Minus {
             int.try_to_primitive_in_range::<isize>(vm)
         } else {
             Ok(int.try_to_primitive_in_range::<usize>(vm)? as isize)

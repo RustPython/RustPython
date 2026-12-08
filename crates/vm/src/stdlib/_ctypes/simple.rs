@@ -89,7 +89,7 @@ fn new_simple_type(
     Ok(PyCSimple(PyCData::from_bytes(zeroed_bytes(size), None)))
 }
 
-pub(super) fn bigint_to_i128_wrapping(value: &malachite_bigint::BigInt) -> i128 {
+pub(super) fn bigint_to_i128_wrapping(value: &rustpython_bigint::BigInt) -> i128 {
     if let Some(value) = value.to_i128() {
         return value;
     }

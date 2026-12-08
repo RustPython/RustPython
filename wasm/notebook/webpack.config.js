@@ -64,6 +64,7 @@ module.exports = (env = {}) => {
     if (!env.noWasmPack) {
         config.plugins.push(
             new WasmPackPlugin({
+                extraArgs: '-- --features malachite-bigint',
                 crateDirectory: path.join(__dirname, '../lib'),
                 forceMode: 'release',
             }),

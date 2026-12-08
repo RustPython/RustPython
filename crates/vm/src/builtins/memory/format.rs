@@ -6,8 +6,8 @@ use crate::{
     common::rc::PyRc,
     function::{ArgIntoBool, ArgIntoComplex, ArgIntoFloat},
 };
-use malachite_bigint::{BigInt, Sign};
 use num_traits::PrimInt;
+use rustpython_bigint::{BigInt, Sign};
 use std::os::raw;
 
 /// A scalar format accepted by memoryview, rather than the full struct grammar.

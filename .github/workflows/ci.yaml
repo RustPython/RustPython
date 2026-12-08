@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_ARGS: --no-default-features --features stdlib,importlib,stdio,encodings,sqlite,ssl-rustls-aws-lc,host_env,doc,ucd_3_2_0
-  CARGO_ARGS_NO_SSL: --no-default-features --features stdlib,importlib,stdio,encodings,sqlite,host_env,doc,ucd_3_2_0
+  CARGO_ARGS: --no-default-features --features malachite-bigint,stdlib,importlib,stdio,encodings,sqlite,ssl-rustls-aws-lc,host_env,doc,ucd_3_2_0
+  CARGO_ARGS_NO_SSL: --no-default-features --features malachite-bigint,stdlib,importlib,stdio,encodings,sqlite,host_env,doc,ucd_3_2_0
   CARGO_ARGS_MOST_FEATS: --features capi,encodings,jit,sqlite,threading
   # Crates excluded from workspace builds:
   # - rustpython_wasm: requires wasm target
@@ -300,17 +300,17 @@ jobs:
       - name: Build c-api tests
         if: env.RUN_RUST_TESTS == 'true' && runner.os != 'Windows'  # Requires pyo3 0.29+ on Windows
         working-directory: crates/capi
-        run: cargo test --no-run --locked
+        run: cargo test --no-run --locked --features malachite-bigint
 
       - name: run c-api tests
         if: env.RUN_RUST_TESTS == 'true' && runner.os != 'Windows'  # Requires pyo3 0.29+ on Windows
         working-directory: crates/capi
-        run: cargo test --locked --lib --bins --tests
+        run: cargo test --locked --features malachite-bigint --lib --bins --tests
 
       - name: Run c-api doctests
         if: env.RUN_RUST_TESTS == 'true' && runner.os != 'Windows'  # Requires pyo3 0.29+ on Windows
         working-directory: crates/capi
-        run: cargo test --doc --locked
+        run: cargo test --doc --locked --features malachite-bigint
 
       - name: Check host_env without ctypes
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Windows'
@@ -319,13 +319,13 @@ jobs:
       - name: check compilation without host_env (sandbox mode)
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
-          cargo check --locked -p rustpython-vm --no-default-features --features compiler
-          cargo check --locked -p rustpython-stdlib --no-default-features --features compiler
-          cargo build --locked --no-default-features --features stdlib,importlib,stdio,encodings,freeze-stdlib
+          cargo check --locked -p rustpython-vm --no-default-features --features malachite-bigint,compiler
+          cargo check --locked -p rustpython-stdlib --no-default-features --features malachite-bigint,compiler
+          cargo build --locked --no-default-features --features malachite-bigint,stdlib,importlib,stdio,encodings,freeze-stdlib
 
       - name: Test FileIO without other host modules
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
-        run: cargo test --locked -p rustpython-vm --no-default-features --features compiler,host_io --test host_io
+        run: cargo test --locked -p rustpython-vm --no-default-features --features malachite-bigint,compiler,host_io --test host_io
 
       - name: sandbox smoke test
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
@@ -336,7 +336,7 @@ jobs:
       - name: Test openssl build
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
-          cargo build --locked --no-default-features --features ssl-openssl
+          cargo build --locked --no-default-features --features malachite-bigint,ssl-openssl
           cargo build --locked --release --features threading,jit,ssl-openssl ${{ env.CARGO_ARGS_NO_SSL }}
           target/release/rustpython -B extra_tests/snippets/stdlib_ssl.py
           target/release/rustpython -B -m test -v --single-process --timeout=300 test_ssl
@@ -344,7 +344,7 @@ jobs:
 
       - name: Test vendored OpenSSL build
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
-        run: cargo build --locked --no-default-features --features ssl-openssl-vendor
+        run: cargo build --locked --no-default-features --features malachite-bigint,ssl-openssl-vendor
 
       # - name: Install tk-dev for tkinter build
       #   run: sudo apt-get update && sudo apt-get install -y tk-dev
@@ -507,7 +507,7 @@ jobs:
       # `cargo check` does not link, so it cannot catch an undefined symbol.
       - name: Link the wasm32-wasip2 build
         if: ${{ matrix.target == 'wasm32-wasip2' }}
-        run: cargo build --locked --target wasm32-wasip2 --no-default-features --features freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0
+        run: cargo build --locked --target wasm32-wasip2 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0
 
       - name: Check compilation with ssl
         if: ${{ !matrix.skip_ssl }}
@@ -910,12 +910,12 @@ jobs:
             ${{ runner.os }}-
 
       - name: Build tests under miri
-        run: cargo +${{ env.NIGHTLY_CHANNEL }} miri test --no-run --locked -p rustpython-vm -- miri_test
+        run: cargo +${{ env.NIGHTLY_CHANNEL }} miri test --no-run --locked -p rustpython-vm --features malachite-bigint -- miri_test
         env:
           MIRIFLAGS: "-Zmiri-ignore-leaks -Zmiri-permissive-provenance"
 
       - name: Run tests under miri
-        run: cargo +${{ env.NIGHTLY_CHANNEL }} miri test --locked -p rustpython-vm -- miri_test
+        run: cargo +${{ env.NIGHTLY_CHANNEL }} miri test --locked -p rustpython-vm --features malachite-bigint -- miri_test
         env:
           # miri-ignore-leaks because the type-object circular reference means that there will always be
           # a memory leak, at least until we have proper cyclic gc
@@ -962,7 +962,7 @@ jobs:
             ${{ runner.os }}-
 
       - name: cargo clippy
-        run: cargo --locked clippy --keep-going --manifest-path=crates/wasm/Cargo.toml -- -Dwarnings
+        run: cargo --locked clippy --keep-going --manifest-path=crates/wasm/Cargo.toml --features malachite-bigint -- -Dwarnings
 
       - name: install wasm-pack
         run: curl https://wasm-bindgen.github.io/wasm-pack/installer/init.sh -sSf | sh
@@ -1249,7 +1249,7 @@ jobs:
 
       - name: build rustpython
         if: env.RUN_WASM_WASI == 'true'
-        run: cargo build --locked --profile wasm-release --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0 --verbose
+        run: cargo build --locked --profile wasm-release --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0 --verbose
       - name: Check WASI FileIO contract
         if: env.RUN_WASM_WASI == 'true'
         run: |

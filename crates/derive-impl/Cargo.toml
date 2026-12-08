@@ -8,6 +8,13 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
+[features]
+malachite-bigint = ["rustpython-compiler-core/malachite-bigint"]
+num-bigint = ["rustpython-compiler-core/num-bigint"]
+
 [dependencies]
 rustpython-compiler-core = { workspace = true }
 # rustpython-parser-core = { workspace = true }
