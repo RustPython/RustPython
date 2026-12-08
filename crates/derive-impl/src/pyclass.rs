@@ -65,7 +65,7 @@ impl FromStr for AttrName {
 struct ImplContext {
     is_trait: bool,
     typed_init_payload: Option<Ident>,
-    typed_init_signatures: Vec<TokenStream>,
+    init_signatures: Vec<TokenStream>,
     attribute_items: ItemNursery,
     method_items: MethodNursery,
     getset_items: GetSetNursery,
@@ -202,7 +202,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 with_string_slot_docs,
                 itemsize,
                 sig_initializer,
-                init_args,
                 sig_constructor,
                 sig_structseq,
                 instance_text_signature,
@@ -217,22 +216,22 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 imp.items.push(instance_signature_getset(&payload_ty));
             }
             extract_items_into_context(&mut context, imp.items.iter_mut());
-            let typed_init_signatures = &context.typed_init_signatures;
-            if !typed_init_signatures.is_empty() && (sig_initializer || init_args.is_some()) {
+            let init_signatures = &context.init_signatures;
+            if !init_signatures.is_empty() && sig_initializer {
                 bail_span!(
                     payload_ty,
-                    "typed __init__ cannot be combined with with(Initializer) or init_args"
+                    "direct __init__ signature cannot be combined with with(Initializer)"
                 );
             }
-            if !typed_init_signatures.is_empty() {
+            if !init_signatures.is_empty() {
                 imp.items.push(parse_quote! {
-                    const __TYPED_INIT_SIGNATURE: (Option<&'static [::rustpython_vm::function::Param]>, Option<&'static str>) = {
+                    const __INIT_SIGNATURE: (Option<&'static [::rustpython_vm::function::Param]>, Option<&'static str>) = {
                         let signatures: &[(Option<&[::rustpython_vm::function::Param]>, Option<&str>)] =
-                            &[#(#typed_init_signatures)*];
+                            &[#(#init_signatures)*];
                         match signatures {
                             [] => (None, None),
                             [signature] => *signature,
-                            _ => panic!("more than one typed __init__ is enabled"),
+                            _ => panic!("more than one direct __init__ signature is enabled"),
                         }
                     };
                 });
@@ -321,9 +320,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 let internal_doc = class_internal_doc(
                     &payload_ty,
                     sig_initializer,
-                    init_args.as_ref(),
-                    (!typed_init_signatures.is_empty())
-                        .then(|| quote!(#holder::__TYPED_INIT_SIGNATURE)),
+                    (!init_signatures.is_empty()).then(|| quote!(#holder::__INIT_SIGNATURE)),
                     sig_constructor,
                     sig_structseq,
                 );
@@ -401,12 +398,8 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 with_slots,
                 with_string_slot_docs,
                 instance_text_signature,
-                init_args,
                 ..
             } = extract_impl_attrs(attr, &trai.ident)?;
-            if let Some(args) = init_args {
-                bail_span!(args, "init_args requires a concrete class impl");
-            }
             if instance_text_signature {
                 bail_span!(
                     trai.ident,
@@ -1480,11 +1473,28 @@ where
             ),
             _ => false,
         };
-        if native_slot
+        let direct_slot = native_slot
             && self.inner.attr_name == AttrName::Method
             && !coexist
-            && !item_meta.raw()?
-        {
+            && !item_meta.raw()?;
+        if let Some(init_args) = item_meta.inner()._optional_path("init_args")? {
+            if !direct_slot || py_name != "__init__" || args.context.typed_init_payload.is_none() {
+                bail_span!(
+                    init_args,
+                    "init_args requires a direct FuncArgs __init__ in the class impl"
+                );
+            }
+            if item_meta.inner().contains_key("text_signature") {
+                bail_span!(
+                    init_args,
+                    "init_args cannot be combined with text_signature"
+                );
+            }
+            args.context
+                .init_signatures
+                .push(init_signature(&init_args, args.cfgs));
+        }
+        if direct_slot {
             let slot = py_name.trim_matches('_');
             let slot_ident = Ident::new(slot, ident.span());
             if string_slot {
@@ -1510,16 +1520,8 @@ where
         {
             let cfgs = args.cfgs;
             args.context
-                .typed_init_signatures
-                .push(quote_spanned! { arg_ty.span() =>
-                    #(#cfgs)*
-                    (
-                        ::rustpython_vm::function::real_signature(
-                            <#arg_ty as ::rustpython_vm::function::FromArgs>::PARAMS,
-                        ),
-                        <#arg_ty as ::rustpython_vm::function::FromArgs>::TEXT_SIGNATURE,
-                    ),
-                });
+                .init_signatures
+                .push(init_signature(arg_ty, cfgs));
             args.context.extend_slots_items.add_item(
                 ident.clone(),
                 vec!["(slot init)".to_owned()],
@@ -2117,7 +2119,8 @@ impl ToTokens for GetSetNursery {
 struct MethodItemMeta(ItemMetaInner);
 
 impl ItemMeta for MethodItemMeta {
-    const ALLOWED_NAMES: &'static [&'static str] = &["name", "raw", "coexist", "text_signature"];
+    const ALLOWED_NAMES: &'static [&'static str] =
+        &["name", "raw", "coexist", "text_signature", "init_args"];
 
     fn from_inner(inner: ItemMetaInner) -> Self {
         Self(inner)
@@ -2871,7 +2874,6 @@ struct ExtractedImplAttrs {
     with_string_slot_docs: Vec<TokenStream>,
     itemsize: Option<syn::Expr>,
     sig_initializer: bool,
-    init_args: Option<syn::Type>,
     sig_constructor: bool,
     sig_structseq: bool,
     instance_text_signature: bool,
@@ -2886,7 +2888,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
     let mut payload = None;
     let mut itemsize = None;
     let mut has_initializer = false;
-    let mut init_args = None;
     let mut has_constructor = false;
     let mut has_structseq = false;
     let mut has_callable = false;
@@ -2896,15 +2897,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         match attr {
             NestedMeta::Meta(Meta::List(list)) => {
                 let path = &list.path;
-                // A fixed-signature init slot receives FuncArgs. Its typed
-                // binder still supplies the public class call signature.
-                if path.is_ident("init_args") {
-                    if init_args.is_some() {
-                        bail_span!(path, "duplicate init_args");
-                    }
-                    init_args = Some(list.parse_args::<syn::Type>()?);
-                    continue;
-                }
                 let nested = nested_meta(&list)?;
                 if path.is_ident("with") {
                     for meta in nested {
@@ -3022,9 +3014,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         }
     }
 
-    if let Some(args) = init_args.as_ref().filter(|_| has_initializer) {
-        bail_span!(args, "init_args cannot be combined with with(Initializer)");
-    }
     if instance_text_signature && !has_callable {
         bail_span!(item, "instance_text_signature requires with(Callable)")
     }
@@ -3047,7 +3036,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         with_string_slot_docs: with_string_slot_docs.into_iter().rev().collect(),
         itemsize,
         sig_initializer: has_initializer,
-        init_args,
         sig_constructor: has_constructor,
         sig_structseq: has_structseq,
         instance_text_signature,
@@ -3085,11 +3073,22 @@ fn instance_signature_getset(payload: &Ident) -> syn::ImplItem {
     }
 }
 
+fn init_signature(ty: &impl ToTokens, cfgs: &[Attribute]) -> TokenStream {
+    quote_spanned! { ty.span() =>
+        #(#cfgs)*
+        (
+            ::rustpython_vm::function::real_signature(
+                <#ty as ::rustpython_vm::function::FromArgs>::PARAMS,
+            ),
+            <#ty as ::rustpython_vm::function::FromArgs>::TEXT_SIGNATURE,
+        ),
+    }
+}
+
 fn class_internal_doc(
     payload: &Ident,
     has_initializer: bool,
-    init_args: Option<&syn::Type>,
-    typed_init_signature: Option<TokenStream>,
+    init_signature: Option<TokenStream>,
     has_constructor: bool,
     has_structseq: bool,
 ) -> TokenStream {
@@ -3103,10 +3102,8 @@ fn class_internal_doc(
             )
         }
     };
-    let init = if let Some(signature) = typed_init_signature {
+    let init = if let Some(signature) = init_signature {
         signature
-    } else if let Some(args) = init_args {
-        metadata(quote!(#args))
     } else if has_initializer {
         metadata(quote!(<#payload as ::rustpython_vm::types::Initializer>::Args))
     } else {
@@ -3259,14 +3256,18 @@ fn parse_vec_ident(
 #[cfg(test)]
 mod text_signature_tests {
     use super::*;
-    use syn::parse::Parser;
 
     #[test]
     fn direct_initializer_arguments_supply_class_signature() {
-        let attrs = PunctuatedNestedMeta::parse_terminated
-            .parse_str("with(Constructor), init_args(ExampleArgs)")
-            .unwrap();
-        let tokens = impl_pyclass_impl(attrs, parse_quote!(impl Py<Example> {}))
+        let items: syn::Item = parse_quote! {
+            impl Py<Example> {
+                #[pymethod(init_args = ExampleArgs)]
+                fn __init__(obj: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+                    todo!()
+                }
+            }
+        };
+        let tokens = impl_pyclass_impl(parse_quote!(with(Constructor)), items.clone())
             .unwrap()
             .to_string();
         assert!(
@@ -3276,19 +3277,28 @@ mod text_signature_tests {
         assert!(tokens.contains(
             "< ExampleArgs as :: rustpython_vm :: function :: FromArgs > :: TEXT_SIGNATURE"
         ));
+        assert!(tokens.contains("slots . init . store (Some (Self :: __init__ as _))"));
+        assert!(!tokens.contains("invoke_typed_initializer"));
 
-        let conflict = PunctuatedNestedMeta::parse_terminated
-            .parse_str("with(Initializer), init_args(ExampleArgs)")
-            .unwrap();
-        let err = impl_pyclass_impl(conflict, parse_quote!(impl Py<Example> {})).unwrap_err();
-        assert!(err.to_string().contains("init_args cannot be combined"));
+        let err = impl_pyclass_impl(parse_quote!(with(Initializer)), items).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("direct __init__ signature cannot be combined")
+        );
+        assert!(
+            impl_pyclass_impl(
+                parse_quote!(with(Constructor), init_args(ExampleArgs)),
+                parse_quote!(impl Py<Example> {}),
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn class_doc_reuses_argument_overrides_and_central_docs() {
         for (init, ctor) in [(true, false), (false, true), (true, true)] {
-            let tokens = class_internal_doc(&parse_quote!(Example), init, None, None, ctor, false)
-                .to_string();
+            let tokens =
+                class_internal_doc(&parse_quote!(Example), init, None, ctor, false).to_string();
             assert!(tokens.contains("FromArgs > :: TEXT_SIGNATURE"));
             assert!(tokens.contains("PyClassDef > :: DOC"));
             assert!(tokens.contains("offset : BASE . offset"));
@@ -3396,7 +3406,7 @@ mod native_slot_tests {
         assert!(tokens.contains("invoke_typed_initializer"));
         assert!(tokens.contains("FromArgs > :: PARAMS"));
         assert!(tokens.contains("FromArgs > :: TEXT_SIGNATURE"));
-        assert!(tokens.contains("Py :: < Example > :: __TYPED_INIT_SIGNATURE"));
+        assert!(tokens.contains("Py :: < Example > :: __INIT_SIGNATURE"));
         assert!(!tokens.contains("IntoPyNativeFn"));
         assert!(!tokens.contains("PyMethodDef :: new_const"));
     }
@@ -3415,7 +3425,7 @@ mod native_slot_tests {
         assert!(
             error
                 .to_string()
-                .contains("typed __init__ cannot be combined")
+                .contains("direct __init__ signature cannot be combined")
         );
     }
 

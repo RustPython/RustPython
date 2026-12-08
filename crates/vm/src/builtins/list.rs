@@ -449,11 +449,12 @@ impl PyList {
 
 #[pyclass(
     with(Constructor, AsMapping, Iterable, Comparable, AsSequence),
-    init_args(PositionalIterable),
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, LIST_SUBCLASS)
 )]
 impl Py<PyList> {
-    #[pymethod]
+    // FuncArgs preserves the subclass-specific binding below. Use the same
+    // argument type for class-call metadata without adding a runtime binder.
+    #[pymethod(init_args = PositionalIterable)]
     fn __init__(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
         let list_type = vm.ctx.types.list_type;
         let cls = zelf.class();
