@@ -1010,6 +1010,62 @@ impl FormatSpec {
         }
     }
 
+    fn int_character(&self, num: &BigInt) -> Result<CodePoint, FormatSpecError> {
+        if self.precision.is_some() {
+            return Err(FormatSpecError::PrecisionNotAllowed);
+        }
+        if self.no_neg_0 {
+            return Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer"));
+        }
+        if self.sign.is_some() {
+            return Err(FormatSpecError::NotAllowed("Sign"));
+        }
+        if self.alternate_form {
+            return Err(FormatSpecError::NotAllowed("Alternate form (#)"));
+        }
+
+        let ordinal = num
+            .to_i64()
+            .filter(|code| core::ffi::c_long::try_from(*code).is_ok())
+            .ok_or(FormatSpecError::IntTooLargeForCLong)?;
+        u32::try_from(ordinal)
+            .ok()
+            .and_then(CodePoint::from_u32)
+            .ok_or(FormatSpecError::CodeNotInRange)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_int_character_format(&self) -> bool {
+        self.format_type == Some(FormatType::Character)
+    }
+
+    /// Write integer character formatting without restricting the output to Unicode scalars.
+    #[cold]
+    pub fn format_int_character(&self, num: &BigInt) -> Result<Wtf8Buf, FormatSpecError> {
+        self.validate_format(FormatType::Decimal)?;
+        let ch = self.int_character(num)?;
+        let padding = self.width.unwrap_or(0).saturating_sub(1);
+        let left = match self.align.unwrap_or(FormatAlign::Right) {
+            FormatAlign::Left => 0,
+            FormatAlign::Right | FormatAlign::AfterSign => padding,
+            FormatAlign::Center => padding / 2,
+        };
+        let fill = self.fill.unwrap_or_else(|| ' '.into());
+        let capacity = padding
+            .checked_mul(fill.len_wtf8())
+            .and_then(|padding| padding.checked_add(ch.len_wtf8()))
+            .ok_or(FormatSpecError::AllocationFailed)?;
+        let mut result = Wtf8Buf::new();
+        result
+            .try_reserve_exact(capacity)
+            .map_err(|_| FormatSpecError::AllocationFailed)?;
+        result.extend(core::iter::repeat_n(fill, left));
+        result.push(ch);
+        result.extend(core::iter::repeat_n(fill, padding - left));
+        Ok(result)
+    }
+
     pub fn format_int(&self, num: &BigInt) -> Result<String, FormatSpecError> {
         self.validate_format(FormatType::Decimal)?;
         let magnitude = num.abs();
@@ -1043,27 +1099,11 @@ impl FormatSpec {
             }
             Some(FormatType::String) => Err(FormatSpecError::UnknownFormatCode('s', "int")),
             Some(FormatType::Character) => {
-                if self.precision.is_some() {
-                    Err(FormatSpecError::PrecisionNotAllowed)
-                } else if self.no_neg_0 {
-                    Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer"))
-                } else {
-                    match (self.sign, self.alternate_form) {
-                        (Some(_), _) => Err(FormatSpecError::NotAllowed("Sign")),
-                        (_, true) => Err(FormatSpecError::NotAllowed("Alternate form (#)")),
-                        _ => match num
-                            .to_i64()
-                            .filter(|code| core::ffi::c_long::try_from(*code).is_ok())
-                        {
-                            None => Err(FormatSpecError::IntTooLargeForCLong),
-                            Some(n @ 0..=0x10ffff) => {
-                                let ch = core::char::from_u32(n as u32).unwrap().to_string();
-                                return Ok(self.format_sign_and_align(&ch, "", FormatAlign::Right));
-                            }
-                            Some(_) => Err(FormatSpecError::CodeNotInRange),
-                        },
-                    }
-                }
+                let ch = self
+                    .int_character(num)?
+                    .to_char()
+                    .ok_or(FormatSpecError::CodeNotInRange)?;
+                return Ok(self.format_sign_and_align(&ch.to_string(), "", FormatAlign::Right));
             }
             Some(
                 FormatType::GeneralFormat(_)
@@ -1378,6 +1418,7 @@ pub enum FormatSpecError {
     UnableToConvert,
     CodeNotInRange,
     IntTooLargeForCLong,
+    AllocationFailed,
     ZeroPadding,
     AlignmentFlag,
     NegativeZeroCoercionNotAllowed(&'static str),
