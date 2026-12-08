@@ -1807,6 +1807,21 @@ impl SymbolTableBuilder {
                         )?;
                         // Set class_name for mangling in type param scope
                         self.class_name = Some(name.id().clone());
+                        // Populate the selective set before visiting bounds or
+                        // defaults, including references to later parameters.
+                        let mangled_names = self
+                            .tables
+                            .last_mut()
+                            .unwrap()
+                            .mangled_names
+                            .as_mut()
+                            .unwrap();
+                        mangled_names.extend(
+                            type_params
+                                .type_params
+                                .iter()
+                                .map(|param| param.name().id().clone()),
+                        );
                         self.scan_type_params(type_params)?;
                     }
 
@@ -3142,13 +3157,6 @@ impl SymbolTableBuilder {
 
         let table = self.tables.last_mut().unwrap();
         let current_scope = table.typ;
-
-        // Add type param names to mangled_names set for selective mangling
-        if matches!(role, SymbolUsage::TypeParam)
-            && let Some(ref mut set) = table.mangled_names
-        {
-            set.insert(name.to_owned());
-        }
 
         let original_name = name;
         let name = &maybe_mangle_name(self.class_name.as_ref(), table.mangled_names.as_ref(), name);
