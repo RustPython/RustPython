@@ -5792,13 +5792,6 @@ impl<'warnings> Compiler<'warnings> {
                         .metadata
                         .cellvars
                         .get_index_of(var)
-                        .or_else(|| {
-                            parent_code
-                                .metadata
-                                .freevars
-                                .get_index_of(var)
-                                .map(|i| i + cellvars_len)
-                        })
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
@@ -5809,7 +5802,6 @@ impl<'warnings> Compiler<'warnings> {
                         .freevars
                         .get_index_of(var)
                         .map(|i| i + cellvars_len)
-                        .or_else(|| parent_code.metadata.cellvars.get_index_of(var))
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
