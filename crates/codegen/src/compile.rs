@@ -16761,6 +16761,30 @@ def continues(xs):
     }
 
     #[test]
+    fn generic_class_bound_captures_a_private_parameter_declared_later() {
+        for (bound, evaluator) in [
+            ("__T", "A"),
+            ("(lambda: __T)()", "<lambda>"),
+            ("[__T for unused in ()]", "A"),
+        ] {
+            let source = format!("class C[A: {bound}, __T]:\n    value = __T\n");
+            let code = compile_exec(&source);
+            let scope = find_code(&code, evaluator).expect("missing evaluator");
+            assert!(
+                scope.freevars.iter().any(|name| name.as_str() == "_C__T"),
+                "private parameter must be captured by the evaluator in {source}"
+            );
+            assert!(
+                scope
+                    .names
+                    .iter()
+                    .all(|name| !matches!(name.as_str(), "__T" | "_C__T")),
+                "private parameter must not use a name lookup in {source}"
+            );
+        }
+    }
+
+    #[test]
     fn type_param_bound_scope_has_single_return_like_cpython() {
         let code = compile_exec("type Alias[T: int] = T\n");
         let type_params =
