@@ -533,10 +533,24 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Instruction::Call { argc } => {
                 let nargs = argc.get(arg);
 
-                let mut args = Vec::new();
-                for _ in 0..nargs {
-                    let arg = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
-                    args.push(arg.into_value().unwrap());
+                // The only callable function is this function itself. At the moment
+                // we support calling the same / this function only with exactly the
+                // same number and type of arguments.
+                let nargs = nargs as usize;
+                if self.stack.len() < nargs {
+                    return Err(JitCompileError::BadBytecode);
+                }
+                if nargs != self.sig.args.len() {
+                    return Err(JitCompileError::NotSupported);
+                }
+
+                // Verify given and expected argument types match.
+                let mut args = Vec::with_capacity(nargs);
+                for (arg, ty) in self.pop_multiple(nargs).into_iter().zip(&self.sig.args) {
+                    if arg.to_jit_type().as_ref() != Some(ty) {
+                        return Err(JitCompileError::NotSupported);
+                    }
+                    args.push(arg.into_value().ok_or(JitCompileError::NotSupported)?);
                 }
 
                 // Pop self_or_null (should be Null for JIT-compiled recursive calls)
