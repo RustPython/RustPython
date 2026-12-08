@@ -1464,18 +1464,6 @@ impl SymbolTableBuilder {
         // CPython reports the whole arg node, including any annotation.
         // Ruff parameter ranges also include * or **, so start at the name.
         let range = TextRange::new(parameter.name.start(), parameter.end());
-        // Check for duplicate parameter names
-        let table = self.tables.last().unwrap();
-        if table.symbols.contains_key(parameter.name.as_str()) {
-            return Err(self.error_ranged(
-                format!(
-                    "duplicate parameter '{}' in function definition",
-                    parameter.name
-                ),
-                range,
-            ));
-        }
-
         self.register_name(parameter.name.id(), SymbolUsage::Parameter, range)
     }
 
