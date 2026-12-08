@@ -1784,7 +1784,7 @@ pub fn full_fsync(fd: BorrowedFd<'_>) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub fn madvise(addr: usize, len: usize, advice: i32) -> std::io::Result<()> {
     let ret = unsafe { libc::madvise(addr as *mut libc::c_void, len, advice) };
     if ret != 0 {
