@@ -1,8 +1,8 @@
 use crate::{OneIndexed, SourceLocation, bytecode::*};
 use alloc::{boxed::Box, vec::Vec};
 use core::convert::Infallible;
-use malachite_bigint::{BigInt, Sign};
 use num_complex::Complex64;
+use rustpython_bigint::{BigInt, Sign};
 use rustpython_wtf8::Wtf8;
 
 pub const FORMAT_VERSION: u32 = 6;

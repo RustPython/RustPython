@@ -29,8 +29,8 @@ pub(crate) type FromObject = fn(&VirtualMachine, &PyObject) -> PyResult<Vec<u8>>
 use alloc::borrow::Cow;
 use bstr::ByteSlice;
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::ToPrimitive;
+use rustpython_bigint::BigInt;
 
 // Replacement branches compute the full output length before writing. Reserve
 // it once so subsequent pushes and slice copies cannot allocate.

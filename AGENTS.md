@@ -102,6 +102,7 @@ Markers take one of these forms:
 
 ## Other Notes
 
+- **BigInt backends**: Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default. Enabling both explicitly is an error.
 - **WebAssembly**: `cargo build --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib --release`
 - **Linux build and debug on macOS**: see [CONTRIBUTING.md](CONTRIBUTING.md#testing-on-linux-from-macos).
 - **venvlauncher (Windows)**: all 4 venvlauncher binaries use the same source code. Do NOT add multiple `[[bin]]` entries to Cargo.toml. Build once and copy with different names.

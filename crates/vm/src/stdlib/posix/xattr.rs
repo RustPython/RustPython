@@ -52,7 +52,7 @@ pub(super) mod _xattr {
                 warn_if_bool_fd(&obj, vm)?;
                 let fd = fd?;
                 let fd = i32::try_from(fd.as_bigint()).map_err(|_| {
-                    let message = if fd.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                    let message = if fd.as_bigint().sign() == rustpython_bigint::Sign::Minus {
                         "fd is less than minimum"
                     } else {
                         "fd is greater than maximum"

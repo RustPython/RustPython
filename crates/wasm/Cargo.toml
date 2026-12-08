@@ -11,14 +11,20 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[package.metadata.docs.rs]
+features = ["malachite-bigint"]
+
 [features]
-default = ["freeze-stdlib", "doc", "ucd_3_2_0"]
+default = ["malachite-bigint", "freeze-stdlib", "doc", "ucd_3_2_0"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint"]
 doc = ["rustpython-vm/doc", "rustpython-stdlib?/doc"]
 freeze-stdlib = ["rustpython-vm/freeze-stdlib", "rustpython-pylib/freeze-stdlib", "rustpython-stdlib", "rustpython-stdlib/ssl"]
 ucd_3_2_0 = ["rustpython-stdlib?/ucd_3_2_0"]
 no-start-func = []
 
 [dependencies]
+rustpython-bigint = { workspace = true }
 rustpython-common = { workspace = true }
 rustpython-pylib = { workspace = true, optional = true }
 rustpython-stdlib = { workspace = true, default-features = false, optional = true, features = ["doc"] }
@@ -59,4 +65,4 @@ wasm-opt = false#["-O1"]
 workspace = true
 
 [package.metadata.cargo-shear]
-ignored = ["serde", "getrandom", "rustls-pki-types"]
+ignored = ["serde", "getrandom", "rustls-pki-types", "rustpython-bigint"]

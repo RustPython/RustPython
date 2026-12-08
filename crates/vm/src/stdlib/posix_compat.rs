@@ -52,7 +52,7 @@ pub(crate) mod module {
                 )))
             })?;
             let fd = i32::try_from(fd.as_bigint()).map_err(|_| {
-                vm.new_overflow_error(if fd.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                vm.new_overflow_error(if fd.as_bigint().sign() == rustpython_bigint::Sign::Minus {
                     "fd is less than minimum"
                 } else {
                     "fd is greater than maximum"
