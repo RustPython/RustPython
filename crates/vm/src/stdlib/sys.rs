@@ -1487,7 +1487,7 @@ pub mod sys {
         let old_slot = crate::vm::thread::current_thread_slot()
             .map(|slot| core::mem::replace(&mut *slot.profile_func.lock(), function.clone()));
         let _old_vm = vm.profile_func.replace(function);
-        update_use_tracing(vm);
+        vm.update_use_tracing();
         #[cfg(feature = "threading")]
         drop(old_slot);
     }
@@ -1519,7 +1519,7 @@ pub mod sys {
         let old_slot = crate::vm::thread::current_thread_slot()
             .map(|slot| core::mem::replace(&mut *slot.trace_func.lock(), function.clone()));
         let _old_vm = vm.trace_func.replace(function);
-        update_use_tracing(vm);
+        vm.update_use_tracing();
         // The rest of the current line already started before tracing was
         // enabled; sync prev_line so leftover opcodes on this line do not
         // emit a spurious 'line' event.
@@ -1569,7 +1569,7 @@ pub mod sys {
             old_global = core::mem::replace(&mut *vm.state.global_trace_func.lock(), func);
         }
         let _old_vm = vm.trace_func.replace(function);
-        update_use_tracing(vm);
+        vm.update_use_tracing();
         drop(old_global);
         #[cfg(feature = "threading")]
         drop(old_slots);
@@ -1615,7 +1615,7 @@ pub mod sys {
             old_global = core::mem::replace(&mut *vm.state.global_profile_func.lock(), func);
         }
         let _old_vm = vm.profile_func.replace(function);
-        update_use_tracing(vm);
+        vm.update_use_tracing();
         drop(old_global);
         #[cfg(feature = "threading")]
         drop(old_slots);
@@ -1631,13 +1631,6 @@ pub mod sys {
     #[pyattr]
     fn version_info(vm: &VirtualMachine) -> PyTupleRef {
         PyVersionInfo::from_data(VersionInfoData::VERSION, vm)
-    }
-
-    fn update_use_tracing(vm: &VirtualMachine) {
-        let trace_is_none = vm.is_none(&vm.trace_func.borrow());
-        let profile_is_none = vm.is_none(&vm.profile_func.borrow());
-        let tracing = !(trace_is_none && profile_is_none);
-        vm.use_tracing.set(tracing);
     }
 
     #[pyfunction]

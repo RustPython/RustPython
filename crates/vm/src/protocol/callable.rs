@@ -430,7 +430,9 @@ impl VirtualMachine {
             self.enter_tracing();
             let res = callback.call(args.clone(), self);
             self.leave_tracing();
-            self.use_tracing.set(true);
+            // A callback may change or clear either hook with sys.settrace
+            // or sys.setprofile. Do not restore the stale pre-call state.
+            self.update_use_tracing();
             match res {
                 Ok(result) => {
                     if !self.is_none(&result) {
@@ -443,8 +445,7 @@ impl VirtualMachine {
                     // this frame's f_trace, then propagate.
                     *self.trace_func.borrow_mut() = self.ctx.none();
                     *frame_ref.iframe().cold().trace.lock() = None;
-                    let profile_is_none = self.is_none(&self.profile_func.borrow());
-                    self.use_tracing.set(!profile_is_none);
+                    self.update_use_tracing();
                     return Err(e);
                 }
             }
@@ -455,10 +456,10 @@ impl VirtualMachine {
             self.enter_tracing();
             let res = profile_func.call(args, self);
             self.leave_tracing();
-            self.use_tracing.set(true);
             if res.is_err() {
                 *self.profile_func.borrow_mut() = self.ctx.none();
             }
+            self.update_use_tracing();
         }
         Ok(trace_result)
     }
