@@ -355,7 +355,7 @@ mod mmap {
         end: Option<PyObjectRef>,
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
+    #[cfg(unix)]
     #[derive(FromArgs)]
     pub(super) struct AdviseOptions {
         #[pyarg(positional)]
@@ -367,7 +367,7 @@ mod mmap {
         length: Option<ArgIndex>,
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
+    #[cfg(unix)]
     impl AdviseOptions {
         fn values(
             self,
@@ -1001,7 +1001,7 @@ mod mmap {
             }
         }
 
-        #[cfg(all(unix, not(target_os = "redox")))]
+        #[cfg(unix)]
         #[pymethod]
         fn madvise(zelf: &Py<Self>, options: AdviseOptions, vm: &VirtualMachine) -> PyResult<()> {
             let guard = zelf.check_valid(vm)?;

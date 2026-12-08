@@ -243,7 +243,7 @@ impl MappedFile {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
+    #[cfg(unix)]
     pub fn madvise_range(&self, start: usize, length: usize, advice: i32) -> io::Result<()> {
         let ptr = unsafe { self.as_ptr().add(start) };
         posix::madvise(ptr as usize, length, advice)
@@ -635,7 +635,7 @@ pub fn map_file(fd: i32, offset: i64, size: usize, access: AccessMode) -> io::Re
     Ok(mapped)
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub fn validate_advice(advice: i32) -> bool {
     match advice {
         libc::MADV_NORMAL
