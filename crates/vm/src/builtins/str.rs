@@ -1232,13 +1232,31 @@ impl Py<PyStr> {
                 zelf.as_object().str(vm)
             };
         }
-        let zelf = zelf.try_into_utf8(vm)?;
-        let s = crate::format::parse_format_spec(zelf.as_object(), format_spec.as_str(), vm)?
-            .format_string(&CharLenStr(zelf.as_str(), zelf.char_len()))
-            .map_err(|err| {
-                crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm)
-            })?;
-        Ok(vm.ctx.new_str(s))
+        let spec = format_spec.as_str();
+        let length = zelf.char_len();
+        let (kept, left, right, fill) =
+            crate::format::parse_format_spec(zelf.as_object(), spec, vm)?
+                .string_layout(length)
+                .map_err(|err| crate::format::format_spec_error(err, zelf.as_object(), spec, vm))?;
+        // The Unicode writer returns the original object when there is
+        // neither truncation nor padding, including for a str subclass.
+        if length != 0 && kept == length && left == 0 && right == 0 {
+            return Ok(zelf);
+        }
+
+        let end = zelf.char_index_to_byte(kept);
+        let capacity = (left + right)
+            .checked_mul(fill.len_wtf8())
+            .and_then(|padding| padding.checked_add(end))
+            .ok_or_else(|| vm.no_memory_error())?;
+        let mut result = Wtf8Buf::new();
+        result
+            .try_reserve_exact(capacity)
+            .map_err(|_| vm.no_memory_error())?;
+        result.extend(core::iter::repeat_n(fill, left));
+        result.push_wtf8(&zelf.as_wtf8()[..end]);
+        result.extend(core::iter::repeat_n(fill, right));
+        Ok(vm.ctx.new_str(result))
     }
 
     #[pymethod]
@@ -1730,20 +1748,6 @@ impl PyRef<PyStr> {
     pub fn try_into_utf8(self, vm: &VirtualMachine) -> PyResult<PyRef<PyUtf8Str>> {
         self.ensure_valid_utf8(vm)?;
         Ok(unsafe { mem::transmute::<Self, PyRef<PyUtf8Str>>(self) })
-    }
-}
-
-struct CharLenStr<'a>(&'a str, usize);
-impl core::ops::Deref for CharLenStr<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-impl crate::common::format::CharLen for CharLenStr<'_> {
-    fn char_len(&self) -> usize {
-        self.1
     }
 }
 

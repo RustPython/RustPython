@@ -1098,50 +1098,76 @@ impl FormatSpec {
         ))
     }
 
+    fn validate_string_format(&self) -> Result<(), FormatSpecError> {
+        self.validate_format(FormatType::String)?;
+        if let Some(format_type) = &self.format_type
+            && !matches!(format_type, FormatType::String)
+        {
+            return Err(FormatSpecError::UnknownFormatCode(
+                char::from(format_type),
+                "str",
+            ));
+        }
+        // CPython rejects these four in this order: sign, z, #, then '='.
+        if let Some(sign) = self.sign {
+            return Err(FormatSpecError::StringSpecNotAllowed(match sign {
+                FormatSign::MinusOrSpace => "Space",
+                FormatSign::Plus | FormatSign::Minus => "Sign",
+            }));
+        }
+        if self.no_neg_0 {
+            return Err(FormatSpecError::NegativeZeroCoercionNotAllowed("string"));
+        }
+        if self.alternate_form {
+            return Err(FormatSpecError::StringSpecNotAllowed("Alternate form (#)"));
+        }
+        if self.align == Some(FormatAlign::AfterSign) && self.align_specified {
+            return Err(FormatSpecError::StringAlignmentFlag);
+        }
+        Ok(())
+    }
+
+    /// The number of source code points, left and right padding, and fill.
+    pub fn string_layout(
+        &self,
+        length: usize,
+    ) -> Result<(usize, usize, usize, CodePoint), FormatSpecError> {
+        self.validate_string_format()?;
+        let kept = self
+            .precision
+            .map_or(length, |precision| length.min(precision));
+        let padding = self.width.unwrap_or(0).saturating_sub(kept);
+        let left = match self.align.unwrap_or(FormatAlign::Left) {
+            FormatAlign::Right => padding,
+            FormatAlign::Center => padding / 2,
+            FormatAlign::Left | FormatAlign::AfterSign => 0,
+        };
+        Ok((
+            kept,
+            left,
+            padding - left,
+            self.fill.unwrap_or_else(|| ' '.into()),
+        ))
+    }
+
     pub fn format_string<T>(&self, s: &T) -> Result<String, FormatSpecError>
     where
         T: CharLen + Deref<Target = str>,
     {
-        self.validate_format(FormatType::String)?;
-        match self.format_type {
-            Some(FormatType::String) | None => {
-                // CPython rejects these four in this order: sign, z, #, then '='.
-                if let Some(sign) = self.sign {
-                    return Err(FormatSpecError::StringSpecNotAllowed(match sign {
-                        FormatSign::MinusOrSpace => "Space",
-                        FormatSign::Plus | FormatSign::Minus => "Sign",
-                    }));
-                }
-                if self.no_neg_0 {
-                    return Err(FormatSpecError::NegativeZeroCoercionNotAllowed("string"));
-                }
-                if self.alternate_form {
-                    return Err(FormatSpecError::StringSpecNotAllowed("Alternate form (#)"));
-                }
-                if self.align == Some(FormatAlign::AfterSign) && self.align_specified {
-                    return Err(FormatSpecError::StringAlignmentFlag);
-                }
-                // CPython parity: precision truncates BEFORE width pads.
-                // `'{:3.2s}'.format('abc')` -> 'ab ' (truncate to 'ab', pad to 3).
-                let truncated: String = match self.precision {
-                    Some(p) => s.deref().chars().take(p).collect(),
-                    None => s.deref().to_owned(),
-                };
-                let spec = Self {
-                    align: if self.align == Some(FormatAlign::AfterSign) {
-                        Some(FormatAlign::Left)
-                    } else {
-                        self.align
-                    },
-                    ..*self
-                };
-                Ok(spec.format_sign_and_align(&truncated, "", FormatAlign::Left))
-            }
-            _ => {
-                let ch = char::from(self.format_type.as_ref().unwrap());
-                Err(FormatSpecError::UnknownFormatCode(ch, "str"))
-            }
-        }
+        self.validate_string_format()?;
+        let truncated: String = match self.precision {
+            Some(p) => s.deref().chars().take(p).collect(),
+            None => s.deref().to_owned(),
+        };
+        let spec = Self {
+            align: if self.align == Some(FormatAlign::AfterSign) {
+                Some(FormatAlign::Left)
+            } else {
+                self.align
+            },
+            ..*self
+        };
+        Ok(spec.format_sign_and_align(&truncated, "", FormatAlign::Left))
     }
 
     pub fn format_complex(&self, num: &Complex64) -> Result<String, FormatSpecError> {

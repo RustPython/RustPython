@@ -477,3 +477,21 @@ def test_malformed_and_grouped_format_messages():
 
 
 test_malformed_and_grouped_format_messages()
+
+
+def test_format_string_preserves_lone_surrogates():
+    value = "\ud800ab\udcff"
+    assert format(value, "s") is value
+    assert format(value, "*^6.2s") == "**\ud800a**"
+    assert "{:🙂>6s}".format(value) == "🙂🙂\ud800ab\udcff"
+    assert f"{value:.3s}" == "\ud800ab"
+
+    class Text(str):
+        pass
+
+    value = Text("\ud800")
+    assert str.__format__(value, "s") is value
+    assert type(str.__format__(Text(), "s")) is str
+
+
+test_format_string_preserves_lone_surrogates()
