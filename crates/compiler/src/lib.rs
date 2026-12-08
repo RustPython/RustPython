@@ -2620,6 +2620,48 @@ pub fn barry_as_flufl_invalid_legacy_operator_error(
     )
 }
 
+/// CPython enables Barry tokenization when parsing an absolute future import.
+/// The symbol table checks placement later, independently of the lexer.
+fn barry_import_end(module: &ast::Mod) -> Option<TextSize> {
+    use ast::statement_visitor::{StatementVisitor, walk_stmt};
+
+    #[derive(Default)]
+    struct Pending<'a>(Vec<&'a ast::Stmt>);
+
+    impl<'a> StatementVisitor<'a> for Pending<'a> {
+        fn visit_body(&mut self, body: &'a [ast::Stmt]) {
+            self.0.extend(body.iter().rev());
+        }
+    }
+
+    let ast::Mod::Module(module) = module else {
+        return None;
+    };
+    let mut pending = Pending::default();
+    pending.visit_body(&module.body);
+    let mut first = None;
+    // The preliminary tree hasn't been depth-checked yet.
+    while let Some(stmt) = pending.0.pop() {
+        if let ast::Stmt::ImportFrom(node) = stmt
+            && node.level == 0
+            && !node.is_lazy
+            && node
+                .module
+                .as_ref()
+                .is_some_and(|name| name.as_str() == "__future__")
+            && node
+                .names
+                .iter()
+                .any(|alias| alias.name.as_str() == "barry_as_FLUFL")
+        {
+            let end = node.range().end();
+            first = Some(first.map_or(end, |pos: TextSize| pos.min(end)));
+        }
+        walk_stmt(&mut pending, stmt);
+    }
+    first
+}
+
 #[doc(hidden)]
 pub fn prepare_barry_as_flufl_source(
     source: &str,
@@ -2628,12 +2670,14 @@ pub fn prepare_barry_as_flufl_source(
 ) -> BarrySource<'_> {
     let scanned = (inherited || source.contains("barry_as_FLUFL"))
         .then(|| parse_guarded_with_unicode_names(source, parser_options));
-    let enabled = scanned.as_ref().is_some_and(|scanned| {
-        inherited
-            || codegen::preprocess::future_features(scanned.syntax())
-                .contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL)
-    });
-    let Some(scanned) = scanned.filter(|_| enabled) else {
+    let start = if inherited {
+        Some(TextSize::new(0))
+    } else {
+        scanned
+            .as_ref()
+            .and_then(|parsed| barry_import_end(parsed.syntax()))
+    };
+    let Some((scanned, start)) = scanned.zip(start) else {
         return BarrySource {
             source: Cow::Borrowed(source),
             not_equal: None,
@@ -2644,7 +2688,7 @@ pub fn prepare_barry_as_flufl_source(
     let not_equal = scanned
         .tokens()
         .iter()
-        .find(|token| token.kind() == TokenKind::NotEqual)
+        .find(|token| token.start() >= start && token.kind() == TokenKind::NotEqual)
         .map(Ranged::range);
     let replacements = scanned
         .tokens()
@@ -2653,7 +2697,8 @@ pub fn prepare_barry_as_flufl_source(
             let [less, greater] = tokens else {
                 return None;
             };
-            (less.kind() == TokenKind::Less
+            (less.start() >= start
+                && less.kind() == TokenKind::Less
                 && greater.kind() == TokenKind::Greater
                 && less.end() == greater.start())
             .then(|| ruff_text_size::TextRange::new(less.start(), greater.end()))
@@ -3643,6 +3688,31 @@ mod tests {
         .expect_err("the bracket is never closed");
         assert_eq!(err.to_string(), "'(' was never closed");
         assert_eq!(err.python_location(), (1, 1));
+    }
+
+    #[test]
+    fn barry_grammar_activates_when_the_import_is_parsed() {
+        for (source, expected, offset) in [
+            (
+                "first = 1 != 2; from __future__ import barry_as_FLUFL; second = 2 != 3\n",
+                "with Barry as BDFL, use '<>' instead of '!='",
+                67,
+            ),
+            (
+                "first = 1 != 2; from __future__ import barry_as_FLUFL; second = 2 <> 3\n",
+                "from __future__ imports must occur at the beginning of the file",
+                17,
+            ),
+            (
+                "if condition:\n    from __future__ import barry_as_FLUFL\nresult = 1 != 2\n",
+                "with Barry as BDFL, use '<>' instead of '!='",
+                12,
+            ),
+        ] {
+            let error = compile(source, Mode::Exec, "<barry>", CompileOpts::default()).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{source}");
+            assert_eq!(error.python_location().1, offset, "{source}");
+        }
     }
 
     #[test]
