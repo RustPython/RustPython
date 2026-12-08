@@ -233,3 +233,28 @@ InheritedListInit.__init__ = lambda self, value: list.__init__(self, [value])
 assert InheritedListInit(3) == [3]
 del InheritedListInit.__init__
 assert InheritedListInit((4, 5)) == [4, 5]
+
+
+# Typed initializer still installs the native wrapper and can reinitialize.
+def _static_initial():
+    return "initial"
+
+
+def _static_updated():
+    return "updated"
+
+
+_static_method = staticmethod(_static_initial)
+assert staticmethod.__text_signature__ == "(function, /)"
+assert staticmethod.__init__.__text_signature__ == "($self, /, *args, **kwargs)"
+assert isinstance(staticmethod.__dict__["__init__"], WrapperDescriptorType)
+assert isinstance(_static_method.__init__, MethodWrapperType)
+assert staticmethod.__dict__["__init__"](_static_method, _static_updated) is None
+assert _static_method.__func__ is _static_updated
+try:
+    _static_method.__init__(function=_static_initial)
+except TypeError:
+    pass
+else:
+    raise AssertionError("staticmethod.__init__ accepted a positional-only keyword")
+assert _static_method.__func__ is _static_updated
