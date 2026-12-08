@@ -792,3 +792,25 @@ def extract_doctest_guards(contents: str) -> dict[str, str]:
             raise ValueError("Ambiguous existing doctest guard")
         guards[source] = example.source
     return guards
+
+
+_LOCAL_DOCTEST_SKIP = re.compile(
+    r"^[ \t]*>>>[ \t]*#[ \t]*(?:TODO|XXX):[ \t]*RustPython\b[^\n]*\n"
+    r"[ \t]*>>>[^\n]*#[ \t]*doctest:[^\n]*\+SKIP\b[^\n]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def local_doctest_skip_prompts(contents: str) -> collections.Counter[str]:
+    """Find explicit two-prompt local skip blocks, including nested docstrings."""
+    if "SKIP" not in contents:
+        return collections.Counter()
+    return collections.Counter(
+        guard
+        for node in ast.walk(ast.parse(contents))
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        )
+        if (doc := ast.get_docstring(node, clean=False))
+        for guard in _LOCAL_DOCTEST_SKIP.findall(doc)
+    )
