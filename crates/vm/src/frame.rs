@@ -12496,8 +12496,9 @@ impl ExecutingFrame<'_> {
             bytecode::IntrinsicFunction1::Print => {
                 let displayhook = vm
                     .sys_module
-                    .get_attr("displayhook", vm)
-                    .map_err(|_| vm.new_runtime_error("lost sys.displayhook"))?;
+                    .dict()
+                    .get_item_opt("displayhook", vm)?
+                    .ok_or_else(|| vm.new_runtime_error("lost sys.displayhook"))?;
                 displayhook.call((arg,), vm)
             }
             bytecode::IntrinsicFunction1::ImportStar => {
