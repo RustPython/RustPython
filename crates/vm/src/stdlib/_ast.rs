@@ -913,6 +913,8 @@ pub(crate) fn mode_type_and_name(mode: &str) -> Option<(PyRef<PyType>, &'static 
 struct TypeCommentLine<'a> {
     text: &'a str,
     comment_start: Option<usize>,
+    ends_with_header: bool,
+    with_type_comment: Option<&'a str>,
 }
 
 struct TypeCommentSource<'a> {
@@ -921,24 +923,63 @@ struct TypeCommentSource<'a> {
 
 impl<'a> TypeCommentSource<'a> {
     fn new(source: &'a str, tokens: &ast::token::Tokens) -> Self {
+        use ast::token::TokenKind;
+
         let mut comment_offsets = Vec::new();
+        let mut with_headers = Vec::new();
+        let mut with_start = None;
+        let mut previous = None;
+        let mut nesting = 0usize;
         for token in tokens {
-            if matches!(token.kind(), ast::token::TokenKind::Comment) {
-                comment_offsets.push(token.start().to_usize());
+            let kind = token.kind();
+            match kind {
+                TokenKind::With if nesting == 0 && previous != Some(TokenKind::Async) => {
+                    with_start = Some(token.start().to_usize());
+                }
+                TokenKind::Newline => with_start = None,
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => nesting += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    nesting = nesting.saturating_sub(1);
+                }
+                TokenKind::Comment => {
+                    let offset = token.start().to_usize();
+                    comment_offsets.push(offset);
+                    // with_stmt permits TYPE_COMMENT at the suite colon,
+                    // even when a parenthesized item list spans lines.
+                    if nesting == 0
+                        && previous == Some(TokenKind::Colon)
+                        && let Some(start) = with_start
+                    {
+                        with_headers.push((start, offset));
+                    }
+                }
+                _ => {}
             }
+            previous = Some(kind);
         }
 
         let mut comment_offsets = comment_offsets.into_iter().peekable();
         let mut line_start = 0usize;
+        let mut line_starts = Vec::new();
         let mut lines = Vec::new();
         for line in source.split_inclusive('\n') {
             let line_end = line_start + line.len();
             let comment_start = comment_offsets.next_if(|offset| *offset < line_end);
+            line_starts.push(line_start);
             lines.push(TypeCommentLine {
                 text: line,
                 comment_start: comment_start.map(|offset| offset - line_start),
+                ends_with_header: false,
+                with_type_comment: None,
             });
             line_start = line_end;
+        }
+
+        for (start, end) in with_headers {
+            let first_line = line_starts.partition_point(|&offset| offset <= start) - 1;
+            let last_line = line_starts.partition_point(|&offset| offset <= end) - 1;
+            lines[last_line].ends_with_header = true;
+            lines[first_line].with_type_comment = regular_type_comment_text(&lines[last_line]);
         }
 
         Self { lines }
@@ -953,7 +994,7 @@ fn type_comment_position(line: &TypeCommentLine<'_>) -> Option<usize> {
         .then_some(comment)
 }
 
-fn type_comment_text<'a>(line: &'a TypeCommentLine<'a>) -> Option<&'a str> {
+fn type_comment_text<'a>(line: &TypeCommentLine<'a>) -> Option<&'a str> {
     let comment = line.comment_start?;
     let text = line.text.trim_end_matches(['\n', '\r']);
     let mut rest = text[comment + 1..].trim_start_matches([' ', '\t']);
@@ -971,7 +1012,7 @@ fn type_ignore_tag(comment: &str) -> Option<&str> {
     Some(rest)
 }
 
-fn regular_type_comment_text<'a>(line: &'a TypeCommentLine<'a>) -> Option<&'a str> {
+fn regular_type_comment_text<'a>(line: &TypeCommentLine<'a>) -> Option<&'a str> {
     let comment = type_comment_text(line)?;
     type_ignore_tag(comment).is_none().then_some(comment)
 }
@@ -1123,8 +1164,7 @@ fn is_assignment_stmt_line(code: &str) -> bool {
 fn line_allows_stmt_type_comment(code: &str) -> bool {
     let stripped = code.trim_start();
     (stripped.starts_with("for ") || stripped.starts_with("async for ")) && stripped.ends_with(':')
-        || (stripped.starts_with("with ") || stripped.starts_with("async with "))
-            && stripped.ends_with(':')
+        || stripped.starts_with("async with ") && stripped.ends_with(':')
         || is_assignment_stmt_line(code)
 }
 
@@ -1163,6 +1203,7 @@ fn invalid_type_comment_syntax_error(
             }
             let allowed = !has_regular_type_comment
                 || in_def_header
+                || line.ends_with_header
                 || line_allows_stmt_type_comment(code)
                 || stripped.starts_with("def ")
                 || stripped.starts_with("async def ")
@@ -1642,10 +1683,14 @@ fn apply_type_comments_to_node(
         if let Some(arguments) = node_optional_field(vm, object, "args") {
             apply_type_comments_to_arguments(vm, lines, &arguments);
         }
+    } else if cls.is(pyast::NodeStmtWith::static_type()) {
+        let comment = node_lineno(vm, object)
+            .and_then(|line| source_line(lines, line))
+            .and_then(|line| line.with_type_comment);
+        set_type_comment(vm, object, comment);
     } else if cls.is(pyast::NodeStmtAssign::static_type())
         || cls.is(pyast::NodeStmtFor::static_type())
         || cls.is(pyast::NodeStmtAsyncFor::static_type())
-        || cls.is(pyast::NodeStmtWith::static_type())
         || cls.is(pyast::NodeStmtAsyncWith::static_type())
     {
         set_type_comment(vm, object, same_line_type_comment(vm, lines, object));
