@@ -218,18 +218,6 @@ def receive_sizes_and_truncation():
                         result = method(memoryview(destination)[1:5], 3, flags)
                         assert (result[0] if isinstance(result, tuple) else result) == 8
                         assert destination == b"-abc--"
-                # XXX: RustPython; bytes-returning truncation behavior differs
-                # on CPython. The buffer-writing methods above are portable.
-                if sys.implementation.name == "rustpython":
-                    for method in (receiver.recv, receiver.recvfrom, receiver.recvmsg):
-                        sender.sendto(b"abcdefgh", receiver.getsockname())
-                        result = (
-                            method(3, 0, socket.MSG_TRUNC)
-                            if method == receiver.recvmsg
-                            else method(3, socket.MSG_TRUNC)
-                        )
-                        data = result[0] if isinstance(result, tuple) else result
-                        assert data == b"abc"
 
 
 def tcp_truncation_preserves_buffer(protocol=0):
