@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use core::{
     fmt,
     num::NonZeroU32,
@@ -4627,46 +4628,47 @@ fn fold_const_binop(
 }
 
 /// flowgraph.c get_const_value
-fn get_const_value(metadata: &CodeUnitMetadata, info: &InstructionInfo) -> Option<ConstantData> {
-    match info.instr.real_opcode() {
+fn get_const_value<'a>(
+    metadata: &'a CodeUnitMetadata,
+    info: &InstructionInfo,
+) -> Option<Cow<'a, ConstantData>> {
+    let constant = match info.instr.real_opcode() {
         Some(Opcode::LoadCommonConstant) => {
             use oparg::CommonConstant;
             match CommonConstant::try_from(u32::from(info.arg)).ok()? {
-                CommonConstant::None => Some(ConstantData::None),
-                CommonConstant::EmptyStr => Some(ConstantData::Str {
+                CommonConstant::None => ConstantData::None,
+                CommonConstant::EmptyStr => ConstantData::Str {
                     value: Wtf8Buf::new(),
-                }),
-                CommonConstant::True => Some(ConstantData::Boolean { value: true }),
-                CommonConstant::False => Some(ConstantData::Boolean { value: false }),
-                CommonConstant::MinusOne => Some(ConstantData::Integer {
+                },
+                CommonConstant::True => ConstantData::Boolean { value: true },
+                CommonConstant::False => ConstantData::Boolean { value: false },
+                CommonConstant::MinusOne => ConstantData::Integer {
                     value: BigInt::from(-1),
-                }),
-                _ => None,
+                },
+                _ => return None,
             }
         }
-        Some(Opcode::LoadSmallInt) => {
-            let v = u32::from(info.arg) as i32;
-            Some(ConstantData::Integer {
-                value: BigInt::from(v),
-            })
-        }
+        Some(Opcode::LoadSmallInt) => ConstantData::Integer {
+            value: BigInt::from(u32::from(info.arg) as i32),
+        },
         _ if info.instr.has_const() => {
             let idx = u32::from(info.arg) as usize;
-            metadata.consts.get_index(idx).cloned()
+            return metadata.consts.get_index(idx).map(Cow::Borrowed);
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Cow::Owned(constant))
 }
 
 /// flowgraph.c const_folding_check_complexity
-fn const_folding_check_complexity(obj: &ConstantData, mut limit: isize) -> Option<isize> {
-    if let ConstantData::Tuple { elements } = obj {
-        limit -= isize::try_from(elements.len()).ok()?;
-        if limit < 0 {
-            return None;
-        }
-        for element in elements {
-            limit = const_folding_check_complexity(element, limit)?;
+fn const_folding_check_complexity(elements: &[ConstantData], mut limit: isize) -> Option<isize> {
+    limit -= isize::try_from(elements.len()).ok()?;
+    if limit < 0 {
+        return None;
+    }
+    for element in elements {
+        if let ConstantData::Tuple { elements } = element {
+            limit = const_folding_check_complexity(elements, limit)?;
         }
     }
     Some(limit)
@@ -4729,9 +4731,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             let n = checked_repeat_count(n, elements.len(), MAX_COLLECTION_SIZE)?;
             if n != 0 {
                 const_folding_check_complexity(
-                    &ConstantData::Tuple {
-                        elements: elements.clone(),
-                    },
+                    elements,
                     MAX_TOTAL_ITEMS / isize::try_from(n).ok()?,
                 )?;
             }
@@ -5479,7 +5479,7 @@ fn fold_tuple_of_constants(
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
-        elements.push(element);
+        elements.push(element.into_owned());
     }
 
     block.nop_out(&operand_indices);
@@ -5544,7 +5544,7 @@ fn fold_constant_sequence_into_load_const(
                     let Some(value) = get_const_value(metadata, &block.instructions[idx]) else {
                         return Ok(false);
                     };
-                    elements.push(value);
+                    elements.push(value.into_owned());
                 }
             }
             debug_assert_eq!(elements.len(), consts_found);
@@ -5637,7 +5637,7 @@ fn optimize_lists_and_sets(
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
-        elements.push(element);
+        elements.push(element.into_owned());
     }
 
     let const_data = if is_list {
@@ -7310,6 +7310,30 @@ mod tests {
     }
 
     #[test]
+    fn constant_tuple_repeat_respects_nested_item_budget() {
+        for (items, folds) in [(255, true), (256, false)] {
+            let tuple = ConstantData::Tuple {
+                elements: vec![ConstantData::Tuple {
+                    elements: vec![int_const(1); items],
+                }],
+            };
+            let repetitions = int_const(4);
+            assert_eq!(
+                const_folding_safe_multiply(&tuple, &repetitions).is_some(),
+                folds
+            );
+            assert_eq!(
+                const_folding_safe_multiply(&repetitions, &tuple).is_some(),
+                folds
+            );
+            assert_eq!(
+                const_folding_safe_multiply(&tuple, &int_const(0)),
+                Some(ConstantData::Tuple { elements: vec![] })
+            );
+        }
+    }
+
+    #[test]
     fn empty_sequence_repeat_validates_the_signed_size() {
         let empty = [
             ConstantData::Str {
@@ -7564,6 +7588,27 @@ mod tests {
     }
 
     #[test]
+    fn constant_folding_borrows_pool_entries_and_owns_inline_values() {
+        let mut info = test_code_info(Block::default());
+        let constant = ConstantData::Tuple {
+            elements: vec![int_const(3), int_const(5)],
+        };
+        let idx = add_const(&mut info.metadata, constant).unwrap();
+        let block =
+            test_sequence_block(&[(Opcode::LoadConst, idx as u32), (Opcode::LoadSmallInt, 5)]);
+        let stored = info.metadata.consts.get_index(idx).unwrap();
+
+        match get_const_value(&info.metadata, &block.instructions[0]) {
+            Some(Cow::Borrowed(value)) => assert!(core::ptr::eq(value, stored)),
+            _ => panic!("constant pool entry should be borrowed"),
+        }
+        match get_const_value(&info.metadata, &block.instructions[1]) {
+            Some(Cow::Owned(value)) => assert_eq!(value, int_const(5)),
+            _ => panic!("small integer should be decoded in place"),
+        }
+    }
+
+    #[test]
     fn constant_append_sequences_fold_for_iteration_and_membership() {
         for (build, append) in [
             (Opcode::BuildList, Opcode::ListAppend),
@@ -7601,8 +7646,9 @@ mod tests {
                         }
                     };
                     assert_eq!(
-                        get_const_value(&info.metadata, &block.instructions[folded_index]),
-                        Some(expected)
+                        get_const_value(&info.metadata, &block.instructions[folded_index])
+                            .as_deref(),
+                        Some(&expected)
                     );
                 }
             }
