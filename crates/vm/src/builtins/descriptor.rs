@@ -1316,10 +1316,9 @@ fn member_set_one(
         MemberKind::ObjectEx => match value {
             PySetterValue::Assign(v) => obj.set_slot(offset, Some(v)),
             PySetterValue::Delete => {
-                if obj.get_slot(offset).is_none() {
+                if obj.take_slot(offset).is_none() {
                     return Err(vm.new_attribute_error(member.name.clone()));
                 }
-                obj.set_slot(offset, None);
             }
         },
         MemberKind::Bool => {
