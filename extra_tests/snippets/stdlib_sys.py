@@ -28,9 +28,10 @@ assert "sys" in sys.builtin_module_names
 assert isinstance(sys.implementation.name, str)
 assert isinstance(sys.implementation.cache_tag, str)
 
-assert sys.version_info[:3] == (3, 15, 0)
-assert sys.hexversion >> 8 == 0x030F00
-assert sys.version.startswith("3.15.0")
+major, minor, micro = sys.version_info[:3]
+assert (major, minor) == (3, 15)
+assert sys.hexversion >> 8 == (major << 16) | (minor << 8) | micro
+assert sys.version.startswith(f"{major}.{minor}.{micro}")
 assert sys.implementation.cache_tag == (
     f"{sys.implementation.name}-{sys.version_info.major}{sys.version_info.minor}"
 )
