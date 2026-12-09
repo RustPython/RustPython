@@ -2196,7 +2196,12 @@ impl<'warnings> Compiler<'warnings> {
     /// Emit the generator prefix and RESUME, as the tail of
     /// codegen_enter_scope does. `is_generator` is
     /// `ste_coroutine || ste_generator`.
-    fn emit_scope_prefix(&mut self, scope_type: CompilerScope, lineno: u32, is_generator: bool) {
+    fn emit_scope_prefix(
+        &mut self,
+        scope_type: CompilerScope,
+        lineno: u32,
+        is_generator: bool,
+    ) -> ir::InstructionInfo {
         // Add the generator prefix instructions.
         if is_generator {
             // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
@@ -2235,7 +2240,7 @@ impl<'warnings> Compiler<'warnings> {
         let end_location = location; // end_lineno = lineno, end_col = 0
         let except_handler = None;
 
-        self.cpython_cfg_builder_addop(ir::InstructionInfo {
+        let resume = ir::InstructionInfo {
             instr: Instruction::Resume {
                 context: OpArgMarker::marker(),
             }
@@ -2247,7 +2252,23 @@ impl<'warnings> Compiler<'warnings> {
             except_handler,
             semantic_location: None,
             lineno_override,
-        });
+        };
+        self.cpython_cfg_builder_addop(resume);
+        resume
+    }
+
+    /// CPython's anonymous module scope shares the RESUME location with
+    /// ANNOTATIONS_PLACEHOLDER in exec, single and eval modes.
+    fn emit_anonymous_scope_prefix(&mut self, mode: Mode) {
+        let is_coroutine = self.current_symbol_table().is_coroutine;
+        let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        if !matches!(mode, Mode::BlockExpr) {
+            self.cpython_cfg_builder_addop(ir::InstructionInfo {
+                instr: PseudoInstruction::AnnotationsPlaceholder.into(),
+                arg: OpArg::NULL,
+                ..resume
+            });
+        }
     }
 
     fn push_output(
@@ -2968,9 +2989,7 @@ impl<'warnings> Compiler<'warnings> {
 
         self.symbol_table_stack.push(symbol_table);
 
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Exec);
 
         let doc_span = self.docstring_span(&body.body);
         let (doc, statements) = self.split_doc_with_range(&body.body)?;
@@ -3050,9 +3069,7 @@ impl<'warnings> Compiler<'warnings> {
         self.symbol_table_stack.push(symbol_table);
         let module_start_loc = self.module_start_location(body);
 
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Single);
 
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotations based on future_annotations flag
@@ -3091,8 +3108,7 @@ impl<'warnings> Compiler<'warnings> {
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
         self.symbol_table_stack.push(symbol_table);
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        self.emit_anonymous_scope_prefix(Mode::BlockExpr);
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -3165,8 +3181,7 @@ impl<'warnings> Compiler<'warnings> {
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
         self.symbol_table_stack.push(symbol_table);
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        self.emit_anonymous_scope_prefix(Mode::Eval);
 
         self.compile_expression(&expression.body)?;
         self.emit_return_value();
@@ -13472,6 +13487,46 @@ mod tests {
         SourceFileBuilder,
         bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
+
+    #[test]
+    fn anonymous_scope_annotation_placeholder_shares_resume_location() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "if enabled:\n    x: int\n"),
+            (Mode::Single, ParseMode::Module, "x: int\n"),
+            (Mode::Eval, ParseMode::Expression, "value"),
+            (Mode::BlockExpr, ParseMode::Module, "value\n"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let instructions = compile_codegen(ast, source, mode, CompileOpts::default())
+                .unwrap()
+                .seq
+                .python_instructions();
+            let resume = instructions[0];
+            assert_eq!(resume.opcode, Opcode::Resume as i32);
+            let placeholder = instructions[1];
+            let placeholder_opcode = bytecode::PseudoOpcode::AnnotationsPlaceholder as i32;
+            if matches!(mode, Mode::BlockExpr) {
+                assert_ne!(placeholder.opcode, placeholder_opcode);
+            } else {
+                assert_eq!(placeholder.opcode, placeholder_opcode);
+                assert_eq!(placeholder.oparg, None);
+                assert_eq!(
+                    (
+                        placeholder.lineno,
+                        placeholder.end_lineno,
+                        placeholder.col_offset,
+                        placeholder.end_col_offset,
+                    ),
+                    (0, 1, 0, 0)
+                );
+            }
+        }
+    }
 
     #[test]
     fn clean_doc_only_removes_ascii_indentation() {
