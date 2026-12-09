@@ -798,21 +798,13 @@ impl SymbolTableAnalyzer {
         // closure. Keep its free names out of drop_class_free().
         let mut scope_free = IndexSet::default();
         for symbol in symbol_table.symbols.values_mut() {
+            let already_cell = symbol.scope == SymbolScope::Cell;
             self.analyze_symbol(symbol, symbol_table.typ, sub_tables, class_entry)?;
 
-            if function_like_scope
-                && symbol.scope == SymbolScope::Local
-                && annotation_free
-                    .as_ref()
-                    .is_some_and(|free| free.contains(&symbol.name))
-            {
-                symbol.scope = SymbolScope::Cell;
-            }
-
-            // analyze_cells(): once a function-like scope owns a
-            // child-requested name as a cell, that name is no longer free in
-            // the enclosing scope.
-            if function_like_scope && symbol.scope == SymbolScope::Cell {
+            // A cell copied from an inlined comprehension was already CELL
+            // before analyze_cells(); it must not consume a sibling's free
+            // entry. Only a local promoted in this block consumes it.
+            if function_like_scope && !already_cell && symbol.scope == SymbolScope::Cell {
                 newfree.shift_remove(symbol.name.as_str());
             }
 
@@ -824,16 +816,17 @@ impl SymbolTableAnalyzer {
             }
         }
 
-        // PEP 709 / symtable.c:
-        // - only promote LOCAL -> CELL in function-like scopes, where
-        //   analyze_cells() runs. Module and class scopes keep their normal
-        //   scope and rely on DEF_COMP_CELL for comprehension-only cells.
-        for symbol in symbol_table.symbols.values_mut() {
-            if inlined_cells.contains(&symbol.name)
-                && function_like_scope
-                && symbol.scope == SymbolScope::Local
-            {
-                symbol.scope = SymbolScope::Cell;
+        // CPython analyze_cells() promotes locals after merging child frees.
+        // An inlined comprehension can introduce a LOCAL that another child
+        // already refers to as FREE. That child needs a cell even when the
+        // comprehension itself does not close over the iteration variable.
+        if function_like_scope {
+            for symbol in symbol_table.symbols.values_mut() {
+                if symbol.scope == SymbolScope::Local
+                    && (newfree.shift_remove(&symbol.name) || inlined_cells.contains(&symbol.name))
+                {
+                    symbol.scope = SymbolScope::Cell;
+                }
             }
         }
 
@@ -3375,7 +3368,7 @@ pub(crate) fn maybe_mangle_name<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CompilerScope, SymbolFlags, SymbolTable, mangle_name};
+    use super::{CompilerScope, SymbolFlags, SymbolScope, SymbolTable, mangle_name};
     use rustpython_compiler_core::SourceFileBuilder;
 
     fn scan_source(source: &str) -> SymbolTable {
@@ -3684,6 +3677,25 @@ mod tests {
             symbol.flags.contains(SymbolFlags::DEF_COMP_ITER),
             "CPython symtable_add_def_helper sets DEF_COMP_ITER on comprehension iteration targets"
         );
+    }
+
+    #[test]
+    fn inlined_comprehension_local_satisfies_sibling_free_variable() {
+        for (element, outer_scope) in [("x", SymbolScope::Local), ("lambda: x", SymbolScope::Cell)]
+        {
+            let source = format!(
+                "def outer(x, xs):\n    def inner():\n        hold = lambda: x\n        return [{element} for x in xs], hold\n    return inner\n"
+            );
+            let top = scan_source(&source);
+            let outer = top.sub_tables.iter().find(|st| st.name == "outer").unwrap();
+            let inner = outer
+                .sub_tables
+                .iter()
+                .find(|st| st.name == "inner")
+                .unwrap();
+            assert_eq!(outer.lookup(&"x".into()).unwrap().scope, outer_scope);
+            assert_eq!(inner.lookup(&"x".into()).unwrap().scope, SymbolScope::Cell);
+        }
     }
 
     #[test]
