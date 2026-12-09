@@ -369,6 +369,14 @@ enum ComprehensionType {
     Dict,
 }
 
+/// Where the first generator gets its input, matching CPython's IterStackPosition.
+#[derive(Clone, Copy)]
+enum ComprehensionInput {
+    IterableInLocal(oparg::VarNum),
+    IterableOnStack,
+    IteratorOnStack,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ComprehensionLoopControl {
     Iteration {
@@ -10607,6 +10615,79 @@ impl<'warnings> Compiler<'warnings> {
             self._emit(init_collection, OpArg::new(0), None)
         }
 
+        let input = if comprehension_type == ComprehensionType::Generator {
+            ComprehensionInput::IteratorOnStack
+        } else {
+            ComprehensionInput::IterableInLocal(arg0)
+        };
+        self.compile_comprehension_generators(
+            input,
+            generators,
+            compile_element,
+            (comprehension_range, element_range, outer_backedge_range),
+        )?;
+
+        if return_none {
+            self.emit_return_const_no_location(ConstantData::None);
+        } else {
+            self.restore_source_span(comprehension_range);
+            self.emit_return_value();
+        }
+
+        // Close StopIteration handler and emit handler code
+        if let Some(handler_block) = stop_iteration_block {
+            self.use_cpython_label_block(handler_block);
+            emit!(
+                self,
+                Instruction::CallIntrinsic1 {
+                    func: oparg::IntrinsicFunction1::StopIterationError
+                }
+            );
+            self.set_no_location();
+            emit!(self, Instruction::Reraise { depth: 1u32 });
+            self.set_no_location();
+        }
+        self.emit_return_const_no_location(ConstantData::None);
+
+        let code = self.exit_scope();
+
+        self.ctx = prev_ctx;
+
+        // Create comprehension function with closure
+        self.restore_source_span(comprehension_range);
+        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
+
+        // The callee acquires the iterator; a genexpr does this eagerly before creation.
+        self.compile_expression(&outermost.iter)?;
+        self.symbol_table_stack
+            .last_mut()
+            .expect("no current symbol table")
+            .next_sub_table += 1;
+
+        // Call just created <listcomp> function:
+        self.restore_source_span(comprehension_range);
+        emit!(self, Instruction::Call { argc: 0 });
+        if is_async_list_set_dict_comprehension {
+            emit!(self, Instruction::GetAwaitable { r#where: 0 });
+            emit!(self, Instruction::PushNull);
+            self.emit_load_const(ConstantData::None);
+            let _ = self.compile_yield_from_sequence(true);
+        }
+
+        Ok(())
+    }
+
+    /// Shared by inline collections and scoped generator expressions, as in
+    /// CPython's codegen_comprehension_generator(). Emit the iterators and
+    /// guards in order, then close their labels in reverse rather than recurse.
+    fn compile_comprehension_generators(
+        &mut self,
+        input: ComprehensionInput,
+        generators: &[ast::Comprehension],
+        compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
+        ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
+    ) -> CompileResult<()> {
+        let (comprehension_range, element_range, outer_backedge_range) = ranges;
         let mut loop_labels = vec![];
         let mut real_loop_depth = 0;
         for (gen_index, generator) in generators.iter().enumerate() {
@@ -10645,15 +10726,21 @@ impl<'warnings> Compiler<'warnings> {
             };
 
             if gen_index == 0 {
-                // Genexpr creation has already left the acquired iterator on the stack.
-                if comprehension_type != ComprehensionType::Generator {
-                    emit!(self, Instruction::LoadFast { var_num: arg0 });
-                    let saved_span = self.current_source_span;
-                    self.emit_comprehension_get_iter(generator);
-                    self.restore_source_span(saved_span);
+                let saved_span = self.current_source_span;
+                match input {
+                    ComprehensionInput::IterableInLocal(var_num) => {
+                        emit!(self, Instruction::LoadFast { var_num });
+                        self.emit_comprehension_get_iter(generator);
+                    }
+                    ComprehensionInput::IterableOnStack => {
+                        self.emit_comprehension_get_iter(generator);
+                    }
+                    ComprehensionInput::IteratorOnStack => {
+                        // Genexpr creation acquired the outermost iterator.
+                    }
                 }
+                self.restore_source_span(saved_span);
             } else {
-                // Evaluate iterated item:
                 self.compile_comprehension_iter(generator)?;
             }
 
@@ -10748,53 +10835,6 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
 
-        if return_none {
-            self.emit_return_const_no_location(ConstantData::None);
-        } else {
-            self.restore_source_span(comprehension_range);
-            self.emit_return_value();
-        }
-
-        // Close StopIteration handler and emit handler code
-        if let Some(handler_block) = stop_iteration_block {
-            self.use_cpython_label_block(handler_block);
-            emit!(
-                self,
-                Instruction::CallIntrinsic1 {
-                    func: oparg::IntrinsicFunction1::StopIterationError
-                }
-            );
-            self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
-            self.set_no_location();
-        }
-        self.emit_return_const_no_location(ConstantData::None);
-
-        let code = self.exit_scope();
-
-        self.ctx = prev_ctx;
-
-        // Create comprehension function with closure
-        self.restore_source_span(comprehension_range);
-        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
-
-        // The callee acquires the iterator; a genexpr does this eagerly before creation.
-        self.compile_expression(&outermost.iter)?;
-        self.symbol_table_stack
-            .last_mut()
-            .expect("no current symbol table")
-            .next_sub_table += 1;
-
-        // Call just created <listcomp> function:
-        self.restore_source_span(comprehension_range);
-        emit!(self, Instruction::Call { argc: 0 });
-        if is_async_list_set_dict_comprehension {
-            emit!(self, Instruction::GetAwaitable { r#where: 0 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
-        }
-
         Ok(())
     }
 
@@ -10809,7 +10849,7 @@ impl<'warnings> Compiler<'warnings> {
         ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
         comp_source: ComprehensionSymbolSource,
     ) -> CompileResult<()> {
-        let (comprehension_range, element_range, outer_backedge_range) = ranges;
+        let (comprehension_range, _, _) = ranges;
         // Compile the outermost iterator first. Its expression may reference
         // nested scopes (e.g. lambdas) whose sub_tables sit at the current
         // position in the parent's list. Those must be consumed before we
@@ -10987,145 +11027,12 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(self, Instruction::Swap { i: 2 });
             }
 
-            // Step 5: Compile the comprehension loop(s)
-            let mut loop_labels: Vec<ComprehensionLoopControl> = vec![];
-            let mut real_loop_depth = 0;
-            for (i, generator) in generators.iter().enumerate() {
-                if i > 0
-                    && !generator.is_async
-                    && let Some(singleton_iter) =
-                        Self::singleton_comprehension_assignment_iter(&generator.iter)
-                {
-                    // CPython allocates start/if_cleanup/anchor labels before
-                    // the singleton sub-iterator fast path sets start = NO_LABEL.
-                    let _start_label = self.current_code_info().new_instr_sequence_label();
-                    let if_cleanup_block = self.new_block();
-                    let _anchor_label = self.current_code_info().new_instr_sequence_label();
-                    self.compile_expression(singleton_iter)?;
-                    self.compile_store(&generator.target)?;
-
-                    if !generator.ifs.is_empty() {
-                        for if_condition in &generator.ifs {
-                            self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                        }
-                    }
-                    loop_labels.push(ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block });
-                    continue;
-                }
-
-                let loop_block = self.new_block();
-                let (send_block, after_block, if_cleanup_block) = if generator.is_async {
-                    let send_block = self.new_block();
-                    let after_block = self.new_block();
-                    let if_cleanup_block = self.new_block();
-                    (Some(send_block), after_block, if_cleanup_block)
-                } else {
-                    let if_cleanup_block = self.new_block();
-                    let after_block = self.new_block();
-                    (None, after_block, if_cleanup_block)
-                };
-
-                if i > 0 {
-                    self.compile_comprehension_iter(generator)?;
-                } else {
-                    let saved_range = self.current_source_span;
-                    self.emit_comprehension_get_iter(generator);
-                    self.restore_source_span(saved_range);
-                }
-
-                self.use_cpython_label_block(loop_block);
-
-                let mut end_async_for_target = None;
-                if generator.is_async {
-                    let loop_label = self.instr_sequence_label_for_block(loop_block);
-                    self.push_fblock_labels(
-                        FBlockType::AsyncComprehensionGenerator,
-                        loop_label,
-                        ir::InstructionSequenceLabel::NO_LABEL,
-                        FBlockDatum::None,
-                    )?;
-                    emit!(self, PseudoInstruction::SetupFinally { delta: after_block });
-                    emit!(self, Instruction::GetAnext);
-                    emit!(self, Instruction::PushNull);
-                    self.emit_load_const(ConstantData::None);
-                    self.use_cpython_label_block(
-                        send_block.expect("async comprehension must have send block"),
-                    );
-                    let _ = self.compile_yield_from_sequence(true);
-                    end_async_for_target = send_block;
-                    emit!(self, PseudoInstruction::PopBlock);
-                } else {
-                    let saved_range = self.current_source_span;
-                    self.set_source_node(generator.iter.range(), generator.iter.node_index());
-                    emit!(self, Instruction::ForIter { delta: after_block });
-                    self.restore_source_span(saved_range);
-                }
-                self.compile_store(&generator.target)?;
-
-                real_loop_depth += if generator.is_async { 1 } else { 2 };
-                let backedge_range = if i + 1 == generators.len() {
-                    element_range
-                } else {
-                    outer_backedge_range
-                };
-                loop_labels.push(ComprehensionLoopControl::Iteration {
-                    loop_block,
-                    if_cleanup_block,
-                    after_block,
-                    backedge_range,
-                    is_async: generator.is_async,
-                    end_async_for_target,
-                });
-
-                // CPython always lowers comprehension guards through codegen_jump_if
-                // and leaves constant-folding to later CFG optimization passes.
-                for if_condition in &generator.ifs {
-                    self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                }
-            }
-
-            // Step 6: Compile the element expression and append to collection
-            compile_element(self, real_loop_depth + 1)?;
-
-            // Step 7: Close all loops
-            for loop_control in loop_labels.iter().rev().copied() {
-                match loop_control {
-                    ComprehensionLoopControl::Iteration {
-                        loop_block,
-                        if_cleanup_block,
-                        after_block,
-                        backedge_range,
-                        is_async,
-                        end_async_for_target,
-                    } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                        self.restore_source_span(backedge_range);
-                        emit!(self, PseudoInstruction::Jump { delta: loop_block });
-
-                        if is_async {
-                            let loop_label = self.instr_sequence_label_for_block(loop_block);
-                            self.pop_fblock_label(
-                                FBlockType::AsyncComprehensionGenerator,
-                                loop_label,
-                            );
-                        }
-
-                        self.use_cpython_label_block(after_block);
-                        if is_async {
-                            self.restore_source_span(comprehension_range);
-                            self.emit_end_async_for(
-                                end_async_for_target
-                                    .expect("async comprehension must have END_ASYNC_FOR target"),
-                            );
-                        } else {
-                            self.emit_sync_comprehension_end_for();
-                        }
-                    }
-                    ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                    }
-                }
-            }
+            self.compile_comprehension_generators(
+                ComprehensionInput::IterableOnStack,
+                generators,
+                compile_element,
+                ranges,
+            )?;
 
             // Step 8: Clean up - restore saved locals (and cell values)
             self.restore_source_span(comprehension_range);
