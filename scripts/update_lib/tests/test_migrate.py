@@ -372,6 +372,34 @@ class TestPatchSingleContent(unittest.TestCase):
                 )
                 self.assertEqual(target.read_text(), local)
 
+                document = {
+                    "target": "Lib/example.py",
+                    "patches": {},
+                    "retire_doctest_skips": [local_prompt.rstrip("\n")],
+                }
+                for retirements in (
+                    ["different"],
+                    document["retire_doctest_skips"] * 2,
+                ):
+                    with (
+                        self.subTest(retirements=retirements),
+                        self.assertRaisesRegex(
+                            ValueError, "all matching existing prompts"
+                        ),
+                    ):
+                        patch_file(
+                            source,
+                            target,
+                            verbose=False,
+                            patches_document={
+                                **document,
+                                "retire_doctest_skips": retirements,
+                            },
+                        )
+                    self.assertEqual(target.read_text(), local)
+                patch_file(source, target, verbose=False, patches_document=document)
+                self.assertEqual(target.read_text(), canonical)
+
     def migrate_doctest(self, selection=None, explicit=False):
         old = '''"""
 >>> raise X, Y  # TODO: RUSTPYTHON; old mismatch # doctest: +EXPECTED_FAILURE

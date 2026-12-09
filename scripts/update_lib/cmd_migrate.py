@@ -19,7 +19,10 @@ this explicit selection; an empty object retires all their guards. Canonical
 expected output is never copied from the old file. Optional "blocks" lists
 [canonical, local] source pairs to preserve exact existing changes.
 Both fragments must match uniquely; no module-specific defaults are inferred.
-Use reviewed blocks for explicit RustPython doctest SKIP prompts.
+Preserve explicit RustPython doctest SKIP prompts with reviewed blocks, or
+retire them by listing each exact local two-prompt block in
+"retire_doctest_skips". List each occurrence of an identical block; partial retirement of identical
+blocks is ambiguous and is rejected.
 Non-marker adaptations require reviewed blocks on each migration, for example
 {"target": "Lib/example.py", "patches": {}, "blocks": [["old = 1", "old = 2"]]}.
 Use a host Python that parses the source version (Python 3.15 for 3.15 syntax),
@@ -193,6 +196,8 @@ def patch_single_content(
                 return None
             raise
     else:
+        if patches_document and patches_document.get("retire_doctest_skips"):
+            raise ValueError("Doctest SKIP retirements require an existing Lib file")
         patches = {}
 
     repository = pathlib.Path(__file__).resolve().parents[2]
@@ -238,9 +243,27 @@ def patch_single_content(
         if selection is not None:
             src_content = apply_doctest_metadata(old_content, src_content, selection)
         old_skips = local_doctest_skip_prompts(old_content)
-        if old_skips and old_skips - local_doctest_skip_prompts(src_content):
+        new_skips = local_doctest_skip_prompts(src_content)
+        retire = (
+            patches_document.get("retire_doctest_skips", []) if patches_document else []
+        )
+        if not isinstance(retire, list) or any(
+            not isinstance(prompt, str) for prompt in retire
+        ):
+            raise ValueError("Doctest SKIP retirements must list exact local prompts")
+        retired = collections.Counter(retire)
+        if any(old_skips[prompt] != count for prompt, count in retired.items()):
             raise ValueError(
-                "Existing RustPython doctest SKIP prompts require reviewed blocks"
+                "Doctest SKIP retirement must account for all matching existing prompts"
+            )
+        if retired - (old_skips - new_skips):
+            raise ValueError(
+                "Doctest SKIP retirement did not remove all listed prompts"
+            )
+        if old_skips - new_skips - retired:
+            raise ValueError(
+                "Existing RustPython doctest SKIP prompts require reviewed blocks "
+                "or explicit retirement"
             )
     if not src_content and not patches:
         return src_content

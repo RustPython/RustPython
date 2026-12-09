@@ -3655,6 +3655,16 @@ impl ExecutingFrame<'_> {
         }
     }
 
+    /// Resume at a target selected by a LINE callback, without tracing the
+    /// target line again. CPython redispatches with frame->instr_ptr already
+    /// pointing there, so the target is also instrumentation's previous line.
+    #[cold]
+    fn apply_line_event_jump(&mut self, vm: &VirtualMachine) {
+        self.apply_pending_lineno_jump(vm);
+        let line = self.code.addr2line(self.lasti() as i32 * 2);
+        self.prev_line.set(line.max(0) as u32);
+    }
+
     /// `_YIELD_VALUE_EVENT`: fire PY_YIELD while the value is still on the
     /// stack. If the tracer assigned `f_lineno`, continue at the new lasti
     /// instead of suspending.
@@ -3860,12 +3870,7 @@ impl ExecutingFrame<'_> {
                     if lasti_cell.load(Relaxed) != (idx as u32 + 1) {
                         // set_f_lineno defers stack unwinding because we hold
                         // the state mutex.  Perform it now.
-                        let pops = self.pending_stack_pops();
-                        if pops > 0 {
-                            let from_stack = self.pending_unwind_from_stack();
-                            self.unwind_stack_for_lineno(pops as usize, from_stack, vm);
-                            self.set_pending_stack_pops(0);
-                        }
+                        self.apply_line_event_jump(vm);
                         arg_state.reset();
                         idx = lasti_cell.load(Relaxed) as usize;
                         continue;
@@ -8473,7 +8478,7 @@ impl ExecutingFrame<'_> {
                         self.prev_line.set(line);
                         monitoring::fire_line(vm, self.code, offset, line)?;
                         if self.lasti() != idx as u32 + 1 {
-                            self.apply_pending_lineno_jump(vm);
+                            self.apply_line_event_jump(vm);
                             // Restart at the callback's target without executing the
                             // old opcode or carrying its EXTENDED_ARG prefix there.
                             *do_extend_arg = false;

@@ -636,7 +636,14 @@ def select_remaining_patches(
     if not isinstance(document, dict) or (
         not {"target", "patches"} <= set(document)
         or not set(document)
-        <= {"target", "patches", "doctests", "retire_conditional", "blocks"}
+        <= {
+            "target",
+            "patches",
+            "doctests",
+            "retire_conditional",
+            "retire_doctest_skips",
+            "blocks",
+        }
     ):
         raise ValueError("Expected target and patches metadata")
     if (
