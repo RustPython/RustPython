@@ -335,6 +335,43 @@ class TestPatchSingleContent(unittest.TestCase):
                     patch_file(source, target, verbose=False, patches_document=document)
                 self.assertEqual(target.read_text(), "x = 'a'\n")
 
+    def test_nested_doctest_skip_requires_reviewed_block(self):
+        canonical_prompt = "    >>> f()  # doctest: +NORMALIZE_WHITESPACE\n"
+        local_prompt = (
+            "    >>> # TODO: RUSTPYTHON; known local difference\n"
+            "    >>> f()  # doctest: +NORMALIZE_WHITESPACE +SKIP\n"
+        )
+        canonical = (
+            'def example():\n    """Example.\n'
+            + canonical_prompt
+            + '    expected output\n    """\n'
+        )
+        local = canonical.replace(canonical_prompt, local_prompt)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, target = root / "canonical.py", root / "Lib/example.py"
+            target.parent.mkdir()
+            source.write_text(canonical)
+            target.write_text(local)
+            with patch(
+                "update_lib.cmd_migrate.__file__",
+                str(root / "scripts/update_lib/cmd_migrate.py"),
+            ):
+                with self.assertRaisesRegex(ValueError, "require reviewed blocks"):
+                    patch_file(source, target, verbose=False)
+                self.assertEqual(target.read_text(), local)
+                patch_file(
+                    source,
+                    target,
+                    verbose=False,
+                    patches_document={
+                        "target": "Lib/example.py",
+                        "patches": {},
+                        "blocks": [[canonical_prompt, local_prompt]],
+                    },
+                )
+                self.assertEqual(target.read_text(), local)
+
     def migrate_doctest(self, selection=None, explicit=False):
         old = '''"""
 >>> raise X, Y  # TODO: RUSTPYTHON; old mismatch # doctest: +EXPECTED_FAILURE
