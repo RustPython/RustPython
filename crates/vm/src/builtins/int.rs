@@ -655,15 +655,20 @@ impl Py<PyInt> {
         if spec.is_decimal_int_format() {
             check_int_to_str_digits(zelf.as_bigint(), vm)?;
         }
+        let format_error =
+            |err| crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm);
+        if spec.is_int_character_format() {
+            return spec
+                .format_int_character(zelf.as_bigint())
+                .map_err(format_error);
+        }
         let result = if spec.has_locale_format() {
             let locale = crate::format::get_locale_info();
             spec.format_int_locale(zelf.as_bigint(), &locale)
         } else {
             spec.format_int(zelf.as_bigint())
         };
-        result.map(Wtf8Buf::from_string).map_err(|err| {
-            crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm)
-        })
+        result.map(Wtf8Buf::from_string).map_err(format_error)
     }
 
     #[pymethod]
