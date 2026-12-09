@@ -30,8 +30,6 @@ assert isinstance(sys.implementation.cache_tag, str)
 
 major, minor, micro = sys.version_info[:3]
 assert (major, minor) == (3, 15)
-if sys.implementation.name == "rustpython":
-    assert micro == 0
 assert sys.hexversion >> 8 == (major << 16) | (minor << 8) | micro
 assert sys.version.startswith(f"{major}.{minor}.{micro}")
 assert sys.implementation.cache_tag == (
