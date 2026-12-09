@@ -8422,41 +8422,52 @@ impl ExecutingFrame<'_> {
                     Err(exc)
                 }
             }
-            Instruction::InstrumentedLine => {
+            Instruction::InstrumentedLine | Instruction::InstrumentedInstruction => {
                 let idx = self.lasti() as usize - 1;
                 let offset = idx as u32 * 2;
 
-                // Read the full side-table chain before firing any events,
-                // because a callback may de-instrument and clear the tables.
-                let (real_op_byte, also_instruction) = {
+                // Fetch the wrapper and its displaced opcode under the writer's
+                // lock. The opcode fetched by the eval loop may have been
+                // replaced and its side-table entry cleared in the meantime.
+                // Snapshot before invoking callbacks, which can re-instrument.
+                let (original_op, line, instruction_event) = {
                     let data = self.code.monitoring_data.lock();
-                    let line_op = data.as_ref().map_or(0, |d| d.line_opcodes[idx]);
-                    if line_op == u8::from(Instruction::InstrumentedInstruction) {
-                        // LINE wraps INSTRUCTION: resolve the INSTRUCTION side-table too
-                        let inst_op = data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx]);
-                        (inst_op, true)
-                    } else {
-                        (line_op, false)
+                    let mut op = self.code.instructions.read_op(idx);
+                    let line = matches!(op, Instruction::InstrumentedLine);
+                    if line {
+                        let raw = data.as_ref().expect("missing LINE side table").line_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_LINE without stored opcode");
+                        op = Instruction::try_from(raw).expect("invalid opcode in LINE side table");
                     }
+                    let instruction_event = matches!(op, Instruction::InstrumentedInstruction);
+                    if instruction_event {
+                        let raw = data
+                            .as_ref()
+                            .expect("missing INSTRUCTION side table")
+                            .per_instruction_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_INSTRUCTION without stored opcode");
+                        op = Instruction::try_from(raw)
+                            .expect("invalid opcode in INSTRUCTION side table");
+                    }
+                    (op, line, instruction_event)
                 };
-                debug_assert!(
-                    real_op_byte != 0,
-                    "INSTRUMENTED_LINE at {idx} without stored opcode"
-                );
-
-                let line_active =
-                    monitoring::is_event_active_at(vm, self.code, offset, MonitoringEvent::Line);
-                let instruction_active = also_instruction
+                let wrapper_dispatch = (line
                     && monitoring::is_event_active_at(
                         vm,
                         self.code,
                         offset,
-                        MonitoringEvent::Instruction,
-                    );
-                let wrapper_dispatch = line_active || instruction_active;
+                        MonitoringEvent::Line,
+                    ))
+                    || (instruction_event
+                        && monitoring::is_event_active_at(
+                            vm,
+                            self.code,
+                            offset,
+                            MonitoringEvent::Instruction,
+                        ));
 
                 // Fire LINE event only if line changed
-                if let Some((loc, _)) = self.code.locations.get(idx) {
+                if line && let Some((loc, _)) = self.code.locations.get(idx) {
                     let line = loc.line.get() as u32;
                     if line != self.prev_line.get() && line > 0 {
                         self.prev_line.set(line);
@@ -8471,68 +8482,11 @@ impl ExecutingFrame<'_> {
                     }
                 }
 
-                // Disabling LINE does not disable the nested INSTRUCTION event.
-                // fire_instruction still checks its current subscriptions.
-                if also_instruction {
+                // Disabling LINE does not disable a nested INSTRUCTION event.
+                if instruction_event {
                     monitoring::fire_instruction(vm, self.code, offset)?;
                 }
 
-                // NOTE: prev_line is already up to date here -- the
-                // dedup check above (`if line != self.prev_line.get() ...`)
-                // reads the same `idx`/`loc` and, when the line changed,
-                // already set `prev_line` to that same value; no further
-                // write is needed (a prior unconditional re-write here was
-                // a dead duplicate of that one, and also isn't needed for
-                // `f_lineno`, which is derived lazily from `lasti`).
-
-                // Re-dispatch to the real original opcode
-                let original_op = Instruction::try_from(real_op_byte)
-                    .expect("invalid opcode in side-table chain");
-                let lasti_before_dispatch = self.lasti();
-                let result = if original_op.to_base().is_some() {
-                    self.execute_instrumented_from(
-                        original_op,
-                        arg,
-                        wrapper_dispatch,
-                        do_extend_arg,
-                        vm,
-                    )
-                } else {
-                    self.execute_instruction(original_op, arg, do_extend_arg, vm)
-                };
-                let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
-                if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
-                    self.update_lasti(|i| *i += orig_caches as u32);
-                }
-                result
-            }
-            Instruction::InstrumentedInstruction => {
-                let idx = self.lasti() as usize - 1;
-                let offset = idx as u32 * 2;
-
-                // Get original opcode from side-table
-                let original_op_byte = {
-                    let data = self.code.monitoring_data.lock();
-                    data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx])
-                };
-                debug_assert!(
-                    original_op_byte != 0,
-                    "INSTRUMENTED_INSTRUCTION at {idx} without stored opcode"
-                );
-
-                let wrapper_dispatch = monitoring::is_event_active_at(
-                    vm,
-                    self.code,
-                    offset,
-                    MonitoringEvent::Instruction,
-                );
-
-                // Fire INSTRUCTION event
-                monitoring::fire_instruction(vm, self.code, offset)?;
-
-                // Re-dispatch to original opcode
-                let original_op = Instruction::try_from(original_op_byte)
-                    .expect("invalid opcode in instruction side-table");
                 let lasti_before_dispatch = self.lasti();
                 let result = if original_op.to_base().is_some() {
                     self.execute_instrumented_from(
