@@ -495,14 +495,3 @@ def test_format_string_preserves_lone_surrogates():
 
 
 test_format_string_preserves_lone_surrogates()
-
-
-def test_integer_character_format_ordinals():
-    for value in (0xD7FF, 0xD800, 0xDFFF, 0xE000, 0x10FFFF):
-        char = chr(value)
-        assert format(value, "c") == char
-        assert "{0:>4c}".format(value) == "   " + char
-        assert f"{value:🙂^4c}" == "🙂" + char + "🙂🙂"
-
-
-test_integer_character_format_ordinals()

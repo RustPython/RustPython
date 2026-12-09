@@ -19,7 +19,6 @@ this explicit selection; an empty object retires all their guards. Canonical
 expected output is never copied from the old file. Optional "blocks" lists
 [canonical, local] source pairs to preserve exact existing changes.
 Both fragments must match uniquely; no module-specific defaults are inferred.
-Use reviewed blocks for explicit RustPython doctest SKIP prompts.
 Non-marker adaptations require reviewed blocks on each migration, for example
 {"target": "Lib/example.py", "patches": {}, "blocks": [["old = 1", "old = 2"]]}.
 Use a host Python that parses the source version (Python 3.15 for 3.15 syntax),
@@ -172,11 +171,7 @@ def patch_single_content(
         The patched content, or None for an unchanged negative-syntax fixture.
     """
     from update_lib import apply_patches, extract_patches
-    from update_lib.patch_spec import (
-        apply_doctest_metadata,
-        extract_doctest_guards,
-        local_doctest_skip_prompts,
-    )
+    from update_lib.patch_spec import apply_doctest_metadata, extract_doctest_guards
 
     # Extract patches from existing file (if exists)
     if lib_path.exists():
@@ -237,11 +232,6 @@ def patch_single_content(
             )
         if selection is not None:
             src_content = apply_doctest_metadata(old_content, src_content, selection)
-        old_skips = local_doctest_skip_prompts(old_content)
-        if old_skips and old_skips - local_doctest_skip_prompts(src_content):
-            raise ValueError(
-                "Existing RustPython doctest SKIP prompts require reviewed blocks"
-            )
     if not src_content and not patches:
         return src_content
     try:

@@ -4966,12 +4966,10 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::FormatSimple => {
-                // An exact str is already the result; its stack reference stays in place.
-                if !self.top_value().class().is(vm.ctx.types.str_type) {
-                    let value = self.pop_value();
-                    let formatted = vm.format(&value, vm.ctx.new_str(""))?;
-                    self.push_value(formatted.into());
-                }
+                let value = self.pop_value();
+                let formatted = vm.format(&value, vm.ctx.new_str(""))?;
+                self.push_value(formatted.into());
+
                 Ok(None)
             }
             Instruction::FormatWithSpec => {

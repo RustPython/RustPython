@@ -2356,6 +2356,10 @@ impl PyObject {
         drop(self.slot_cell_at(byte_offset).store(value));
     }
 
+    pub(crate) fn take_slot(&self, byte_offset: isize) -> Option<PyObjectRef> {
+        self.slot_cell_at(byte_offset).store(None)
+    }
+
     fn slot_cell_at(&self, byte_offset: isize) -> &PyAtomicRef<Option<Self>> {
         let addr = (self as *const Self as *const u8)
             .addr()
