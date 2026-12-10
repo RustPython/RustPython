@@ -506,6 +506,21 @@ def test_codegen_syntax_error_arguments():
 
     filename = "<codegen-arguments>"
     cases = (
+        (
+            "def f():\n try: pass\n except* ValueError:\n  with cm(): return\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
+        (
+            "while True:\n try: pass\n except* ValueError:\n  with cm(): break\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
+        (
+            "while True:\n try: pass\n except* ValueError:\n  with cm(): continue\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
         ("break\n", "'break' outside loop", (1, 1, None, 1, 6)),
         ("é; return 2\n", "'return' outside function", (1, 5, None, 1, 13)),
         (
@@ -525,6 +540,13 @@ def test_codegen_syntax_error_arguments():
                 compile(value, filename, "exec")
             except SyntaxError as error:
                 assert error.args == (message, (filename, *location)), error.args
+                assert (
+                    error.lineno,
+                    error.offset,
+                    error.text,
+                    error.end_lineno,
+                    error.end_offset,
+                ) == location
             else:
                 raise AssertionError(
                     f"expected code-generator SyntaxError for {source!r}"

@@ -771,12 +771,27 @@ impl VirtualMachine {
             _ => false,
         };
 
+        // _PyCompile_Error passes NO_LOCATION as (-1, 0, -1, 0)
+        // when f-block unwinding has cleared the except* statement location.
+        let except_star_no_location = matches!(
+            error,
+            crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
+                error: crate::compiler::codegen::error::CodegenErrorType::BreakContinueReturnInExceptStar,
+                location: None,
+                end_location: None,
+                ..
+            })
+        );
         let incomplete_eof = eof_token.filter(|_| incomplete);
         let (lineno_raw, offset_raw) = incomplete_eof.map_or_else(
             || error.python_location(),
             |eof| (eof.lineno, eof.line.chars().count()),
         );
-        let lineno = self.ctx.new_int(lineno_raw);
+        let lineno = if except_star_no_location {
+            self.ctx.new_int(-1)
+        } else {
+            self.ctx.new_int(lineno_raw)
+        };
         let offset = self.ctx.new_int(offset_raw);
 
         // Set end_lineno and end_offset if available
@@ -823,6 +838,11 @@ impl VirtualMachine {
             };
             (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
         });
+        let end = if except_star_no_location {
+            Some((self.ctx.new_int(-1), self.ctx.new_int(0)))
+        } else {
+            end
+        };
         let text = statement.to_pyobject(self);
         let filename =
             filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
@@ -831,7 +851,9 @@ impl VirtualMachine {
         // tuple. The symbol table and future-feature scanner only set attrs.
         let location_argument = match error {
             crate::compiler::CompileError::Parse(_) => true,
-            crate::compiler::CompileError::Codegen(error) => error.uses_location_argument(),
+            crate::compiler::CompileError::Codegen(error) => {
+                except_star_no_location || error.uses_location_argument()
+            }
         };
         let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
         if location_argument {
