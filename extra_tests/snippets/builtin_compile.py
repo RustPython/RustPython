@@ -116,6 +116,19 @@ assert n.body[0].type_comment == "str"
 n = ast.parse("x = 1 # type: ignore[excuse]\n", type_comments=True)
 assert [(ti.lineno, ti.tag) for ti in n.type_ignores] == [(1, "[excuse]")]
 
+# Multiline with headers own the comment on the suite colon, not the opening line.
+tree = ast.parse(
+    "with (\n    first as a,\n    second as b,\n): # type: pair\n    pass\n",
+    type_comments=True,
+)
+assert tree.body[0].type_comment == "pair"
+assert len(tree.body[0].items) == 2
+
+# An inline suite's assignment comment belongs to the assignment alone.
+tree = ast.parse("with manager: result = 1 # type: int\n", type_comments=True)
+assert tree.body[0].type_comment is None
+assert tree.body[0].body[0].type_comment == "int"
+
 
 compile("() -> int", "<test>", "func_type", flags=ast.PyCF_ONLY_AST)
 func_type_tree = compile(
