@@ -1,6 +1,7 @@
 import __future__
 
 import ast
+import dis
 
 from testutils import assert_raises
 
@@ -550,3 +551,38 @@ def test_codegen_syntax_error_arguments():
 
 
 test_codegen_syntax_error_arguments()
+
+
+def test_empty_interpolated_literal_location():
+    # A backslash-newline token decodes to nothing. It must not extend
+    # the source location of the literal preceding a debug interpolation.
+    for prefix in ("f", "t"):
+        source = prefix + "'''" + "\\\n" + "{ x = !s}'''"
+        tree = ast.parse(source, mode="eval")
+        literal, interpolation = tree.body.values
+        assert literal.value == " x = "
+        assert (
+            literal.lineno,
+            literal.col_offset,
+            literal.end_lineno,
+            literal.end_col_offset,
+        ) == (2, 1, 2, 6)
+        assert interpolation.value.id == "x"
+        if prefix == "f":
+            for variant in (source, tree):
+                code = compile(variant, "<string>", "eval")
+                loads = [
+                    instruction
+                    for instruction in dis.get_instructions(code)
+                    if instruction.opname == "LOAD_CONST"
+                    and instruction.argval == " x = "
+                ]
+                assert len(loads) == 1
+                assert tuple(loads[0].positions) == (2, 2, 1, 6)
+
+        raw = ast.parse("r" + source, mode="eval").body.values[0]
+        assert raw.value == "\\\n x = "
+        assert raw.lineno == 1
+
+
+test_empty_interpolated_literal_location()

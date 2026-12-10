@@ -12773,6 +12773,10 @@ impl<'warnings> Compiler<'warnings> {
                 ast::InterpolatedStringElement::Literal(string) => {
                     let value =
                         interpolated_string_literal_value(&self.source_file, string, flags.into());
+                    // CPython drops decoded empty token parts before folding literals.
+                    if value.is_empty() {
+                        continue;
+                    }
                     if pending_literal.is_none() {
                         *pending_literal_range = Some(self.node_span(string));
                         *pending_literal_no_location = self.node_span(string).is_artificial();
@@ -13135,6 +13139,14 @@ impl<'warnings> Compiler<'warnings> {
         for element in &tstring.elements {
             match element {
                 ast::InterpolatedStringElement::Literal(lit) => {
+                    let value = interpolated_string_literal_value(
+                        &self.source_file,
+                        lit,
+                        tstring.flags.into(),
+                    );
+                    if value.is_empty() {
+                        continue;
+                    }
                     if current_string_range.is_none() {
                         *current_string_range = Some(self.node_span(lit));
                     } else {
@@ -13143,11 +13155,7 @@ impl<'warnings> Compiler<'warnings> {
                             self.node_span(lit),
                         )?;
                     }
-                    current_string.push_wtf8(&interpolated_string_literal_value(
-                        &self.source_file,
-                        lit,
-                        tstring.flags.into(),
-                    ));
+                    current_string.push_wtf8(&value);
                 }
                 ast::InterpolatedStringElement::Interpolation(interp) => {
                     if let Some(debug_text) = &interp.debug_text {

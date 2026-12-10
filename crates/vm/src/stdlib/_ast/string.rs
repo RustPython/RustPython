@@ -27,8 +27,14 @@ fn push_ruff_fstring_element(
 ) {
     match element {
         ast::InterpolatedStringElement::Literal(literal) => {
+            let value =
+                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags);
+            // Empty decoded token parts must not extend the next literal's range.
+            if value.is_empty() && !source_file.has_ast_object_locations() {
+                return;
+            }
             let mut constant = Constant::new_str(
-                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags),
+                value,
                 ast::str_prefix::StringLiteralPrefix::Empty,
                 literal.range,
             );
@@ -1014,8 +1020,14 @@ fn push_ruff_tstring_element(
 ) {
     match element {
         ast::InterpolatedStringElement::Literal(literal) => {
+            let value =
+                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags);
+            // Empty decoded token parts must not extend the next literal's range.
+            if value.is_empty() && !source_file.has_ast_object_locations() {
+                return;
+            }
             let mut constant = Constant::new_str(
-                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags),
+                value,
                 ast::str_prefix::StringLiteralPrefix::Empty,
                 literal.range,
             );
