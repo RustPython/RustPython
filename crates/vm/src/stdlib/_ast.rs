@@ -1168,6 +1168,36 @@ fn line_allows_stmt_type_comment(code: &str) -> bool {
         || is_assignment_stmt_line(code)
 }
 
+/// CPython's lexer locates TYPE_COMMENT at the payload, not at '#'.
+/// pegen converts that token's byte offsets to character offsets for SyntaxError.
+fn rejected_type_comment(
+    source_file: &SourceFile,
+    message: &str,
+    line: &TypeCommentLine<'_>,
+    line_start: usize,
+    payload: &str,
+) -> CompileError {
+    let end = line_start + trimmed_line_end(line.text);
+    let start = end - payload.len();
+    let start = TextSize::new(start as u32);
+    let end = TextSize::new(end as u32);
+    // Parser warning and single-input boundaries follow the Ruff comment
+    // token. The visible diagnostic comes from CPython's payload range.
+    let raw_start = line_start + line.comment_start.expect("rejected comment has a token");
+    let source_code = source_file.to_source_code();
+    ParseError {
+        error: parser::ParseErrorType::OtherError(message.to_owned()),
+        raw_location: TextRange::new(TextSize::new(raw_start as u32), end),
+        location: source_code.source_location(start, PositionEncoding::Utf32),
+        end_location: source_code.source_location(end, PositionEncoding::Utf32),
+        source_path: source_file.name().to_owned(),
+        is_unclosed_bracket: false,
+        is_unclosed_string: false,
+        eof_token: None,
+    }
+    .into()
+}
+
 fn invalid_type_comment_syntax_error(
     source_file: &SourceFile,
     type_comment_source: &TypeCommentSource<'_>,
@@ -1182,15 +1212,19 @@ fn invalid_type_comment_syntax_error(
         let stripped = line.text.trim_start();
         let code_end = type_comment_position(line).unwrap_or(line.text.len());
         let code = line.text[..code_end].trim();
-        let has_regular_type_comment = regular_type_comment_text(line).is_some();
+        let payload = regular_type_comment_text(line);
+        let has_regular_type_comment = payload.is_some();
 
         if let Some(comment) = type_comment_position(line) {
-            if code == "*" || code == "*," || code.ends_with("*,") {
-                return Some(type_comment_parse_error(
+            if let Some(payload) = payload
+                && (code == "*" || code == "*," || code.ends_with("*,"))
+            {
+                return Some(rejected_type_comment(
                     source_file,
                     "bare * has associated type comment",
-                    line_start + comment,
-                    line_start + line.text.len(),
+                    line,
+                    line_start,
+                    payload,
                 ));
             }
             if previous_def_had_type_comment && code.is_empty() {
@@ -1208,12 +1242,15 @@ fn invalid_type_comment_syntax_error(
                 || stripped.starts_with("def ")
                 || stripped.starts_with("async def ")
                 || (pending_func_type_comment && code.is_empty());
-            if !allowed {
-                return Some(type_comment_parse_error(
+            if let Some(payload) = payload
+                && !allowed
+            {
+                return Some(rejected_type_comment(
                     source_file,
                     "invalid syntax",
-                    line_start + comment,
-                    line_start + line.text.len(),
+                    line,
+                    line_start,
+                    payload,
                 ));
             }
         }
