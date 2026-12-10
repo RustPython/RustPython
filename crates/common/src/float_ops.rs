@@ -119,64 +119,45 @@ pub fn nextafter(x: f64, y: f64) -> f64 {
 #[allow(clippy::float_cmp)]
 #[must_use]
 pub fn nextafter_with_steps(x: f64, y: f64, steps: u64) -> f64 {
-    if x == y {
-        y
-    } else if x.is_nan() || y.is_nan() {
-        f64::NAN
-    } else if x >= f64::INFINITY {
-        f64::MAX
-    } else if x <= f64::NEG_INFINITY {
-        f64::MIN
-    } else if x == 0.0 {
-        f64::from_bits(1).copysign(y)
-    } else {
-        if steps == 0 {
-            return x;
-        }
+    // Port of CPython's math.nextafter, which walks the IEEE-754 bit patterns
+    // directly. Unlike an ordered-integer mapping this keeps CPython's exact
+    // behaviour around signed zeros, where a step from the smallest subnormal
+    // towards -0.0 lands on -0.0 itself.
+    if steps == 0 || x.is_nan() {
+        return x;
+    }
+    if y.is_nan() {
+        return y;
+    }
 
-        if x.is_nan() {
-            return x;
-        }
+    const SIGN: u64 = 1 << 63;
+    let ux = x.to_bits();
+    let uy = y.to_bits();
+    if ux == uy {
+        return x;
+    }
+    let ax = ux & !SIGN;
+    let ay = uy & !SIGN;
 
-        if y.is_nan() {
-            return y;
-        }
-
-        let sign_bit: u64 = 1 << 63;
-
-        let mut ux = x.to_bits();
-        let uy = y.to_bits();
-
-        let ax = ux & !sign_bit;
-        let ay = uy & !sign_bit;
-
-        // If signs are different
-        if ((ux ^ uy) & sign_bit) != 0 {
-            return if ax + ay <= steps {
-                f64::from_bits(uy)
-            } else if ax < steps {
-                let result = (uy & sign_bit) | (steps - ax);
-                f64::from_bits(result)
-            } else {
-                ux -= steps;
-                f64::from_bits(ux)
-            };
-        }
-
-        // If signs are the same
-        if ax > ay {
-            if ax - ay >= steps {
-                ux -= steps;
-                f64::from_bits(ux)
-            } else {
-                f64::from_bits(uy)
-            }
-        } else if ay - ax >= steps {
-            ux += steps;
-            f64::from_bits(ux)
+    if (ux ^ uy) & SIGN != 0 {
+        // Opposite signs: the magnitudes are added, so the walk crosses zero.
+        if ax + ay <= steps {
+            y
+        } else if ax < steps {
+            f64::from_bits((uy & SIGN) | (steps - ax))
         } else {
-            f64::from_bits(uy)
+            f64::from_bits(ux - steps)
         }
+    } else if ax > ay {
+        if ax - ay >= steps {
+            f64::from_bits(ux - steps)
+        } else {
+            y
+        }
+    } else if ay - ax >= steps {
+        f64::from_bits(ux + steps)
+    } else {
+        y
     }
 }
 
@@ -809,5 +790,90 @@ mod tests {
                 "hash mismatch for {v:e} (bits {bits:#018x})"
             );
         }
+    }
+
+    /// Differential `math.nextafter` table captured from CPython 3.14.5,
+    /// covering zero steps, the infinities, signed zeros, subnormals and
+    /// steps that overshoot the target.
+    #[test]
+    fn nextafter_with_steps_matches_cpython() {
+        #[rustfmt::skip]
+        const CASES: &[(u64, u64, u64, u64)] = &[
+            (0x7ff0000000000000, 0x0000000000000000, 0, 0x7ff0000000000000),
+            (0x7ff0000000000000, 0x0000000000000000, 1, 0x7fefffffffffffff),
+            (0x7ff0000000000000, 0x0000000000000000, 2, 0x7feffffffffffffe),
+            (0x7ff0000000000000, 0x0000000000000000, 5, 0x7feffffffffffffb),
+            (0xfff0000000000000, 0x0000000000000000, 0, 0xfff0000000000000),
+            (0xfff0000000000000, 0x0000000000000000, 1, 0xffefffffffffffff),
+            (0xfff0000000000000, 0x0000000000000000, 2, 0xffeffffffffffffe),
+            (0xfff0000000000000, 0x0000000000000000, 5, 0xffeffffffffffffb),
+            (0x0000000000000000, 0x3ff0000000000000, 0, 0x0000000000000000),
+            (0x0000000000000000, 0x3ff0000000000000, 1, 0x0000000000000001),
+            (0x0000000000000000, 0x3ff0000000000000, 2, 0x0000000000000002),
+            (0x0000000000000000, 0x3ff0000000000000, 5, 0x0000000000000005),
+            (0x0000000000000000, 0xbff0000000000000, 0, 0x0000000000000000),
+            (0x0000000000000000, 0xbff0000000000000, 1, 0x8000000000000001),
+            (0x0000000000000000, 0xbff0000000000000, 2, 0x8000000000000002),
+            (0x0000000000000000, 0xbff0000000000000, 5, 0x8000000000000005),
+            (0x0000000000000001, 0x0000000000000000, 0, 0x0000000000000001),
+            (0x0000000000000001, 0x0000000000000000, 1, 0x0000000000000000),
+            (0x0000000000000001, 0x0000000000000000, 2, 0x0000000000000000),
+            (0x0000000000000001, 0x0000000000000000, 5, 0x0000000000000000),
+            (0x0000000000000001, 0x8000000000000000, 0, 0x0000000000000001),
+            (0x0000000000000001, 0x8000000000000000, 1, 0x8000000000000000),
+            (0x0000000000000001, 0x8000000000000000, 2, 0x8000000000000000),
+            (0x0000000000000001, 0x8000000000000000, 5, 0x8000000000000000),
+            (0x7fefffffffffffff, 0x7ff0000000000000, 0, 0x7fefffffffffffff),
+            (0x7fefffffffffffff, 0x7ff0000000000000, 1, 0x7ff0000000000000),
+            (0x7fefffffffffffff, 0x7ff0000000000000, 2, 0x7ff0000000000000),
+            (0x7fefffffffffffff, 0x7ff0000000000000, 5, 0x7ff0000000000000),
+            (0xffefffffffffffff, 0xfff0000000000000, 0, 0xffefffffffffffff),
+            (0xffefffffffffffff, 0xfff0000000000000, 1, 0xfff0000000000000),
+            (0xffefffffffffffff, 0xfff0000000000000, 2, 0xfff0000000000000),
+            (0xffefffffffffffff, 0xfff0000000000000, 5, 0xfff0000000000000),
+            (0x7fe1ccf385ebc8a0, 0x7ff0000000000000, 0, 0x7fe1ccf385ebc8a0),
+            (0x7fe1ccf385ebc8a0, 0x7ff0000000000000, 1, 0x7fe1ccf385ebc8a1),
+            (0x7fe1ccf385ebc8a0, 0x7ff0000000000000, 2, 0x7fe1ccf385ebc8a2),
+            (0x7fe1ccf385ebc8a0, 0x7ff0000000000000, 5, 0x7fe1ccf385ebc8a5),
+            (0x0000000000000000, 0x8000000000000000, 0, 0x0000000000000000),
+            (0x0000000000000000, 0x8000000000000000, 1, 0x8000000000000000),
+            (0x0000000000000000, 0x8000000000000000, 2, 0x8000000000000000),
+            (0x0000000000000000, 0x8000000000000000, 5, 0x8000000000000000),
+            (0x8000000000000000, 0x0000000000000000, 0, 0x8000000000000000),
+            (0x8000000000000000, 0x0000000000000000, 1, 0x0000000000000000),
+            (0x8000000000000000, 0x0000000000000000, 2, 0x0000000000000000),
+            (0x8000000000000000, 0x0000000000000000, 5, 0x0000000000000000),
+            (0x4000000000000000, 0x3ff0000000000000, 0, 0x4000000000000000),
+            (0x4000000000000000, 0x3ff0000000000000, 1, 0x3fffffffffffffff),
+            (0x4000000000000000, 0x3ff0000000000000, 2, 0x3ffffffffffffffe),
+            (0x4000000000000000, 0x3ff0000000000000, 5, 0x3ffffffffffffffb),
+            (0x3ff8000000000000, 0x3ff8000000000000, 0, 0x3ff8000000000000),
+            (0x3ff8000000000000, 0x3ff8000000000000, 1, 0x3ff8000000000000),
+            (0x3ff8000000000000, 0x3ff8000000000000, 2, 0x3ff8000000000000),
+            (0x3ff8000000000000, 0x3ff8000000000000, 5, 0x3ff8000000000000),
+            (0x7ff0000000000000, 0xfff0000000000000, 0, 0x7ff0000000000000),
+            (0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff),
+            (0x7ff0000000000000, 0xfff0000000000000, 2, 0x7feffffffffffffe),
+            (0x7ff0000000000000, 0xfff0000000000000, 5, 0x7feffffffffffffb),
+        ];
+        for &(x, y, steps, expected) in CASES {
+            let got = nextafter_with_steps(f64::from_bits(x), f64::from_bits(y), steps);
+            assert_eq!(
+                got.to_bits(),
+                expected,
+                "nextafter({:?}, {:?}, {steps})",
+                f64::from_bits(x),
+                f64::from_bits(y)
+            );
+        }
+    }
+
+    #[test]
+    fn nextafter_with_steps_nan_and_zero_steps() {
+        // Zero steps returns x before y is even inspected.
+        assert_eq!(nextafter_with_steps(1.0, f64::NAN, 0), 1.0);
+        assert!(nextafter_with_steps(1.0, f64::NAN, 1).is_nan());
+        assert!(nextafter_with_steps(f64::NAN, 1.0, 1).is_nan());
+        assert_eq!(nextafter_with_steps(1.0, 1.0, 0), 1.0);
     }
 }
