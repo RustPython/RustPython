@@ -574,14 +574,12 @@ def requires_zstd(reason='requires zstd'):
     return unittest.skipUnless(zstd, reason)
 
 def has_no_debug_ranges():
+    # XXX: RustPython; read the setting independently of compiler output.
     try:
-        import _testcapi
+        from _testinternalcapi import get_configs
     except ImportError:
-        # XXX: RustPython; detect the active setting without CPython's C test module.
-        code = compile("x = 1", "<debug ranges probe>", "exec")
-        return not any(col is not None and end_col is not None and col < end_col
-                       for _, _, col, end_col in code.co_positions())
-    return not _testcapi.config_get('code_debug_ranges')
+        raise unittest.SkipTest("_testinternalcapi required")
+    return not get_configs()['config']['code_debug_ranges']
 
 def requires_debug_ranges(reason='requires co_positions / debug_ranges'):
     try:

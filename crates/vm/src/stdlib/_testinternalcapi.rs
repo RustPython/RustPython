@@ -563,6 +563,11 @@ mod _testinternalcapi {
         let global = vm.ctx.new_dict();
         global.set_item("isolated", vm.ctx.new_bool(settings.isolated).into(), vm)?;
         global.set_item("dev_mode", vm.ctx.new_bool(settings.dev_mode).into(), vm)?;
+        global.set_item(
+            "code_debug_ranges",
+            vm.ctx.new_bool(settings.code_debug_ranges).into(),
+            vm,
+        )?;
         global.set_item("verbose", vm.ctx.new_int(settings.verbose).into(), vm)?;
         global.set_item("quiet", vm.ctx.new_bool(settings.quiet).into(), vm)?;
         global.set_item("inspect", vm.ctx.new_bool(vm.config_inspect()).into(), vm)?;
