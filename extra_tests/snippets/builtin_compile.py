@@ -487,6 +487,62 @@ def test_parser_syntax_error_arguments():
 test_parser_syntax_error_arguments()
 
 
+def test_rejected_type_comment_payload_location():
+    import ast
+
+    filename = "<type-comment-location>"
+    cases = (
+        ("pass  # type: Foo", "invalid syntax", (1, 15, "pass  # type: Foo\n", 1, 18)),
+        ("pass  # type:\n", "invalid syntax", (1, 14, "pass  # type:\n", 1, 14)),
+        (
+            "é; pass  # type: ä\r\n",
+            "invalid syntax",
+            (1, 18, "é; pass  # type: ä\n", 1, 19),
+        ),
+        (
+            "def f(\n  *, # type: Foo\n  x\n):pass\n",
+            "bare * has associated type comment",
+            (2, 14, "  *, # type: Foo\n", 2, 17),
+        ),
+    )
+    for source, message, location in cases:
+        for flags in (
+            ast.PyCF_TYPE_COMMENTS,
+            ast.PyCF_TYPE_COMMENTS | ast.PyCF_ONLY_AST,
+        ):
+            try:
+                compile(source, filename, "exec", flags=flags)
+            except SyntaxError as error:
+                assert error.args == (message, (filename, *location)), error.args
+            else:
+                raise AssertionError(f"expected a SyntaxError for {source!r}")
+
+    # An empty payload can start at the synthetic NEWLINE in single mode.
+    # The earlier comment token still makes this input invalid.
+    try:
+        compile("pass #type:   ", filename, "single", ast.PyCF_TYPE_COMMENTS)
+    except SyntaxError as error:
+        assert (error.lineno, error.offset, error.end_lineno, error.end_offset) == (
+            1,
+            15,
+            1,
+            15,
+        )
+    else:
+        raise AssertionError("expected a SyntaxError for a type comment in single mode")
+
+    # TYPE_IGNORE is filtered out before pegen sees the bare-star production.
+    tree = ast.parse(
+        "def f(\n  *, # type: ignore[label]\n  x\n):pass\n", type_comments=True
+    )
+    assert [(ignore.lineno, ignore.tag) for ignore in tree.type_ignores] == [
+        (2, "[label]"),
+    ]
+
+
+test_rejected_type_comment_payload_location()
+
+
 def test_codegen_syntax_error_arguments():
     import ast
 
