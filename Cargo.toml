@@ -327,7 +327,7 @@ icu_normalizer = "2"
 uuid = "1.23.2"
 unicode_names2 = { version = "4", default-features = false, features = ["no_std"] }
 widestring = "1.2.0"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wasm-bindgen = "0.2.106"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
