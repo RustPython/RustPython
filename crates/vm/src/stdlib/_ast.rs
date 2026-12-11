@@ -2049,7 +2049,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         }
         if matches!(
             parse_error.error,
-            parser::ParseErrorType::InvalidYieldExpressionUsage
+            parser::ParseErrorType::UnparenthesizedYieldExpression
                 | parser::ParseErrorType::InvalidLambdaExpressionUsage
         ) {
             let compile_mode = match mode {

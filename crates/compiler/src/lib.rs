@@ -482,7 +482,7 @@ fn cpython_parse_diagnostic_override(
     // expression position at the keyword. Ruff recovers by parsing the
     // complete expression and reports its entire range.
     let rejected_keyword = match error.error {
-        ParseErrorType::InvalidYieldExpressionUsage => Some("yield"),
+        ParseErrorType::UnparenthesizedYieldExpression => Some("yield"),
         ParseErrorType::InvalidLambdaExpressionUsage => Some("lambda"),
         _ => None,
     };
