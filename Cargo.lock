@@ -911,9 +911,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c419a5b0ecfc6c02807445947da9e71272da284474e22dd0f7d504e68f7e0d7"
+checksum = "9184543b484e9544a7cd71bc514c7969c1dfbb13d605e334519ca1e1a813f5e5"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1023,9 +1023,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39e025bb120162a1b60d010bbc3237ac1b99b466702b5ae42a974e91afcb9725"
+checksum = "2b5c35b9f2ca742b49837ff9eaaccbd0889ce98bdfdc94655e09308040bd2378"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
