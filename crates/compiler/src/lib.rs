@@ -50,7 +50,11 @@ pub fn parse_with_name_runtime(
     options: parser::ParseOptions,
     runtime: Option<&dyn parser::ParseRuntime>,
 ) -> parser::Parsed<ast::Mod> {
-    parser::parse_unchecked_with_runtime(source, options, runtime.unwrap_or(&UnicodeNames))
+    parser::parse_unchecked_with_runtime(
+        source,
+        options.with_preserved_error_order(),
+        runtime.unwrap_or(&UnicodeNames),
+    )
 }
 
 mod owned_drop;
@@ -482,7 +486,7 @@ fn cpython_parse_diagnostic_override(
     // expression position at the keyword. Ruff recovers by parsing the
     // complete expression and reports its entire range.
     let rejected_keyword = match error.error {
-        ParseErrorType::InvalidYieldExpressionUsage => Some("yield"),
+        ParseErrorType::UnparenthesizedYieldExpression => Some("yield"),
         ParseErrorType::InvalidLambdaExpressionUsage => Some("lambda"),
         _ => None,
     };

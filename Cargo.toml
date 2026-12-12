@@ -203,10 +203,10 @@ rustpython-doc = { path = "crates/doc", version = "0.6.1" }
 
 # Use the RustPython Ruff fork for RustPython public `_ast` metadata.
 # Pin the registry versions to the Git revision's release so Cargo packages use the same AST API.
-ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.5", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
+ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.7", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "cd0a3400ce2a99f49d9faaf79ff09d77785d5439" }
+ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "cd0a3400ce2a99f49d9faaf79ff09d77785d5439" }
+ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "cd0a3400ce2a99f49d9faaf79ff09d77785d5439" }
+ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "cd0a3400ce2a99f49d9faaf79ff09d77785d5439" }
 
 der = { version = "0.8", features = ["alloc", "oid", "pem", "zeroize"] }
 phf = { version = "0.14.0", default-features = false, features = ["macros"]}
