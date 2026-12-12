@@ -11,5 +11,8 @@ license.workspace = true
 [dependencies]
 cap-std = "4.0.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
