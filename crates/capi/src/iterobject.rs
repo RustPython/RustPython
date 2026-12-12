@@ -1,13 +1,9 @@
-use crate::object::define_py_check;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use rustpython_vm::PyPayload;
 use rustpython_vm::TryFromObject;
 use rustpython_vm::builtins::{PyCallableIterator, PySequenceIterator};
 use rustpython_vm::function::ArgCallable;
-
-define_py_check!(exact fn PySeqIter_Check, types.iter_type);
-define_py_check!(exact fn PyCallIter_Check, types.callable_iterator);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySeqIter_New(seq: *mut PyObject) -> *mut PyObject {

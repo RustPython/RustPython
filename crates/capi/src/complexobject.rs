@@ -1,13 +1,9 @@
-use crate::object::define_py_check;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use core::ffi::c_double;
 use num_complex::{Complex, Complex64};
 use rustpython_vm::builtins::PyComplex;
 use rustpython_vm::{PyResult, VirtualMachine};
-
-define_py_check!(fn PyComplex_Check, types.complex_type);
-define_py_check!(exact fn PyComplex_CheckExact, types.complex_type);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyComplex_FromDoubles(real: c_double, imag: c_double) -> *mut PyObject {

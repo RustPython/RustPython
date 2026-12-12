@@ -1,6 +1,5 @@
 use crate::descrobject::{PyGetSetDef, PyMemberDef};
 use crate::methodobject::PyMethodDef;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::slots::{PySlot, PySlotKind, PySlotType};
 use crate::util::CStrExt;
@@ -16,9 +15,6 @@ use rustpython_vm::types::{
 use rustpython_vm::{AsObject, Py, PyObject, PyPayload, PyResult, VirtualMachine, identifier};
 
 pub type PyTypeObject = Py<PyType>;
-
-define_py_check!(fn PyType_Check, types.type_type);
-define_py_check!(exact fn PyType_CheckExact, types.type_type);
 
 #[repr(C)]
 pub struct PyType_Slot {

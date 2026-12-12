@@ -1,12 +1,26 @@
 use crate::PyObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::FfiPtrExt;
 use core::ffi::c_int;
 use rustpython_vm::builtins::{PyWeak, PyWeakProxy};
 
-define_py_check!(fn PyWeakref_CheckProxy, types.weakproxy_type);
-define_py_check!(fn PyWeakref_CheckRef, types.weakref_type);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyWeakref_CheckProxy(obj: *mut PyObject) -> c_int {
+    with_vm(|vm| unsafe {
+        obj.assume_borrowed_or_opt()
+            .map(|obj| obj.class().is_subtype(vm.ctx.types.weakproxy_type))
+            .unwrap_or_default()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyWeakref_CheckRef(obj: *mut PyObject) -> c_int {
+    with_vm(|vm| unsafe {
+        obj.assume_borrowed_or_opt()
+            .map(|obj| obj.class().is_subtype(vm.ctx.types.weakref_type))
+            .unwrap_or_default()
+    })
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyWeakref_GetRef(

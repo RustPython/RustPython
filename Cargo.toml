@@ -144,6 +144,7 @@ panic = "abort"
 
 [patch.crates-io]
 parking_lot_core = { git = "https://github.com/youknowone/parking_lot", branch = "rustpython" }
+pyo3-ffi = { path = "../pyo3/pyo3-ffi"}
 # REDOX START, Uncomment when you want to compile/check with redoxer
 # REDOX END
 
@@ -285,7 +286,7 @@ pkcs8 = "0.11"
 proc-macro2 = "1.0.105"
 psm = "0.1"
 pymath = { git = "https://github.com/RustPython/pymath.git", rev = "6992bbfc853707545d0fb4b91931a2f36df89abe", features = ["mul_add", "malachite-bigint", "complex"] }
-pyo3 = "0.30"
+pyo3 = { path = "../pyo3" }
 quote = "1.0.45"
 radium = "1.1.1"
 rand = "0.10"

@@ -1,4 +1,3 @@
-use crate::object::define_py_check;
 use crate::util::{CStrExt, FfiPtrExt};
 use crate::{PyObject, pystate::with_vm};
 use core::convert::Infallible;
@@ -96,8 +95,6 @@ define_exception_statics! {
     PyExc_EncodingWarning => encoding_warning,
 }
 
-define_py_check!(fn PyExceptionInstance_Check, exceptions.base_exception_type);
-
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_Occurred() -> *mut PyObject {
     with_vm(|vm| {
@@ -189,15 +186,6 @@ pub unsafe extern "C" fn PyErr_WriteUnraisable(obj: *mut PyObject) {
             unsafe { vm.unwrap_or_none(obj.assume_borrowed_or_opt().map(ToOwned::to_owned)) };
 
         vm.run_unraisable(exception, None, object)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyExceptionClass_Check(obj: *mut PyObject) -> c_int {
-    with_vm(|vm| unsafe {
-        obj.assume_borrowed_or_opt()
-            .and_then(|obj| obj.downcast_ref::<PyType>())
-            .is_some_and(|ty| ty.is_subtype(vm.ctx.exceptions.base_exception_type))
     })
 }
 

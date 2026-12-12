@@ -1,12 +1,9 @@
 use crate::PyObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::FfiPtrExt;
 use core::ffi::c_char;
 use rustpython_vm::builtins::PyByteArray;
 use rustpython_vm::byte::bytearray_from_object;
-
-define_py_check!(fn PyByteArray_Check, types.bytearray_type);
 
 /// # Safety
 ///

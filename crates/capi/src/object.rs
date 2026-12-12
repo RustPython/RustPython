@@ -11,41 +11,125 @@ use rustpython_vm::{AsObject, PyResult, VirtualMachine};
 
 mod pytype;
 
-macro_rules! define_py_check {
-    (fn $name:ident, $($ctx_path:ident).+) => {
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(obj: *mut crate::PyObject) -> core::ffi::c_int {
-            crate::pystate::with_vm(|vm| unsafe {
-                crate::util::FfiPtrExt::assume_borrowed_or_opt(obj)
-                    .map(|obj| obj.class().is_subtype(vm.ctx.$($ctx_path).+))
-                    .unwrap_or_default()
-            })
-        }
-    };
-    (exact fn $name:ident, $($ctx_path:ident).+) => {
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(obj: *mut crate::PyObject) -> core::ffi::c_int {
-            use rustpython_vm::AsObject;
-            crate::pystate::with_vm(|vm| unsafe {
-                crate::util::FfiPtrExt::assume_borrowed_or_opt(obj)
-                    .map(|obj| obj.class().is(vm.ctx.$($ctx_path).+))
-                    .unwrap_or_default()
-            })
-        }
-    };
-}
-
-pub(crate) use define_py_check;
-
 #[inline]
 fn get_constant(vm: &VirtualMachine, constant_id: c_uint) -> PyResult<&PyObject> {
     let ctx = &vm.ctx;
     match constant_id {
+        // Values
         0 => Ok(ctx.none.as_object()),
         1 => Ok(ctx.false_value.as_object()),
         2 => Ok(ctx.true_value.as_object()),
         3 => Ok(ctx.ellipsis.as_object()),
         4 => Ok(ctx.not_implemented.as_object()),
+
+        // Exceptions
+        10 => Ok(ctx.exceptions.arithmetic_error.as_object()),
+        11 => Ok(ctx.exceptions.assertion_error.as_object()),
+        12 => Ok(ctx.exceptions.attribute_error.as_object()),
+        13 => Ok(ctx.exceptions.base_exception_type.as_object()),
+        14 => Ok(ctx.exceptions.base_exception_group.as_object()),
+        15 => Ok(ctx.exceptions.blocking_io_error.as_object()),
+        16 => Ok(ctx.exceptions.broken_pipe_error.as_object()),
+        17 => Ok(ctx.exceptions.buffer_error.as_object()),
+        18 => Ok(ctx.exceptions.bytes_warning.as_object()),
+        19 => Ok(ctx.exceptions.child_process_error.as_object()),
+        20 => Ok(ctx.exceptions.connection_aborted_error.as_object()),
+        21 => Ok(ctx.exceptions.connection_error.as_object()),
+        22 => Ok(ctx.exceptions.connection_refused_error.as_object()),
+        23 => Ok(ctx.exceptions.connection_reset_error.as_object()),
+        24 => Ok(ctx.exceptions.deprecation_warning.as_object()),
+        25 => Ok(ctx.exceptions.eof_error.as_object()),
+        26 => Ok(ctx.exceptions.encoding_warning.as_object()),
+        27 => Ok(ctx.exceptions.exception_type.as_object()),
+        28 => Ok(ctx.exceptions.file_exists_error.as_object()),
+        29 => Ok(ctx.exceptions.file_not_found_error.as_object()),
+        30 => Ok(ctx.exceptions.floating_point_error.as_object()),
+        31 => Ok(ctx.exceptions.future_warning.as_object()),
+        32 => Ok(ctx.exceptions.generator_exit.as_object()),
+        33 => Ok(ctx.exceptions.import_error.as_object()),
+        34 => Ok(ctx.exceptions.import_warning.as_object()),
+        35 => Ok(ctx.exceptions.indentation_error.as_object()),
+        36 => Ok(ctx.exceptions.index_error.as_object()),
+        37 => Ok(ctx.exceptions.interrupted_error.as_object()),
+        38 => Ok(ctx.exceptions.is_a_directory_error.as_object()),
+        39 => Ok(ctx.exceptions.key_error.as_object()),
+        40 => Ok(ctx.exceptions.keyboard_interrupt.as_object()),
+        41 => Ok(ctx.exceptions.lookup_error.as_object()),
+        42 => Ok(ctx.exceptions.memory_error.as_object()),
+        43 => Ok(ctx.exceptions.module_not_found_error.as_object()),
+        44 => Ok(ctx.exceptions.name_error.as_object()),
+        45 => Ok(ctx.exceptions.not_a_directory_error.as_object()),
+        46 => Ok(ctx.exceptions.not_implemented_error.as_object()),
+        47 => Ok(ctx.exceptions.os_error.as_object()),
+        48 => Ok(ctx.exceptions.overflow_error.as_object()),
+        49 => Ok(ctx.exceptions.pending_deprecation_warning.as_object()),
+        50 => Ok(ctx.exceptions.permission_error.as_object()),
+        51 => Ok(ctx.exceptions.process_lookup_error.as_object()),
+        52 => Ok(ctx.exceptions.recursion_error.as_object()),
+        53 => Ok(ctx.exceptions.reference_error.as_object()),
+        54 => Ok(ctx.exceptions.resource_warning.as_object()),
+        55 => Ok(ctx.exceptions.runtime_error.as_object()),
+        56 => Ok(ctx.exceptions.runtime_warning.as_object()),
+        57 => Ok(ctx.exceptions.stop_async_iteration.as_object()),
+        58 => Ok(ctx.exceptions.stop_iteration.as_object()),
+        59 => Ok(ctx.exceptions.syntax_error.as_object()),
+        60 => Ok(ctx.exceptions.syntax_warning.as_object()),
+        61 => Ok(ctx.exceptions.system_error.as_object()),
+        62 => Ok(ctx.exceptions.system_exit.as_object()),
+        63 => Ok(ctx.exceptions.tab_error.as_object()),
+        64 => Ok(ctx.exceptions.timeout_error.as_object()),
+        65 => Ok(ctx.exceptions.type_error.as_object()),
+        66 => Ok(ctx.exceptions.unbound_local_error.as_object()),
+        67 => Ok(ctx.exceptions.unicode_decode_error.as_object()),
+        68 => Ok(ctx.exceptions.unicode_encode_error.as_object()),
+        69 => Ok(ctx.exceptions.unicode_error.as_object()),
+        70 => Ok(ctx.exceptions.unicode_translate_error.as_object()),
+        71 => Ok(ctx.exceptions.unicode_warning.as_object()),
+        72 => Ok(ctx.exceptions.user_warning.as_object()),
+        73 => Ok(ctx.exceptions.value_error.as_object()),
+        74 => Ok(ctx.exceptions.warning.as_object()),
+        75 => Ok(ctx.exceptions.zero_division_error.as_object()),
+
+        // Types
+        76 => Ok(ctx.types.object_type.as_object()),
+        77 => Ok(ctx.types.bool_type.as_object()),
+        78 => Ok(ctx.types.bytearray_type.as_object()),
+        79 => Ok(ctx.types.bytes_type.as_object()),
+        80 => Ok(ctx.types.builtin_function_or_method_type.as_object()),
+        81 => Ok(ctx.types.capsule_type.as_object()),
+        82 => Ok(ctx.types.classmethod_descriptor_type.as_object()),
+        83 => Ok(ctx.types.complex_type.as_object()),
+        84 => Ok(ctx.types.mappingproxy_type.as_object()),
+        85 => Ok(ctx.types.dict_type.as_object()),
+        86 => Ok(ctx.types.ellipsis_type.as_object()),
+        87 => Ok(ctx.types.enumerate_type.as_object()),
+        88 => Ok(ctx.types.filter_type.as_object()),
+        89 => Ok(ctx.types.float_type.as_object()),
+        90 => Ok(ctx.types.frozenset_type.as_object()),
+        91 => Ok(ctx.types.getset_type.as_object()),
+        92 => Ok(ctx.types.list_type.as_object()),
+        93 => Ok(ctx.types.int_type.as_object()),
+        94 => Ok(ctx.types.map_type.as_object()),
+        95 => Ok(ctx.types.member_descriptor_type.as_object()),
+        96 => Ok(ctx.types.memoryview_type.as_object()),
+        97 => Ok(ctx.types.method_descriptor_type.as_object()),
+        98 => Ok(ctx.types.module_type.as_object()),
+        99 => Ok(ctx.types.property_type.as_object()),
+        100 => Ok(ctx.types.range_type.as_object()),
+        101 => Ok(ctx.types.reverse_iter_type.as_object()),
+        102 => Ok(ctx.types.set_type.as_object()),
+        103 => Ok(ctx.types.slice_type.as_object()),
+        104 => Ok(ctx.types.super_type.as_object()),
+        105 => Ok(ctx.types.traceback_type.as_object()),
+        106 => Ok(ctx.types.tuple_type.as_object()),
+        107 => Ok(ctx.types.type_type.as_object()),
+        108 => Ok(ctx.types.str_type.as_object()),
+        109 => Ok(ctx.types.wrapper_descriptor_type.as_object()),
+        110 => Ok(ctx.types.zip_type.as_object()),
+        111 => Ok(ctx.types.generic_alias_type.as_object()),
+        112 => Ok(ctx.types.builtin_method_type.as_object()),
+        113 => Ok(ctx.types.frozendict_type.as_object()),
+
         _ => Err(vm.new_system_error("Invalid constant ID passed to Py_GetConstantBorrowed")),
     }
 }
