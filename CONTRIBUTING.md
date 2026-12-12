@@ -97,7 +97,7 @@ separate `cargo` config that only applies there:
 
 ```shell
 $ cd crates/capi
-$ cargo test
+$ cargo test --features malachite-bigint
 ```
 
 Python unit tests can be run by compiling RustPython and running the test module:

@@ -11,7 +11,7 @@ host-io = ["rustpython-vm/host_io"]
 
 [dependencies]
 getrandom = "0.4"
-rustpython-vm = { path = "../../../crates/vm", default-features = false, features = ["compiler"] }
+rustpython-vm = { path = "../../../crates/vm", default-features = false, features = ["malachite-bigint", "compiler"] }
 
 [workspace]
 

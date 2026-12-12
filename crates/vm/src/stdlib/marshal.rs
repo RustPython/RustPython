@@ -19,8 +19,8 @@ mod decl {
         object::{AsObject, PyPayload},
     };
     use core::cell::RefCell;
-    use malachite_bigint::BigInt;
     use num_traits::{ToPrimitive, Zero};
+    use rustpython_bigint::BigInt;
     use rustpython_compiler_core::marshal::{self, DumpableValue};
 
     #[pyattr(name = "version")]
@@ -316,7 +316,7 @@ mod decl {
                     digits.pop();
                 }
                 let n = digits.len() as i32;
-                let n = if sign == malachite_bigint::Sign::Minus {
+                let n = if sign == rustpython_bigint::Sign::Minus {
                     -n
                 } else {
                     n

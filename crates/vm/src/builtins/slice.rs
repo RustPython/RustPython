@@ -15,8 +15,8 @@ use crate::{
     types::{Comparable, Constructor, PyComparisonOp},
     utils::collection_repr,
 };
-use malachite_bigint::{BigInt, ToBigInt};
 use num_traits::{One, Signed, Zero};
+use rustpython_bigint::{BigInt, ToBigInt};
 
 #[pyclass(module = false, name = "slice", traverse = "manual")]
 #[derive(Debug)]

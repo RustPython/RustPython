@@ -40,11 +40,11 @@ Before completing a task, run the checks that match the change:
 cargo test --workspace --exclude rustpython_wasm --exclude rustpython-venvlauncher --exclude rustpython-capi
 
 # C-API tests, from their directory so their separate Cargo config applies
-(cd crates/capi && cargo test)
+(cd crates/capi && cargo test --features malachite-bigint)
 
 # Clippy, with the same C-API separation
 cargo clippy --workspace --all-targets --exclude rustpython_wasm --exclude rustpython-venvlauncher --exclude rustpython-capi
-(cd crates/capi && cargo clippy --all-targets)
+(cd crates/capi && cargo clippy --features malachite-bigint --all-targets)
 
 # A Python test module, or one test in it (release mode: faster to run)
 cargo run --release -- -m test test_unicode
@@ -102,7 +102,7 @@ Markers take one of these forms:
 
 ## Other Notes
 
-- **WebAssembly**: `cargo build --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib --release`
+- **WebAssembly**: `cargo build --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib --release`
 - **Linux build and debug on macOS**: see [CONTRIBUTING.md](CONTRIBUTING.md#testing-on-linux-from-macos).
 - **venvlauncher (Windows)**: all 4 venvlauncher binaries use the same source code. Do NOT add multiple `[[bin]]` entries to Cargo.toml. Build once and copy with different names.
 - **CI workflows**: a change to any file under `.github/workflows/` must pass a [zizmor](https://docs.zizmor.sh/) scan in CI.

@@ -184,7 +184,7 @@ rustpython-host_env = { workspace = true, optional = true }
 ```bash
 cargo check -p rustpython-host_env
 cargo test
-cargo check -p rustpython-vm --no-default-features --features compiler,gc   # sandbox build
+cargo check -p rustpython-vm --no-default-features --features malachite-bigint,compiler,gc   # sandbox build
 ```
 
 ## Phase 2: Extract host functions from vm/stdlib modules
@@ -430,8 +430,8 @@ disallowed_methods = "deny"
 Build without `host_env` feature to catch any code that accidentally compiles without the feature gate:
 
 ```bash
-cargo check -p rustpython-vm --no-default-features --features compiler,gc
-cargo check -p rustpython-stdlib --no-default-features --features compiler
+cargo check -p rustpython-vm --no-default-features --features malachite-bigint,compiler,gc
+cargo check -p rustpython-stdlib --no-default-features --features malachite-bigint,compiler
 ```
 
 ### Layer 4: Whitelist-based module audit (CI script)

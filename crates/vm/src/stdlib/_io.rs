@@ -194,8 +194,8 @@ mod _io {
         sync::atomic::{AtomicBool, Ordering},
     };
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::BigInt;
     use num_traits::ToPrimitive;
+    use rustpython_bigint::BigInt;
     use std::io::{self, Cursor, SeekFrom, prelude::*};
 
     fn validate_whence(whence: i32) -> bool {

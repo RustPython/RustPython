@@ -11,8 +11,8 @@ use crate::{
     raise_if_stop,
     types::{Constructor, IterNext, Iterable, SelfIter, drop_kwargs_if_init_overridden},
 };
-use malachite_bigint::BigInt;
 use num_traits::ToPrimitive;
+use rustpython_bigint::BigInt;
 
 /// Fast-path counter for `enumerate`.
 ///

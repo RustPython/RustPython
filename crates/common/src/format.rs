@@ -1,11 +1,10 @@
 // spell-checker:ignore ddfe DTSF
 use core::ops::Deref;
 use core::{cmp, str::FromStr};
-use malachite_base::num::basic::floats::PrimitiveFloat;
-use malachite_bigint::{BigInt, Sign};
 use num_complex::Complex64;
 use num_traits::FromPrimitive;
 use num_traits::{Signed, cast::ToPrimitive};
+use rustpython_bigint::{BigInt, Sign};
 use rustpython_literal::float;
 use rustpython_literal::format::Case;
 
@@ -1224,22 +1223,24 @@ impl FormatSpec {
 
     fn format_complex_re_im(&self, num: &Complex64) -> Result<(String, String), FormatSpecError> {
         // Format real part
-        let formatted_re =
-            if num.re != 0.0 || num.re.is_negative_zero() || self.format_type.is_some() {
-                let re = self.format_complex_float(num.re)?;
-                let sign_re = if self.is_negative_after_zero_coercion(num.re, &re) {
-                    "-"
-                } else {
-                    match self.sign.unwrap_or(FormatSign::Minus) {
-                        FormatSign::Plus => "+",
-                        FormatSign::Minus => "",
-                        FormatSign::MinusOrSpace => " ",
-                    }
-                };
-                format!("{sign_re}{re}")
+        let formatted_re = if num.re != 0.0
+            || num.re.to_bits() == (-0.0f64).to_bits()
+            || self.format_type.is_some()
+        {
+            let re = self.format_complex_float(num.re)?;
+            let sign_re = if self.is_negative_after_zero_coercion(num.re, &re) {
+                "-"
             } else {
-                String::new()
+                match self.sign.unwrap_or(FormatSign::Minus) {
+                    FormatSign::Plus => "+",
+                    FormatSign::Minus => "",
+                    FormatSign::MinusOrSpace => " ",
+                }
             };
+            format!("{sign_re}{re}")
+        } else {
+            String::new()
+        };
 
         // Format imaginary part
         let im = self.format_complex_float(num.im)?;
