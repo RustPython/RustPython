@@ -7,7 +7,7 @@ use crate::util::CStrExt;
 use crate::util::FfiPtrExt;
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use core::ptr;
-use rustpython_vm::builtins::{PyStr, PyType};
+use rustpython_vm::builtins::{PyBaseObject, PyStr, PyType, alloc_default};
 use rustpython_vm::function::{ItemDoc, PyMethodFlags};
 use rustpython_vm::types::{
     AtomicPyTypeFlags, CNewFunc, CSlotId, CSlots, PyTypeFlags, PyTypeSlots,
@@ -339,6 +339,28 @@ pub unsafe extern "C" fn PyObject_GetTypeData_DuringGC(
 #[unsafe(no_mangle)]
 pub extern "C" fn PyType_Freeze(_ty: *mut PyTypeObject) -> c_int {
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyType_GenericAlloc(
+    ty: *mut PyTypeObject,
+    nitems: isize,
+) -> *mut PyObject {
+    with_vm(|vm| {
+        let ty = unsafe { ty.assume_borrowed() };
+
+        let nitems = nitems
+            .try_into()
+            .map_err(|_| vm.new_system_error("PyType_GenericAlloc called with negative nitems"))?;
+
+        let alloc = ty
+            .slots
+            .alloc
+            .load()
+            .unwrap_or(alloc_default::<PyBaseObject>);
+
+        alloc(ty.to_owned(), nitems, vm)
+    })
 }
 
 // C level type slots.
