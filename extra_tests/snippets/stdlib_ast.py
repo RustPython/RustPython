@@ -531,6 +531,35 @@ for fstring_source in ("f'{value}'", "f'{value=}'", "'x' f'{value!r:>8}y'"):
     assert isinstance(original.body, ast.JoinedStr)
 
 
+# AST input must preprocess the exact format spec, not Ruff's lowered copy.
+for prefix in ("f", "t"):
+    source = prefix + "'{42:{__debug__!s}}'"
+    for optimization in (0, 1, 2):
+        tree = ast.parse(source, mode="eval")
+        direct = compile(
+            source,
+            "<format spec>",
+            "eval",
+            ast.PyCF_OPTIMIZED_AST,
+            optimize=optimization,
+        )
+        roundtrip = compile(
+            tree, "<format spec>", "eval", ast.PyCF_OPTIMIZED_AST, optimize=optimization
+        )
+        assert ast.compare(direct, roundtrip), ast.dump(roundtrip)
+        fmt = "True" if optimization == 0 else "False"
+        code = compile(tree, "<format spec>", "eval", optimize=optimization)
+        if prefix == "t":
+            assert eval(code).interpolations[0].format_spec == fmt
+        else:
+            try:
+                eval(code)
+            except ValueError as error:
+                assert repr(fmt) in str(error)
+            else:
+                raise AssertionError("expected an invalid format specifier")
+
+
 # Constant.kind is an ASDL string: CPython accepts exact str or bytes, keeps
 # the original object in AST output, and doesn't use it to generate bytecode.
 class ConstantKindText(str):

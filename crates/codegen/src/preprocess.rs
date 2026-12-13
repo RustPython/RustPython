@@ -678,6 +678,27 @@ impl Transformer for AstPreprocessor<'_> {
         }
     }
 
+    fn visit_interpolated_string_element(&self, element: &mut InterpolatedStringElement) {
+        let InterpolatedStringElement::Interpolation(value) = element else {
+            return;
+        };
+        self.visit_expr(&mut value.expression);
+        // AST input preserves the exact format-spec expression separately
+        // from Ruff's lowered spec. Visit the expression used by codegen
+        // and serialization, exactly once, as in astfold_expr.
+        if let Some(spec) = value
+            .runtime_formatted_value_format_spec
+            .as_mut()
+            .or(value.runtime_interpolation_format_spec.as_mut())
+        {
+            self.visit_expr(spec);
+        } else if let Some(spec) = &mut value.format_spec {
+            for part in &mut spec.elements {
+                self.visit_interpolated_string_element(part);
+            }
+        }
+    }
+
     fn visit_expr(&self, expr: &mut Expr) {
         match expr {
             Expr::Dict(node) => {
@@ -715,6 +736,26 @@ impl Transformer for AstPreprocessor<'_> {
                 self.visit_expr(&mut node.elt);
                 for generator in &mut node.generators {
                     self.visit_comprehension(generator);
+                }
+            }
+            Expr::FString(node) if node.runtime_joined_str.is_some() => {
+                for value in node.runtime_joined_str.iter_mut().flatten() {
+                    self.visit_expr(value);
+                }
+            }
+            Expr::FString(node) if node.runtime_values.is_some() => {
+                for value in node.runtime_values.iter_mut().flatten().flatten() {
+                    self.visit_expr(value);
+                }
+            }
+            Expr::TString(node) if node.runtime_template_str.is_some() => {
+                for value in node.runtime_template_str.iter_mut().flatten() {
+                    self.visit_expr(value);
+                }
+            }
+            Expr::TString(node) if node.runtime_values.is_some() => {
+                for value in node.runtime_values.iter_mut().flatten().flatten() {
+                    self.visit_expr(value);
                 }
             }
             Expr::Named(node) => self.visit_expr(&mut node.value),
