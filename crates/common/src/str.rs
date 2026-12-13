@@ -433,7 +433,10 @@ impl StrData {
             };
             extra_bytes + (other.len() - other_len)
         });
-        self.data.reserve(other.len());
+        if self.data.try_reserve(other.len()).is_err() {
+            // The exact size may fit even when amortized growth fails.
+            self.data.reserve_exact(other.len());
+        }
         self.data.push_wtf8(other);
         self.metadata.store(kind, extra_bytes);
         self.index = Wtf8IndexSlot::new();
