@@ -2905,7 +2905,20 @@ impl VirtualMachine {
     /// frame, against the native stack. That is a separate budget from the
     /// frame limit `sys.setrecursionlimit()` sets, so nesting counted here does
     /// not come out of what Python code has left to call with.
-    pub fn with_recursion<R, F: FnOnce() -> PyResult<R>>(&self, _where: &str, f: F) -> PyResult<R> {
+    pub fn with_recursion<R, F: FnOnce() -> PyResult<R>>(
+        &self,
+        context: &str,
+        f: F,
+    ) -> PyResult<R> {
+        self.with_recursion_context(|| context, f)
+    }
+
+    #[inline]
+    pub(crate) fn with_recursion_context<'a, R, F: FnOnce() -> PyResult<R>>(
+        &self,
+        context: impl FnOnce() -> &'a str,
+        f: F,
+    ) -> PyResult<R> {
         // Count nesting where the stack pointer is unavailable or cannot
         // measure the engine call stack, as on Wasm. Keep the linear-memory
         // stack probe enabled there as an independent guard.
@@ -2916,7 +2929,7 @@ impl VirtualMachine {
         let counted_too_deep = false;
 
         if counted_too_deep || self.check_c_stack_overflow() {
-            return Err(self.new_recursion_depth_error(_where));
+            return Err(self.new_recursion_depth_error(context()));
         }
 
         #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
