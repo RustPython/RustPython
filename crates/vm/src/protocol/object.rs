@@ -11,7 +11,7 @@ use crate::{
     dict_inner::DictKey,
     function::{Either, FuncArgs, PyArithmeticValue, PySetterValue},
     protocol::PyIter,
-    types::{Constructor, PyComparisonOp},
+    types::{Constructor, HashFunc, PyComparisonOp},
 };
 
 /// Converts an index key the way a sequence does before it refuses the
@@ -26,6 +26,27 @@ pub(crate) fn sequence_index_key(key: &PyObject, vm: &VirtualMachine) -> PyResul
             key.class().name()
         ))
     })
+}
+
+// CPython reports the native slot being entered, not the container that
+// happened to invoke it. Resolve the slot only when the stack check fails.
+#[cold]
+fn hash_recursion_context(vm: &VirtualMachine, hash: HashFunc) -> &'static str {
+    let types = &vm.ctx.types;
+    let uses_slot = |class: &Py<PyType>| {
+        class
+            .slots()
+            .hash
+            .load()
+            .is_some_and(|slot| core::ptr::fn_addr_eq(slot, hash))
+    };
+    if uses_slot(types.tuple_type) {
+        " while hashing a tuple"
+    } else if uses_slot(types.frozendict_type) {
+        " while hashing a frozendict"
+    } else {
+        " while hashing"
+    }
 }
 
 // RustPython doesn't need these items
@@ -728,7 +749,8 @@ impl PyObject {
 
     pub fn hash(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
         if let Some(hash) = self.class().slots().hash.load() {
-            return vm.with_recursion(" while hashing", || hash(self, vm));
+            return vm
+                .with_recursion_context(|| hash_recursion_context(vm, hash), || hash(self, vm));
         }
 
         Err(vm.new_type_error(format!("unhashable type: '{}'", self.class().slot_name())))
