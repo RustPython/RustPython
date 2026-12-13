@@ -10,9 +10,6 @@ use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-use rustix::process::{self, Pid, PidfdFlags};
-
 pub use super::posix_unix_like::*;
 pub use crate::os::{AccessMode, F_OK, R_OK, W_OK, X_OK};
 
@@ -1888,9 +1885,16 @@ pub fn wtermsig(status: i32) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub fn pidfd_open(pid: libc::pid_t, flags: u32) -> std::io::Result<OwnedFd> {
-    let flags = PidfdFlags::from_bits_retain(flags);
-    let pid = Pid::from_raw(pid).ok_or(rustix::io::Errno::INVAL)?;
-    process::pidfd_open(pid, flags).map_err(Into::into)
+    // Like CPython, pass the signed PID through so the kernel can report
+    // ENOSYS or a sandbox denial even for a nonpositive PID.
+    // SAFETY: pidfd_open takes two scalar arguments and no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
+    if fd == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: a successful pidfd_open returns a new owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
 }
 
 #[cfg(any(
