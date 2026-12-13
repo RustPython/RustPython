@@ -7,12 +7,9 @@ use crate::{
     atomic_func,
     class::{PyClassDef, PyClassImpl},
     common::lock::LazyLock,
-    function::{FuncArgs, PyComparisonValue},
+    function::FuncArgs,
     protocol::{PyIterReturn, PySequenceMethods},
-    types::{
-        AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp, Representable,
-        SelfIter,
-    },
+    types::{AsSequence, Constructor, IterNext, Iterable, SelfIter},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -76,9 +73,9 @@ impl Constructor for PyTemplate {
                 interpolations.push(item.clone());
                 last_was_str = false;
             } else {
-                return Err(vm.new_type_error(format!(
-                    "Template.__new__ *args need to be of type 'str' or 'Interpolation', got {}",
-                    item.class().name()
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "Template.__new__ *args need to be of type 'str' or 'Interpolation', got ",
+                    item.class().fully_qualified_name(vm)?,
                 )));
             }
         }
@@ -97,13 +94,16 @@ impl Constructor for PyTemplate {
 
 impl PyTemplate {
     fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-        let other = other.downcast_ref::<Self>().ok_or_else(|| {
-            vm.new_type_error(format!(
-                r#"can only concatenate {name} (not "{}") to {name}"#,
-                other.class().slot_name(),
-                name = Self::TP_NAME,
-            ))
-        })?;
+        let Some(other) = other.downcast_ref::<Self>() else {
+            return Err(vm.new_type_error(wtf8_concat!(
+                "can only concatenate ",
+                Self::TP_NAME,
+                " (not \"",
+                other.class().fully_qualified_name(vm)?,
+                "\") to ",
+                Self::TP_NAME,
+            )));
+        };
 
         // Concatenate the two templates
         let mut new_strings: Vec<PyObjectRef> = Vec::new();
@@ -163,8 +163,20 @@ impl PyTemplate {
     }
 }
 
-#[pyclass(with(Constructor, Comparable, Iterable, Representable, AsSequence))]
+#[pyclass(with(Constructor, Iterable, AsSequence))]
 impl Py<PyTemplate> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyTemplate>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyTemplate::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn values(&self, vm: &VirtualMachine) -> PyTupleRef {
         let values: Vec<PyObjectRef> = self
@@ -220,34 +232,13 @@ impl AsSequence for PyTemplate {
     }
 }
 
-impl Comparable for PyTemplate {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            let other = class_or_notimplemented!(Self, other);
-
-            let eq = vm.bool_eq(zelf.strings.as_object(), other.strings.as_object())?
-                && vm.bool_eq(
-                    zelf.interpolations.as_object(),
-                    other.interpolations.as_object(),
-                )?;
-
-            Ok(eq.into())
-        })
-    }
-}
-
 impl Iterable for PyTemplate {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyTemplateIter::new(zelf).into_pyobject(vm))
     }
 }
 
-impl Representable for PyTemplate {
+impl PyTemplate {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let strings_repr = zelf.strings.as_object().repr(vm)?;

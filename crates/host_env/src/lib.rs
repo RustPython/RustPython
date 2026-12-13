@@ -13,10 +13,18 @@ pub mod errno;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[path = "errno_wasm.rs"]
 pub mod errno;
+mod file_mode;
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub mod io;
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    not(target_os = "wasi"),
+    not(all(target_os = "unknown", feature = "host_io"))
+))]
 #[path = "io_unsupported.rs"]
+pub mod io;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "host_io"))]
+#[path = "io_wasm.rs"]
 pub mod io;
 pub mod os;
 #[cfg(any(unix, windows))]
@@ -24,8 +32,15 @@ pub mod thread;
 
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub mod crt_fd;
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    not(target_os = "wasi"),
+    not(all(target_os = "unknown", feature = "host_io"))
+))]
 #[path = "crt_fd_unsupported.rs"]
+pub mod crt_fd;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "host_io"))]
+#[path = "crt_fd_wasm.rs"]
 pub mod crt_fd;
 
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
@@ -73,7 +88,7 @@ pub mod posix_unix_like;
 pub mod pwd;
 #[cfg(unix)]
 pub mod resource;
-#[cfg(all(unix, not(target_os = "redox"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "android")))]
 pub mod shm;
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub mod signal;
@@ -109,3 +124,6 @@ pub mod winreg;
 pub mod winsound;
 #[cfg(windows)]
 pub mod wmi;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "host_io"))]
+mod wasi_p1;

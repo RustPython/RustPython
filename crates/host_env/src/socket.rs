@@ -103,22 +103,20 @@ pub use libc::{AF_UNIX, SOCK_STREAM, sa_family_t, sockaddr_storage, socklen_t};
 pub use libc::{
     AF_INET, AF_INET6, AF_UNSPEC, AI_ADDRCONFIG, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV,
     AI_PASSIVE, INADDR_ANY, INADDR_BROADCAST, INADDR_LOOPBACK, INADDR_NONE, IPPROTO_ICMP,
-    IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE,
-    MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN,
-    NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR,
-    SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE, SOCK_DGRAM,
+    IPPROTO_ICMPV6, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_PUP, IPPROTO_RAW,
+    IPPROTO_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
+    NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD,
+    SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
     SOL_SOCKET, SOMAXCONN, TCP_NODELAY,
 };
 
 #[cfg(all(unix, not(target_os = "redox")))]
 pub use libc::{
     AF_APPLETALK, AF_DECnet, AF_IPX, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_EGP, IPPROTO_ESP,
-    IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IPIP, IPPROTO_NONE,
-    IPPROTO_PIM, IPPROTO_PUP, IPPROTO_RAW, IPPROTO_ROUTING, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET,
+    IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP, IPPROTO_NONE, IPPROTO_PIM, IPPROTO_ROUTING,
+    SOCK_RDM,
 };
-
-#[cfg(unix)]
-pub use libc::SO_REUSEPORT;
 
 #[cfg(any(unix, target_os = "android"))]
 pub use libc::{
@@ -156,6 +154,7 @@ pub use libc::{IPV6_CHECKSUM, IPV6_HOPLIMIT};
     target_os = "fuchsia",
     target_os = "linux",
     target_vendor = "apple",
+    target_os = "redox",
 ))]
 pub use libc::{AI_ALL, AI_V4MAPPED};
 
@@ -165,6 +164,7 @@ pub use libc::{AI_ALL, AI_V4MAPPED};
     target_os = "netbsd",
     target_os = "openbsd",
     target_vendor = "apple",
+    target_os = "redox",
 ))]
 pub use libc::EAI_NODATA;
 
@@ -230,6 +230,9 @@ pub use libc::{
     MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG,
 };
 
+#[cfg(target_os = "redox")]
+pub use libc::{EAI_OVERFLOW, MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG};
+
 #[cfg(any(
     target_os = "android",
     target_os = "dragonfly",
@@ -249,7 +252,8 @@ pub use libc::{SOCK_CLOEXEC, SOCK_NONBLOCK};
     target_os = "fuchsia",
     target_os = "linux",
     target_os = "netbsd",
-    target_vendor = "apple"
+    target_vendor = "apple",
+    target_os = "redox"
 ))]
 pub use libc::{TCP_KEEPCNT, TCP_KEEPINTVL};
 
@@ -279,8 +283,14 @@ pub use libc::{MSG_CMSG_CLOEXEC, MSG_NOSIGNAL};
 pub use libc::{
     AF_SYSTEM, IP_ADD_SOURCE_MEMBERSHIP, IP_BLOCK_SOURCE, IP_DROP_SOURCE_MEMBERSHIP, IP_PKTINFO,
     IP_RECVTTL, IP_UNBLOCK_SOURCE, IPPROTO_MAX, IPPROTO_SCTP, MSG_NOSIGNAL, PF_SYSTEM,
-    SYSPROTO_CONTROL, TCP_CONNECTION_INFO, TCP_KEEPALIVE,
+    TCP_CONNECTION_INFO, TCP_KEEPALIVE,
 };
+
+#[cfg(target_os = "macos")]
+pub use libc::SYSPROTO_CONTROL;
+
+#[cfg(target_os = "redox")]
+pub use libc::IPPROTO_MAX;
 
 #[cfg(target_os = "linux")]
 pub use libc::{
@@ -455,7 +465,8 @@ pub use libc::TCP_INFO;
     target_os = "freebsd",
     target_os = "fuchsia",
     target_os = "linux",
-    target_vendor = "apple"
+    target_vendor = "apple",
+    target_os = "redox"
 ))]
 pub use libc::IP_RECVTOS;
 
@@ -804,11 +815,30 @@ pub fn setsockopt_none(fd: libc::c_int, level: i32, name: i32, optlen: u32) -> i
     target_os = "openbsd",
 ))]
 pub fn if_nameindex() -> io::Result<Vec<(u32, String)>> {
+    Ok(if_nameindex_bytes()?
+        .into_iter()
+        .map(|(index, name)| (index, String::from_utf8_lossy(&name).into_owned()))
+        .collect())
+}
+
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+/// Return interface names as their original platform bytes without applying
+/// a lossy text conversion.
+pub fn if_nameindex_bytes() -> io::Result<Vec<(u32, Vec<u8>)>> {
     let list = nix::net::if_::if_nameindex().map_err(io::Error::from)?;
     Ok(list
         .to_slice()
         .iter()
-        .map(|iface| (iface.index(), iface.name().to_string_lossy().into_owned()))
+        .map(|iface| (iface.index(), iface.name().to_bytes().to_vec()))
         .collect())
 }
 
@@ -824,6 +854,12 @@ pub fn if_nametoindex_checked(name: &CStr) -> io::Result<u32> {
 
 #[cfg(unix)]
 pub fn if_indextoname_checked(index: u32) -> io::Result<String> {
+    if_indextoname_bytes(index).map(|name| String::from_utf8_lossy(&name).into_owned())
+}
+
+#[cfg(unix)]
+/// Return an interface name as its original platform bytes.
+pub fn if_indextoname_bytes(index: u32) -> io::Result<Vec<u8>> {
     let mut buf = [0u8; libc::IF_NAMESIZE];
     let ret = unsafe {
         libc::if_indextoname(index as libc::c_uint, buf.as_mut_ptr() as *mut libc::c_char)
@@ -832,7 +868,7 @@ pub fn if_indextoname_checked(index: u32) -> io::Result<String> {
         Err(io::Error::last_os_error())
     } else {
         let buf = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
-        Ok(buf.to_string_lossy().into_owned())
+        Ok(buf.to_bytes().to_vec())
     }
 }
 
@@ -859,6 +895,17 @@ pub struct AncillaryMessage {
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AncillaryDataStatus {
+    /// Every control message in `ancdata` is complete.
+    Complete,
+    /// The last message in `ancdata` holds only the part of its payload that fit.
+    Truncated,
+    /// Parsing stopped at a header that is not included in `ancdata`.
+    Malformed,
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
 pub type SocketAddressBytes = [u8; core::mem::size_of::<libc::sockaddr_storage>()];
 
 #[cfg(all(unix, not(target_os = "redox")))]
@@ -873,6 +920,7 @@ pub struct RawSocketAddress {
 pub struct RecvMsgResult {
     pub data: Vec<u8>,
     pub ancdata: Vec<AncillaryMessage>,
+    pub ancdata_status: AncillaryDataStatus,
     pub msg_flags: i32,
     pub address: Option<RawSocketAddress>,
 }
@@ -882,8 +930,59 @@ pub struct RecvMsgResult {
 pub struct RecvMsgIntoResult {
     pub bytes_read: usize,
     pub ancdata: Vec<AncillaryMessage>,
+    pub ancdata_status: AncillaryDataStatus,
     pub msg_flags: i32,
     pub address: Option<RawSocketAddress>,
+}
+
+// Owned, zero-initialized msg_control storage aligned to 16 bytes.
+#[cfg(all(unix, not(target_os = "redox")))]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ControlBufferUnit([u8; 16]);
+
+#[cfg(all(unix, not(target_os = "redox")))]
+pub struct ControlBuffer {
+    storage: Vec<ControlBufferUnit>,
+    len: usize,
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+impl ControlBuffer {
+    pub fn new(len: usize) -> Option<Self> {
+        const UNIT: usize = 16;
+        let n_units = len.div_ceil(UNIT);
+        let alloc_size = n_units.checked_mul(UNIT)?;
+        if isize::try_from(alloc_size).is_err() {
+            return None;
+        }
+        Some(Self {
+            storage: vec![ControlBufferUnit([0; UNIT]); n_units],
+            len,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+impl core::ops::Deref for ControlBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `storage` is zero-initialized and contains at least `len` bytes.
+        unsafe { core::slice::from_raw_parts(self.storage.as_ptr().cast(), self.len) }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
@@ -891,17 +990,32 @@ pub struct RecvMsgIntoResult {
 pub enum AncillaryPackError {
     ItemTooLarge,
     TooMuchData,
-    UnexpectedNullHeader,
+    UnexpectedNullFirstHeader,
+    UnexpectedNullNextHeader,
+    ItemSizeOutOfRange,
+    DoesNotFit,
 }
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum AfAlgControlError {
+    UnexpectedNullFirstHeader,
+    UnexpectedNullNextHeaderIv,
+    UnexpectedNullNextHeaderAssoc,
+    NoMemory,
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+pub const SOCKLEN_T_LIMIT: usize = i32::MAX as usize;
 
 #[cfg(all(unix, not(target_os = "redox")))]
 pub fn checked_cmsg_len(len: usize) -> Option<usize> {
     let cmsg_len = |length| unsafe { libc::CMSG_LEN(length) };
-    if len as u64 > (i32::MAX as u64 - cmsg_len(0) as u64) {
+    if len as u64 > (SOCKLEN_T_LIMIT as u64 - cmsg_len(0) as u64) {
         return None;
     }
     let res = cmsg_len(len as _) as usize;
-    if res > i32::MAX as usize || res < len {
+    if res > SOCKLEN_T_LIMIT || res < len {
         return None;
     }
     Some(res)
@@ -910,88 +1024,422 @@ pub fn checked_cmsg_len(len: usize) -> Option<usize> {
 #[cfg(all(unix, not(target_os = "redox")))]
 pub fn checked_cmsg_space(len: usize) -> Option<usize> {
     let cmsg_space = |length| unsafe { libc::CMSG_SPACE(length) };
-    if len as u64 > (i32::MAX as u64 - cmsg_space(1) as u64) {
+    if len as u64 > (SOCKLEN_T_LIMIT as u64 - cmsg_space(1) as u64) {
         return None;
     }
     let res = cmsg_space(len as _) as usize;
-    if res > i32::MAX as usize || res < len {
+    if res > SOCKLEN_T_LIMIT || res < len {
         return None;
     }
     Some(res)
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
-pub fn pack_ancillary_messages(cmsgs: &[(i32, i32, &[u8])]) -> Result<Vec<u8>, AncillaryPackError> {
+fn cmsg_min_space(msg: &libc::msghdr, cmsgh: *mut libc::cmsghdr, mut space: usize) -> bool {
+    if cmsgh.is_null() || msg.msg_control.is_null() {
+        return false;
+    }
+    #[allow(
+        clippy::useless_conversion,
+        reason = "msg_controllen is not usize on all platforms"
+    )]
+    let Some(controllen) = usize::try_from(msg.msg_controllen).ok() else {
+        return false;
+    };
+    // SAFETY: `cmsghdr` contains only integer fields; zero is a valid bit pattern.
+    let dummy: libc::cmsghdr = unsafe { core::mem::zeroed() };
+    let cmsg_len_end =
+        core::mem::offset_of!(libc::cmsghdr, cmsg_len) + core::mem::size_of_val(&dummy.cmsg_len);
+    if space < cmsg_len_end {
+        space = cmsg_len_end;
+    }
+    let cmsg_offset = cmsgh.addr().wrapping_sub(msg.msg_control.addr());
+    cmsg_offset <= usize::MAX - space && cmsg_offset + space <= controllen
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+fn get_cmsg_data_space(msg: &libc::msghdr, cmsgh: *mut libc::cmsghdr, space: &mut usize) -> bool {
+    // SAFETY: `cmsgh` is a control header associated with `msg`.
+    let data_ptr = unsafe { libc::CMSG_DATA(cmsgh) };
+    if data_ptr.is_null() {
+        return false;
+    }
+    let data_offset = data_ptr.addr().wrapping_sub(msg.msg_control.addr());
+    #[allow(
+        clippy::useless_conversion,
+        reason = "msg_controllen is not usize on all platforms"
+    )]
+    let Some(controllen) = usize::try_from(msg.msg_controllen).ok() else {
+        return false;
+    };
+    if data_offset > controllen {
+        return false;
+    }
+    *space = controllen - data_offset;
+    true
+}
+
+/// Returns -1 if `cmsgh` is invalid, 0 if its payload is fully contained, and 1
+/// if only part of the payload is in the buffer. `data_len` is the contained
+/// payload length when the result is 0 or 1.
+#[cfg(all(unix, not(target_os = "redox")))]
+fn get_cmsg_data_len(msg: &libc::msghdr, cmsgh: *mut libc::cmsghdr, data_len: &mut usize) -> i32 {
+    // SAFETY: `CMSG_LEN` is a length macro over integer fields.
+    let cmsg_len_0 = unsafe { libc::CMSG_LEN(0) };
+    if !cmsg_min_space(msg, cmsgh, cmsg_len_0 as usize) {
+        return -1;
+    }
+    // SAFETY: `cmsg_min_space` with `CMSG_LEN(0)` confirmed the `cmsg_len`
+    // field lies in the control buffer.
+    let cmsg_len = unsafe { (*cmsgh).cmsg_len };
+    if (cmsg_len as u64) < (cmsg_len_0 as u64) {
+        return -1;
+    }
+    let cmsg_data_len = (cmsg_len as u64 - cmsg_len_0 as u64) as usize;
+    let mut space = 0usize;
+    if !get_cmsg_data_space(msg, cmsgh, &mut space) {
+        return -1;
+    }
+    if space >= cmsg_data_len {
+        *data_len = cmsg_data_len;
+        0
+    } else {
+        *data_len = space;
+        1
+    }
+}
+
+/// Walk `CMSG_FIRSTHDR` / `CMSG_NXTHDR` on the `msghdr` returned by recvmsg.
+#[cfg(all(unix, not(target_os = "redox")))]
+fn parse_ancillary_from_msg(msg: &libc::msghdr) -> (Vec<AncillaryMessage>, AncillaryDataStatus) {
+    let mut result = Vec::new();
+    // POSIX allows a signed `msg_controllen`; skip `CMSG_FIRSTHDR` when empty.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "msg_controllen is not usize on all platforms"
+    )]
+    let has_control = usize::try_from(msg.msg_controllen).is_ok_and(|n| n > 0);
+    let mut cmsgh = if has_control {
+        // SAFETY: `msg.msg_control` is the aligned control buffer of
+        // `msg.msg_controllen` bytes filled by recvmsg or a pack helper.
+        unsafe { libc::CMSG_FIRSTHDR(msg) }
+    } else {
+        core::ptr::null_mut()
+    };
+    while !cmsgh.is_null() {
+        let mut cmsgdatalen = 0usize;
+        let cmsg_status = get_cmsg_data_len(msg, cmsgh, &mut cmsgdatalen);
+        if cmsg_status < 0 {
+            return (result, AncillaryDataStatus::Malformed);
+        }
+        // SAFETY: status 0 or 1 means `CMSG_DATA` and `cmsgdatalen` bytes lie
+        // in the control buffer, and the header fields are readable.
+        let (level, kind, data) = unsafe {
+            let src = libc::CMSG_DATA(cmsgh);
+            (
+                (*cmsgh).cmsg_level,
+                (*cmsgh).cmsg_type,
+                core::slice::from_raw_parts(src, cmsgdatalen).to_vec(),
+            )
+        };
+        result.push(AncillaryMessage { level, kind, data });
+        if cmsg_status != 0 {
+            return (result, AncillaryDataStatus::Truncated);
+        }
+        // SAFETY: `cmsgh` came from `CMSG_FIRSTHDR`/`CMSG_NXTHDR` on `msg`.
+        cmsgh = unsafe { libc::CMSG_NXTHDR(msg, cmsgh) };
+    }
+    (result, AncillaryDataStatus::Complete)
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+pub fn pack_ancillary_messages(
+    cmsgs: &[(i32, i32, &[u8])],
+) -> Result<ControlBuffer, AncillaryPackError> {
     use core::{mem, ptr};
 
-    if cmsgs.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let capacity = cmsgs
+    let controllen = cmsgs
         .iter()
         .map(|(_, _, buf)| buf.len())
         .try_fold(0usize, |sum, len| {
             let space = checked_cmsg_space(len).ok_or(AncillaryPackError::ItemTooLarge)?;
-            usize::checked_add(sum, space).ok_or(AncillaryPackError::TooMuchData)
+            match usize::checked_add(sum, space) {
+                Some(next) if next <= SOCKLEN_T_LIMIT => Ok(next),
+                _ => Err(AncillaryPackError::TooMuchData),
+            }
         })?;
 
-    let mut cmsg_buffer = vec![0u8; capacity];
-    let mut mhdr = unsafe { mem::zeroed::<libc::msghdr>() };
-    mhdr.msg_control = cmsg_buffer.as_mut_ptr().cast();
-    mhdr.msg_controllen = capacity as _;
+    let mut control_buf = ControlBuffer::new(controllen).ok_or(AncillaryPackError::TooMuchData)?;
 
-    let mut pmhdr: *mut libc::cmsghdr = unsafe { libc::CMSG_FIRSTHDR(&mhdr) };
-    for (lvl, typ, data) in cmsgs {
-        if pmhdr.is_null() {
-            return Err(AncillaryPackError::UnexpectedNullHeader);
+    // SAFETY: `msghdr` is a POD of pointers and integers; zero is a valid bit pattern.
+    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
+    msg.msg_control = control_buf.as_mut_ptr().cast();
+    msg.msg_controllen = controllen as _;
+
+    let mut cmsgh: *mut libc::cmsghdr = ptr::null_mut();
+    for (i, (lvl, typ, data)) in cmsgs.iter().enumerate() {
+        // SAFETY: `msg.msg_control` points at `control_buf`'s aligned, zeroed
+        // storage of `msg.msg_controllen` bytes. After the first header,
+        // `cmsgh` is a previous CMSG_* result in that buffer; remaining
+        // bytes stay zero so CMSG_NXTHDR can inspect the next header.
+        cmsgh = unsafe {
+            if i == 0 {
+                libc::CMSG_FIRSTHDR(&msg)
+            } else {
+                libc::CMSG_NXTHDR(&msg, cmsgh)
+            }
+        };
+        if cmsgh.is_null() {
+            return Err(if i == 0 {
+                AncillaryPackError::UnexpectedNullFirstHeader
+            } else {
+                AncillaryPackError::UnexpectedNullNextHeader
+            });
         }
-        let cmsg_len = checked_cmsg_len(data.len()).ok_or(AncillaryPackError::ItemTooLarge)?;
+        let msg_len = checked_cmsg_len(data.len()).ok_or(AncillaryPackError::ItemSizeOutOfRange)?;
+        let enough_space = if cmsg_min_space(&msg, cmsgh, msg_len) {
+            // SAFETY: `cmsg_min_space` confirmed `cmsgh` lies in the control
+            // buffer with room for the `cmsg_len` field.
+            unsafe {
+                #[allow(
+                    clippy::unnecessary_cast,
+                    reason = "cmsg_len is not usize on all platforms"
+                )]
+                {
+                    (*cmsgh).cmsg_len = msg_len as _;
+                }
+            }
+            let mut space = 0usize;
+            get_cmsg_data_space(&msg, cmsgh, &mut space) && space >= data.len()
+        } else {
+            false
+        };
+        if !enough_space {
+            return Err(AncillaryPackError::DoesNotFit);
+        }
+        // SAFETY: `enough_space` means the header and `data.len()` payload
+        // bytes fit in the control buffer. `CMSG_DATA` yields the payload
+        // pointer for this header.
         unsafe {
-            (*pmhdr).cmsg_level = *lvl;
-            (*pmhdr).cmsg_type = *typ;
-            (*pmhdr).cmsg_len = cmsg_len as _;
-            ptr::copy_nonoverlapping(data.as_ptr(), libc::CMSG_DATA(pmhdr), data.len());
-            pmhdr = libc::CMSG_NXTHDR(&mhdr, pmhdr);
+            (*cmsgh).cmsg_level = *lvl;
+            (*cmsgh).cmsg_type = *typ;
+            ptr::copy_nonoverlapping(data.as_ptr(), libc::CMSG_DATA(cmsgh), data.len());
         }
     }
 
-    Ok(cmsg_buffer)
+    Ok(control_buf)
 }
 
+#[cfg(test)]
 #[cfg(all(unix, not(target_os = "redox")))]
-pub fn parse_ancillary_messages(control: &[u8]) -> Vec<AncillaryMessage> {
-    use core::mem;
+mod ancillary_parse_tests {
+    use super::{
+        AncillaryDataStatus, ControlBuffer, checked_cmsg_len, pack_ancillary_messages,
+        parse_ancillary_from_msg, recvmsg,
+    };
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-    if control.is_empty() {
-        return Vec::new();
+    fn msghdr_for_control(control: &ControlBuffer) -> libc::msghdr {
+        // SAFETY: `msghdr` is a POD of pointers and integers.
+        let mut msg = unsafe { core::mem::zeroed::<libc::msghdr>() };
+        msg.msg_control = control.as_ptr() as *mut _;
+        msg.msg_controllen = control.len() as _;
+        msg
     }
 
-    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
-    msg.msg_control = control.as_ptr() as *mut _;
-    msg.msg_controllen = control.len() as _;
-
-    let ctrl_buf = msg.msg_control as *const u8;
-    let ctrl_end = unsafe { ctrl_buf.add(msg.msg_controllen as _) };
-
-    let mut result = Vec::new();
-    let mut cmsg: *mut libc::cmsghdr = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    while !cmsg.is_null() {
-        let cmsg_ref = unsafe { &*cmsg };
-        let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
-        let data_len_from_cmsg = cmsg_ref.cmsg_len as usize - (data_ptr as usize - cmsg as usize);
-        let available = ctrl_end as usize - data_ptr as usize;
-        let data_len = data_len_from_cmsg.min(available);
-        let data = unsafe { core::slice::from_raw_parts(data_ptr, data_len) };
-        result.push(AncillaryMessage {
-            level: cmsg_ref.cmsg_level,
-            kind: cmsg_ref.cmsg_type,
-            data: data.to_vec(),
-        });
-        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    #[test]
+    fn parses_packed_messages_from_msghdr() {
+        let packed = pack_ancillary_messages(&[
+            (1, 2, b"".as_slice()),
+            (7, 8, b"abc".as_slice()),
+            (9, 10, b"z".as_slice()),
+        ])
+        .unwrap();
+        let msg = msghdr_for_control(&packed);
+        let (messages, status) = parse_ancillary_from_msg(&msg);
+        assert_eq!(status, AncillaryDataStatus::Complete);
+        assert_eq!(messages.len(), 3);
+        assert_eq!((messages[0].level, messages[0].kind), (1, 2));
+        assert!(messages[0].data.is_empty());
+        assert_eq!((messages[1].level, messages[1].kind), (7, 8));
+        assert_eq!(messages[1].data.as_slice(), b"abc");
+        assert_eq!((messages[2].level, messages[2].kind), (9, 10));
+        assert_eq!(messages[2].data.as_slice(), b"z");
     }
 
-    result
+    #[test]
+    fn truncated_payload_returns_truncated() {
+        let packed = pack_ancillary_messages(&[(1, 2, b"abcdef".as_slice())]).unwrap();
+        let data_offset = checked_cmsg_len(0).unwrap();
+        let mut msg = msghdr_for_control(&packed);
+        msg.msg_controllen = (data_offset + 2) as _;
+        let (messages, status) = parse_ancillary_from_msg(&msg);
+        assert_eq!(status, AncillaryDataStatus::Truncated);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].data.as_slice(), b"ab");
+    }
+
+    #[test]
+    fn undersized_cmsg_len_returns_malformed() {
+        let mut packed = pack_ancillary_messages(&[(1, 2, b"x".as_slice())]).unwrap();
+        // SAFETY: `msghdr` is a POD of pointers and integers.
+        let mut msg = unsafe { core::mem::zeroed::<libc::msghdr>() };
+        msg.msg_control = packed.as_mut_ptr().cast();
+        msg.msg_controllen = packed.len() as _;
+        // SAFETY: `CMSG_FIRSTHDR` returns the packed header in `packed`.
+        let cmsgh = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        assert!(!cmsgh.is_null());
+        // SAFETY: `cmsgh` is the aligned first header in `packed`.
+        unsafe {
+            (*cmsgh).cmsg_len = 1;
+        }
+        let (messages, status) = parse_ancillary_from_msg(&msg);
+        assert_eq!(status, AncillaryDataStatus::Malformed);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn recvmsg_round_trips_scm_rights() {
+        let mut pair = [0i32; 2];
+        // SAFETY: `pair` has room for two descriptors.
+        let rc =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        // SAFETY: `socketpair` filled both slots with owned descriptors.
+        let send = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+        let recv = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+
+        let mut payload = [0i32; 2];
+        // SAFETY: `payload` has room for the read and write ends.
+        let rc = unsafe { libc::pipe(payload.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        // SAFETY: `pipe` filled both slots with owned descriptors.
+        let pipe_r = unsafe { OwnedFd::from_raw_fd(payload[0]) };
+        let pipe_w = unsafe { OwnedFd::from_raw_fd(payload[1]) };
+
+        let fd_bytes = pipe_r.as_raw_fd().to_ne_bytes();
+        let packed =
+            pack_ancillary_messages(&[(libc::SOL_SOCKET, libc::SCM_RIGHTS, fd_bytes.as_slice())])
+                .unwrap();
+
+        let mut iov_buf = *b"x";
+        let mut iov = [libc::iovec {
+            iov_base: iov_buf.as_mut_ptr().cast(),
+            iov_len: 1,
+        }];
+        // SAFETY: `msghdr` is a POD of pointers and integers.
+        let mut msg = unsafe { core::mem::zeroed::<libc::msghdr>() };
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 1;
+        msg.msg_control = packed.as_ptr() as *mut _;
+        msg.msg_controllen = packed.len() as _;
+        // SAFETY: `iov` and `packed` live until `sendmsg` returns.
+        let n = unsafe { libc::sendmsg(send.as_raw_fd(), &msg, 0) };
+        assert!(n >= 0);
+
+        let result = recvmsg(recv.as_fd(), 16, packed.len() + 64, 0).unwrap();
+        assert_eq!(result.data.as_slice(), b"x");
+        assert_eq!(result.ancdata_status, AncillaryDataStatus::Complete);
+        assert_eq!(result.ancdata.len(), 1);
+        assert_eq!(result.ancdata[0].level, libc::SOL_SOCKET);
+        assert_eq!(result.ancdata[0].kind, libc::SCM_RIGHTS);
+        let received = i32::from_ne_bytes(result.ancdata[0].data[..4].try_into().unwrap());
+        assert!(received >= 0);
+        // SAFETY: recvmsg transferred this descriptor.
+        drop(unsafe { OwnedFd::from_raw_fd(received) });
+        drop(pipe_w);
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(unix, not(target_os = "redox")))]
+mod ancillary_pack_tests {
+    use super::{
+        AncillaryDataStatus, ControlBuffer, pack_ancillary_messages, parse_ancillary_from_msg,
+    };
+
+    #[test]
+    fn packs_messages_aligned_and_round_trips() {
+        let packed = pack_ancillary_messages(&[
+            (1, 2, b"".as_slice()),
+            (7, 8, b"abc".as_slice()),
+            (9, 10, b"z".as_slice()),
+        ])
+        .unwrap();
+        assert!((packed.as_ptr() as usize).is_multiple_of(16));
+        // SAFETY: `msghdr` is a POD of pointers and integers.
+        let mut msg = unsafe { core::mem::zeroed::<libc::msghdr>() };
+        msg.msg_control = packed.as_ptr() as *mut _;
+        msg.msg_controllen = packed.len() as _;
+        let (messages, status) = parse_ancillary_from_msg(&msg);
+        assert_eq!(status, AncillaryDataStatus::Complete);
+        assert_eq!(messages.len(), 3);
+        assert_eq!((messages[0].level, messages[0].kind), (1, 2));
+        assert!(messages[0].data.is_empty());
+        assert_eq!((messages[1].level, messages[1].kind), (7, 8));
+        assert_eq!(messages[1].data.as_slice(), b"abc");
+        assert_eq!((messages[2].level, messages[2].kind), (9, 10));
+        assert_eq!(messages[2].data.as_slice(), b"z");
+    }
+
+    #[test]
+    fn pack_empty_input_is_empty() {
+        let packed = pack_ancillary_messages(&[]).unwrap();
+        assert!(packed.is_empty());
+    }
+
+    #[test]
+    fn control_buffer_rejects_overflow_len() {
+        assert!(ControlBuffer::new(usize::MAX).is_none());
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod sendmsg_afalg_tests {
+    use super::pack_sendmsg_afalg;
+
+    #[test]
+    fn packs_op_iv_and_assoc_headers() {
+        let iv = b"iviv";
+        let mut packed = pack_sendmsg_afalg(1, Some(iv.as_slice()), Some(4)).unwrap();
+        // SAFETY: `msghdr` is a POD of pointers and integers.
+        let mut msg = unsafe { core::mem::zeroed::<libc::msghdr>() };
+        msg.msg_control = packed.as_mut_ptr().cast();
+        msg.msg_controllen = packed.len() as _;
+        // SAFETY: `packed` is an aligned, zeroed control buffer.
+        let first = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        assert!(!first.is_null());
+        // SAFETY: `first` is the OP header in `packed`.
+        unsafe {
+            assert_eq!((*first).cmsg_level, libc::SOL_ALG);
+            assert_eq!((*first).cmsg_type, libc::ALG_SET_OP);
+            assert_eq!((*first).cmsg_len, libc::CMSG_LEN(4) as _);
+            assert_eq!(libc::CMSG_DATA(first).cast::<u32>().read(), 1);
+        }
+        // SAFETY: `first` is a CMSG header in `packed`.
+        let iv_hdr = unsafe { libc::CMSG_NXTHDR(&msg, first) };
+        assert!(!iv_hdr.is_null());
+        let iv_payload = core::mem::size_of::<u32>() + iv.len();
+        // SAFETY: `iv_hdr` is the IV header in `packed`.
+        unsafe {
+            assert_eq!((*iv_hdr).cmsg_type, libc::ALG_SET_IV);
+            assert_eq!((*iv_hdr).cmsg_len, libc::CMSG_SPACE(iv_payload as _) as _);
+            assert_eq!(
+                libc::CMSG_DATA(iv_hdr).cast::<u32>().read(),
+                iv.len() as u32
+            );
+        }
+        // SAFETY: `iv_hdr` is a CMSG header in `packed`.
+        let assoc = unsafe { libc::CMSG_NXTHDR(&msg, iv_hdr) };
+        assert!(!assoc.is_null());
+        // SAFETY: `assoc` is the assoclen header in `packed`.
+        unsafe {
+            assert_eq!((*assoc).cmsg_type, libc::ALG_SET_AEAD_ASSOCLEN);
+            assert_eq!((*assoc).cmsg_len, libc::CMSG_LEN(4) as _);
+            assert_eq!(libc::CMSG_DATA(assoc).cast::<u32>().read(), 4);
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
@@ -1019,6 +1467,7 @@ pub fn recvmsg(
     Ok(RecvMsgResult {
         data,
         ancdata: result.ancdata,
+        ancdata_status: result.ancdata_status,
         msg_flags: result.msg_flags,
         address: result.address,
     })
@@ -1049,11 +1498,8 @@ pub fn recvmsg_into(
             .collect::<Vec<_>>();
         &mut multiple
     };
-    // CMSG_* requires aligned headers; initialize padding before exposing bytes.
-    let mut anc_buf = vec![
-        MaybeUninit::<libc::cmsghdr>::zeroed();
-        ancbufsize.div_ceil(core::mem::size_of::<libc::cmsghdr>())
-    ];
+    let mut anc_buf = ControlBuffer::new(ancbufsize)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
     let mut addr_storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_name = (&mut addr_storage as *mut libc::sockaddr_storage).cast();
@@ -1078,13 +1524,7 @@ pub fn recvmsg_into(
     // SAFETY: all iovecs refer to disjoint writable slices; the control and address
     // buffers are aligned and live until the syscall returns.
     let ret = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut msg, flags) }.check_libc_neg()?;
-    let control = unsafe {
-        core::slice::from_raw_parts(
-            anc_buf.as_ptr().cast::<u8>(),
-            (msg.msg_controllen as usize).min(ancbufsize),
-        )
-    };
-    let ancdata = parse_ancillary_messages(control);
+    let (ancdata, ancdata_status) = parse_ancillary_from_msg(&msg);
     let address = if msg.msg_namelen > 0 {
         let storage = unsafe {
             core::mem::transmute::<libc::sockaddr_storage, SocketAddressBytes>(addr_storage)
@@ -1099,90 +1539,97 @@ pub fn recvmsg_into(
     Ok(RecvMsgIntoResult {
         bytes_read: ret as usize,
         ancdata,
+        ancdata_status,
         msg_flags: msg.msg_flags,
         address,
     })
 }
 
+/// Build the AF_ALG control buffer: OP, then optional IV, then optional assoclen.
 #[cfg(target_os = "linux")]
-pub fn sendmsg_afalg(
-    fd: BorrowedFd<'_>,
-    buffers: &[io::IoSlice<'_>],
+pub fn pack_sendmsg_afalg(
     op: u32,
     iv: Option<&[u8]>,
     assoclen: Option<u32>,
-    flags: i32,
-) -> io::Result<usize> {
-    let mut control_buf = Vec::new();
+) -> Result<ControlBuffer, AfAlgControlError> {
+    use core::mem;
 
-    {
-        let op_bytes = op.to_ne_bytes();
-        let space = unsafe { libc::CMSG_SPACE(core::mem::size_of::<u32>() as u32) } as usize;
-        let old_len = control_buf.len();
-        control_buf.resize(old_len + space, 0u8);
+    // SAFETY: `CMSG_SPACE` is a length macro over integer fields.
+    let word_space = unsafe { libc::CMSG_SPACE(4) } as usize;
+    let mut controllen = word_space;
+    if let Some(iv) = iv {
+        let iv_payload = mem::size_of::<u32>()
+            .checked_add(iv.len())
+            .ok_or(AfAlgControlError::NoMemory)?;
+        // SAFETY: `CMSG_SPACE` is a length macro over integer fields.
+        let iv_space = unsafe { libc::CMSG_SPACE(iv_payload as _) } as usize;
+        controllen = controllen
+            .checked_add(iv_space)
+            .ok_or(AfAlgControlError::NoMemory)?;
+    }
+    if assoclen.is_some() {
+        controllen = controllen
+            .checked_add(word_space)
+            .ok_or(AfAlgControlError::NoMemory)?;
+    }
 
-        let cmsg = control_buf[old_len..].as_mut_ptr() as *mut libc::cmsghdr;
+    let mut control_buf = ControlBuffer::new(controllen).ok_or(AfAlgControlError::NoMemory)?;
+
+    // SAFETY: `msghdr` is a POD of pointers and integers; zero is a valid bit pattern.
+    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
+    msg.msg_control = control_buf.as_mut_ptr().cast();
+    msg.msg_controllen = controllen as _;
+
+    // SAFETY: `msg.msg_control` points at `control_buf`'s aligned, zeroed
+    // storage of `msg.msg_controllen` bytes.
+    let mut header = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    if header.is_null() {
+        return Err(AfAlgControlError::UnexpectedNullFirstHeader);
+    }
+    // SAFETY: `CMSG_FIRSTHDR` returned a header in the zeroed control buffer.
+    unsafe {
+        (*header).cmsg_level = libc::SOL_ALG;
+        (*header).cmsg_type = libc::ALG_SET_OP;
+        (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+        libc::CMSG_DATA(header).cast::<u32>().write(op);
+    }
+
+    if let Some(iv) = iv {
+        // SAFETY: `header` is a previous CMSG_* result in the zeroed buffer.
+        header = unsafe { libc::CMSG_NXTHDR(&msg, header) };
+        if header.is_null() {
+            return Err(AfAlgControlError::UnexpectedNullNextHeaderIv);
+        }
+        let iv_payload = mem::size_of::<u32>()
+            .checked_add(iv.len())
+            .ok_or(AfAlgControlError::NoMemory)?;
+        // SAFETY: `CMSG_NXTHDR` returned the IV header in the control buffer.
         unsafe {
-            (*cmsg).cmsg_len = libc::CMSG_LEN(core::mem::size_of::<u32>() as u32) as _;
-            (*cmsg).cmsg_level = libc::SOL_ALG;
-            (*cmsg).cmsg_type = libc::ALG_SET_OP;
-            let data = libc::CMSG_DATA(cmsg);
-            core::ptr::copy_nonoverlapping(op_bytes.as_ptr(), data, op_bytes.len());
+            (*header).cmsg_level = libc::SOL_ALG;
+            (*header).cmsg_type = libc::ALG_SET_IV;
+            (*header).cmsg_len = libc::CMSG_SPACE(iv_payload as _) as _;
+            let data = libc::CMSG_DATA(header);
+            data.cast::<u32>().write(iv.len() as u32);
+            core::ptr::copy_nonoverlapping(iv.as_ptr(), data.add(mem::size_of::<u32>()), iv.len());
         }
     }
 
-    if let Some(iv_bytes) = iv {
-        let iv_struct_size = 4 + iv_bytes.len();
-        let space = unsafe { libc::CMSG_SPACE(iv_struct_size as u32) } as usize;
-        let old_len = control_buf.len();
-        control_buf.resize(old_len + space, 0u8);
-
-        let cmsg = control_buf[old_len..].as_mut_ptr() as *mut libc::cmsghdr;
+    if let Some(assoclen) = assoclen {
+        // SAFETY: `header` is a previous CMSG_* result in the zeroed buffer.
+        header = unsafe { libc::CMSG_NXTHDR(&msg, header) };
+        if header.is_null() {
+            return Err(AfAlgControlError::UnexpectedNullNextHeaderAssoc);
+        }
+        // SAFETY: `CMSG_NXTHDR` returned the assoclen header in the control buffer.
         unsafe {
-            (*cmsg).cmsg_len = libc::CMSG_LEN(iv_struct_size as u32) as _;
-            (*cmsg).cmsg_level = libc::SOL_ALG;
-            (*cmsg).cmsg_type = libc::ALG_SET_IV;
-            let data = libc::CMSG_DATA(cmsg);
-            let ivlen = (iv_bytes.len() as u32).to_ne_bytes();
-            core::ptr::copy_nonoverlapping(ivlen.as_ptr(), data, 4);
-            core::ptr::copy_nonoverlapping(iv_bytes.as_ptr(), data.add(4), iv_bytes.len());
+            (*header).cmsg_level = libc::SOL_ALG;
+            (*header).cmsg_type = libc::ALG_SET_AEAD_ASSOCLEN;
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            libc::CMSG_DATA(header).cast::<u32>().write(assoclen);
         }
     }
 
-    if let Some(assoclen_val) = assoclen {
-        let assoclen_bytes = assoclen_val.to_ne_bytes();
-        let space = unsafe { libc::CMSG_SPACE(core::mem::size_of::<u32>() as u32) } as usize;
-        let old_len = control_buf.len();
-        control_buf.resize(old_len + space, 0u8);
-
-        let cmsg = control_buf[old_len..].as_mut_ptr() as *mut libc::cmsghdr;
-        unsafe {
-            (*cmsg).cmsg_len = libc::CMSG_LEN(core::mem::size_of::<u32>() as u32) as _;
-            (*cmsg).cmsg_level = libc::SOL_ALG;
-            (*cmsg).cmsg_type = libc::ALG_SET_AEAD_ASSOCLEN;
-            let data = libc::CMSG_DATA(cmsg);
-            core::ptr::copy_nonoverlapping(assoclen_bytes.as_ptr(), data, assoclen_bytes.len());
-        }
-    }
-
-    let iovecs: Vec<libc::iovec> = buffers
-        .iter()
-        .map(|buf| libc::iovec {
-            iov_base: buf.as_ptr() as *mut _,
-            iov_len: buf.len(),
-        })
-        .collect();
-
-    let mut msghdr: libc::msghdr = unsafe { core::mem::zeroed() };
-    msghdr.msg_iov = iovecs.as_ptr() as *mut _;
-    msghdr.msg_iovlen = iovecs.len() as _;
-    if !control_buf.is_empty() {
-        msghdr.msg_control = control_buf.as_mut_ptr() as *mut _;
-        msghdr.msg_controllen = control_buf.len() as _;
-    }
-
-    let ret = unsafe { libc::sendmsg(fd.as_raw_fd(), &msghdr, flags) }.check_libc_neg()?;
-    Ok(ret as usize)
+    Ok(control_buf)
 }
 
 #[cfg(windows)]

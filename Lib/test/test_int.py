@@ -2,11 +2,7 @@ import sys
 import time
 
 import unittest
-# TODO: RUSTPYTHON
-# This is one of the tests that we run on wasi. `unittest.mock` requires `_socket`
-# which we don't have on wasi (yet). Also, every test here the needs `unittest.mock`
-# is cpython specifc, so this import is redundent anyway.
-# from unittest import mock
+from unittest import mock
 from test import support
 from test.support.numbers import (
     VALID_UNDERSCORE_LITERALS,
@@ -586,10 +582,7 @@ class IntStrDigitLimitsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             str(i)
 
-    @unittest.expectedFailureIf(
-        not hasattr(time, "get_clock_info"),
-        "TODO: RUSTPYTHON; time.get_clock_info is not available on wasm",
-    )
+    @unittest.expectedFailureIf(not hasattr(time, "get_clock_info"), "TODO: RUSTPYTHON; time.get_clock_info is not available on wasm")
     def test_denial_of_service_prevented_int_to_str(self):
         """Regression test: ensure we fail before performing O(N**2) work."""
         maxdigits = sys.get_int_max_str_digits()
@@ -817,7 +810,7 @@ class PyLongModuleTests(unittest.TestCase):
 
     @support.cpython_only  # tests implementation details of CPython.
     @unittest.skipUnless(_pylong, "_pylong module required")
-    #@mock.patch.object(_pylong, "int_to_decimal_string") # NOTE(RUSTPYTHON): See comment at top of file
+    @mock.patch.object(_pylong, "int_to_decimal_string")
     def test_pylong_misbehavior_error_path_to_str(
             self, mock_int_to_str):
         with support.adjust_int_max_str_digits(20_000):
@@ -833,7 +826,7 @@ class PyLongModuleTests(unittest.TestCase):
 
     @support.cpython_only  # tests implementation details of CPython.
     @unittest.skipUnless(_pylong, "_pylong module required")
-    #@mock.patch.object(_pylong, "int_from_string") # NOTE(RUSTPYTHON): See comment at top of file
+    @mock.patch.object(_pylong, "int_from_string")
     def test_pylong_misbehavior_error_path_from_str(
             self, mock_int_from_str):
         big_value = '7'*19_999

@@ -4,9 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
-import os
 import pathlib
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,14 +12,16 @@ from unittest.mock import patch
 
 from update_lib.cmd_migrate import (
     _preserve_block,
-    copy_selected_assignments,
     main,
+    migrate_new_file,
     migrate_package,
     patch_directory,
     patch_file,
     patch_single_content,
-    remove_canonical_files,
+    retire_legacy_paths,
 )
+from update_lib.cmd_todo import get_original_files, get_untracked_files
+from update_lib.file_utils import compare_paths
 from update_lib.patch_spec import (
     CANONICAL_LOAD_TESTS,
     COMMENT,
@@ -34,231 +34,228 @@ from update_lib.patch_spec import (
 )
 
 
-class TestSelectedAssignments(unittest.TestCase):
-    names = ["_available", "requires_available", "requires_unavailable"]
-    exports = names[1:]
-    imports = "import os\nimport unittest\n\n"
-    export_line = '    "requires_available", "requires_unavailable",\n'
-    block = (
-        "_available = hasattr(os, 'geteuid') and os.geteuid() == 0\n"
-        'requires_available = unittest.skipUnless(_available, "needs privilege")\n'
-        'requires_unavailable = unittest.skipIf(_available, "needs no privilege")\n\n\n'
-    )
-    source = (
-        imports
-        + '__all__ = [\n    "existing",\n'
-        + export_line
-        + "]\n\n\n"
-        + block
-        + "STATUS = 1\n"
-    )
-    destination = (
-        imports
-        + '__all__ = [\n    "existing",\n]\n\n\ndef legacy():\n    return "keep π"\n\n\nSTATUS = 1\n'
+class TestNewFileAdaptations(unittest.TestCase):
+    canonical = (
+        "import ctypes\n"
+        "api = ctypes.pythonapi.example\n"
+        "class Example:\n"
+        "    def test_api(self):\n"
+        "        assert api() == 1\n"
     )
 
-    def test_canonical_bytes_and_unrelated_helpers_are_preserved(self):
-        result = copy_selected_assignments(
-            self.source, self.destination, self.names, self.exports
-        )
-        self.assertEqual(
-            result,
-            self.destination.replace(
-                "__all__ = [\n", "__all__ = [\n" + self.export_line
-            ).replace("STATUS = 1\n", self.block + "STATUS = 1\n"),
-        )
-
-    def test_missing_ambiguous_and_noncontiguous_assignments_are_rejected(self):
-        for source in (
-            self.source.replace("_available =", "_other ="),
-            self.source + "_available = False\n",
-            self.source + "def requires_available(): pass\n",
-            self.source + "import other as requires_unavailable\n",
-            self.source.replace(
-                "requires_available =", "unselected = 0\nrequires_available ="
-            ),
-            self.source.replace("_available =", "unselected = 0; _available =", 1),
-            self.source.replace("STATUS = 1", ""),
-        ):
-            with self.subTest(source=source), self.assertRaises(ValueError):
-                copy_selected_assignments(
-                    source, self.destination, self.names, self.exports
-                )
-
-    def test_existing_bindings_dependencies_and_anchor_fail_closed(self):
-        for destination in (
-            self.destination + "_available = False\n",
-            self.destination + "def requires_available(): pass\n",
-            self.destination + "import other as requires_unavailable\n",
-            self.destination.replace("import os\n", ""),
-            self.destination.replace("import os\n", "import os as other\n"),
-            self.destination.replace("import os\n", "") + "import os\n",
-            self.destination.replace("STATUS = 1", "STATUS = 2"),
-            self.destination + "STATUS = 1\n",
-        ):
-            with self.subTest(destination=destination), self.assertRaises(ValueError):
-                copy_selected_assignments(
-                    self.source, destination, self.names, self.exports
-                )
-
-    def test_invalid_exports_are_rejected(self):
-        for source, destination, exports in (
-            (self.source, self.destination, self.exports + self.exports),
-            (self.source, self.destination, ["unselected"]),
-            (self.source, self.destination, list(reversed(self.exports))),
-            (self.source, self.destination, self.exports[:1]),
-            (
-                self.source,
-                self.destination.replace('"existing"', '"requires_available"'),
-                self.exports,
-            ),
-            (self.source.replace(self.export_line, ""), self.destination, self.exports),
-            (
-                self.source,
-                self.destination.replace('[\n    "existing",\n]', '("existing",)'),
-                self.exports,
-            ),
-            (self.source.replace('"existing"', "3"), self.destination, self.exports),
-            (self.source, self.destination.replace('"existing"', "3"), self.exports),
-        ):
-            with self.subTest(exports=exports), self.assertRaises(ValueError):
-                copy_selected_assignments(source, destination, self.names, exports)
-
-    def test_dependency_rebinding_deletion_and_builtin_shadowing_are_rejected(self):
-        for binding in (
-            "os = replacement",
-            "del os",
-            "import other as os",
-            "hasattr = replacement",
-            "del hasattr",
-            "if condition:\n    unittest = replacement",
-        ):
-            for source_side in (False, True):
-                source, destination = self.source, self.destination
-                if source_side:
-                    source = source.replace("__all__ = [", binding + "\n__all__ = [")
-                else:
-                    destination = destination.replace(
-                        "__all__ = [", binding + "\n__all__ = ["
-                    )
-                with (
-                    self.subTest(binding=binding, source_side=source_side),
-                    self.assertRaisesRegex(ValueError, "Ambiguous dependency binding"),
-                ):
-                    copy_selected_assignments(
-                        source, destination, self.names, self.exports
-                    )
-
-    def test_decorated_and_partial_line_anchors_are_rejected(self):
-        for replacement in (
-            "@decorator\ndef anchor(): pass",
-            "STATUS = 1; other = 2",
-            "other = 2; STATUS = 1",
-        ):
-            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
-                copy_selected_assignments(
-                    self.source.replace("STATUS = 1", replacement),
-                    self.destination.replace("STATUS = 1", replacement),
-                    self.names,
-                    self.exports,
-                )
-
-    def test_wildcard_import_dependencies_are_rejected(self):
-        for source, destination in (
-            ("from other import *\n" + self.source, self.destination),
-            (self.source, "from other import *\n" + self.destination),
-        ):
-            with self.assertRaisesRegex(ValueError, "Wildcard import"):
-                copy_selected_assignments(source, destination, self.names, self.exports)
-
-    def test_cli_hash_pins_scope_and_receipt(self):
-        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
-            source = pathlib.Path("canonical/Lib/example.py")
-            target = pathlib.Path("Lib/example.py")
+    @contextlib.contextmanager
+    def files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "cpython/Lib/test/test_example.py"
             source.parent.mkdir(parents=True)
-            target.parent.mkdir(parents=True)
-            source.write_text(self.source)
-            target.write_text(self.destination)
-            args = [
-                str(source),
-                "--assignments",
-                *self.names,
-                "--exports",
-                *self.exports,
-                "--source-sha256",
-                hashlib.sha256(source.read_bytes()).hexdigest(),
-                "--destination-sha256",
-                "0" * 64,
-            ]
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(main(args), 1)
-                self.assertEqual(main([str(source), "--assignments", *self.names]), 1)
-            self.assertEqual(target.read_text(), self.destination)
-            args[-1] = hashlib.sha256(target.read_bytes()).hexdigest()
-            with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(main(args), 0)
-            self.assertIn('"destination_after_sha256"', output.getvalue())
-            self.assertIn(self.block, target.read_text())
-            for path in (
-                "canonical/Lib/example.txt",
-                "canonical/Lib/../outside.py",
+            source.write_text(self.canonical)
+            repository = root / "rustpython"
+            target = repository / "Lib/test/test_example.py"
+            document = {
+                "target": "Lib/test/test_example.py",
+                "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "blocks": [
+                    [
+                        "api = ctypes.pythonapi.example",
+                        "api = getattr(ctypes.pythonapi, 'example')",
+                    ]
+                ],
+            }
+            with patch(
+                "update_lib.cmd_migrate.__file__",
+                str(repository / "scripts/update_lib/cmd_migrate.py"),
             ):
-                with contextlib.redirect_stderr(io.StringIO()):
-                    self.assertEqual(main([path, *args[1:]]), 1)
+                yield source, target, document
 
-    def test_selective_mode_rejects_existing_modes_before_reading_metadata(self):
-        for mode in ("--patches", "--legacy-map"):
-            with contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(
-                    main(
-                        [
-                            "missing/Lib/example.py",
-                            "--assignments",
-                            *self.names,
-                            mode,
-                            "missing-metadata.json",
-                        ]
-                    ),
-                    1,
-                )
-            self.assertIn("cannot combine", errors.getvalue())
-            with contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(
-                    main(
-                        [
-                            "missing/Lib/example.py",
-                            "--exports",
-                            *self.exports,
-                            mode,
-                            "missing-metadata.json",
-                        ]
-                    ),
-                    1,
-                )
-            self.assertIn("require --assignments", errors.getvalue())
+    def test_new_file_and_import_binding_scope(self):
+        with self.files() as (source, target, document):
+            document["blocks"].append(["import ctypes", "import ctypes\nimport sys"])
+            migrate_new_file(source, document)
+            self.assertEqual(
+                target.read_text(),
+                self.canonical.replace(
+                    "import ctypes", "import ctypes\nimport sys"
+                ).replace(
+                    "ctypes.pythonapi.example", "getattr(ctypes.pythonapi, 'example')"
+                ),
+            )
+            self.assertEqual(source.read_text(), self.canonical)
 
-    def test_default_syntax_error_behavior_is_unchanged(self):
-        with patch(
-            "update_lib.cmd_migrate.patch_file", side_effect=SyntaxError("invalid")
-        ):
-            with self.assertRaises(SyntaxError):
-                main(["missing/Lib/example.py"])
-        with patch(
-            "update_lib.cmd_migrate.migrate_selected_assignments",
-            side_effect=SyntaxError("invalid"),
-        ):
-            with contextlib.redirect_stderr(io.StringIO()) as errors:
+    def test_cli_is_explicit_and_existing_target_is_never_overwritten(self):
+        with self.files() as (source, target, document):
+            metadata = source.parent / "adapters.json"
+            metadata.write_text(json.dumps(document))
+            self.assertEqual(
+                main([str(source), "--new-file-adaptations", str(metadata)]), 0
+            )
+            previous = target.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    main([str(source), "--new-file-adaptations", str(metadata)]), 1
+                )
                 self.assertEqual(
                     main(
                         [
-                            "missing/Lib/example.py",
-                            "--assignments",
-                            *self.names,
+                            str(source),
+                            "--new-file-adaptations",
+                            str(metadata),
+                            "--patches",
+                            str(metadata),
                         ]
                     ),
                     1,
                 )
-            self.assertIn("invalid", errors.getvalue())
+            self.assertEqual(target.read_bytes(), previous)
+
+    def test_hash_path_schema_and_block_validation_before_write(self):
+        for mutation in (
+            {"source_sha256": "0" * 64},
+            {"target": "Lib/test/other.py"},
+            {"target": "Lib/test/../test_example.py"},
+            {"target": "/Lib/test/test_example.py"},
+            {"target": "Lib\\test\\test_example.py"},
+            {"target": "Lib//test/test_example.py"},
+            {"unexpected": True},
+            {"blocks": []},
+            {"blocks": [["", "x"]]},
+            {"blocks": [["not present", "x"]]},
+            {"blocks": [["api", "x"]]},
+            {
+                "blocks": [
+                    ["import ctypes", "import sys"],
+                    ["import ctypes", "import os"],
+                ]
+            },
+            {"blocks": [["import ctypes", "import sys"], ["ctypes\napi", "sys\napi"]]},
+            {"blocks": [["api = ctypes.pythonapi.example", "api = ("]]},
+        ):
+            with (
+                self.subTest(mutation=mutation),
+                self.files() as (source, target, document),
+            ):
+                document.update(mutation)
+                with self.assertRaises(ValueError):
+                    migrate_new_file(source, document)
+                self.assertFalse(target.exists())
+
+    def test_class_assertion_binding_target_and_statement_order_are_protected(self):
+        for old, new in (
+            ("assert api() == 1", "assert api() == 2"),
+            ("class Example", "class Different"),
+            ("api = ctypes.pythonapi.example", "other = ctypes.pythonapi.example"),
+            ("import ctypes", "import ctypes\nraise RuntimeError"),
+            ("class Example:", "@unittest.skip('unsupported')\nclass Example:"),
+        ):
+            with self.subTest(old=old), self.files() as (source, target, document):
+                document["blocks"] = [[old, new]]
+                with self.assertRaisesRegex(ValueError, "only imports and bindings"):
+                    migrate_new_file(source, document)
+                self.assertFalse(target.exists())
+
+    def test_symlink_source_and_destination_parent_are_rejected(self):
+        with self.files() as (source, target, document):
+            original = source.with_name("original.py")
+            source.rename(original)
+            source.symlink_to(original)
+            with self.assertRaises(ValueError):
+                migrate_new_file(source, document)
+            self.assertFalse(target.exists())
+        with self.files() as (source, target, document):
+            target.parent.parent.parent.mkdir(parents=True)
+            outside = source.parent / "outside"
+            outside.mkdir()
+            target.parent.parent.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                migrate_new_file(source, document)
+            self.assertEqual(list(outside.iterdir()), [])
+
+
+class TestRetireLegacyPaths(unittest.TestCase):
+    @contextlib.contextmanager
+    def trees(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "cpython" / "Lib" / "test"
+            source.mkdir(parents=True)
+            local = root / "rustpython"
+            (local / "Lib" / "test").mkdir(parents=True)
+            with contextlib.chdir(local):
+                yield source
+
+    def test_flat_map_retires_only_explicit_paths_without_parsing(self):
+        with self.trees() as source:
+            mapping = {}
+            for name, content in (
+                ("bad.py", b"invalid syntax !"),
+                ("data.bin", b"\xff\x00"),
+            ):
+                (source / "new").mkdir(exist_ok=True)
+                (source / "new" / name).write_bytes(content)
+                Path("Lib/test/new").mkdir(exist_ok=True)
+                Path("Lib/test/new", name).write_bytes(content)
+                Path("Lib/test", name).write_bytes(content)
+                mapping[f"Lib/test/{name}"] = f"Lib/test/new/{name}"
+            Path("Lib/test/removed.py").write_text("old = True\n")
+            mapping["Lib/test/removed.py"] = None
+            Path("Lib/test/original.py").write_text("preserve = True\n")
+            Path("map.json").write_text(json.dumps(mapping))
+
+            self.assertEqual(main([str(source), "--legacy-map", "map.json"]), 0)
+
+            for old in mapping:
+                self.assertFalse(Path(old).exists())
+            self.assertEqual(
+                Path("Lib/test/original.py").read_text(), "preserve = True\n"
+            )
+            self.assertEqual(Path("Lib/test/new/data.bin").read_bytes(), b"\xff\x00")
+            self.assertEqual(
+                Path("Lib/test/new/bad.py").read_bytes(), b"invalid syntax !"
+            )
+
+    def test_late_missing_or_adapted_replacement_preserves_all_legacy_files(self):
+        for replacement in (None, b"local adaptation"):
+            with self.subTest(replacement=replacement), self.trees() as source:
+                Path("Lib/test/first.py").write_text("first")
+                Path("Lib/test/second.py").write_text("second")
+                (source / "new.py").write_bytes(b"canonical")
+                if replacement is not None:
+                    Path("Lib/test/new.py").write_bytes(replacement)
+                with self.assertRaisesRegex(ValueError, "Replacement is not canonical"):
+                    retire_legacy_paths(
+                        source,
+                        {
+                            "Lib/test/first.py": None,
+                            "Lib/test/second.py": "Lib/test/new.py",
+                        },
+                    )
+                self.assertTrue(Path("Lib/test/first.py").exists())
+                self.assertTrue(Path("Lib/test/second.py").exists())
+
+    def test_file_still_upstream_is_not_retired(self):
+        with self.trees() as source:
+            (source / "active.py").write_text("active")
+            Path("Lib/test/active.py").write_text("active")
+            with self.assertRaisesRegex(ValueError, "upstream-absent"):
+                retire_legacy_paths(source, {"Lib/test/active.py": None})
+            self.assertTrue(Path("Lib/test/active.py").exists())
+
+    def test_outside_paths_and_missing_source_are_rejected(self):
+        with self.trees() as source:
+            Path("Lib/test/removed.py").write_text("preserve")
+            for name in ("outside.py", "Lib/../outside.py", "/tmp/outside.py"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    retire_legacy_paths(source, {name: None})
+            for missing in (
+                source / "missing",
+                source.parent.parent / "missing/Lib/test",
+            ):
+                with (
+                    self.subTest(missing=missing),
+                    self.assertRaisesRegex(ValueError, "Canonical Lib"),
+                ):
+                    retire_legacy_paths(missing, {"Lib/test/removed.py": None})
+                self.assertEqual(Path("Lib/test/removed.py").read_text(), "preserve")
 
 
 class TestPatchSingleContent(unittest.TestCase):
@@ -337,6 +334,71 @@ class TestPatchSingleContent(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid Python"):
                     patch_file(source, target, verbose=False, patches_document=document)
                 self.assertEqual(target.read_text(), "x = 'a'\n")
+
+    def test_nested_doctest_skip_requires_reviewed_block(self):
+        canonical_prompt = "    >>> f()  # doctest: +NORMALIZE_WHITESPACE\n"
+        local_prompt = (
+            "    >>> # TODO: RUSTPYTHON; known local difference\n"
+            "    >>> f()  # doctest: +NORMALIZE_WHITESPACE +SKIP\n"
+        )
+        canonical = (
+            'def example():\n    """Example.\n'
+            + canonical_prompt
+            + '    expected output\n    """\n'
+        )
+        local = canonical.replace(canonical_prompt, local_prompt)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, target = root / "canonical.py", root / "Lib/example.py"
+            target.parent.mkdir()
+            source.write_text(canonical)
+            target.write_text(local)
+            with patch(
+                "update_lib.cmd_migrate.__file__",
+                str(root / "scripts/update_lib/cmd_migrate.py"),
+            ):
+                with self.assertRaisesRegex(ValueError, "require reviewed blocks"):
+                    patch_file(source, target, verbose=False)
+                self.assertEqual(target.read_text(), local)
+                patch_file(
+                    source,
+                    target,
+                    verbose=False,
+                    patches_document={
+                        "target": "Lib/example.py",
+                        "patches": {},
+                        "blocks": [[canonical_prompt, local_prompt]],
+                    },
+                )
+                self.assertEqual(target.read_text(), local)
+
+                document = {
+                    "target": "Lib/example.py",
+                    "patches": {},
+                    "retire_doctest_skips": [local_prompt.rstrip("\n")],
+                }
+                for retirements in (
+                    ["different"],
+                    document["retire_doctest_skips"] * 2,
+                ):
+                    with (
+                        self.subTest(retirements=retirements),
+                        self.assertRaisesRegex(
+                            ValueError, "all matching existing prompts"
+                        ),
+                    ):
+                        patch_file(
+                            source,
+                            target,
+                            verbose=False,
+                            patches_document={
+                                **document,
+                                "retire_doctest_skips": retirements,
+                            },
+                        )
+                    self.assertEqual(target.read_text(), local)
+                patch_file(source, target, verbose=False, patches_document=document)
+                self.assertEqual(target.read_text(), canonical)
 
     def migrate_doctest(self, selection=None, explicit=False):
         old = '''"""
@@ -554,6 +616,41 @@ class TestPatchDirectory(unittest.TestCase):
                 patch_directory(source, target, verbose=False)
                 self.assertEqual((target / "empty.py").read_bytes(), b"")
 
+    def test_preserves_identical_invalid_python_fixture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, target = Path(temporary) / "source", Path(temporary) / "target"
+            source.mkdir()
+            target.mkdir()
+            invalid = b"def invalid(\r\n"
+            for directory in (source, target):
+                (directory / "negative.py").write_bytes(invalid)
+            (source / "normal.py").write_text("x = 2\n")
+            (target / "normal.py").write_text("x = 1\n")
+
+            patch_directory(source, target, verbose=False)
+
+            self.assertEqual((target / "negative.py").read_bytes(), invalid)
+            self.assertEqual((target / "normal.py").read_text(), "x = 2\n")
+
+    def test_changed_invalid_python_prevents_directory_writes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, target = Path(temporary) / "source", Path(temporary) / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "a_normal.py").write_text("x = 2\n")
+            (source / "b_asset").write_bytes(b"new")
+            (source / "c_negative.py").write_text("def invalid(a\n")
+            (target / "a_normal.py").write_text("x = 1\n")
+            (target / "b_asset").write_bytes(b"old")
+            (target / "c_negative.py").write_text("def invalid(b\n")
+
+            with self.assertRaises(SyntaxError):
+                patch_directory(source, target, verbose=False)
+
+            self.assertEqual((target / "a_normal.py").read_text(), "x = 1\n")
+            self.assertEqual((target / "b_asset").read_bytes(), b"old")
+            self.assertEqual((target / "c_negative.py").read_text(), "def invalid(b\n")
+
     def test_excludes_cache_directories_but_preserves_canonical_assets(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -745,15 +842,77 @@ class MarkerOverrideTests(unittest.TestCase):
             with self.subTest(markers=markers), self.assertRaises(ValueError):
                 select_remaining_patches(current, document, Path(document["target"]))
 
+    def test_cli_narrows_unconditional_failure(self):
+        def narrow(document):
+            document["patches"]["Example"]["test_known"] = [
+                {
+                    "ut_method": "expectedFailureIf",
+                    "cond": "MS_WINDOWS",
+                    "reason": "old failure",
+                }
+            ]
+
+        status, result = self.invoke(narrow)
+        self.assertEqual(status, 0)
+        self.assertIn(
+            'unittest.expectedFailureIf(MS_WINDOWS, "TODO: RUSTPYTHON; old failure")',
+            result,
+        )
+        self.assertIn('unittest.skip("TODO: RUSTPYTHON; retained guard")', result)
+        self.assertIn("self.assertEqual(1, 1)", result)
+
+    def test_narrowing_preserves_reason_order_and_existing_targets(self):
+        failure = PatchSpec(UtMethod.ExpectedFailure, reason="known failure")
+        narrowed = failure._replace(
+            ut_method=UtMethod.ExpectedFailureIf, cond="MS_WINDOWS"
+        )
+        success = PatchSpec(UtMethod.ExpectedSuccess, reason="known success")
+        current = {"Example": {"test_known": [failure, success]}}
+        for markers in (
+            [narrowed, success, narrowed],
+            [narrowed._replace(reason="changed"), success],
+            [success, narrowed],
+            [narrowed._replace(ut_method=UtMethod.SkipIf), success],
+            [narrowed._replace(ut_method=UtMethod.ExpectedSuccess), success],
+            [narrowed._replace(cond=None), success],
+        ):
+            document = {
+                "target": "Lib/test/test_example.py",
+                "patches": patches_to_json({"Example": {"test_known": markers}}),
+            }
+            with self.subTest(markers=markers), self.assertRaises(ValueError):
+                select_remaining_patches(current, document, Path(document["target"]))
+
+        document["patches"] = patches_to_json({"Example": {"test_new": [narrowed]}})
+        with self.assertRaises(ValueError):
+            select_remaining_patches(current, document, Path(document["target"]))
+
+    def test_conditional_failure_cannot_be_broadened_or_changed(self):
+        conditional = PatchSpec(UtMethod.ExpectedFailureIf, cond="MS_WINDOWS")
+        current = {"Example": {"test_known": [conditional]}}
+        for marker in (
+            conditional._replace(ut_method=UtMethod.ExpectedFailure, cond=None),
+            conditional._replace(cond="True"),
+            conditional._replace(cond="not MS_WINDOWS"),
+        ):
+            document = {
+                "target": "Lib/test/test_example.py",
+                "patches": patches_to_json({"Example": {"test_known": [marker]}}),
+            }
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                select_remaining_patches(current, document, Path(document["target"]))
+
 
 class ConditionalMarkerOverrideTests(unittest.TestCase):
     decorator = (
         '    @unittest.expectedFailureIf(not support.is_android, "TODO: RUSTPYTHON")\n'
     )
 
-    def fixture(self):
+    def fixture(self, decorator=None):
+        if decorator is None:
+            decorator = self.decorator
         old = OVERRIDE_CLEAN.replace(
-            "    def test_known", self.decorator + "    def test_known"
+            "    def test_known", decorator + "    def test_known"
         )
         current = extract_patches(old)
         document = {
@@ -763,7 +922,7 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
                 {
                     "class": "Example",
                     "method": "test_known",
-                    "decorator": self.decorator,
+                    "decorator": decorator,
                 }
             ],
         }
@@ -816,18 +975,179 @@ class ConditionalMarkerOverrideTests(unittest.TestCase):
                     current = extract_patches(old)
                 self.select(old, current, document)
 
-    def test_other_guards_and_original_source_required(self):
-        for replacement in ("skipIf", "expectedFailureIfWindows"):
-            old, current, document = self.fixture()
-            old = old.replace("expectedFailureIf", replacement)
-            document["retire_conditional"][0]["decorator"] = self.decorator.replace(
-                "expectedFailureIf", replacement
-            )
-            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
-                self.select(old, extract_patches(old), document)
-        old, current, document = self.fixture()
+    def test_original_source_required(self):
+        _, current, document = self.fixture()
         with self.assertRaises(ValueError):
             self.select(None, current, document)
+
+    def test_platform_guards_require_exact_authorization(self):
+        for guard in (
+            '    @unittest.skipIf(not available, "TODO: RUSTPYTHON; local guard")\n',
+            '    @unittest.expectedFailureIfWindows("TODO: RUSTPYTHON")\n',
+        ):
+            old, current, document = self.fixture(guard)
+            with self.subTest(decorator=guard):
+                self.assertEqual(self.select(old, current, document), {})
+                for change in ("wrong_text", "missing", "retained"):
+                    old, current, document = self.fixture(guard)
+                    if change == "wrong_text":
+                        document["retire_conditional"][0]["decorator"] = guard.replace(
+                            '"', "'"
+                        )
+                    elif change == "missing":
+                        del document["retire_conditional"]
+                    else:
+                        document["patches"] = patches_to_json(current)
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        self.select(old, current, document)
+
+    def test_platform_guard_retirement_rejects_malformed_calls(self):
+        for guard in (
+            '    @unittest.skipIf("TODO: RUSTPYTHON")\n',
+            '    @unittest.skipIf("TODO: RUSTPYTHON", some_reason)\n',
+            '    @unittest.expectedFailureIfWindows(available, "TODO: RUSTPYTHON")\n',
+            '    @unittest.expectedFailureIfWindows(*("TODO: RUSTPYTHON",))\n',
+        ):
+            old, current, document = self.fixture(guard)
+            with self.subTest(decorator=guard), self.assertRaises(ValueError):
+                self.select(old, current, document)
+
+    def test_explicit_skip_retirement_preserves_other_markers(self):
+        decorator = '    @unittest.skip("TODO: RUSTPYTHON; known limitation")\n'
+        old = OVERRIDE_OLD.replace(
+            "    @unittest.expectedFailure  # TODO: RUSTPYTHON; old failure\n",
+            decorator,
+        )
+
+        def authorize(document):
+            document["retire_conditional"] = [
+                {
+                    "class": "Example",
+                    "method": "test_known",
+                    "decorator": decorator,
+                }
+            ]
+
+        with patch(__name__ + ".OVERRIDE_OLD", old):
+            status, result = MarkerOverrideTests().invoke(authorize)
+            self.assertEqual(status, 0)
+            self.assertNotIn("known limitation", result)
+            self.assertIn('unittest.skip("TODO: RUSTPYTHON; retained guard")', result)
+            status, result = MarkerOverrideTests().invoke()
+            self.assertEqual(status, 1)
+            self.assertEqual(result, old)
+
+    def test_explicit_expected_success_retirement_restores_inherited_test(self):
+        decorator = "    @unittest.expectedSuccess  # TODO: RUSTPYTHON\n"
+        canonical = OVERRIDE_CLEAN + "\nclass Child(Example):\n    pass\n"
+        old = OVERRIDE_OLD + (
+            "\nclass Child(Example):\n" + decorator + "    def test_known(self):\n"
+            "        return super().test_known()\n"
+        )
+
+        def remove_wrapper(document):
+            del document["patches"]["Child"]
+
+        def authorize(document):
+            remove_wrapper(document)
+            document["retire_conditional"] = [
+                {
+                    "class": "Child",
+                    "method": "test_known",
+                    "decorator": decorator,
+                }
+            ]
+
+        with (
+            patch(__name__ + ".OVERRIDE_CLEAN", canonical),
+            patch(__name__ + ".OVERRIDE_OLD", old),
+        ):
+            self.assertEqual(MarkerOverrideTests().invoke(remove_wrapper), (1, old))
+            status, result = MarkerOverrideTests().invoke(authorize)
+        self.assertEqual(status, 0)
+        self.assertIn('unittest.skip("TODO: RUSTPYTHON; retained guard")', result)
+        self.assertTrue(result.endswith("\nclass Child(Example):\n    pass\n"))
+        self.assertNotIn("expectedSuccess", result)
+
+    def test_skip_retirement_fails_closed(self):
+        self.decorator = '    @unittest.skip("TODO: RUSTPYTHON; known limitation")\n'
+        for change in (
+            "text",
+            "duplicate",
+            "retained",
+            "duplicate_source",
+        ):
+            old, current, document = self.fixture()
+            if change == "text":
+                document["retire_conditional"][0]["decorator"] = self.decorator.replace(
+                    '"', "'"
+                )
+            elif change == "duplicate":
+                document["retire_conditional"] *= 2
+            elif change == "retained":
+                document["patches"] = patches_to_json(current)
+            elif change == "duplicate_source":
+                old = old.replace(self.decorator, self.decorator * 2)
+                current = extract_patches(old)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.select(old, current, document)
+
+    def test_cli_exact_class_and_method_retirement(self):
+        class_guard = '@unittest.skip("TODO: RUSTPYTHON; class guard")\n'
+        method_guard = (
+            '    @unittest.skipUnless(available, "TODO: RUSTPYTHON; method guard")\n'
+        )
+        old = OVERRIDE_OLD.replace("class Example(", class_guard + "class Example(")
+        old = old.replace(
+            "    @unittest.expectedFailure  # TODO: RUSTPYTHON; old failure\n",
+            method_guard,
+        )
+
+        def authorize(document):
+            del document["patches"]["Example"]["__self__"]
+            document["retire_conditional"] = [
+                {"class": "Example", "method": "__self__", "decorator": class_guard},
+                {"class": "Example", "method": "test_known", "decorator": method_guard},
+            ]
+
+        with patch(__name__ + ".OVERRIDE_OLD", old):
+            status, result = MarkerOverrideTests().invoke(override=False)
+            self.assertEqual(status, 0)
+            self.assertIn(class_guard, result)
+            self.assertIn(method_guard, result)
+            status, result = MarkerOverrideTests().invoke(authorize)
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                result,
+                OVERRIDE_CLEAN.replace(
+                    "    def test_guarded",
+                    '    @unittest.skip("TODO: RUSTPYTHON; retained guard")\n'
+                    "    def test_guarded",
+                ),
+            )
+            status, result = MarkerOverrideTests().invoke()
+            self.assertEqual((status, result), (1, old))
+
+    def test_class_retirement_fails_closed_on_ambiguity_or_wrong_target(self):
+        guard = '@unittest.skip("TODO: RUSTPYTHON; class guard")\n'
+        old = OVERRIDE_CLEAN.replace("class Example(", guard + "class Example(")
+        document = {
+            "target": "Lib/test/test_example.py",
+            "patches": {},
+            "retire_conditional": [
+                {"class": "Example", "method": "__self__", "decorator": guard}
+            ],
+        }
+        for ambiguous in (
+            old.replace(guard, guard * 2),
+            old + "\nclass Example: pass\n",
+            old + "\n    def __self__(self): pass\n",
+        ):
+            with self.subTest(source=ambiguous), self.assertRaises(ValueError):
+                self.select(ambiguous, extract_patches(ambiguous), document)
+        document["retire_conditional"][0]["method"] = "test_known"
+        with self.assertRaises(ValueError):
+            self.select(old, extract_patches(old), document)
 
     def test_cli_conditional_retirement_preserves_remaining_markers(self):
         old = OVERRIDE_OLD.replace(
@@ -1057,267 +1377,57 @@ class TestMigratePackage(unittest.TestCase):
         self.assert_rejected()
 
 
-class TestCanonicalRemovals(unittest.TestCase):
+class TestCacheInventory(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.source = self.root / "canonical/Lib/test/test_example"
-        self.target = self.root / "local/Lib/test/test_example"
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = pathlib.Path(temporary)
+        self.cpython = self.root / "cpython"
+        self.source = self.cpython / "Lib"
+        self.destination = self.root / "Lib"
         self.source.mkdir(parents=True)
-        self.target.mkdir(parents=True)
-        (self.source / "__init__.py").write_bytes(b"")
-        self.git("init", "-q")
-        self.git("add", ".")
-        self.git("commit", "-qm", "canonical test fixture")
-        self.document = {
-            "source": {
-                "path": "Lib/test/test_example",
-                "commit": self.git("rev-parse", "HEAD"),
-                "tree": self.git("rev-parse", "HEAD:Lib/test/test_example"),
-            },
-            "removals": {},
-        }
-        for name, data in (("a.py", b"old\n"), ("data/z.bin", b"\x00\xff")):
-            path = self.target / name
-            path.parent.mkdir(exist_ok=True)
-            path.write_bytes(data)
-            self.document["removals"][name] = {
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "upstream_commit": "1" * 40,
-            }
-        self.manifest = self.root / "removals.json"
+        self.destination.mkdir()
 
-    def git(self, *args):
-        return subprocess.check_output(
-            ["git", "-C", str(self.source.parents[2]), *args],
-            env={
-                **os.environ,
-                "GIT_AUTHOR_NAME": "Fixture",
-                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
-                "GIT_COMMITTER_NAME": "Fixture",
-                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
-            },
-            text=True,
-        ).strip()
+    def write(self, root, relative, content=b"fixture"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
 
-    def run_removal(self, dry_run=False):
-        self.manifest.write_text(json.dumps(self.document))
-        with (
-            contextlib.chdir(self.target.parents[2]),
-            contextlib.redirect_stdout(io.StringIO()),
+    def test_ignore_only_cache_directories_in_upstream_inventory(self):
+        for relative in (
+            "__pycache__/module.cpython-315.pyc",
+            "assets/__pycache__/nested.cpython-315.pyc",
+            "assets/files/__pycache__",
+            "assets/fixture.pyc",
+            "test/test_example.py",
         ):
-            return remove_canonical_files(self.source, self.manifest, dry_run=dry_run)
-
-    def test_dry_run_explicit_scope_receipt_and_idempotence(self):
-        (self.target / "unselected").write_text("keep")
-        for dry_run, expected in (
-            (True, "would_remove"),
-            (False, "removed"),
-            (False, "already_absent"),
-        ):
-            receipt = self.run_removal(dry_run)
-            self.assertEqual(receipt["source"], self.document["source"])
-            self.assertEqual(
-                {v["status"] for v in receipt["removals"].values()}, {expected}
-            )
-            self.assertEqual((self.target / "a.py").exists(), dry_run)
-            self.assertEqual((self.target / "unselected").read_text(), "keep")
-
-    def test_junction_components_reject_the_whole_batch(self):
-        before = {
-            name: (self.target / name).read_bytes()
-            for name in self.document["removals"]
-        }
-        for junction in (
-            self.source,
-            self.source.parent,
-            self.source / "data",
-            self.target,
-            self.target.parent,
-            self.target / "data",
-        ):
-            for dry_run in (True, False):
-                with self.subTest(junction=junction, dry_run=dry_run):
-                    self.assertFalse(junction.is_symlink())
-                    with (
-                        patch.object(
-                            Path,
-                            "is_junction",
-                            autospec=True,
-                            side_effect=lambda path: path == junction,
-                        ),
-                        self.assertRaisesRegex(ValueError, "[Jj]unction"),
-                    ):
-                        self.run_removal(dry_run)
-                    self.assertEqual(
-                        {name: (self.target / name).read_bytes() for name in before},
-                        before,
-                    )
-
-    def test_junction_revalidation_prevents_partial_removal(self):
-        for junction in (self.target / "data", self.source / "data"):
-            checks = 0
-
-            def becomes_junction(path):
-                nonlocal checks
-                if path == junction:
-                    checks += 1
-                    return checks > 1
-                return False
-
-            with self.subTest(junction=junction):
-                with (
-                    patch.object(
-                        Path, "is_junction", autospec=True, side_effect=becomes_junction
-                    ),
-                    self.assertRaisesRegex(ValueError, "[Jj]unction"),
-                ):
-                    self.run_removal()
-                self.assertEqual(checks, 2)
-                self.assertEqual((self.target / "a.py").read_bytes(), b"old\n")
-                self.assertEqual((self.target / "data/z.bin").read_bytes(), b"\x00\xff")
-
-    def test_utf8_manifest_ignores_non_utf8_default_encoding(self):
-        name = "caf\u00e9.py"
-        target = self.target / name
-        target.write_bytes(b"old\n")
-        self.document["removals"][name] = dict(self.document["removals"]["a.py"])
-        self.manifest.write_bytes(
-            json.dumps(self.document, ensure_ascii=False).encode("utf-8")
+            self.write(self.source, relative)
+        self.write(self.destination, "assets/files/__pycache__/module.cpython-315.pyc")
+        expected = ["assets/files/__pycache__", "assets/fixture.pyc"]
+        self.assertEqual(
+            get_untracked_files(str(self.cpython), str(self.destination)),
+            [str(pathlib.Path(path)) for path in expected],
         )
-        with (
-            patch(
-                "pathlib.io.text_encoding",
-                side_effect=lambda encoding, *args: (
-                    "latin-1" if encoding is None else encoding
-                ),
-            ),
-            contextlib.chdir(self.target.parents[2]),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.assertNotEqual(
-                self.manifest.read_text(), self.manifest.read_text(encoding="utf-8")
-            )
-            for dry_run, expected in (
-                (True, "would_remove"),
-                (False, "removed"),
-                (False, "already_absent"),
-            ):
-                receipt = remove_canonical_files(
-                    self.source, self.manifest, dry_run=dry_run
-                )
-                self.assertEqual(
-                    set(receipt["removals"]), set(self.document["removals"])
-                )
-                self.assertEqual(receipt["removals"][name]["status"], expected)
-                self.assertEqual(target.exists(), dry_run)
 
-    def test_cli_dry_run_never_migrates_or_changes_destination_bytes(self):
-        def snapshot():
-            return {
-                p.relative_to(self.target): p.read_bytes()
-                for p in self.target.rglob("*")
-                if p.is_file()
-            }
+    def test_original_file_named_like_a_cache_is_not_ignored(self):
+        self.write(self.destination, "__pycache__")
+        self.write(self.source, "__pycache__/module.cpython-315.pyc")
+        self.assertEqual(
+            get_original_files(str(self.cpython), str(self.destination)),
+            ["__pycache__"],
+        )
 
-        before = snapshot()
-        self.manifest.write_text(json.dumps(self.document))
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(contextlib.chdir(self.target.parents[2]))
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            for name in (
-                "patch_file",
-                "patch_directory",
-                "migrate_package",
-                "migrate_selected_assignments",
-            ):
-                stack.enter_context(
-                    patch(
-                        f"update_lib.cmd_migrate.{name}",
-                        side_effect=AssertionError("Dry-run must not migrate"),
-                    )
-                )
-            self.assertEqual(
-                main(
-                    [
-                        str(self.source),
-                        "--canonical-removals",
-                        str(self.manifest),
-                        "--dry-run",
-                    ]
-                ),
-                0,
-            )
-        self.assertEqual(snapshot(), before)
-
-    def test_hash_customization_and_all_batch_preflight(self):
-        path = self.target / "data/z.bin"
-        for data, repin in ((b"changed", False), (b"# TODO: RUSTPYTHON", True)):
-            path.write_bytes(data)
-            if repin:
-                self.document["removals"]["data/z.bin"]["sha256"] = hashlib.sha256(
-                    data
-                ).hexdigest()
-            with self.assertRaises(ValueError):
-                self.run_removal()
-            self.assertEqual((self.target / "a.py").read_bytes(), b"old\n")
-
-    def test_canonical_source_identity_and_tracked_absence(self):
-        for key, value in (
-            ("commit", "0" * 40),
-            ("tree", "0" * 40),
-            ("path", "Lib/test/test_other"),
-        ):
-            old = self.document["source"][key]
-            self.document["source"][key] = value
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                self.run_removal()
-            self.document["source"][key] = old
-        (self.source / "__init__.py").unlink()
-        self.document["removals"]["__init__.py"] = self.document["removals"]["a.py"]
-        with self.assertRaisesRegex(ValueError, "still canonical"):
-            self.run_removal()
-        self.assertTrue((self.target / "a.py").exists())
-
-    def test_invalid_paths_symlinks_directories_and_empty_selection(self):
-        original = self.document["removals"]
-        for name in ("../a.py", "/a.py", "./a.py", "data//z.bin", "data\\z.bin"):
-            self.document["removals"] = {name: original["a.py"]}
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                self.run_removal()
-        self.document["removals"] = {}
-        with self.assertRaises(ValueError):
-            self.run_removal()
-        self.document["removals"] = original
-        target = self.target / "a.py"
-        target.unlink()
-        target.symlink_to(self.target / "data/z.bin")
-        with self.assertRaisesRegex(ValueError, "Symlink"):
-            self.run_removal()
-        target.unlink()
-        target.mkdir()
-        with self.assertRaisesRegex(ValueError, "regular file"):
-            self.run_removal()
-
-    def test_cli_refuses_combined_modes_and_duplicate_metadata(self):
-        for option in ("--patches", "--legacy-map", "--assignments"):
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            str(self.source),
-                            "--canonical-removals",
-                            "unused",
-                            option,
-                            "unused",
-                        ]
-                    ),
-                    1,
-                )
-        self.manifest.write_text('{"source": {}, "source": {}}')
-        with self.assertRaisesRegex(ValueError, "Duplicate"):
-            remove_canonical_files(self.source, self.manifest)
+    def test_directory_comparison_distinguishes_cache_and_fixture(self):
+        for root in (self.source, self.destination):
+            self.write(root, "package/__pycache__")
+        self.write(self.source, "__pycache__/module.cpython-315.pyc", b"old")
+        self.write(self.destination, "__pycache__/other.cpython-315.pyc", b"new")
+        self.assertTrue(compare_paths(self.source, self.destination))
+        (self.destination / "package/__pycache__").unlink()
+        self.assertFalse(compare_paths(self.source, self.destination))
+        self.write(self.destination, "package/__pycache__/module.cpython-315.pyc")
+        self.assertFalse(compare_paths(self.source, self.destination))
+        (self.source / "package/__pycache__").unlink()
+        self.assertTrue(compare_paths(self.source, self.destination))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ use crate::{
         wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
     },
     frame,
-    types::{Constructor, GetAttr, Representable},
+    types::{Constructor, GetAttr},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
@@ -25,23 +25,43 @@ fn split_parent(name: &Wtf8) -> Option<(&Wtf8, &Wtf8)> {
 }
 
 pub(crate) struct LazyImportsState {
-    pub(crate) modules: PyRef<PySet>,
+    modules: PyMutex<Option<PyRef<PySet>>>,
     pub(crate) default_callback: OnceCell<PyObjectRef>,
     pub(crate) all: AtomicBool,
     filter: PyMutex<Option<PyObjectRef>>,
     // Removed declarations must be dropped after releasing this lock.
-    pending: PyMutex<HashMap<Wtf8Buf, PendingChildren>>,
+    pending: PyMutex<Option<HashMap<Wtf8Buf, PendingChildren>>>,
 }
 
 impl LazyImportsState {
     pub(crate) fn new(ctx: &Context) -> Self {
         Self {
-            modules: PySet::default().into_ref(ctx),
+            modules: PyMutex::new(Some(PySet::default().into_ref(ctx))),
             default_callback: OnceCell::new(),
             all: AtomicBool::new(false),
             filter: PyMutex::default(),
-            pending: PyMutex::default(),
+            pending: PyMutex::new(Some(HashMap::new())),
         }
+    }
+
+    pub(crate) fn modules(&self) -> Option<PyRef<PySet>> {
+        self.modules.lock().clone()
+    }
+
+    pub(crate) fn discard_module(&self, name: PyStrRef, vm: &VirtualMachine) -> PyResult<()> {
+        if let Some(modules) = self.modules() {
+            modules.discard(name.into(), vm)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_bookkeeping(&self) {
+        // Detach each root before releasing its contents. Finalizers may use
+        // lazy imports again, and other Python references to the set stay valid.
+        let modules = self.modules.lock().take();
+        drop(modules);
+        let pending = self.pending.lock().take();
+        drop(pending);
     }
 
     pub(crate) fn filter(&self) -> Option<PyObjectRef> {
@@ -50,8 +70,7 @@ impl LazyImportsState {
 
     pub(crate) fn set_filter(&self, filter: Option<PyObjectRef>) {
         // A removed callable's finalizer can re-enter this API.
-        let old = core::mem::replace(&mut *self.filter.lock(), filter);
-        drop(old);
+        let _old = core::mem::replace(&mut *self.filter.lock(), filter);
     }
 
     fn register(
@@ -61,15 +80,22 @@ impl LazyImportsState {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let mut full = name.as_wtf8();
-        while let Some((parent, child)) = split_parent(full) {
+        let mut split = split_parent(full);
+        if split.is_none() || self.pending.lock().is_none() {
+            return Ok(());
+        }
+        while let Some((parent, child)) = split {
             let cached = raw_imported_module(&vm.ctx.new_str(full), vm)?;
             let value = if cached.as_ref().is_some_and(|value| !vm.is_none(value)) {
                 None
             } else {
                 source.map(ToOwned::to_owned)
             };
-            let replaced = {
+            let _replaced = {
                 let mut pending = self.pending.lock();
+                let Some(pending) = pending.as_mut() else {
+                    return Ok(());
+                };
                 let children = pending.entry(parent.to_owned()).or_default();
                 if source.is_some() {
                     children.insert(child.to_owned(), value)
@@ -78,8 +104,8 @@ impl LazyImportsState {
                     None
                 }
             };
-            drop(replaced);
             full = parent;
+            split = split_parent(full);
         }
         Ok(())
     }
@@ -192,8 +218,17 @@ impl PyLazyImport {
     }
 }
 
-#[pyclass(with(Constructor, GetAttr, Representable))]
+#[pyclass(with(Constructor, GetAttr), flags(IMMUTABLETYPE))]
 impl Py<PyLazyImport> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyLazyImport>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyLazyImport::repr_wtf8(zelf, vm)))
+    }
+
     /// Resolve this import and return its value without changing a containing dictionary.
     #[pymethod]
     fn resolve(&self, vm: &VirtualMachine) -> PyResult {
@@ -222,9 +257,9 @@ impl GetAttr for PyLazyImport {
     }
 }
 
-impl Representable for PyLazyImport {
-    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        Ok(wtf8_concat!("<lazy_import '", zelf.display_name(), "'>"))
+impl PyLazyImport {
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+        wtf8_concat!("<lazy_import '", zelf.display_name(), "'>")
     }
 }
 
@@ -426,7 +461,7 @@ pub(crate) fn is_resolving(deferred: &Py<PyLazyImport>, vm: &VirtualMachine) -> 
 }
 
 fn raw_imported_module(name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
-    let modules = vm.sys_module.dict().get_item("modules", vm)?;
+    let modules = vm.sys_modules();
     optional_item(&modules, name, vm)
 }
 
@@ -452,11 +487,8 @@ fn track_module(name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<Option<PyObje
     } else {
         module.as_ref().is_some_and(|module| !vm.is_none(module))
     };
-    if !loaded {
-        vm.state
-            .lazy_imports
-            .modules
-            .add(name.to_owned().into(), vm)?;
+    if !loaded && let Some(modules) = vm.state.lazy_imports.modules() {
+        modules.add(name.to_owned().into(), vm)?;
     }
     Ok(module)
 }
@@ -468,7 +500,7 @@ fn loaded_attr(
     vm: &VirtualMachine,
 ) -> PyResult<Option<PyObjectRef>> {
     let lookup = || -> PyResult<Option<PyObjectRef>> {
-        let modules = vm.sys_module.dict().get_item("modules", vm)?;
+        let modules = vm.sys_modules();
         let Some(module) = optional_item(&modules, name, vm)? else {
             return Ok(None);
         };
@@ -478,9 +510,7 @@ fn loaded_attr(
         if crate::import::is_module_initializing(module.as_object(), vm)? {
             return Ok(None);
         }
-        if !vm.sys_module.dict().get_item("modules", vm)?.is(&modules)
-            || !optional_item(&modules, name, vm)?.is_some_and(|m| m.is(module))
-        {
+        if !optional_item(&modules, name, vm)?.is_some_and(|m| m.is(module)) {
             return Ok(None);
         }
         Ok(module
@@ -523,7 +553,7 @@ fn add_declaration_context(
             {
                 return Ok(());
             }
-            exc.add_note(note, vm)
+            exc.add_note_str(note, vm)
         })();
         return;
     }
@@ -665,8 +695,7 @@ fn resolve_impl(
             drop(root_value);
             vm.state
                 .lazy_imports
-                .modules
-                .discard(vm.ctx.new_str(deferred.path()).into(), vm)?;
+                .discard_module(vm.ctx.new_str(deferred.path()), vm)?;
             Ok((value, imported_module))
         })();
         result.inspect_err(|exc| add_declaration_context(deferred, exc, vm))
@@ -737,7 +766,7 @@ pub(crate) fn resolved_dict_item(
     name: &Py<PyStr>,
     vm: &VirtualMachine,
 ) -> PyResult<Option<PyObjectRef>> {
-    let Some(value) = dict.get_item_opt(name, vm)? else {
+    let Some(value) = dict.inner_getitem_opt(name, vm)? else {
         return Ok(None);
     };
     if let Some(deferred) = value.downcast_ref_if_exact::<PyLazyImport>(vm) {
@@ -783,7 +812,8 @@ pub(crate) fn clear_submodule(name: &Py<PyStr>, bind: bool, vm: &VirtualMachine)
     if !state
         .pending
         .lock()
-        .get(parent_name)
+        .as_ref()
+        .and_then(|pending| pending.get(parent_name))
         .is_some_and(|children| children.contains_key(child))
     {
         return Ok(());
@@ -811,11 +841,14 @@ pub(crate) fn clear_submodule(name: &Py<PyStr>, bind: bool, vm: &VirtualMachine)
     {
         parent
             .dict()
-            .setdefault(vm.ctx.new_str(child).into(), value, vm)?;
+            .setdefault_value(vm.ctx.new_str(child).into(), value, vm)?;
     }
-    let removed = {
+    let _removed = {
         let mut pending = state.pending.lock();
-        if let Some(children) = pending.get_mut(parent_name) {
+        if let Some(children) = pending
+            .as_mut()
+            .and_then(|pending| pending.get_mut(parent_name))
+        {
             if initializing {
                 children.get_mut(child).and_then(Option::take)
             } else {
@@ -825,7 +858,6 @@ pub(crate) fn clear_submodule(name: &Py<PyStr>, bind: bool, vm: &VirtualMachine)
             None
         }
     };
-    drop(removed);
     Ok(())
 }
 
@@ -848,7 +880,8 @@ pub(crate) fn try_load_submodule(
         .lazy_imports
         .pending
         .lock()
-        .get(module_name)
+        .as_ref()
+        .and_then(|pending| pending.get(module_name))
         .and_then(|children| children.get(child).cloned());
     let Some(source) = source else {
         return Ok(None);
@@ -885,12 +918,13 @@ pub(crate) fn try_load_submodule(
                         .entries
                         .delete_if(vm, name, hash, |value| Ok(value.is(&loaded)))
                 });
-                let mut pending = vm.state.lazy_imports.pending.lock();
-                pending
-                    .entry(module_name.to_owned())
-                    .or_default()
-                    .entry(child.to_owned())
-                    .or_insert_with(|| source.clone());
+                if let Some(pending) = vm.state.lazy_imports.pending.lock().as_mut() {
+                    pending
+                        .entry(module_name.to_owned())
+                        .or_default()
+                        .entry(child.to_owned())
+                        .or_insert_with(|| source.clone());
+                }
             }
             crate::import::remove_importlib_frames(vm, &exc);
             return Err(exc);
@@ -906,14 +940,14 @@ pub(crate) fn try_load_submodule(
     };
     if !initializing {
         module.dict().set_item(name, imported.clone(), vm)?;
-        let removed = vm
+        let _removed = vm
             .state
             .lazy_imports
             .pending
             .lock()
-            .get_mut(module_name)
+            .as_mut()
+            .and_then(|pending| pending.get_mut(module_name))
             .and_then(|children| children.remove(child));
-        drop(removed);
     }
     Ok(Some(imported))
 }

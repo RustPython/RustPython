@@ -40,7 +40,7 @@ fn bench_cpython_code(b: &mut Bencher<'_>, source: &str) {
 fn bench_rustpython_code(b: &mut Bencher<'_>, name: &str, source: &str) {
     // NOTE: Take long time.
     let mut settings = Settings::default();
-    settings.path_list.push("Lib/".to_string());
+    settings.path_list.push("Lib/".into());
     settings.write_bytecode = false;
     settings.user_site_directory = false;
     // Pin the str/bytes hash secret so dict/set probe sequences (and thus
@@ -95,9 +95,14 @@ pub fn benchmark_file_parsing(
                 let builtins = pyo3::types::PyModule::import(py, "builtins")
                     .expect("Failed to import builtins");
                 let compile = builtins.getattr("compile").expect("no compile in builtins");
+                let ast = pyo3::types::PyModule::import(py, "ast").expect("Failed to import ast");
+                let only_ast: i32 = ast
+                    .getattr("PyCF_ONLY_AST")
+                    .and_then(|flag| flag.extract())
+                    .expect("no PyCF_ONLY_AST in ast");
                 b.iter(|| {
                     let x = compile
-                        .call1((contents, name, "exec"))
+                        .call1((contents, name, "exec", only_ast))
                         .expect("Failed to parse code");
                     black_box(x);
                 })

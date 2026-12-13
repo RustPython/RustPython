@@ -1,7 +1,6 @@
 use super::{
-    IterStatus, PositionIterInternal, PyBaseExceptionRef, PyFrozenSet, PyGenericAlias,
-    PyMappingProxy, PySet, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef, locked_step, set,
-    set::PySetInner,
+    PyBaseExceptionRef, PyFrozenSet, PyGenericAlias, PyMappingProxy, PySet, PyStr, PyStrRef,
+    PyTupleRef, PyType, PyTypeRef, set, set::PySetInner,
 };
 use crate::common::lock::LazyLock;
 use crate::object::{Traverse, TraverseFn};
@@ -20,7 +19,7 @@ use crate::{
     recursion::ReprGuard,
     types::{
         AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, DefaultConstructor,
-        Hashable, Initializer, IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+        Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -31,6 +30,7 @@ use core::ptr::NonNull;
 use rustpython_common::atomic::{Ordering, PyAtomic, Radium};
 use rustpython_common::lock::PyMutex;
 use rustpython_common::wtf8::Wtf8Buf;
+use rustpython_common::wtf8::wtf8_concat;
 
 pub(crate) type DictContentType = dict_inner::Dict;
 
@@ -39,24 +39,46 @@ pub(crate) fn key_hash<K: DictKey + ?Sized>(
     mapping_name: &str,
     vm: &VirtualMachine,
 ) -> PyResult<PyHash> {
-    match key.key_hash(vm) {
-        // Exact TypeError only: exception subclasses retain their identity.
-        Err(exc) if exc.class().is(vm.ctx.exceptions.type_error) => {
-            let name = key.to_pyobject(vm).class().fully_qualified_name(vm)?;
-            // Match BaseException_str without the diagnostic formatter's
-            // fallback: argument __str__/__repr__ failures must propagate.
-            let args = exc.args();
-            let message = match args.as_slice() {
-                [] => vm.ctx.empty_str.to_owned(),
-                [arg] => arg.str(vm)?,
-                _ => args.as_object().str(vm)?,
-            };
-            Err(vm.new_type_error(format!(
-                "cannot use '{name}' as a {mapping_name} key ({message})"
-            )))
+    key.key_hash(vm)
+        .map_err(|exc| contextualize_hash_error(key, mapping_name, "key", exc, vm))
+}
+
+pub(crate) fn contextualize_hash_error<K: DictKey + ?Sized>(
+    key: &K,
+    container: &str,
+    role: &str,
+    exc: PyBaseExceptionRef,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    let format_error = || -> PyResult<PyBaseExceptionRef> {
+        match exc {
+            // Exact TypeError only: exception subclasses retain their identity.
+            exc if exc.class().is(vm.ctx.exceptions.type_error) => {
+                let name = key.to_pyobject(vm).class().fully_qualified_name(vm)?;
+                // Match BaseException_str without the diagnostic formatter's
+                // fallback: argument __str__/__repr__ failures must propagate.
+                let args = exc.args();
+                let message = match args.as_slice() {
+                    [] => vm.ctx.empty_str.to_owned(),
+                    [arg] => arg.str(vm)?,
+                    _ => args.as_object().str(vm)?,
+                };
+                Ok(vm.new_type_error(wtf8_concat!(
+                    "cannot use '",
+                    name,
+                    "' as a ",
+                    container,
+                    " ",
+                    role,
+                    " (",
+                    message.as_wtf8(),
+                    ")"
+                )))
+            }
+            exc => Ok(exc),
         }
-        result => result,
-    }
+    };
+    format_error().unwrap_or_else(|exc| exc)
 }
 
 #[pyclass(module = false, name = "dict", unhashable = true, traverse = "manual")]
@@ -205,11 +227,15 @@ impl PyAnyDict {
         self.as_dict().is_empty()
     }
     pub fn copy_as_dict(&self, vm: &VirtualMachine) -> PyResult<PyDict> {
-        if self.is_empty() || self.uses_builtin_iter(vm) {
+        let size = self.size();
+        // Sparse copies go through merge, where equality between colliding
+        // keys remains observable. Dense native tables can be cloned directly.
+        if size.used == 0 || (self.uses_builtin_iter(vm) && size.used >= size.entries_size * 2 / 3)
+        {
             return Ok(self.as_dict().copy());
         }
         let copied = PyDict::default();
-        copied.merge_object(self.as_object().to_owned(), vm)?;
+        copied.merge_mapping(self.as_object().to_owned(), vm)?;
         Ok(copied)
     }
 
@@ -410,6 +436,22 @@ impl PyDict {
         mapping_name: &str,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
+        self.merge_arg(other, override_existing, mapping_name, true, vm)
+    }
+
+    // PyDict_Update accepts mappings, without dict.update's sequence fallback.
+    pub(crate) fn merge_mapping(&self, other: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        self.merge_arg(other, true, "dict", false, vm)
+    }
+
+    fn merge_arg(
+        &self,
+        other: PyObjectRef,
+        override_existing: bool,
+        mapping_name: &str,
+        allow_sequence: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         if let Some(other_dict) = PyAnyDict::from_object(&other)
             && other_dict.uses_builtin_iter(vm)
         {
@@ -419,14 +461,16 @@ impl PyDict {
         // Use get_attr to properly invoke __getattribute__ for proxy objects
         let keys_method = match other.get_attr(vm.ctx.intern_str("keys"), vm) {
             Ok(keys_method) => keys_method,
-            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
+            Err(e) if allow_sequence && e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
                 return self.merge_seq2(&other, override_existing, mapping_name, vm);
             }
             Err(e) => return Err(e),
         };
+        let keys_result = keys_method.call((), vm);
+        drop(keys_method);
         let keys = other.mapping_unchecked().collect_method_output(
             vm.ctx.intern_str("keys"),
-            keys_method.call((), vm)?,
+            keys_result?,
             vm,
         )?;
         let keys = PyIter::try_from_object(vm, keys)?;
@@ -437,9 +481,18 @@ impl PyDict {
                     continue;
                 }
             }
-            let value = other.get_item(&*key, vm)?;
-            let hash = key_hash(&*key, mapping_name, vm)?;
-            dict.insert(vm, &*key, hash, value)?;
+            let value = match other.get_item(&*key, vm) {
+                Ok(value) => value,
+                Err(exc) => {
+                    drop(keys);
+                    return Err(exc);
+                }
+            };
+            let outcome = key_hash(&*key, mapping_name, vm)
+                .and_then(|hash| dict.insert(vm, &*key, hash, value.clone()));
+            // Keep both owners until insertion returns, including on failure.
+            drop(key);
+            outcome?;
         }
         Ok(())
     }
@@ -562,18 +615,25 @@ impl PyDict {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let dict = &self.entries;
-        let dict_size = &dict_other.size();
+        let source_len = dict_other.__len__();
         let mut position = 0;
         while let Some((next, key, value, hash)) = dict_other.entries.next_entry_with_hash(position)
         {
             position = next;
-            if !override_existing && dict.contains(vm, &*key, hash)? {
-                continue;
+            let outcome: PyResult<()> = (|| {
+                if override_existing || !dict.contains(vm, &*key, hash)? {
+                    dict.insert(vm, &*key, hash, value.clone())?;
+                }
+                Ok(())
+            })();
+            // Release current references before checking mutations from
+            // comparisons or finalizers, including a skipped existing key.
+            drop(value);
+            drop(key);
+            outcome?;
+            if dict_other.__len__() != source_len {
+                return Err(vm.new_runtime_error("dict mutated during update"));
             }
-            dict.insert(vm, &*key, hash, value)?;
-        }
-        if dict_other.entries.has_changed_size(dict_size) {
-            return Err(vm.new_runtime_error("dict mutated during update"));
         }
         Ok(())
     }
@@ -609,17 +669,22 @@ impl PyDict {
         self.entries.insert(vm, key, hash, value)
     }
 
-    pub(crate) fn inner_delitem<K: DictKey + ?Sized>(
-        &self,
-        key: &K,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    pub fn inner_delitem<K: DictKey + ?Sized>(&self, key: &K, vm: &VirtualMachine) -> PyResult<()> {
         let hash = Self::hash_or_unhashable(key, vm)?;
         if self.entries.delete_if_exists(vm, key, hash)? {
             Ok(())
         } else {
             Err(vm.new_key_error(key.to_pyobject(vm)))
         }
+    }
+
+    pub(crate) fn inner_pop_item<K: DictKey + ?Sized>(
+        &self,
+        key: &K,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
+        let hash = Self::hash_or_unhashable(key, vm)?;
+        self.entries.remove_if_exists(vm, key, hash)
     }
 
     pub fn get_or_insert(
@@ -752,7 +817,7 @@ impl PyDict {
         self.inner_setitem(key, value, vm)
     }
 
-    pub(crate) fn setdefault(
+    pub(crate) fn setdefault_value(
         &self,
         key: PyObjectRef,
         default: PyObjectRef,
@@ -801,12 +866,20 @@ impl PyDict {
         Iterable,
         AsSequence,
         AsNumber,
-        AsMapping,
-        Representable
+        AsMapping
     ),
     flags(BASETYPE, MAPPING, _MATCH_SELF, DICT_SUBCLASS)
 )]
-impl PyDict {}
+impl PyDict {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+}
 
 #[pyclass]
 impl Py<PyDict> {
@@ -843,10 +916,10 @@ impl Py<PyDict> {
         Ok(found.unwrap_or_else(|| args.default.unwrap_or_else(|| vm.ctx.none())))
     }
 
-    #[pymethod(name = "setdefault")]
-    fn setdefault_py(&self, args: DictGetArgs, vm: &VirtualMachine) -> PyResult {
+    #[pymethod]
+    fn setdefault(&self, args: DictGetArgs, vm: &VirtualMachine) -> PyResult {
         let default = args.default.unwrap_or_else(|| vm.ctx.none());
-        self.setdefault(args.key, default, vm)
+        self.setdefault_value(args.key, default, vm)
     }
 
     #[pymethod]
@@ -1020,9 +1093,9 @@ impl Iterable for PyDict {
     }
 }
 
-impl Representable for PyDict {
+impl PyDict {
     #[inline]
-    fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    pub(crate) fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let s = if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
             let mut result = Wtf8Buf::from("{");
             let mut first = true;
@@ -1041,11 +1114,6 @@ impl Representable for PyDict {
             vm.ctx.intern_str("{...}").to_owned()
         };
         Ok(s)
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 
@@ -1136,19 +1204,6 @@ impl Py<PyDict> {
         self.entries.insert(vm, key, hash, value)
     }
 
-    pub(crate) fn del_item_known_hash(
-        &self,
-        key: &PyObject,
-        hash: crate::common::hash::PyHash,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        if self.entries.delete_if_exists(vm, key, hash)? {
-            Ok(())
-        } else {
-            Err(vm.new_key_error(key.to_owned()))
-        }
-    }
-
     pub(crate) fn contains_known_hash(
         &self,
         key: &PyObject,
@@ -1215,7 +1270,7 @@ impl Py<PyDict> {
         vm: &VirtualMachine,
     ) -> PyResult<Option<(PyObjectRef, Option<u16>)>> {
         if self.exact_dict(vm) {
-            if let Some(value) = self.entries.get_hint(vm, key, usize::from(hint))? {
+            if let Some(value) = self.entries.get_hint(key, usize::from(hint)) {
                 return Ok(Some((value, None)));
             }
             let hash = PyDict::hash_or_unhashable(key, vm)?;
@@ -1340,8 +1395,7 @@ impl Py<PyDict> {
         vm: &VirtualMachine,
     ) -> PyResult<Option<PyObjectRef>> {
         if self.exact_dict(vm) {
-            let hash = PyDict::hash_or_unhashable(key, vm)?;
-            self.entries.remove_if_exists(vm, key, hash)
+            self.inner_pop_item(key, vm)
         } else {
             let value = self.as_object().get_item(key, vm)?;
             self.as_object().del_item(key, vm)?;
@@ -1468,17 +1522,48 @@ impl Constructor for PyFrozenDict {
         Py,
         PyRef,
         Constructor,
-        Hashable,
         Comparable,
         Iterable,
         AsMapping,
         AsSequence,
-        AsNumber,
-        Representable
+        AsNumber
     ),
     flags(BASETYPE, MAPPING, _MATCH_SELF)
 )]
 impl PyFrozenDict {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = zelf.hash.load(Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
+        let mut position = 0;
+        while let Some((next, _key, value, key_hash)) =
+            zelf.dict.entries.next_entry_with_hash(position)
+        {
+            position = next;
+            // next_entry releases the table lock before invoking arbitrary Python __hash__.
+            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
+            hasher.add(pair_hash);
+        }
+        let result = hasher.finish();
+        zelf.hash.store(result, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __len__(&self) -> usize {
         self.dict.__len__()
     }
@@ -1486,8 +1571,7 @@ impl PyFrozenDict {
     #[pymethod]
     fn get(
         zelf: &Py<Self>,
-        key: PyObjectRef,
-        default: OptionalArg<PyObjectRef>,
+        DictGetArgs { key, default }: DictGetArgs,
         vm: &VirtualMachine,
     ) -> PyResult {
         Ok(zelf
@@ -1503,8 +1587,7 @@ impl PyFrozenDict {
     #[pyclassmethod]
     fn fromkeys(
         cls: PyTypeRef,
-        iterable: PyObjectRef,
-        value: OptionalArg<PyObjectRef>,
+        FromKeysArgs { iterable, value }: FromKeysArgs,
         vm: &VirtualMachine,
     ) -> PyResult {
         dict_fromkeys(cls, iterable, value.unwrap_or_else(|| vm.ctx.none()), vm)
@@ -1633,28 +1716,7 @@ impl Comparable for PyFrozenDict {
         })
     }
 }
-impl Hashable for PyFrozenDict {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let cached = zelf.hash.load(Ordering::Relaxed);
-        if cached != hash::SENTINEL {
-            return Ok(cached);
-        }
-        let mut hasher = hash::FrozenSetHash::new(zelf.__len__());
-        let mut position = 0;
-        while let Some((next, _key, value, key_hash)) =
-            zelf.dict.entries.next_entry_with_hash(position)
-        {
-            position = next;
-            // next_entry releases the table lock before invoking arbitrary Python __hash__.
-            let pair_hash = hash::hash_tuple([Ok(key_hash), value.hash(vm)])?;
-            hasher.add(pair_hash);
-        }
-        let result = hasher.finish();
-        zelf.hash.store(result, Ordering::Relaxed);
-        Ok(result)
-    }
-}
-impl Representable for PyFrozenDict {
+impl PyFrozenDict {
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let name = zelf.class().name();
         if zelf.dict.is_empty() {
@@ -1677,9 +1739,6 @@ impl Representable for PyFrozenDict {
         }
         result.push_str(")");
         Ok(vm.ctx.new_str(result))
-    }
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
     }
 }
 
@@ -1776,7 +1835,7 @@ impl ExactSizeIterator for DictIter<'_> {
 }
 
 #[pyclass]
-trait DictView: PyPayload + PyClassDef + Iterable + Representable {
+trait DictView: PyPayload + PyClassDef + Iterable {
     type ReverseIter: PyPayload + core::fmt::Debug;
 
     fn dict(&self) -> &PyAnyDict;
@@ -1787,6 +1846,174 @@ trait DictView: PyPayload + PyClassDef + Iterable + Representable {
 
     #[pymethod]
     fn __reversed__(zelf: &Py<Self>) -> Self::ReverseIter;
+}
+
+#[derive(Debug, Clone)]
+struct DictIterState {
+    dict: Option<PyRef<PyAnyDict>>,
+    size: dict_inner::DictSize,
+    position: usize,
+    remaining: usize,
+    changed: bool,
+    reversed: bool,
+}
+
+// SAFETY: the optional dictionary is the sole owned Python reference and is
+// visited once. The remaining fields contain only scalar iterator state.
+unsafe impl Traverse for DictIterState {
+    fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+        self.dict.traverse(tracer_fn)
+    }
+}
+
+enum DictIterError {
+    SizeChanged,
+    KeysChanged,
+}
+
+type DictIterStep<T> = (Result<Option<T>, DictIterError>, Option<PyRef<PyAnyDict>>);
+
+impl DictIterState {
+    fn new(dict: PyRef<PyAnyDict>, reversed: bool) -> Self {
+        let size = dict.size();
+        // usize::MAX represents the position before the first reverse entry.
+        let position = if reversed {
+            size.entries_size.wrapping_sub(1)
+        } else {
+            0
+        };
+        Self {
+            dict: Some(dict),
+            position,
+            remaining: size.used,
+            size,
+            changed: false,
+            reversed,
+        }
+    }
+
+    fn length_hint(&self) -> usize {
+        match &self.dict {
+            Some(dict)
+                if !self.changed && dict.size().has_same_used_and_relocations(&self.size) =>
+            {
+                self.remaining
+            }
+            _ => 0,
+        }
+    }
+
+    // Only clone the projected references while the table and iterator are
+    // locked. Allocation and the final release of the dictionary happen later.
+    fn step<T>(&mut self, project: impl FnOnce(&PyObject, &PyObjectRef) -> T) -> DictIterStep<T> {
+        let Some(dict) = &self.dict else {
+            return (Ok(None), None);
+        };
+        if self.changed {
+            return (Err(DictIterError::SizeChanged), None);
+        }
+        let remaining = self.remaining;
+        let project =
+            |key: &PyObject, value: &PyObjectRef| (remaining != 0).then(|| project(key, value));
+        let entries = &dict.as_dict().entries;
+        let entry = if self.reversed {
+            entries.prev_entry_checked(self.position, &self.size, project)
+        } else {
+            entries.next_dict_entry_checked(self.position, &self.size, project)
+        };
+        match entry {
+            Err(dict_inner::DictChanged) => {
+                // Size failure is sticky and retains the dictionary owner.
+                self.changed = true;
+                (Err(DictIterError::SizeChanged), None)
+            }
+            Ok(Some((_, None))) => {
+                // Excess keys exhaust the iterator rather than latching a
+                // size failure. Its detached dictionary must be dropped unlocked.
+                (Err(DictIterError::KeysChanged), self.dict.take())
+            }
+            Ok(Some((position, Some(item)))) => {
+                self.position = if self.reversed {
+                    position.wrapping_sub(1)
+                } else {
+                    position
+                };
+                self.remaining -= 1;
+                (Ok(Some(item)), None)
+            }
+            Ok(None) => (Ok(None), self.dict.take()),
+        }
+    }
+}
+
+fn finish_dict_iter_step<T>(step: DictIterStep<T>, vm: &VirtualMachine) -> PyResult<Option<T>> {
+    let (result, _released) = step;
+    result.map_err(|error| {
+        let message = match error {
+            DictIterError::SizeChanged => "dictionary changed size during iteration",
+            DictIterError::KeysChanged => "dictionary keys changed during iteration",
+        };
+        vm.new_runtime_error(message)
+    })
+}
+
+macro_rules! dict_iterator {
+    ($name:ident, $class:ident, $class_name:literal, $reversed:literal, $project:expr, $result:expr) => {
+        #[pyclass(module = false, name = $class_name, traverse)]
+        #[derive(Debug)]
+        pub(crate) struct $name {
+            internal: PyMutex<DictIterState>,
+        }
+
+        impl PyPayload for $name {
+            #[inline]
+            fn class(ctx: &Context) -> &'static Py<PyType> {
+                ctx.types.$class
+            }
+        }
+
+        impl $name {
+            pub(crate) fn new(dict: PyRef<PyAnyDict>) -> Self {
+                Self {
+                    internal: PyMutex::new(DictIterState::new(dict, $reversed)),
+                }
+            }
+        }
+
+        #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
+        impl Py<$name> {
+            #[pymethod]
+            fn __length_hint__(&self) -> usize {
+                self.internal.lock().length_hint()
+            }
+
+            #[pymethod]
+            fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+                // Walk a copy through the same checks as next(), without
+                // advancing or invalidating the original iterator on failure.
+                let mut state = self.internal.lock().clone();
+                let mut entries = Vec::new();
+                while let Some(item) = finish_dict_iter_step(state.step($project), vm)? {
+                    entries.push(($result)(vm, item));
+                }
+                let list = vm.ctx.new_list(entries);
+                let iter = builtins_iter(vm)?;
+                Ok(vm.new_tuple((iter, (list,))))
+            }
+        }
+
+        impl SelfIter for $name {}
+
+        impl IterNext for $name {
+            fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+                let step = zelf.internal.lock().step($project);
+                match finish_dict_iter_step(step, vm)? {
+                    Some(item) => Ok(PyIterReturn::Return(($result)(vm, item))),
+                    None => Ok(PyIterReturn::StopIteration(None)),
+                }
+            }
+        }
+    };
 }
 
 macro_rules! dict_view {
@@ -1840,7 +2067,7 @@ macro_rules! dict_view {
             }
         }
 
-        impl Representable for $name {
+        impl $name {
             #[inline]
             fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
                 let s = if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
@@ -1862,238 +2089,15 @@ macro_rules! dict_view {
                 };
                 Ok(s)
             }
-
-            #[cold]
-            fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-                unreachable!("use repr instead")
-            }
         }
 
-        #[pyclass(module = false, name = $iter_class_name, traverse)]
-        #[derive(Debug)]
-        pub(crate) struct $iter_name {
-            #[pytraverse(skip)]
-            pub(crate) size: dict_inner::DictSize,
-            /// Whether the dict was found to have changed, which
-            /// `dictiter_iternextkey()` records by writing a size no dict can
-            /// have. Sticky: what it makes the iterator answer, it answers
-            /// from then on.
-            #[pytraverse(skip)]
-            changed: PyAtomic<bool>,
-            pub(crate) internal: PyMutex<PositionIterInternal<PyRef<PyAnyDict>>>,
+        dict_iterator! {
+            $iter_name, $iter_class, $iter_class_name, false, $project_fn, $result_fn
         }
 
-        impl PyPayload for $iter_name {
-            #[inline]
-            fn class(ctx: &Context) -> &'static Py<PyType> {
-                ctx.types.$iter_class
-            }
-        }
-
-        impl $iter_name {
-            pub(crate) fn new(dict: PyRef<PyAnyDict>) -> Self {
-                $iter_name {
-                    size: dict.size(),
-                    changed: Radium::new(false),
-                    internal: PyMutex::new(PositionIterInternal::new(dict, 0)),
-                }
-            }
-        }
-
-        #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
-        impl Py<$iter_name> {
-            #[pymethod]
-            fn __length_hint__(&self) -> usize {
-                // `dictiter_len()` answers for a dict it can no longer walk
-                // with nothing, comparing the size it captured against the
-                // dict's own every time it is asked.
-                if self.changed.load(Ordering::Relaxed) {
-                    return 0;
-                }
-                self.internal.lock().length_hint(|dict| {
-                    if dict.size() == self.size {
-                        self.size.entries_size
-                    } else {
-                        0
-                    }
-                })
-            }
-
-            #[pymethod]
-            fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
-                let iter = builtins_iter(vm)?;
-                let internal = self.internal.lock();
-                let entries = match &internal.status {
-                    IterStatus::Active(dict) => {
-                        let mut position = internal.position;
-                        let mut entries = Vec::new();
-                        while let Some((next_position, key, value)) =
-                            dict.as_dict().entries.next_entry(position)
-                        {
-                            entries.push(($result_fn)(vm, ($project_fn)(&key, &value)));
-                            position = next_position;
-                        }
-                        entries
-                    }
-                    IterStatus::Exhausted => vec![],
-                };
-                Ok(vm.new_tuple((iter, (vm.ctx.new_list(entries),))))
-            }
-        }
-
-        impl SelfIter for $iter_name {}
-
-        impl IterNext for $iter_name {
-            fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-                locked_step(&zelf.internal, |internal| {
-                    let IterStatus::Active(dict) = &internal.status else {
-                        return (Ok(PyIterReturn::StopIteration(None)), None);
-                    };
-                    let mutated =
-                        || vm.new_runtime_error("dictionary changed size during iteration");
-                    if zelf.changed.load(Ordering::Relaxed) {
-                        // The dict is not looked at again once it has been
-                        // found to change: an iterator that has raised keeps
-                        // raising.
-                        return (Err(mutated()), None);
-                    }
-                    let entry = dict.as_dict().entries.next_entry_checked(
-                        internal.position,
-                        &zelf.size,
-                        $project_fn,
-                    );
-                    match entry {
-                        Err(dict_inner::DictChanged) => {
-                            zelf.changed.store(true, Ordering::Relaxed);
-                            (Err(mutated()), None)
-                        }
-                        Ok(Some((position, item))) => {
-                            internal.position = position;
-                            (Ok(PyIterReturn::Return(($result_fn)(vm, item))), None)
-                        }
-                        Ok(None) => (Ok(PyIterReturn::StopIteration(None)), internal.exhaust()),
-                    }
-                })
-            }
-        }
-
-        #[pyclass(module = false, name = $reverse_iter_class_name, traverse)]
-        #[derive(Debug)]
-        pub(crate) struct $reverse_iter_name {
-            #[pytraverse(skip)]
-            pub(crate) size: dict_inner::DictSize,
-            /// As in `$iter_name`.
-            #[pytraverse(skip)]
-            changed: PyAtomic<bool>,
-            #[pytraverse(skip)]
-            remaining: PyAtomic<usize>,
-            internal: PyMutex<PositionIterInternal<PyRef<PyAnyDict>>>,
-        }
-
-        impl PyPayload for $reverse_iter_name {
-            #[inline]
-            fn class(ctx: &Context) -> &'static Py<PyType> {
-                ctx.types.$reverse_iter_class
-            }
-        }
-
-        impl $reverse_iter_name {
-            pub(crate) fn new(dict: PyRef<PyAnyDict>) -> Self {
-                let size = dict.size();
-                // usize::MAX represents the position before the first entry.
-                let position = size.entries_size.wrapping_sub(1);
-                $reverse_iter_name {
-                    remaining: Radium::new(size.used),
-                    size,
-                    changed: Radium::new(false),
-                    internal: PyMutex::new(PositionIterInternal::new(dict, position)),
-                }
-            }
-        }
-
-        #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
-        impl Py<$reverse_iter_name> {
-            #[pymethod]
-            fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
-                let iter = builtins_iter(vm)?;
-                let internal = self.internal.lock();
-                let entries = match &internal.status {
-                    IterStatus::Active(dict) => {
-                        let mut position = internal.position;
-                        let mut entries = Vec::new();
-                        while let Some((found_index, key, value)) =
-                            dict.as_dict().entries.prev_entry(position)
-                        {
-                            entries.push(($result_fn)(vm, ($project_fn)(&key, &value)));
-                            if found_index == 0 {
-                                break;
-                            }
-                            position = found_index - 1;
-                        }
-                        entries
-                    }
-                    IterStatus::Exhausted => vec![],
-                };
-                Ok(vm.new_tuple((iter, (vm.ctx.new_list(entries),))))
-            }
-
-            #[pymethod]
-            fn __length_hint__(&self) -> usize {
-                // As in `$iter_name`.
-                if self.changed.load(Ordering::Relaxed) {
-                    return 0;
-                }
-                let internal = self.internal.lock();
-                match &internal.status {
-                    IterStatus::Active(dict)
-                        if dict.size().has_same_used_and_relocations(&self.size) =>
-                    {
-                        self.remaining.load(Ordering::Relaxed)
-                    }
-                    _ => 0,
-                }
-            }
-        }
-
-        impl SelfIter for $reverse_iter_name {}
-
-        impl IterNext for $reverse_iter_name {
-            fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-                locked_step(&zelf.internal, |internal| {
-                    let IterStatus::Active(dict) = &internal.status else {
-                        return (Ok(PyIterReturn::StopIteration(None)), None);
-                    };
-                    let mutated =
-                        || vm.new_runtime_error("dictionary changed size during iteration");
-                    if zelf.changed.load(Ordering::Relaxed) {
-                        // The dict is not looked at again once it has been
-                        // found to change: an iterator that has raised keeps
-                        // raising.
-                        return (Err(mutated()), None);
-                    }
-                    let entry = dict.as_dict().entries.prev_entry_checked(
-                        internal.position,
-                        &zelf.size,
-                        $project_fn,
-                    );
-                    match entry {
-                        Err(dict_inner::DictChanged) => {
-                            zelf.changed.store(true, Ordering::Relaxed);
-                            (Err(mutated()), None)
-                        }
-                        Ok(Some((found_index, item))) => {
-                            // CPython 3.14 exposes the remaining count as size_t,
-                            // even after same-size key replacement yields extra entries.
-                            let remaining = zelf.remaining.load(Ordering::Relaxed);
-                            zelf.remaining
-                                .store(remaining.wrapping_sub(1), Ordering::Relaxed);
-                            internal.position = found_index.wrapping_sub(1);
-                            (Ok(PyIterReturn::Return(($result_fn)(vm, item))), None)
-                        }
-                        Ok(None) => (Ok(PyIterReturn::StopIteration(None)), internal.exhaust()),
-                    }
-                })
-            }
+        dict_iterator! {
+            $reverse_iter_name, $reverse_iter_class, $reverse_iter_class_name,
+            true, $project_fn, $result_fn
         }
     };
 }
@@ -2145,11 +2149,16 @@ dict_view! {
         vm.new_tuple((key, value)).into()
 }
 
+fn set_view_dict(obj: &PyObject) -> Option<&PyAnyDict> {
+    obj.downcast_ref::<PyDictKeys>()
+        .map(|view| view.dict())
+        .or_else(|| obj.downcast_ref::<PyDictItems>().map(|view| view.dict()))
+}
+
 fn is_set_or_dict_view(obj: &PyObject) -> bool {
     obj.downcast_ref::<PySet>().is_some()
         || obj.downcast_ref::<PyFrozenSet>().is_some()
-        || obj.downcast_ref::<PyDictKeys>().is_some()
-        || obj.downcast_ref::<PyDictItems>().is_some()
+        || set_view_dict(obj).is_some()
 }
 
 // Set operations defined on set-like views of the dictionary.
@@ -2217,17 +2226,18 @@ impl ViewSetOps for PyDictKeys {}
 
 #[pyclass(
     flags(DISALLOW_INSTANTIATION),
-    with(
-        DictView,
-        Comparable,
-        Iterable,
-        ViewSetOps,
-        AsSequence,
-        AsNumber,
-        Representable
-    )
+    with(DictView, Comparable, Iterable, ViewSetOps, AsSequence, AsNumber)
 )]
 impl PyDictKeys {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __contains__(zelf: &PyObject, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
         zelf.sequence_unchecked().contains(key, vm)
     }
@@ -2281,17 +2291,18 @@ impl AsNumber for PyDictKeys {
 impl ViewSetOps for PyDictItems {}
 #[pyclass(
     flags(DISALLOW_INSTANTIATION),
-    with(
-        DictView,
-        Comparable,
-        Iterable,
-        ViewSetOps,
-        AsSequence,
-        AsNumber,
-        Representable
-    )
+    with(DictView, Comparable, Iterable, ViewSetOps, AsSequence, AsNumber)
 )]
 impl PyDictItems {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     fn __contains__(zelf: &PyObject, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
         zelf.sequence_unchecked().contains(needle, vm)
     }
@@ -2352,11 +2363,17 @@ impl AsNumber for PyDictItems {
     }
 }
 
-#[pyclass(
-    flags(DISALLOW_INSTANTIATION),
-    with(DictView, Iterable, AsSequence, Representable)
-)]
+#[pyclass(flags(DISALLOW_INSTANTIATION), with(DictView, Iterable, AsSequence))]
 impl PyDictValues {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Self::repr(zelf, vm)
+    }
+
     #[pygetset]
     fn mapping(zelf: PyRef<Self>) -> PyMappingProxy {
         PyMappingProxy::from_any_dict(zelf.dict().to_owned())
@@ -2373,16 +2390,32 @@ impl AsSequence for PyDictValues {
     }
 }
 
+fn dict_view_to_set(obj: &PyObject, vm: &VirtualMachine) -> PyResult<PySetInner> {
+    let mut source = obj;
+    if let Some(keys) = obj.downcast_ref::<PyDictKeys>() {
+        let dict = keys.dict();
+        if dict.as_object().class().is(vm.ctx.types.dict_type)
+            || dict.as_object().class().is(vm.ctx.types.frozendict_type)
+        {
+            // Exact dictionary keys are already hashed. Subclasses instead
+            // go through the view iterator, including OrderedDict views.
+            source = dict.as_object();
+        }
+    }
+    // Reflected operations can put a set on the left. Reuse the set
+    // constructor's native paths rather than calling an overridden iterator.
+    PySetInner::from_object(source.to_owned(), vm)
+}
+
 fn set_inner_number_op<F>(a: &PyObject, b: &PyObject, f: F, vm: &VirtualMachine) -> PyResult
 where
-    F: FnOnce(PySetInner, ArgIterable) -> PyResult<PySetInner>,
+    F: FnOnce(PySetInner, PyObjectRef) -> PyResult<PySetInner>,
 {
-    let a = PySetInner::from_iter(
-        ArgIterable::try_from_object(vm, a.to_owned())?.iter(vm)?,
-        vm,
-    )?;
-    let b = ArgIterable::try_from_object(vm, b.to_owned())?;
-    Ok(PySet { inner: f(a, b)? }.into_pyobject(vm))
+    let a = dict_view_to_set(a, vm)?;
+    Ok(PySet {
+        inner: f(a, b.to_owned())?,
+    }
+    .into_pyobject(vm))
 }
 
 pub(crate) fn set_inner_number_subtract(
@@ -2394,9 +2427,11 @@ pub(crate) fn set_inner_number_subtract(
 }
 
 pub(crate) fn set_inner_number_and(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
-    let a_is_view =
-        a.downcast_ref::<PyDictKeys>().is_some() || a.downcast_ref::<PyDictItems>().is_some();
-    let (view, other) = if a_is_view { (a, b) } else { (b, a) };
+    let (view, other) = if set_view_dict(a).is_some() {
+        (a, b)
+    } else {
+        (b, a)
+    };
     set_view_number_and(view, other, vm)
 }
 
@@ -2405,51 +2440,118 @@ pub(crate) fn set_view_number_and(
     other: &PyObject,
     vm: &VirtualMachine,
 ) -> PyResult {
+    let view_len = set_view_dict(view).unwrap().__len__();
+    if other.class().is(vm.ctx.types.set_type) && view_len <= other.length(vm)? {
+        // The set path hashes each candidate once and can stop when the
+        // result has reached the set's size. It also preserves the key from
+        // the view, rather than the equal key resident in the set.
+        return vm.call_method(other, "intersection", (view.to_owned(),));
+    }
+    let (view, other) = if set_view_dict(other).is_some_and(|dict| dict.__len__() > view_len) {
+        (other, view)
+    } else {
+        (view, other)
+    };
     let other = ArgIterable::<PyObjectRef>::try_from_object(vm, other.to_owned())?;
     let result = PySet::default();
-    for item in other.iter(vm)? {
-        let item = item?;
-        if view.sequence_unchecked().contains(&item, vm)? {
-            result.add(item, vm)?;
+    let mut iterator = other.iter(vm)?;
+    let mut current = None;
+    let outcome = (|| -> PyResult<()> {
+        for item in iterator.by_ref() {
+            current = Some(item?);
+            let item = current.as_ref().unwrap();
+            if view.sequence_unchecked().contains(item, vm)? {
+                result.add(item.clone(), vm)?;
+            }
+            drop(current.take());
         }
+        Ok(())
+    })();
+    // On failure, release the iterator and partial result before the current
+    // item. Retain its owner through both membership and result insertion.
+    drop(iterator);
+    if let Err(exc) = outcome {
+        drop(result);
+        return Err(exc);
     }
     Ok(result.into_pyobject(vm))
 }
 
 pub(crate) fn set_inner_number_xor(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
-    set_inner_number_op(a, b, |a, b| a.symmetric_difference(b, vm), vm)
+    set_inner_number_op(
+        a,
+        b,
+        |a, b| {
+            a.symmetric_difference_update(core::iter::once(b), vm)?;
+            Ok(a)
+        },
+        vm,
+    )
 }
 
-pub(crate) fn set_item_view_number_xor(
-    a: &PyObject,
-    b: &PyObject,
-    both_are_item_views: bool,
-    vm: &VirtualMachine,
-) -> PyResult {
-    if !both_are_item_views {
-        return set_inner_number_xor(a, b, vm);
-    }
+fn set_item_view_number_xor(a: &PyDictItems, b: &PyDictItems, vm: &VirtualMachine) -> PyResult {
+    // Membership comparisons may mutate either original dictionary. Keep
+    // unmatched left entries in a private copy, as in dictitems_xor.
+    let remaining = a.dict().copy_as_dict(vm)?;
     let result = PySet::default();
-    let a_iterable = ArgIterable::<PyObjectRef>::try_from_object(vm, a.to_owned())?;
-    for item in a_iterable.iter(vm)? {
-        let item = item?;
-        if !b.sequence_unchecked().contains(&item, vm)? {
-            result.add(item, vm)?;
+    let mut current_key = None;
+    let mut current_value = None;
+    let outcome = (|| -> PyResult<()> {
+        // Read the right dictionary live, without a public iterator's size
+        // check. Release each table guard before calling value comparisons.
+        let mut position = 0;
+        while let Some((next_position, key, value, hash)) =
+            b.dict().as_dict().entries.next_entry_with_hash(position)
+        {
+            position = next_position;
+            current_key = Some(key);
+            current_value = Some(value);
+            let key = current_key.as_ref().unwrap().as_object();
+            // Only unmatched pairs need to be hashable, and stored key hashes
+            // must not invoke __hash__ again during lookup or deletion.
+            let remove = match remaining.entries.get(vm, key, hash)? {
+                Some(left_value) => {
+                    vm.identical_or_equal(&left_value, current_value.as_ref().unwrap())?
+                }
+                None => false,
+            };
+            if remove {
+                drop(current_value.take());
+                remaining.entries.delete(vm, key, hash)?;
+                drop(current_key.take());
+            } else {
+                let pair =
+                    vm.new_tuple((current_key.take().unwrap(), current_value.take().unwrap()));
+                result.add(pair.into(), vm)?;
+            }
         }
-    }
-    let b_iterable = ArgIterable::<PyObjectRef>::try_from_object(vm, b.to_owned())?;
-    for item in b_iterable.iter(vm)? {
-        let item = item?;
-        if !a.sequence_unchecked().contains(&item, vm)? {
-            result.add(item, vm)?;
+        // Append the entries still present in the private copy.
+        let mut position = 0;
+        while let Some((next_position, key, value)) = remaining.entries.next_entry(position) {
+            position = next_position;
+            result.add(vm.new_tuple((key, value)).into(), vm)?;
         }
+        Ok(())
+    })();
+    // On failure, CPython releases the private dictionary and result before
+    // the current right item. Their finalizers may observe the distinction.
+    drop(remaining);
+    if let Err(exc) = outcome {
+        drop(result);
+        drop(current_key);
+        return Err(exc);
     }
     Ok(result.into_pyobject(vm))
 }
 
 fn dict_item_view_number_xor(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
-    let is_native_item_view = |obj: &PyObject| obj.downcast_ref::<PyDictItems>().is_some();
-    set_item_view_number_xor(a, b, is_native_item_view(a) && is_native_item_view(b), vm)
+    match (
+        a.downcast_ref::<PyDictItems>(),
+        b.downcast_ref::<PyDictItems>(),
+    ) {
+        (Some(a), Some(b)) => set_item_view_number_xor(a, b, vm),
+        _ => set_inner_number_xor(a, b, vm),
+    }
 }
 
 pub(crate) fn set_inner_number_or(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
@@ -2639,35 +2741,37 @@ mod tests {
         #[cfg(not(feature = "threading"))]
         static_assertions::assert_not_impl_any!(PyRef<PyAnyDict>: Send, Sync);
 
-        let ctx = Context::genesis();
-        let dict: PyRef<PyAnyDict> = PyDict::default().into_ref(ctx).into();
-        let frozen: PyRef<PyAnyDict> = PyFrozenDict::from_dict(PyDict::default())
-            .into_ref(ctx)
-            .into();
-        for owner in [dict, frozen] {
-            let object = owner.as_object() as *const PyObject;
-            assert_eq!(owner.as_object().strong_count(), 1);
-            let borrowed = PyAnyDict::from_object(owner.as_object()).unwrap();
-            assert!(core::ptr::eq(borrowed.as_object(), object));
-            assert_eq!(owner.as_object().strong_count(), 1);
-            assert_eq!(borrowed.as_mutable().is_none(), borrowed.is_frozen());
-            let copy = borrowed.to_owned();
-            assert_eq!(owner.as_object().strong_count(), 2);
-            let clone = owner.clone();
-            assert_eq!(owner.as_object().strong_count(), 3);
-            let erased = clone.into_object();
-            assert_eq!(erased.strong_count(), 3);
-            assert!(core::ptr::eq(&*erased, object));
-            let mut visited = 0;
-            owner.traverse(&mut |edge| {
-                assert!(core::ptr::eq(edge, object));
-                visited += 1;
-            });
-            assert_eq!(visited, 1);
-            drop(copy);
-            drop(owner);
-            assert_eq!(erased.strong_count(), 1);
-        }
+        // Allocate inside a VM so other tests cannot pin these objects in a GC snapshot.
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict: PyRef<PyAnyDict> = PyDict::default().into_ref(&vm.ctx).into();
+            let frozen: PyRef<PyAnyDict> = PyFrozenDict::from_dict(PyDict::default())
+                .into_ref(&vm.ctx)
+                .into();
+            for owner in [dict, frozen] {
+                let object = owner.as_object() as *const PyObject;
+                assert_eq!(owner.as_object().strong_count(), 1);
+                let borrowed = PyAnyDict::from_object(owner.as_object()).unwrap();
+                assert!(core::ptr::eq(borrowed.as_object(), object));
+                assert_eq!(owner.as_object().strong_count(), 1);
+                assert_eq!(borrowed.as_mutable().is_none(), borrowed.is_frozen());
+                let copy = borrowed.to_owned();
+                assert_eq!(owner.as_object().strong_count(), 2);
+                let clone = owner.clone();
+                assert_eq!(owner.as_object().strong_count(), 3);
+                let erased = clone.into_object();
+                assert_eq!(erased.strong_count(), 3);
+                assert!(core::ptr::eq(&*erased, object));
+                let mut visited = 0;
+                owner.traverse(&mut |edge| {
+                    assert!(core::ptr::eq(edge, object));
+                    visited += 1;
+                });
+                assert_eq!(visited, 1);
+                drop(copy);
+                drop(owner);
+                assert_eq!(erased.strong_count(), 1);
+            }
+        });
     }
 
     #[test]

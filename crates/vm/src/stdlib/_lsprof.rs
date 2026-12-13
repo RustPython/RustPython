@@ -8,15 +8,18 @@ mod _lsprof {
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{
-            PyFloat, PyModule, PyStr, PyType,
+            PyModule, PyStr, PyType,
             builtin_func::{PyNativeFunction, PyNativeMethod},
             descriptor::PyMethodDescriptor,
         },
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         convert::ToPyObject,
-        function::{FuncArgs, OptionalArg, PyMethodDef},
+        function::{ArgIntoBool, ArgIntoFloat, FuncArgs, OptionalArg, PyMethodDef},
         object::{Traverse, TraverseFn},
-        stdlib::sys::monitoring::MonitoringEvent,
+        stdlib::{
+            sys::monitoring::MonitoringEvent,
+            time::pytime::{self, Round},
+        },
         types::{Constructor, Initializer, PyStructSequence},
         vm::thread::{self, critical_section, lock::PyMutex as OperationMutex},
     };
@@ -167,22 +170,22 @@ mod _lsprof {
 
     #[derive(FromArgs)]
     struct InitArgs {
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "None")]
         timer: OptionalArg<PyObjectRef>,
-        #[pyarg(any, default = 0.0)]
-        timeunit: f64,
-        #[pyarg(any, default = true)]
-        subcalls: bool,
-        #[pyarg(any, default = true)]
-        builtins: bool,
+        #[pyarg(any, optional, py_default = "0.0")]
+        timeunit: OptionalArg<ArgIntoFloat>,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        subcalls: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        builtins: ArgIntoBool,
     }
 
     #[derive(FromArgs)]
     struct EnableArgs {
-        #[pyarg(any, default = true)]
-        subcalls: bool,
-        #[pyarg(any, default = true)]
-        builtins: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        subcalls: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        builtins: ArgIntoBool,
     }
 
     impl Constructor for Profiler {
@@ -203,9 +206,17 @@ mod _lsprof {
         fn init(zelf: &Py<Self>, args: InitArgs, vm: &VirtualMachine) -> PyResult<()> {
             let old_timer = {
                 let mut state = zelf.state.lock();
-                state.unit = args.timeunit;
-                state.subcalls = args.subcalls;
-                state.builtins = args.builtins;
+                if state.in_timer {
+                    return Err(
+                        vm.new_runtime_error("cannot initialize profiler in external timer")
+                    );
+                }
+                state.unit = args
+                    .timeunit
+                    .into_option()
+                    .map_or(0.0, ArgIntoFloat::into_float);
+                state.subcalls = args.subcalls.into_bool();
+                state.builtins = args.builtins.into_bool();
                 core::mem::replace(&mut state.timer, args.timer.into_option())
             };
             drop(old_timer);
@@ -221,8 +232,8 @@ mod _lsprof {
         }
     }
 
-    // Declared before the callable snapshot so its finalizer still observes
-    // in_timer during unwinding, as it does on the ordinary call-return path.
+    // Hold the guard through result conversion, result destruction and
+    // unraisable reporting, all of which can run Python code.
     struct TimerCallGuard<'a> {
         profiler: &'a Profiler,
         active: bool,
@@ -256,32 +267,12 @@ mod _lsprof {
                 // Release our callable root at call return, before clearing the
                 // flag. A replaced timer's finalizer is still inside the call.
                 drop(timer);
-                drop(reset);
-                // Conversion and result destruction occur with the flag clear.
                 let unit = self.state.lock().unit;
                 value.and_then(|value| {
                     if unit > 0.0 {
                         value.try_into_value::<i64>(vm).map(i128::from)
-                    } else if let Some(value) = value.downcast_ref::<PyFloat>() {
-                        let nanos = (value.to_f64() * 1_000_000_000.0).floor();
-                        if nanos.is_nan() {
-                            Err(vm.new_value_error("Invalid value NaN (not a number)"))
-                        } else if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&nanos) {
-                            Err(vm
-                                .new_overflow_error("timestamp too large to convert to C PyTime_t"))
-                        } else {
-                            Ok(nanos as i64 as i128)
-                        }
                     } else {
-                        let seconds = value.try_into_value::<i64>(vm)?;
-                        seconds
-                            .checked_mul(1_000_000_000)
-                            .map(i128::from)
-                            .ok_or_else(|| {
-                                vm.new_overflow_error(
-                                    "timestamp too large to convert to C PyTime_t",
-                                )
-                            })
+                        pytime::from_seconds_object(&value, Round::Floor, vm).map(i128::from)
                     }
                 })
             } else {
@@ -458,10 +449,7 @@ mod _lsprof {
             let name = function.value.name;
             // CPython normalizes the raw m_self, including STATIC's hidden
             // type receiver, rather than its call-argument accessor.
-            let receiver = function
-                .zelf
-                .as_deref()
-                .or(function.module_object.as_deref());
+            let receiver = function.zelf.as_deref();
             let module = function.module.load_owned();
             let label = if let Some(receiver) = receiver {
                 if let Some(descriptor) = receiver.class().get_attr(vm.ctx.intern_str(name))
@@ -545,8 +533,8 @@ mod _lsprof {
             zelf.with_operation(vm, || {
                 {
                     let mut state = zelf.state.lock();
-                    state.subcalls = args.subcalls;
-                    state.builtins = args.builtins;
+                    state.subcalls = args.subcalls.into_bool();
+                    state.builtins = args.builtins.into_bool();
                 }
                 let monitoring = vm.sys_module.get_attr("monitoring", vm)?;
                 vm.call_method(&monitoring, "use_tool_id", (TOOL_ID, "cProfile"))?;
@@ -609,7 +597,7 @@ mod _lsprof {
                 if zelf.state.lock().in_timer {
                     return Err(vm.new_runtime_error("cannot clear profiler in external timer"));
                 }
-                let entries = {
+                let _entries = {
                     let mut state = zelf.state.lock();
                     state.stack.clear();
                     state.epoch = state
@@ -618,7 +606,6 @@ mod _lsprof {
                         .expect("profiler epoch exhausted");
                     core::mem::take(&mut state.entries)
                 };
-                drop(entries);
                 Ok(())
             })
         }
@@ -679,7 +666,7 @@ mod _lsprof {
         fn _pystart_callback(
             zelf: &Py<Self>,
             code: PyObjectRef,
-            _offset: PyObjectRef,
+            _instruction_offset: PyObjectRef,
             vm: &VirtualMachine,
         ) {
             zelf.with_operation(vm, || {
@@ -691,7 +678,7 @@ mod _lsprof {
         fn _pythrow_callback(
             zelf: &Py<Self>,
             code: PyObjectRef,
-            _offset: PyObjectRef,
+            _instruction_offset: PyObjectRef,
             _exception: PyObjectRef,
             vm: &VirtualMachine,
         ) {
@@ -704,7 +691,7 @@ mod _lsprof {
         fn _pyreturn_callback(
             zelf: &Py<Self>,
             code: PyObjectRef,
-            _offset: PyObjectRef,
+            _instruction_offset: PyObjectRef,
             _retval: PyObjectRef,
             vm: &VirtualMachine,
         ) {
@@ -717,9 +704,9 @@ mod _lsprof {
         fn _ccall_callback(
             zelf: &Py<Self>,
             _code: PyObjectRef,
-            _offset: PyObjectRef,
+            _instruction_offset: PyObjectRef,
             callable: PyObjectRef,
-            arg: PyObjectRef,
+            self_arg: PyObjectRef,
             vm: &VirtualMachine,
         ) {
             zelf.with_operation(vm, || {
@@ -727,7 +714,8 @@ mod _lsprof {
                     let state = zelf.state.lock();
                     (state.builtins, state.missing.clone())
                 };
-                if builtins && let Some(call) = native_call(&callable, &arg, missing.as_ref()) {
+                if builtins && let Some(call) = native_call(&callable, &self_arg, missing.as_ref())
+                {
                     if zelf.state.lock().in_timer {
                         return;
                     }
@@ -748,9 +736,9 @@ mod _lsprof {
         fn _creturn_callback(
             zelf: &Py<Self>,
             _code: PyObjectRef,
-            _offset: PyObjectRef,
+            _instruction_offset: PyObjectRef,
             callable: PyObjectRef,
-            arg: PyObjectRef,
+            self_arg: PyObjectRef,
             vm: &VirtualMachine,
         ) {
             zelf.with_operation(vm, || {
@@ -758,7 +746,8 @@ mod _lsprof {
                     let state = zelf.state.lock();
                     (state.builtins, state.missing.clone())
                 };
-                if builtins && let Some(call) = native_call(&callable, &arg, missing.as_ref()) {
+                if builtins && let Some(call) = native_call(&callable, &self_arg, missing.as_ref())
+                {
                     zelf.leave(call.key(), vm);
                 }
             })

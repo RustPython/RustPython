@@ -53,14 +53,14 @@ pub mod posix_unix_like;
     ),
     not(any(target_env = "musl", target_env = "sgx"))
 ))]
-mod _ctypes;
+pub(crate) mod _ctypes;
 #[cfg(all(feature = "host_env", windows))]
 pub(crate) mod msvcrt;
 
 #[cfg(all(
     feature = "host_env",
     unix,
-    not(any(target_os = "ios", target_os = "wasi", target_os = "redox"))
+    not(any(target_os = "ios", target_os = "wasi"))
 ))]
 mod pwd;
 
@@ -96,10 +96,22 @@ pub(crate) fn is_borrowed_ctypes_buffer(_obj: &crate::PyObject) -> bool {
         ),
         not(any(target_env = "musl", target_env = "sgx"))
     ))]
-    if _ctypes::is_borrowed_buffer(_obj) {
-        return true;
+    {
+        _ctypes::is_borrowed_buffer(_obj)
     }
-    false
+    #[cfg(not(all(
+        feature = "host_env",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ),
+        not(any(target_env = "musl", target_env = "sgx"))
+    )))]
+    {
+        false
+    }
 }
 
 /// Returns module definitions for multi-phase init modules.
@@ -147,7 +159,7 @@ pub fn builtin_module_defs(ctx: &Context) -> Vec<&'static PyModuleDef> {
         #[cfg(all(
             feature = "host_env",
             unix,
-            not(any(target_os = "ios", target_os = "wasi", target_os = "redox"))
+            not(any(target_os = "ios", target_os = "wasi"))
         ))]
         pwd::module_def(ctx),
         #[cfg(feature = "host_env")]

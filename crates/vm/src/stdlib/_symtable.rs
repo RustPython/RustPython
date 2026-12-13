@@ -7,7 +7,6 @@ mod _symtable {
         builtins::{PyBaseExceptionRef, PyDictRef, PyListRef, PyStr, PyStrRef, PyUtf8StrRef},
         compiler,
         function::{ArgStrOrBytesLike, FsPath},
-        types::Representable,
         vm::VmCompileError,
     };
     use alloc::fmt;
@@ -125,8 +124,8 @@ mod _symtable {
         let filename_obj = match &filename {
             FsPath::Str(filename) => filename.clone(),
             FsPath::Bytes(filename) => {
-                let filename = FsPath::bytes_as_os_str(filename.as_bytes(), vm)?.to_owned();
-                vm.fsdecode(filename)
+                let filename = FsPath::bytes_as_os_str(filename.as_bytes(), vm)?.into_owned();
+                vm.fsdecode(filename)?
             }
         };
         let filename = filename_obj.to_string_lossy();
@@ -162,8 +161,9 @@ mod _symtable {
                 module.as_deref(),
             )
             .map_err(|err| match err {
-                VmCompileError::Compile(err) => {
-                    let err = vm.new_syntax_error(&err, Some(&source));
+                VmCompileError::Exception(error) => error,
+                compile @ VmCompileError::Compile(_) => {
+                    let err = compile.into_pyexception(vm, Some(&source));
                     set_syntax_error_filename(err, &filename_obj, vm)
                 }
                 // Warning hooks may raise their own exception, including a
@@ -255,8 +255,17 @@ mod _symtable {
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass(with())]
     impl Py<PySymbolTable> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySymbolTable>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySymbolTable::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn name(&self) -> String {
             match self.symtable.typ {
@@ -315,16 +324,16 @@ mod _symtable {
         }
     }
 
-    impl Representable for PySymbolTable {
+    impl PySymbolTable {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+            format!(
                 "<{} {}({}), line {}>",
                 Self::class(&vm.ctx).name(),
                 zelf.symtable.name,
                 zelf.id(),
                 zelf.symtable.line_number
-            ))
+            )
         }
     }
 }

@@ -8,7 +8,6 @@ use crate::types::{AsBuffer, AsSequence, Constructor, Initializer, SetAttr};
 use crate::{AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 use alloc::borrow::Cow;
 use core::fmt::Debug;
-use num_traits::ToPrimitive;
 
 /// Calculate Structure type size from _fields_ (sum of field sizes)
 pub(super) fn calculate_struct_size(cls: &Py<PyType>, vm: &VirtualMachine) -> PyResult<usize> {
@@ -52,7 +51,7 @@ impl Constructor for PyCStructType {
 
         // 4. Initialize StgInfo for the new type (initialized=false, to be set in init)
         let stg_info = StgInfo::default();
-        let _ = new_type.init_type_data(stg_info);
+        let _ = new_type.init_traced_type_data(stg_info);
 
         // Note: _fields_ processing moved to Initializer::init()
         Ok(new_class)
@@ -75,7 +74,7 @@ impl Initializer for PyCStructType {
 
         // Backward compatibility: skip initialization for abstract types
         if new_type
-            .get_direct_attr(vm.ctx.intern_str("_abstract_"))
+            .get_direct_attr(vm.ctx.intern_str("_abstract_"), vm)
             .is_some()
         {
             return Ok(());
@@ -84,7 +83,7 @@ impl Initializer for PyCStructType {
         new_type.check_not_initialized(vm)?;
 
         // Process _fields_ if defined directly on this class (not inherited)
-        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             // Let the metaclass transform field types, as for later assignment.
             new_type
                 .as_object()
@@ -134,38 +133,23 @@ impl Initializer for PyCStructType {
 
 #[pyclass(flags(BASETYPE), with(AsSequence, Constructor, Initializer, SetAttr))]
 impl PyCStructType {
-    #[pygetset(name = "__pointer_type__")]
-    fn pointer_type(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
+    #[pygetset]
+    fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
     }
 
-    #[pygetset(name = "__pointer_type__", setter)]
-    fn set_pointer_type(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    #[pygetset(setter)]
+    fn set___pointer_type__(
+        zelf: PyTypeRef,
+        value: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         super::base::pointer_type_set(&zelf, value, vm)
     }
 
     #[pymethod]
-    fn from_param(zelf: PyObjectRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // zelf is the structure type class that from_param was called on
-        let cls = zelf
-            .downcast::<PyType>()
-            .map_err(|_| vm.new_type_error("from_param: expected a type"))?;
-
-        // 1. If already an instance of the requested type, return it
-        if value.is_instance(cls.as_object(), vm)? {
-            return Ok(value);
-        }
-
-        // 2. Check for _as_parameter_ attribute
-        if let Ok(as_parameter) = value.get_attr("_as_parameter_", vm) {
-            return Self::from_param(cls.as_object().to_owned(), as_parameter, vm);
-        }
-
-        Err(vm.new_type_error(format!(
-            "expected {} instance instead of {}",
-            cls.name(),
-            value.class().name()
-        )))
+    fn from_param(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        PyCData::from_param(zelf, value, vm)
     }
 
     // CDataType methods - delegated to PyCData implementations
@@ -227,7 +211,7 @@ impl PyCStructType {
         cls.mark_bases_final();
 
         // Check if _fields_ is defined
-        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             Self::process_fields(&cls, &fields_attr, vm)?;
         }
         Ok(())
@@ -375,7 +359,7 @@ impl PyCStructType {
                     has_bitfield = true;
                 }
                 // Collect the call layout for this field
-                field_layouts.push(super::base::type_layout(type_obj, &field_stg, vm));
+                field_layouts.push(super::base::type_layout(&field_stg));
             }
 
             // Mark field type as finalized (using type as field finalizes it)
@@ -386,7 +370,7 @@ impl PyCStructType {
                     // Create StgInfo with FINAL flag if it doesn't exist
                     let mut stg_info = StgInfo::new(size, field_align);
                     stg_info.flags |= StgInfoFlags::DICTFLAG_FINAL;
-                    let _ = type_obj.init_type_data(stg_info);
+                    let _ = type_obj.init_traced_type_data(stg_info);
                 }
             }
 
@@ -431,11 +415,8 @@ impl PyCStructType {
             // Check for bitfield size (optional 3rd element in tuple)
             let (c_field, field_advances_offset) = if field_tuple.as_slice().len() > 2 {
                 let bit_size_obj = field_tuple.as_slice().get(2).expect("len checked");
-                let bit_size = bit_size_obj
-                    .try_int(vm)?
-                    .as_bigint()
-                    .to_u16()
-                    .ok_or_else(|| vm.new_value_error("number of bits invalid for bit field"))?;
+                let bit_size =
+                    PyCField::checked_bitfield_size(&name, &field_type_ref, bit_size_obj, vm)?;
                 has_bitfield = true;
 
                 let type_bits = (size * 8) as u16;
@@ -469,6 +450,12 @@ impl PyCStructType {
                     bit_offset = bitfield_bit_offset;
                     bitfield_bit_offset += bit_size;
                 }
+
+                let bit_offset = if big_endian {
+                    type_bits - bit_offset - bit_size
+                } else {
+                    bit_offset
+                };
 
                 // For packed bitfields that share offset, use the same offset as previous
                 let field_offset = if !advances {
@@ -645,10 +632,21 @@ impl SetAttr for PyCStructType {
     module = "_ctypes",
     name = "Structure",
     base = PyCData,
-    metaclass = "PyCStructType"
+    metaclass = "PyCStructType",
+    traverse = "manual"
 )]
 #[repr(transparent)]
 pub(crate) struct PyCStructure(pub PyCData);
+
+// SAFETY: this transparent wrapper owns exactly the references in its base.
+unsafe impl crate::object::Traverse for PyCStructure {
+    fn traverse(&self, tracer: &mut crate::object::TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        self.0.clear(out);
+    }
+}
 
 impl Debug for PyCStructure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -716,7 +714,7 @@ impl PyCStructure {
         }
 
         // 2. Process this class's _fields_
-        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             let fields: Vec<PyObjectRef> = fields_attr.try_to_value(vm)?;
 
             for field in &fields {

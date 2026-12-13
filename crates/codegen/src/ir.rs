@@ -1,9 +1,16 @@
-use core::ops::{Deref, DerefMut, Index, IndexMut};
+use alloc::borrow::Cow;
+use core::{
+    fmt,
+    num::NonZeroU32,
+    ops::{Deref, DerefMut, Index, IndexMut},
+};
 
 use crate::{IndexMap, IndexSet, error::InternalError};
 use malachite_bigint::BigInt;
 use num_complex::Complex;
-use num_traits::{ToPrimitive, Zero};
+use num_integer::Integer;
+use num_traits::{Signed, ToPrimitive, Zero};
+use rustpython_literal::float::bigint_to_finite_float;
 use rustpython_wtf8::Wtf8Buf;
 
 use rustpython_compiler_core::{
@@ -109,6 +116,31 @@ impl ConstantPool {
         }
     }
 
+    fn set_element_eq(left: &ConstantData, right: &ConstantData) -> bool {
+        if let Some(equal) = crate::constants::numeric_eq(left, right) {
+            return equal;
+        }
+        match (left, right) {
+            (ConstantData::Tuple { elements: left }, ConstantData::Tuple { elements: right }) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left, right)| Self::set_element_eq(left, right))
+            }
+            (
+                ConstantData::Frozenset { elements: left },
+                ConstantData::Frozenset { elements: right },
+            ) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .all(|left| right.iter().any(|right| Self::set_element_eq(left, right)))
+            }
+            _ => left == right,
+        }
+    }
+
     fn canonicalize_constant_key(constant: ConstantData) -> crate::InternalResult<ConstantData> {
         match constant {
             ConstantData::Tuple { elements } => {
@@ -140,7 +172,13 @@ impl ConstantPool {
                     .map_err(|_| InternalError::MalformedControlFlowGraph)?;
                 for element in elements {
                     let element = Self::canonicalize_constant_key(element)?;
-                    if !Self::frozenset_key_contains(&canonical, &element) {
+                    // PyFrozenSet_New keeps the first equal element. Only
+                    // after construction does CPython compute a typed key,
+                    // so distinct frozensets can retain different representatives.
+                    if !canonical
+                        .iter()
+                        .any(|existing| Self::set_element_eq(existing, &element))
+                    {
                         canonical.push(element);
                     }
                 }
@@ -258,8 +296,7 @@ pub struct CodeUnitMetadata {
     pub varnames: IndexSet<String>,          // u_varnames
     pub cellvars: IndexSet<String>,          // u_cellvars
     pub freevars: IndexSet<String>,          // u_freevars
-    pub fast_hidden: IndexMap<String, bool>, // u_fast_hidden
-    pub fast_hidden_final: IndexSet<String>, // final CO_FAST_HIDDEN names
+    pub fast_hidden: IndexMap<String, bool>, // u_fasthidden; value selects fast name resolution
     pub argcount: u32,                       // u_argcount
     pub posonlyargcount: u32,                // u_posonlyargcount
     pub kwonlyargcount: u32,                 // u_kwonlyargcount
@@ -267,34 +304,50 @@ pub struct CodeUnitMetadata {
 }
 // use rustpython_parser_core::source_code::{LineNumber, SourceLocation};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct BlockIdx(u32);
+/// Index of a [`Block`] in [`Blocks`].
+///
+/// Stored as `index + 1` so that `Option<BlockIdx>` has the same size as `BlockIdx`.
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct BlockIdx(NonZeroU32);
+
+const _: () = assert!(size_of::<Option<BlockIdx>>() == size_of::<u32>());
 
 impl BlockIdx {
-    pub const NULL: Self = Self::new(u32::MAX);
+    /// The first block, which is also the CFG entry block.
+    pub const MIN: Self = Self::new(0);
 
     /// Creates a new instance of [`BlockIdx`] from a [`u32`].
     #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is [`u32::MAX`].
     pub const fn new(value: u32) -> Self {
-        Self(value)
+        Self(NonZeroU32::new(value.wrapping_add(1)).expect("BlockIdx overflow"))
     }
 
     /// Returns the inner [`u32`] value.
     #[must_use]
     pub const fn as_u32(self) -> u32 {
-        self.0
+        self.0.get() - 1
     }
 
     /// Returns the inner value as a [`usize`].
     #[must_use]
     pub const fn as_usize(self) -> usize {
-        self.0 as usize
+        self.as_u32() as usize
     }
 
     /// Returns the inner value as a [`usize`].
     #[must_use]
     pub const fn idx(self) -> usize {
         self.as_usize()
+    }
+}
+
+impl fmt::Debug for BlockIdx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BlockIdx").field(&self.as_u32()).finish()
     }
 }
 
@@ -314,7 +367,7 @@ impl From<BlockIdx> for usize {
 pub struct InstructionInfo {
     pub instr: AnyInstruction,
     pub arg: OpArg,
-    pub target: BlockIdx,
+    pub target: Option<BlockIdx>,
     pub location: SourceLocation,
     pub end_location: SourceLocation,
     pub except_handler: Option<ExceptHandlerInfo>,
@@ -383,7 +436,7 @@ impl InstructionInfo {
         Self {
             instr: Instruction::Nop.into(),
             arg: OpArg::new(0),
-            target: BlockIdx::NULL,
+            target: None,
             location: SourceLocation::default(),
             end_location: SourceLocation::default(),
             except_handler: None,
@@ -842,7 +895,7 @@ fn instruction_info_from_python(
     InstructionInfo {
         instr,
         arg: OpArg::new(oparg),
-        target: BlockIdx::NULL,
+        target: None,
         location: SourceLocation {
             line,
             character_offset: col,
@@ -884,7 +937,7 @@ fn instruction_sequence_next_inst(seq: &mut InstructionSequence) -> crate::Inter
                     InstructionInfo {
                         instr: Instruction::Cache.into(),
                         arg: OpArg::new(0),
-                        target: BlockIdx::NULL,
+                        target: None,
                         location: SourceLocation::default(),
                         end_location: SourceLocation::default(),
                         except_handler: None,
@@ -1361,9 +1414,7 @@ fn compute_localsplus_info(
                 .expect("varname index is in range")
                 .as_str();
             let mut kind = CO_FAST_LOCAL | argkind;
-            if umd.fast_hidden.get(name).copied().unwrap_or(false)
-                || umd.fast_hidden_final.contains(name)
-            {
+            if umd.fast_hidden.contains_key(name) {
                 kind |= CO_FAST_HIDDEN;
             }
             if umd.cellvars.contains(name) {
@@ -1416,7 +1467,7 @@ fn compute_localsplus_info(
 #[derive(Debug, Clone)]
 pub struct Block {
     /// CPython `basicblock.b_list`, allocation-order list distinct from CFG `b_next`.
-    allocation_next: BlockIdx,
+    allocation_next: Option<BlockIdx>,
     /// CPython `basicblock.b_label` used by translate_jump_labels_to_targets.
     cpython_label: InstructionSequenceLabel,
     /// CPython `basicblock.b_ialloc`, the allocated size of `b_instr`.
@@ -1425,7 +1476,7 @@ pub struct Block {
     except_stack: Option<CfgExceptStack>,
     /// CPython `basicblock.b_instr`, including allocated slots beyond `b_iused`.
     pub instructions: Vec<InstructionInfo>,
-    pub next: BlockIdx,
+    pub next: Option<BlockIdx>,
     /// CPython `basicblock.b_iused`, the number of used entries in `b_instr`.
     instruction_used: usize,
     /// Potentially uninitialized locals mask for local-check analysis (b_unsafe_locals_mask)
@@ -1449,12 +1500,12 @@ pub struct Block {
 impl Default for Block {
     fn default() -> Self {
         Self {
-            allocation_next: BlockIdx::NULL,
+            allocation_next: None,
             cpython_label: InstructionSequenceLabel::NO_LABEL,
             instruction_allocation: 0,
             except_stack: None,
             instructions: Vec::new(),
-            next: BlockIdx::NULL,
+            next: None,
             instruction_used: 0,
             unsafe_locals_mask: 0,
             predecessors: 0,
@@ -1537,9 +1588,7 @@ impl Block {
             "CPython basicblock_addop requires 0 <= oparg < (1 << 30)"
         );
         let off = self.basicblock_next_instr()?;
-        let except_handler = self.instructions[off].except_handler;
-        info.target = BlockIdx::NULL;
-        info.except_handler = except_handler;
+        info.target = None;
         self.instructions[off] = info;
         Ok(())
     }
@@ -1563,14 +1612,6 @@ impl Block {
     /// flowgraph.c direct `b_iused = 0`
     fn basicblock_clear(&mut self) {
         self.instruction_used = 0;
-    }
-
-    /// CPython direct `b_instr[0]` access. Some passes set `b_iused = 0`
-    /// without clearing the backing array, so an empty basic block can still have
-    /// a first raw instruction slot.
-    fn basicblock_raw_first_instr_mut(&mut self) -> &mut InstructionInfo {
-        debug_assert!(self.instruction_allocation > 0);
-        &mut self.instructions[0]
     }
 
     /// flowgraph.c BB_NO_FALLTHROUGH
@@ -1885,20 +1926,21 @@ impl Blocks {
     /// # See also
     /// [CPython's remove_unreachable](https://github.com/python/cpython/blob/v3.14.6/Python/flowgraph.c#L995-L1041)
     pub fn remove_unreachable(&mut self) -> crate::InternalResult<()> {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             self[block_idx].predecessors = 0;
-            block_idx = self[block_idx].next;
+            cursor = self[block_idx].next;
         }
 
         let mut stack = self.make_cfg_traversal_stack()?;
         self[0].predecessors = 1;
-        stack.push(BlockIdx(0));
+        stack.push(BlockIdx::MIN);
         self[0].visited = true;
         while let Some(current) = stack.pop() {
             let idx = current.idx();
-            let next = self[idx].next;
-            if next != BlockIdx::NULL && self[idx].bb_has_fallthrough() {
+            if let Some(next) = self[idx].next
+                && self[idx].bb_has_fallthrough()
+            {
                 if !self[next].visited {
                     debug_assert_eq!(self[next].predecessors, 0);
                     stack.push(next);
@@ -1911,8 +1953,7 @@ impl Blocks {
             for i in 0..instr_count {
                 let instr = self[idx].instructions[i];
                 if instr.is_jump() || instr.is_block_push() {
-                    let target = instr.target;
-                    debug_assert!(target != BlockIdx::NULL);
+                    let target = instr.target.expect("jump has a target");
                     let target_idx = target.idx();
                     if !self[target_idx].visited {
                         stack.push(target);
@@ -1923,15 +1964,15 @@ impl Blocks {
             }
         }
 
-        block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next = self[block_idx].next;
             if self[block_idx].predecessors == 0 {
                 let block = &mut self[block_idx];
                 block.basicblock_clear();
                 block.except_handler = false;
             }
-            block_idx = next;
+            cursor = next;
         }
         Ok(())
     }
@@ -1966,20 +2007,19 @@ impl Blocks {
     fn duplicate_exits_without_lineno(&mut self) -> crate::InternalResult<()> {
         let mut next_lbl = get_max_label(self) + 1;
 
-        let entryblock = BlockIdx(0);
-        let mut b = entryblock;
-        while b != BlockIdx::NULL {
+        let entryblock = BlockIdx::MIN;
+        let mut cursor = Some(entryblock);
+        while let Some(b) = cursor {
             let Some(last) = self[b].basicblock_last_instr().copied() else {
-                b = self[b].next;
+                cursor = self[b].next;
                 continue;
             };
 
             if last.is_jump() {
-                debug_assert!(last.target != BlockIdx::NULL);
+                debug_assert!(last.target.is_some());
 
-                let target = next_nonempty_block(self, last.target);
-
-                debug_assert!(target != BlockIdx::NULL);
+                let target = next_nonempty_block(self, last.target)
+                    .expect("jump target leads to a non-empty block");
 
                 if self[target].is_exit_or_eval_check_without_lineno()
                     && self[target].predecessors > 1
@@ -1987,23 +2027,22 @@ impl Blocks {
                     let new_target = self.copy_basicblock(target)?;
                     self[new_target].instructions[0].instr_set_location(last.instr_location());
                     let last_mut = self[b].basicblock_last_instr_mut().unwrap();
-                    last_mut.target = new_target;
+                    last_mut.target = Some(new_target);
                     self[target].predecessors -= 1;
                     self[new_target].predecessors = 1;
                     self[new_target].next = self[target].next;
                     self[new_target].cpython_label = InstructionSequenceLabel(next_lbl);
                     next_lbl += 1;
-                    self[target].next = new_target;
+                    self[target].next = Some(new_target);
                 }
             }
-            b = self[b].next;
+            cursor = self[b].next;
         }
 
-        b = entryblock;
-        while b != BlockIdx::NULL {
-            let next = self[b].next;
+        cursor = Some(entryblock);
+        while let Some(b) = cursor {
             if self[b].bb_has_fallthrough()
-                && next != BlockIdx::NULL
+                && let Some(next) = self[b].next
                 && self[b].instruction_used != 0
                 && self[next].is_exit_or_eval_check_without_lineno()
             {
@@ -2012,7 +2051,7 @@ impl Blocks {
                     .expect("block has instructions");
                 self[next].instructions[0].instr_set_location(last.instr_location());
             }
-            b = self[b].next;
+            cursor = self[b].next;
         }
 
         Ok(())
@@ -2033,7 +2072,7 @@ impl Blocks {
         let mut nop = InstructionInfo {
             instr: Instruction::Nop.into(),
             arg: OpArg::NULL,
-            target: BlockIdx::NULL,
+            target: None,
             location: SourceLocation::default(),
             end_location: SourceLocation::default(),
             except_handler: None,
@@ -2046,8 +2085,7 @@ impl Blocks {
             let inst = self[block_idx].instructions[i];
             debug_assert!(!inst.instr.is_assembler());
             let target = if inst.instr.has_target() {
-                let target = inst.target;
-                debug_assert!(target != BlockIdx::NULL);
+                let target = inst.target.expect("jump has a target");
                 debug_assert!(self[target.idx()].instruction_used != 0);
                 debug_assert!(!self[target.idx()].instructions[0].instr.is_assembler());
                 self[target.idx()].instructions[0]
@@ -2056,7 +2094,7 @@ impl Blocks {
             };
 
             let nextop = self[block_idx]
-                .instructions
+                .used_instructions()
                 .get(i + 1)
                 .and_then(|next| next.instr.real());
 
@@ -2133,16 +2171,14 @@ impl Blocks {
                             continue;
                         }
                         Some(PseudoOpcode::JumpIfTrue) if opcode_is_false => {
-                            let next = self[inst.target].next;
-                            debug_assert!(next != BlockIdx::NULL);
-                            debug_assert!(next != inst.target);
+                            let next = inst.target.and_then(|target| self[target].next);
+                            debug_assert!(next.is_some() && next != inst.target);
                             self[block_idx].instructions[i].target = next;
                             continue;
                         }
                         Some(PseudoOpcode::JumpIfFalse) if !opcode_is_false => {
-                            let next = self[inst.target].next;
-                            debug_assert!(next != BlockIdx::NULL);
-                            debug_assert!(next != inst.target);
+                            let next = inst.target.and_then(|target| self[target].next);
+                            debug_assert!(next.is_some() && next != inst.target);
                             self[block_idx].instructions[i].target = next;
                             continue;
                         }
@@ -2186,10 +2222,12 @@ impl Blocks {
                 }
                 AnyInstruction::Real(Instruction::LoadGlobal { .. })
                     if matches!(nextop, Some(Instruction::PushNull))
-                        && (u32::from(inst.arg) & 1) == 0 =>
+                        && !oparg::LoadGlobal::from_u32(u32::from(inst.arg)).push_null() =>
                 {
+                    let name_idx = oparg::LoadGlobal::from_u32(u32::from(inst.arg)).name_idx();
+                    let load_global = oparg::LoadGlobal::new(name_idx, true);
                     self[block_idx].instructions[i]
-                        .instr_set_op1(inst.instr, OpArg::new(u32::from(inst.arg) | 1));
+                        .instr_set_op1(inst.instr, OpArg::new(load_global.as_u32()));
                     self[block_idx].instructions[i + 1].set_to_nop();
                 }
                 AnyInstruction::Real(Instruction::CompareOp { .. })
@@ -2297,15 +2335,15 @@ impl Blocks {
         instr_sequence: &mut InstructionSequence,
     ) -> crate::InternalResult<()> {
         let mut label_id = 0;
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             self[block_idx].cpython_label = InstructionSequenceLabel::from_index(label_id);
             label_id += 1;
-            block_idx = self[block_idx].next;
+            cursor = self[block_idx].next;
         }
 
-        block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let block_label = self[block_idx].cpython_label;
             debug_assert!(is_label(block_label));
             instruction_sequence_use_label(instr_sequence, block_label)?;
@@ -2313,20 +2351,20 @@ impl Blocks {
             let instr_count = self[block_idx].instruction_used;
             for i in 0..instr_count {
                 if self[block_idx].instructions[i].instr.has_target() {
-                    let target_block = self[block_idx].instructions[i].target;
-                    debug_assert!(target_block != BlockIdx::NULL);
+                    let target_block = self[block_idx].instructions[i]
+                        .target
+                        .expect("jump has a target");
                     let lbl = self[target_block].cpython_label;
                     debug_assert!(is_label(lbl));
                     self[block_idx].instructions[i].arg = OpArg::new(lbl.0 as u32);
                 }
 
                 let mut info = self[block_idx].instructions[i];
-                info.target = BlockIdx::NULL;
+                info.target = None;
                 let except_handler = info.except_handler.take();
                 let entry = instruction_sequence_addop(instr_sequence, info)?;
                 let hi = &mut entry.except_handler;
                 if let Some(handler) = except_handler {
-                    debug_assert!(handler.handler_block != BlockIdx::NULL);
                     let lbl = self[handler.handler_block].cpython_label;
                     debug_assert!(is_label(lbl));
                     let start_depth = self[handler.handler_block].start_depth;
@@ -2338,7 +2376,7 @@ impl Blocks {
                     hi.h_label = NO_EXCEPTION_HANDLER_LABEL;
                 }
             }
-            block_idx = self[block_idx].next;
+            cursor = self[block_idx].next;
         }
 
         instruction_sequence_apply_label_map(instr_sequence);
@@ -2347,10 +2385,10 @@ impl Blocks {
 
     fn optimize_load_fast(&mut self) -> crate::InternalResult<()> {
         let mut max_instrs = 0;
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             max_instrs = max_instrs.max(self[current].instruction_used);
-            current = self[current].next;
+            cursor = self[current].next;
         }
 
         let mut instr_flags = Vec::new();
@@ -2364,7 +2402,7 @@ impl Blocks {
             capacity: 0,
         };
         let mut worklist = self.make_cfg_traversal_stack()?;
-        worklist.push(BlockIdx(0));
+        worklist.push(BlockIdx::MIN);
         self[0].start_depth = 0;
         self[0].visited = true;
         while let Some(block_idx) = worklist.pop() {
@@ -2501,8 +2539,7 @@ impl Blocks {
                         push_ref(&mut refs, i as isize, NOT_LOCAL)?;
                     }
                     AnyInstruction::Real(Instruction::ForIter { .. }) => {
-                        let target = info.target;
-                        debug_assert!(target != BlockIdx::NULL);
+                        let target = info.target.expect("jump has a target");
                         load_fast_push_block(&mut worklist, self, target, refs.size + 1);
                         push_ref(&mut refs, i as isize, NOT_LOCAL)?;
                     }
@@ -2527,8 +2564,7 @@ impl Blocks {
                         push_ref(&mut refs, tos.instr, tos.local)?;
                     }
                     AnyInstruction::Real(Instruction::Send { .. }) => {
-                        let target = info.target;
-                        debug_assert!(target != BlockIdx::NULL);
+                        let target = info.target.expect("jump has a target");
                         load_fast_push_block(&mut worklist, self, target, refs.size);
                         let _ = ref_stack_pop(&mut refs);
                         push_ref(&mut refs, i as isize, NOT_LOCAL)?;
@@ -2537,9 +2573,8 @@ impl Blocks {
                         let effect = instr.stack_effect_info(arg_u32);
                         let num_popped = effect.popped() as usize;
                         let num_pushed = effect.pushed() as usize;
-                        let target = info.target;
                         if instr.has_target() {
-                            debug_assert!(target != BlockIdx::NULL);
+                            let target = info.target.expect("jump has a target");
                             debug_assert!(refs.size >= num_popped);
                             let target_depth = refs.size - num_popped + num_pushed;
                             load_fast_push_block(&mut worklist, self, target, target_depth);
@@ -2556,14 +2591,10 @@ impl Blocks {
                 }
             }
 
-            let fallthrough = self[block_idx].next;
-            let term = self[block_idx].basicblock_last_instr().copied();
-            if let Some(term) = term
-                && fallthrough != BlockIdx::NULL
-                && !term.instr.is_unconditional_jump()
-                && !term.instr.is_scope_exit()
+            // CPython's BB_HAS_FALLTHROUGH also accepts empty blocks.
+            if let Some(fallthrough) = self[block_idx].next
+                && self[block_idx].bb_has_fallthrough()
             {
-                debug_assert!(self[block_idx].bb_has_fallthrough());
                 load_fast_push_block(&mut worklist, self, fallthrough, refs.size);
             }
 
@@ -2601,10 +2632,10 @@ impl Blocks {
     }
 
     fn propagate_line_numbers(&mut self) {
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             let Some(last) = self[current].basicblock_last_instr().copied() else {
-                current = self[current].next;
+                cursor = self[current].next;
                 continue;
             };
 
@@ -2619,8 +2650,8 @@ impl Blocks {
 
             let next = self[current].next;
             if self[current].bb_has_fallthrough() {
-                debug_assert!(next != BlockIdx::NULL);
-                if next != BlockIdx::NULL
+                debug_assert!(next.is_some());
+                if let Some(next) = next
                     && self[next].predecessors == 1
                     && self[next].instruction_used != 0
                     && self[next].instructions[0].instruction_is_no_location()
@@ -2630,16 +2661,26 @@ impl Blocks {
             }
 
             if last.is_jump() {
-                let target = last.target;
-                debug_assert!(target != BlockIdx::NULL);
-                if self[target].predecessors == 1 {
-                    let instr = self[target].basicblock_raw_first_instr_mut();
+                let mut target = last.target;
+                debug_assert!(target.is_some());
+                // CPython propagates through empty blocks only while the
+                // jump is still the unique source of the location.
+                while let Some(t) = target
+                    && self[t].instruction_used == 0
+                    && self[t].predecessors == 1
+                {
+                    target = self[t].next;
+                }
+                if let Some(target) = target
+                    && self[target].predecessors == 1
+                {
+                    let instr = &mut self[target].instructions[0];
                     if instr.instruction_is_no_location() {
                         instr.instr_set_location(prev_location);
                     }
                 }
             }
-            current = self[current].next;
+            cursor = self[current].next;
         }
     }
 
@@ -2650,9 +2691,9 @@ impl Blocks {
         while !done {
             done = true;
             let mut instr: Option<(BlockIdx, usize)> = None;
-            let mut block_idx = BlockIdx::new(0);
+            let mut cursor = Some(BlockIdx::new(0));
 
-            while block_idx != BlockIdx::NULL {
+            while let Some(block_idx) = cursor {
                 self.basicblock_remove_redundant_nops(block_idx);
                 if is_label(self[block_idx].cpython_label) {
                     instr = None;
@@ -2703,21 +2744,21 @@ impl Blocks {
                 if instr_is_jump || !block.bb_has_fallthrough() {
                     instr = None;
                 }
-                block_idx = block.next;
+                cursor = block.next;
             }
         }
     }
 
     /// flowgraph.c calculate_stackdepth
     fn calculate_stackdepth(&mut self) -> crate::InternalResult<u32> {
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             self[current.idx()].start_depth = START_DEPTH_UNSET;
-            current = self[current.idx()].next;
+            cursor = self[current.idx()].next;
         }
         let mut stack = self.make_cfg_traversal_stack()?;
         let mut maxdepth = 0i32;
-        stackdepth_push(&mut stack, self, BlockIdx(0), 0)?;
+        stackdepth_push(&mut stack, self, BlockIdx::MIN, 0)?;
         while let Some(block_idx) = stack.pop() {
             let mut depth = self[block_idx].start_depth;
             debug_assert!(depth >= 0);
@@ -2733,22 +2774,22 @@ impl Blocks {
                 }
                 maxdepth = maxdepth.max(depth);
                 if instr.has_target() && !matches!(instr.real(), Some(Instruction::EndAsyncFor)) {
-                    debug_assert!(ins.target != BlockIdx::NULL);
+                    let target = ins.target.expect("jump has a target");
                     let effects = get_stack_effects(*instr, ins.arg, 1)?;
                     let target_depth = depth + effects.net;
                     debug_assert!(target_depth >= 0);
                     maxdepth = maxdepth.max(depth);
-                    stackdepth_push(&mut stack, self, ins.target, target_depth)?;
+                    stackdepth_push(&mut stack, self, target, target_depth)?;
                 }
                 depth = new_depth;
                 debug_assert!(!instr.is_assembler());
                 if instr.is_unconditional_jump() || instr.is_scope_exit() {
-                    next = BlockIdx::NULL;
+                    next = None;
                     break;
                 }
             }
 
-            if next != BlockIdx::NULL {
+            if let Some(next) = next {
                 debug_assert!(self[block_idx].bb_has_fallthrough());
                 stackdepth_push(&mut stack, self, next, depth)?;
             }
@@ -2763,36 +2804,38 @@ impl Blocks {
         debug_assert!(!self.is_empty());
 
         let mut nblocks = 0;
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             self[current].visited = false;
             nblocks += 1;
-            current = self[current].next;
+            cursor = self[current].next;
         }
         debug_assert!(nblocks > 0);
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(nblocks)
             .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        stack.resize(nblocks, BlockIdx::NULL);
-        let stack = CfgTraversalStack { stack, sp: 0 };
+        let stack = CfgTraversalStack {
+            stack,
+            capacity: nblocks,
+        };
         debug_assert_eq!(stack.capacity(), nblocks);
         Ok(stack)
     }
 
     /// flowgraph.c normalize_jumps
     fn normalize_jumps(&mut self) -> crate::InternalResult<()> {
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             self[current].visited = false;
-            current = self[current].next;
+            cursor = self[current].next;
         }
 
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             self[current].visited = true;
             self.normalize_jumps_in_block(current)?;
-            current = self[current].next;
+            cursor = self[current].next;
         }
 
         Ok(())
@@ -2817,8 +2860,8 @@ impl Blocks {
         index_map[0] = 0;
 
         // Mark used consts.
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let block = &self[block_idx];
             for instr in block.instructions.iter().take(block.instruction_used) {
                 if instr.instr.has_const() {
@@ -2827,7 +2870,7 @@ impl Blocks {
                     index_map[index] = index as isize;
                 }
             }
-            block_idx = block.next;
+            cursor = block.next;
         }
 
         // Now index_map[i] == i if consts[i] is used, -1 otherwise.
@@ -2851,8 +2894,9 @@ impl Blocks {
             let old_index = *item as usize;
             debug_assert!(i <= old_index && old_index < nconsts);
             if i != old_index {
-                let value = consts.constants[old_index].clone();
-                consts.constants[i] = value;
+                // CPython retains the existing object here. Move our owned
+                // constant instead of cloning its heap-backed payload.
+                consts.constants.swap(i, old_index);
             }
         }
 
@@ -2874,8 +2918,8 @@ impl Blocks {
             reverse_index_map[old_index] = i as isize;
         }
 
-        block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next_block = self[block_idx].next;
             let block = &mut self[block_idx];
             for i in 0..block.instruction_used {
@@ -2887,15 +2931,15 @@ impl Blocks {
                     instr.arg = OpArg::new(reverse_index_map[index] as u32);
                 }
             }
-            block_idx = next_block;
+            cursor = next_block;
         }
         Ok(())
     }
 
     /// flowgraph.c insert_superinstructions
     fn insert_superinstructions(&mut self) -> usize {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next_block = self[block_idx].next;
             let block = &mut self[block_idx];
             for i in 0..block.instruction_used {
@@ -2930,7 +2974,7 @@ impl Blocks {
                 }
             }
 
-            block_idx = next_block;
+            cursor = next_block;
         }
 
         let res = self.remove_redundant_nops();
@@ -2946,25 +2990,25 @@ impl Blocks {
     pub(crate) fn mark_except_handlers(&mut self) {
         #[cfg(debug_assertions)]
         {
-            let mut block_idx = BlockIdx(0);
-            while block_idx != BlockIdx::NULL {
+            let mut cursor = Some(BlockIdx::MIN);
+            while let Some(block_idx) = cursor {
                 assert!(!self[block_idx].except_handler);
-                block_idx = self[block_idx].next;
+                cursor = self[block_idx].next;
             }
         }
 
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next = self[block_idx].next;
             let instr_count = self[block_idx].instruction_used;
             for i in 0..instr_count {
                 let instr = self[block_idx].instructions[i];
                 if instr.is_block_push() {
-                    debug_assert!(instr.target != BlockIdx::NULL);
-                    self[instr.target].except_handler = true;
+                    let target = instr.target.expect("block push has a target");
+                    self[target].except_handler = true;
                 }
             }
-            block_idx = next;
+            cursor = next;
         }
     }
 
@@ -2982,19 +3026,18 @@ impl Blocks {
     /// empty unreachable placeholders left by remove_unreachable; they stay in
     /// their original chain position (e.g. between entry and the post-try
     /// continuation for a nested try/except whose inner_end was emptied by
-    /// optimize_cfg). This is necessary for
-    /// optimize_load_fast to terminate fall-through at those placeholders.
-    /// flowgraph.c mark_warm
+    /// optimize_cfg). Later passes can still traverse their fall-through edges.
     fn mark_warm(&mut self) -> crate::InternalResult<()> {
         let mut stack = self.make_cfg_traversal_stack()?;
-        stack.push(BlockIdx(0));
+        stack.push(BlockIdx::MIN);
         self[0].visited = true;
         while let Some(block_idx) = stack.pop() {
             debug_assert!(!self[block_idx].except_handler);
             self[block_idx].warm = true;
 
-            let next = self[block_idx].next;
-            if next != BlockIdx::NULL && self[block_idx].bb_has_fallthrough() && !self[next].visited
+            if let Some(next) = self[block_idx].next
+                && self[block_idx].bb_has_fallthrough()
+                && !self[next].visited
             {
                 stack.push(next);
                 self[next].visited = true;
@@ -3004,8 +3047,7 @@ impl Blocks {
             for i in 0..instr_count {
                 let instr = self[block_idx].instructions[i];
                 if instr.is_jump() {
-                    let target = instr.target;
-                    debug_assert!(target != BlockIdx::NULL);
+                    let target = instr.target.expect("jump has a target");
                     if !self[target].visited {
                         stack.push(target);
                         self[target].visited = true;
@@ -3017,19 +3059,19 @@ impl Blocks {
     }
 
     fn mark_cold(&mut self) -> crate::InternalResult<()> {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let block = &mut self[block_idx];
             debug_assert!(!block.cold);
             debug_assert!(!block.warm);
-            block_idx = block.next;
+            cursor = block.next;
         }
 
         self.mark_warm()?;
 
         let mut cold_stack = self.make_cfg_traversal_stack()?;
-        block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next = self[block_idx].next;
             let block = &self[block_idx];
             if block.except_handler {
@@ -3037,13 +3079,12 @@ impl Blocks {
                 cold_stack.push(block_idx);
                 self[block_idx].visited = true;
             }
-            block_idx = next;
+            cursor = next;
         }
 
         while let Some(block_idx) = cold_stack.pop() {
             self[block_idx].cold = true;
-            let next = self[block_idx].next;
-            if next != BlockIdx::NULL
+            if let Some(next) = self[block_idx].next
                 && self[block_idx].bb_has_fallthrough()
                 && !self[next].warm
                 && !self[next].visited
@@ -3057,8 +3098,7 @@ impl Blocks {
                 let instr = self[block_idx].instructions[i];
                 if instr.is_jump() {
                     debug_assert_eq!(i, instr_count - 1);
-                    let target = instr.target;
-                    debug_assert!(target != BlockIdx::NULL);
+                    let target = instr.target.expect("jump has a target");
                     if !self[target].warm && !self[target].visited {
                         cold_stack.push(target);
                         self[target].visited = true;
@@ -3071,7 +3111,7 @@ impl Blocks {
 
     /// flowgraph.c push_cold_blocks_to_end
     fn push_cold_blocks_to_end(&mut self) -> crate::InternalResult<()> {
-        if self[0].next == BlockIdx::NULL {
+        if self[0].next.is_none() {
             return Ok(());
         }
 
@@ -3079,12 +3119,11 @@ impl Blocks {
         let mut next_label = get_max_label(self) + 1;
 
         // If a cold block falls through to a warm block, add an explicit jump
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
-            let next = self[block_idx].next;
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             if self[block_idx].cold
                 && self[block_idx].bb_has_fallthrough()
-                && next != BlockIdx::NULL
+                && let Some(next) = self[block_idx].next
                 && self[next].warm
             {
                 let explicit_jump = self.blocks_new_block()?;
@@ -3097,7 +3136,7 @@ impl Blocks {
                 self[explicit_jump].basicblock_addop(InstructionInfo {
                     instr: PseudoOpcode::JumpNoInterrupt.into(),
                     arg: instruction_sequence_label_oparg(jump_label),
-                    target: BlockIdx::NULL,
+                    target: None,
                     location: SourceLocation::default(),
                     end_location: SourceLocation::default(),
                     except_handler: None,
@@ -3105,61 +3144,63 @@ impl Blocks {
                     lineno_override: Some(NO_LOCATION_OVERRIDE),
                 })?;
                 self[explicit_jump].cold = true;
-                self[explicit_jump].next = next;
+                self[explicit_jump].next = Some(next);
                 self[explicit_jump].predecessors = 1;
-                self[block_idx].next = explicit_jump;
+                self[block_idx].next = Some(explicit_jump);
                 let target = self[explicit_jump].next;
                 let last = self[explicit_jump]
                     .basicblock_last_instr_mut()
                     .expect("missing explicit jump");
                 last.target = target;
             }
-            block_idx = self[block_idx].next;
+            cursor = self[block_idx].next;
         }
 
         assert!(!self[0].cold);
-        let mut cold_blocks: BlockIdx = BlockIdx::NULL;
-        let mut cold_blocks_tail: BlockIdx = BlockIdx::NULL;
-        let mut block_idx = BlockIdx(0);
+        let mut cold_blocks: Option<BlockIdx> = None;
+        let mut cold_blocks_tail: Option<BlockIdx> = None;
+        let mut block_idx = BlockIdx::MIN;
 
-        while self[block_idx].next != BlockIdx::NULL {
+        while self[block_idx].next.is_some() {
             debug_assert!(!self[block_idx].cold);
-            while self[block_idx].next != BlockIdx::NULL && !self[self[block_idx].next].cold {
-                block_idx = self[block_idx].next;
+            while let Some(next) = self[block_idx].next
+                && !self[next].cold
+            {
+                block_idx = next;
             }
 
-            if self[block_idx].next == BlockIdx::NULL {
+            let Some(cold_start) = self[block_idx].next else {
                 break;
-            }
+            };
 
             debug_assert!(!self[block_idx].cold);
-            debug_assert!(self[self[block_idx].next].cold);
+            debug_assert!(self[cold_start].cold);
 
-            let mut block_end = self[block_idx].next;
-            while self[block_end].next != BlockIdx::NULL && self[self[block_end].next].cold {
-                block_end = self[block_end].next;
+            let mut block_end = cold_start;
+            while let Some(next) = self[block_end].next
+                && self[next].cold
+            {
+                block_end = next;
             }
 
             debug_assert!(self[block_end].cold);
-            debug_assert!(
-                self[block_end].next == BlockIdx::NULL || !self[self[block_end].next].cold
-            );
+            debug_assert!(self[block_end].next.is_none_or(|next| !self[next].cold));
 
-            if cold_blocks == BlockIdx::NULL {
-                cold_blocks = self[block_idx].next;
+            if let Some(tail) = cold_blocks_tail {
+                self[tail].next = Some(cold_start);
             } else {
-                self[cold_blocks_tail].next = self[block_idx].next;
+                cold_blocks = Some(cold_start);
             }
 
-            cold_blocks_tail = block_end;
+            cold_blocks_tail = Some(block_end);
             self[block_idx].next = self[block_end].next;
-            self[block_end].next = BlockIdx::NULL;
+            self[block_end].next = None;
         }
 
-        debug_assert!(self[block_idx].next == BlockIdx::NULL);
+        debug_assert!(self[block_idx].next.is_none());
         self[block_idx].next = cold_blocks;
 
-        if cold_blocks != BlockIdx::NULL {
+        if cold_blocks.is_some() {
             self.remove_redundant_nops_and_jumps()?;
         }
         Ok(())
@@ -3167,8 +3208,8 @@ impl Blocks {
 
     /// flowgraph.c check_cfg
     fn check_cfg(&self) -> crate::InternalResult<()> {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let block = &self[block_idx];
             for i in 0..block.instruction_used {
                 let opcode = block.instructions[i].instr;
@@ -3177,7 +3218,7 @@ impl Blocks {
                     return Err(InternalError::MalformedControlFlowGraph);
                 }
             }
-            block_idx = block.next;
+            cursor = block.next;
         }
         Ok(())
     }
@@ -3193,11 +3234,11 @@ impl Blocks {
         debug_assert!(self[block_idx].instructions[instr_idx].is_jump());
         debug_assert!(target.is_jump());
         debug_assert_eq!(instr_idx + 1, self[block_idx].instruction_used);
-        debug_assert!(target.target != BlockIdx::NULL);
+        let new_target = target.target.expect("jump has a target");
 
-        if self[block_idx].instructions[instr_idx].target != target.target {
+        if self[block_idx].instructions[instr_idx].target != Some(new_target) {
             self[block_idx].instructions[instr_idx].set_to_nop();
-            self.basicblock_add_jump(block_idx, opcode, target.target, target)?;
+            self.basicblock_add_jump(block_idx, opcode, new_target, target)?;
             return Ok(true);
         }
 
@@ -3216,7 +3257,6 @@ impl Blocks {
         if last.is_some_and(|l| l.is_jump()) {
             return Err(InternalError::MalformedControlFlowGraph);
         }
-        debug_assert!(target != BlockIdx::NULL);
         let label = self[target].cpython_label;
         debug_assert!(is_label(label));
         let arg = instruction_sequence_label_oparg(label);
@@ -3224,10 +3264,10 @@ impl Blocks {
         block.basicblock_addop(InstructionInfo {
             instr,
             arg,
-            target: BlockIdx::NULL,
+            target: None,
             location: loc_source.location,
             end_location: loc_source.end_location,
-            except_handler: None,
+            except_handler: loc_source.except_handler,
             semantic_location: loc_source.semantic_location,
             lineno_override: loc_source.lineno_override,
         })?;
@@ -3239,14 +3279,14 @@ impl Blocks {
                 last.as_opcode() == opcode.as_opcode(),
             _ => false,
         });
-        last.target = target;
+        last.target = Some(target);
         Ok(())
     }
 
     /// flowgraph.c convert_pseudo_conditional_jumps
     fn convert_pseudo_conditional_jumps(&mut self) -> crate::InternalResult<()> {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next = self[block_idx].next;
             let block = &mut self[block_idx];
             let mut i = 0;
@@ -3274,7 +3314,7 @@ impl Blocks {
                     let copy = InstructionInfo {
                         instr: Opcode::Copy.into(),
                         arg: OpArg::new(1),
-                        target: BlockIdx::NULL,
+                        target: None,
                         location,
                         end_location,
                         except_handler,
@@ -3287,7 +3327,7 @@ impl Blocks {
                     let to_bool = InstructionInfo {
                         instr: Opcode::ToBool.into(),
                         arg: OpArg::new(0),
-                        target: BlockIdx::NULL,
+                        target: None,
                         location,
                         end_location,
                         except_handler,
@@ -3299,7 +3339,7 @@ impl Blocks {
                 }
                 i += 1;
             }
-            block_idx = next;
+            cursor = next;
         }
         Ok(())
     }
@@ -3314,18 +3354,18 @@ impl Blocks {
         }
         debug_assert!(!last_ins.instr.is_assembler());
 
-        debug_assert!(last_ins.target != BlockIdx::NULL);
-        let is_forward = !self[last_ins.target].visited;
+        let target = last_ins.target.expect("jump has a target");
+        let is_forward = !self[target].visited;
 
         if is_forward {
             // Insert NOT_TAKEN after forward conditional jump.
             let not_taken = InstructionInfo {
                 instr: Opcode::NotTaken.into(),
                 arg: OpArg::new(0),
-                target: BlockIdx::NULL,
+                target: None,
                 location: last_ins.location,
                 end_location: last_ins.end_location,
-                except_handler: None,
+                except_handler: last_ins.except_handler,
                 semantic_location: last_ins.semantic_location,
                 lineno_override: last_ins.lineno_override,
             };
@@ -3347,16 +3387,15 @@ impl Blocks {
         let loc = last_ins.location;
         let end_loc = last_ins.end_location;
 
-        let target = last_ins.target;
         let backwards_jump_idx = self.blocks_new_block()?;
 
         self[backwards_jump_idx].basicblock_addop(InstructionInfo {
             instr: Opcode::NotTaken.into(),
             arg: OpArg::new(0),
-            target: BlockIdx::NULL,
+            target: None,
             location: loc,
             end_location: end_loc,
-            except_handler: None,
+            except_handler: last_ins.except_handler,
             semantic_location: last_ins.semantic_location,
             lineno_override: last_ins.lineno_override,
         })?;
@@ -3369,7 +3408,7 @@ impl Blocks {
         self[backwards_jump_idx].start_depth = self[target].start_depth;
 
         let old_next = self[block_idx].next;
-        debug_assert!(old_next != BlockIdx::NULL);
+        debug_assert!(old_next.is_some());
 
         let last_mut = self[block_idx].basicblock_last_instr_mut().unwrap();
         last_mut.instr = reversed_opcode;
@@ -3377,7 +3416,7 @@ impl Blocks {
 
         self[backwards_jump_idx].cold = self[block_idx].cold;
         self[backwards_jump_idx].next = old_next;
-        self[block_idx].next = backwards_jump_idx;
+        self[block_idx].next = Some(backwards_jump_idx);
         Ok(())
     }
 
@@ -3394,8 +3433,7 @@ impl Blocks {
             return Ok(false);
         }
 
-        let target = last.target;
-        debug_assert!(target != BlockIdx::NULL);
+        let target = last.target.expect("jump has a target");
         let small_exit_block =
             self[target].basicblock_exits_scope() && self[target].instruction_used <= MAX_COPY_SIZE;
         let no_lineno_no_fallthrough =
@@ -3429,15 +3467,15 @@ impl Blocks {
     fn inline_small_or_no_lineno_blocks(&mut self) -> crate::InternalResult<bool> {
         loop {
             let mut changes = false;
-            let mut current = BlockIdx(0);
-            while current != BlockIdx::NULL {
+            let mut cursor = Some(BlockIdx::MIN);
+            while let Some(current) = cursor {
                 let next = self[current].next;
                 let res = self.basicblock_inline_small_or_no_lineno_blocks(current)?;
                 if res {
                     changes = true;
                 }
 
-                current = next;
+                cursor = next;
             }
             if !changes {
                 return Ok(changes);
@@ -3472,25 +3510,22 @@ impl Blocks {
                             .instr_set_location(instr.instr_location());
                         continue;
                     }
-                } else {
-                    let next = next_nonempty_block(self, self[block_idx].next);
-                    if next != BlockIdx::NULL {
-                        let mut next_loc = no_linetable_location();
-                        let mut next_i = 0;
-                        while next_i < self[next].instruction_used {
-                            let instr = self[next].instructions[next_i];
-                            if matches!(instr.instr.real(), Some(Instruction::Nop))
-                                && instr.instruction_lineno() < 0
-                            {
-                                next_i += 1;
-                                continue;
-                            }
-                            next_loc = instr.instruction_linetable_location();
-                            break;
-                        }
-                        if lineno == next_loc.line {
+                } else if let Some(next) = next_nonempty_block(self, self[block_idx].next) {
+                    let mut next_loc = no_linetable_location();
+                    let mut next_i = 0;
+                    while next_i < self[next].instruction_used {
+                        let instr = self[next].instructions[next_i];
+                        if matches!(instr.instr.real(), Some(Instruction::Nop))
+                            && instr.instruction_lineno() < 0
+                        {
+                            next_i += 1;
                             continue;
                         }
+                        next_loc = instr.instruction_linetable_location();
+                        break;
+                    }
+                    if lineno == next_loc.line {
+                        continue;
                     }
                 }
             }
@@ -3513,12 +3548,12 @@ impl Blocks {
     /// flowgraph.c remove_redundant_nops
     fn remove_redundant_nops(&mut self) -> usize {
         let mut changes = 0;
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             let next = self[current].next;
             let change = self.basicblock_remove_redundant_nops(current);
             changes += change;
-            current = next;
+            cursor = next;
         }
         changes
     }
@@ -3532,17 +3567,17 @@ impl Blocks {
     /// flowgraph.c remove_redundant_jumps
     fn remove_redundant_jumps(&mut self) -> crate::InternalResult<usize> {
         let mut changes = 0;
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             let Some(last) = self[current].basicblock_last_instr().copied() else {
-                current = self[current].next;
+                cursor = self[current].next;
                 continue;
             };
 
             debug_assert!(!last.instr.is_assembler());
             if last.instr.is_unconditional_jump() {
                 let jump_target = next_nonempty_block(self, last.target);
-                if jump_target == BlockIdx::NULL {
+                if jump_target.is_none() {
                     return Err(InternalError::MalformedControlFlowGraph);
                 }
                 let next = next_nonempty_block(self, self[current].next);
@@ -3552,7 +3587,7 @@ impl Blocks {
                     last.set_to_nop();
                 }
             }
-            current = self[current].next;
+            cursor = self[current].next;
         }
         Ok(changes)
     }
@@ -3560,8 +3595,8 @@ impl Blocks {
     /// flowgraph.c no_redundant_jumps
     #[cfg(debug_assertions)]
     fn no_redundant_jumps(&self) -> bool {
-        let mut current = BlockIdx(0);
-        while current != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(current) = cursor {
             let block = &self[current];
             if let Some(last) = block.basicblock_last_instr()
                 && last.instr.is_unconditional_jump()
@@ -3569,7 +3604,7 @@ impl Blocks {
                 let next = next_nonempty_block(self, block.next);
                 let jump_target = next_nonempty_block(self, last.target);
                 if jump_target == next {
-                    assert!(next != BlockIdx::NULL);
+                    let next = next.expect("jump target is a non-empty block");
                     if last.instruction_lineno() == self[next].instructions[0].instruction_lineno()
                     {
                         assert_ne!(
@@ -3581,7 +3616,7 @@ impl Blocks {
                     }
                 }
             }
-            current = block.next;
+            cursor = block.next;
         }
         true
     }
@@ -3602,7 +3637,7 @@ impl Blocks {
     fn blocks_new_block(&mut self) -> crate::InternalResult<BlockIdx> {
         self.try_reserve(1)
             .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        let block_idx = BlockIdx(
+        let block_idx = BlockIdx::new(
             self.len()
                 .to_u32()
                 .ok_or(InternalError::MalformedControlFlowGraph)?,
@@ -3666,7 +3701,7 @@ const CO_MAXBLOCKS: usize = 21;
 /// flowgraph.c struct _PyCfgExceptStack
 #[derive(Clone, Debug)]
 struct CfgExceptStack {
-    handlers: [BlockIdx; CO_MAXBLOCKS + 2],
+    handlers: [Option<BlockIdx>; CO_MAXBLOCKS + 2],
     depth: usize,
 }
 
@@ -3674,26 +3709,21 @@ struct CfgExceptStack {
 #[derive(Clone, Debug)]
 struct CfgTraversalStack {
     stack: Vec<BlockIdx>,
-    sp: usize,
+    capacity: usize,
 }
 
 impl CfgTraversalStack {
     fn push(&mut self, block: BlockIdx) {
-        debug_assert!(self.sp < self.stack.len());
-        self.stack[self.sp] = block;
-        self.sp += 1;
+        debug_assert!(self.stack.len() < self.capacity);
+        self.stack.push(block);
     }
 
     fn pop(&mut self) -> Option<BlockIdx> {
-        if self.sp == 0 {
-            return None;
-        }
-        self.sp -= 1;
-        Some(self.stack[self.sp])
+        self.stack.pop()
     }
 
     fn capacity(&self) -> usize {
-        self.stack.len()
+        self.capacity
     }
 }
 
@@ -3706,7 +3736,7 @@ pub(crate) struct InstructionSequenceLabelMap {
     /// instruction offset before `_PyCfg_FromInstructionSequence()` materializes
     /// CFG blocks. The codegen CFG path keeps the same aliasing by resolving
     /// those labels to the block that owns the shared offset.
-    cpython_block_by_label: Vec<BlockIdx>,
+    cpython_block_by_label: Vec<Option<BlockIdx>>,
 }
 
 fn instruction_sequence_label_map_register_label(
@@ -3726,10 +3756,9 @@ fn instruction_sequence_label_map_register_label(
                 .try_reserve_exact(new_allocation - map.cpython_block_by_label.capacity())
                 .map_err(|_| InternalError::MalformedControlFlowGraph)?;
         }
-        map.cpython_block_by_label
-            .resize(new_allocation, BlockIdx::NULL);
+        map.cpython_block_by_label.resize(new_allocation, None);
         for i in old_size..map.cpython_block_by_label.len() {
-            map.cpython_block_by_label[i] = BlockIdx::NULL;
+            map.cpython_block_by_label[i] = None;
         }
     }
     debug_assert!(map.cpython_block_by_label.len() > label.idx());
@@ -3741,7 +3770,6 @@ fn instruction_sequence_label_map_ensure_label_for_block(
     seq: &mut InstructionSequence,
     block: BlockIdx,
 ) -> crate::InternalResult<InstructionSequenceLabel> {
-    debug_assert_ne!(block, BlockIdx::NULL);
     let block_label = map.block_labels[block.idx()];
     if is_label(block_label) {
         return Ok(block_label);
@@ -3749,7 +3777,7 @@ fn instruction_sequence_label_map_ensure_label_for_block(
     let label = instruction_sequence_new_label(seq);
     debug_assert_eq!(label.0, seq.next_free_label);
     instruction_sequence_label_map_register_label(map, label)?;
-    map.cpython_block_by_label[label.idx()] = block;
+    map.cpython_block_by_label[label.idx()] = Some(block);
     map.block_labels[block.idx()] = label;
     Ok(label)
 }
@@ -3758,7 +3786,6 @@ fn instruction_sequence_label_map_label_for_block(
     map: &InstructionSequenceLabelMap,
     block: BlockIdx,
 ) -> InstructionSequenceLabel {
-    debug_assert_ne!(block, BlockIdx::NULL);
     map.block_labels
         .get(block.idx())
         .copied()
@@ -3775,43 +3802,23 @@ fn instruction_sequence_label_map_block_for_label(
     map.cpython_block_by_label
         .get(label.idx())
         .copied()
-        .filter(|&block| block != BlockIdx::NULL)
+        .flatten()
 }
 
 fn instruction_sequence_label_map_resolve_label(
     map: &InstructionSequenceLabelMap,
     block: BlockIdx,
-) -> BlockIdx {
-    if block == BlockIdx::NULL {
-        return BlockIdx::NULL;
-    }
+) -> Option<BlockIdx> {
     let label = instruction_sequence_label_map_label_for_block(map, block);
     if !is_label(label) {
-        return block;
+        return Some(block);
     }
-    instruction_sequence_label_map_block_for_label(map, label).unwrap_or_else(|| {
-        debug_assert!(
-            false,
-            "CPython instruction-sequence label must map to a codegen CFG block"
-        );
-        BlockIdx::NULL
-    })
-}
-
-fn instruction_sequence_label_map_resolve_label_to_block(
-    map: &InstructionSequenceLabelMap,
-    label: InstructionSequenceLabel,
-) -> BlockIdx {
-    if !is_label(label) {
-        return BlockIdx::NULL;
-    }
-    instruction_sequence_label_map_block_for_label(map, label).unwrap_or_else(|| {
-        debug_assert!(
-            false,
-            "CPython instruction-sequence label must map to a codegen CFG block"
-        );
-        BlockIdx::NULL
-    })
+    let block = instruction_sequence_label_map_block_for_label(map, label);
+    debug_assert!(
+        block.is_some(),
+        "CPython instruction-sequence label must map to a codegen CFG block"
+    );
+    block
 }
 
 fn instruction_sequence_label_oparg(label: InstructionSequenceLabel) -> OpArg {
@@ -3825,20 +3832,15 @@ fn instruction_sequence_label_map_use_label_at_block(
     from: BlockIdx,
     to: BlockIdx,
 ) -> crate::InternalResult<()> {
-    if from == BlockIdx::NULL || from == to {
+    if from == to {
         return Ok(());
     }
     let from_label = instruction_sequence_label_map_ensure_label_for_block(map, seq, from)?;
     debug_assert!(map.cpython_block_by_label.len() > from_label.idx());
-    let to_block = instruction_sequence_label_map_resolve_label(map, to);
-    if to_block == BlockIdx::NULL {
-        debug_assert!(
-            false,
-            "CPython label target must map to a codegen CFG block"
-        );
+    let Some(to_block) = instruction_sequence_label_map_resolve_label(map, to) else {
         return Ok(());
-    }
-    map.cpython_block_by_label[from_label.idx()] = to_block;
+    };
+    map.cpython_block_by_label[from_label.idx()] = Some(to_block);
     Ok(())
 }
 
@@ -3859,13 +3861,13 @@ fn instruction_sequence_label_map_push_unmapped_label(
     let label = instruction_sequence_new_label(seq);
     debug_assert_eq!(label.0, seq.next_free_label);
     instruction_sequence_label_map_register_label(map, label)?;
-    let block = BlockIdx(
+    let block = BlockIdx::new(
         map.block_labels
             .len()
             .to_u32()
             .ok_or(InternalError::MalformedControlFlowGraph)?,
     );
-    map.cpython_block_by_label[label.idx()] = block;
+    map.cpython_block_by_label[label.idx()] = Some(block);
     map.block_labels
         .try_reserve(1)
         .map_err(|_| InternalError::MalformedControlFlowGraph)?;
@@ -3917,6 +3919,7 @@ pub struct CodeInfo {
     // PEP 649: Next index for conditional annotation tracking
     // u_next_conditional_annotation_index
     pub next_conditional_annotation_index: u32,
+    pub(crate) deferred_annotations: Vec<(crate::compile::DeferredAnnotationKey, Option<u32>)>,
 }
 
 impl CodeInfo {
@@ -3924,14 +3927,16 @@ impl CodeInfo {
         &mut self,
         mut info: InstructionInfo,
     ) -> crate::InternalResult<()> {
-        if info.instr.has_target() && info.target != BlockIdx::NULL {
+        if info.instr.has_target()
+            && let Some(target) = info.target
+        {
             let label = instruction_sequence_label_map_ensure_label_for_block(
                 &mut self.instr_sequence_label_map,
                 &mut self.instr_sequence,
-                info.target,
+                target,
             )?;
             info.arg = instruction_sequence_label_oparg(label);
-            info.target = BlockIdx::NULL;
+            info.target = None;
         }
         instruction_sequence_addop(&mut self.instr_sequence, info)?;
         Ok(())
@@ -3946,7 +3951,7 @@ impl CodeInfo {
             return Err(InternalError::MalformedControlFlowGraph);
         }
         info.arg = instruction_sequence_label_oparg(target_label);
-        info.target = BlockIdx::NULL;
+        info.target = None;
         instruction_sequence_addop(&mut self.instr_sequence, info)?;
         Ok(())
     }
@@ -3991,25 +3996,9 @@ impl CodeInfo {
         instruction_sequence_use_label(&mut self.instr_sequence, label)
     }
 
-    pub(crate) fn mark_cpython_cfg_label(&mut self, block: BlockIdx) -> crate::InternalResult<()> {
-        let label = instruction_sequence_label_map_ensure_label_for_block(
-            &mut self.instr_sequence_label_map,
-            &mut self.instr_sequence,
-            block,
-        )?;
-        self.blocks[block].cpython_label = label;
-        Ok(())
-    }
-
     pub(crate) fn resolve_instr_sequence_label(&self, block: BlockIdx) -> BlockIdx {
         instruction_sequence_label_map_resolve_label(&self.instr_sequence_label_map, block)
-    }
-
-    pub(crate) fn block_for_instr_sequence_label(
-        &self,
-        label: InstructionSequenceLabel,
-    ) -> BlockIdx {
-        instruction_sequence_label_map_resolve_label_to_block(&self.instr_sequence_label_map, label)
+            .expect("CPython instruction-sequence label must map to a codegen CFG block")
     }
 
     pub(crate) fn use_instr_sequence_label_at_block(
@@ -4029,15 +4018,11 @@ impl CodeInfo {
         &mut self,
         block: BlockIdx,
     ) -> crate::InternalResult<InstructionSequenceLabel> {
-        if block == BlockIdx::NULL {
-            Ok(InstructionSequenceLabel::NO_LABEL)
-        } else {
-            instruction_sequence_label_map_ensure_label_for_block(
-                &mut self.instr_sequence_label_map,
-                &mut self.instr_sequence,
-                block,
-            )
-        }
+        instruction_sequence_label_map_ensure_label_for_block(
+            &mut self.instr_sequence_label_map,
+            &mut self.instr_sequence,
+            block,
+        )
     }
 
     /// Insert SETUP_CLEANUP just after the initial RETURN_GENERATOR; POP_TOP.
@@ -4067,7 +4052,7 @@ impl CodeInfo {
             InstructionInfo {
                 instr: PseudoOpcode::SetupCleanup.into(),
                 arg: instruction_sequence_label_oparg(handler_label),
-                target: BlockIdx::NULL,
+                target: None,
                 location: SourceLocation::default(),
                 end_location: SourceLocation::default(),
                 except_handler: None,
@@ -4177,11 +4162,11 @@ fn optimize_cfg(
     // optimize_cfg() runs optimize_load_const() and then
     // optimize_basic_block() after line numbers are resolved.
     optimize_load_const(metadata, blocks)?;
-    let mut block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let next_block = blocks[block_idx].next;
         blocks.optimize_basic_block(metadata, block_idx)?;
-        block_idx = next_block;
+        cursor = next_block;
     }
     blocks.remove_redundant_nops_and_pairs();
     // optimize_cfg() removes newly-unreachable blocks and
@@ -4234,7 +4219,6 @@ pub fn optimize_cfg_for_tests(
         cellvars: IndexSet::default(),
         freevars: IndexSet::default(),
         fast_hidden: IndexMap::default(),
-        fast_hidden_final: IndexSet::default(),
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
@@ -4261,8 +4245,29 @@ pub fn assemble_for_tests(
     blocks.mark_except_handlers();
     label_exception_targets(&mut blocks)?;
     let flags = CodeFlags::empty();
-    let (max_stackdepth, nlocalsplus, mut instr_sequence) =
+    let (max_stackdepth, nlocalsplus, instr_sequence) =
         optimized_cfg_to_instruction_sequence(&metadata, flags, &mut blocks)?;
+    assemble_code_object(
+        filename,
+        metadata,
+        flags,
+        max_stackdepth,
+        nlocalsplus,
+        instr_sequence,
+        debug_ranges,
+    )
+}
+
+/// assemble.c _PyAssemble_MakeCodeObject
+fn assemble_code_object(
+    source_path: String,
+    metadata: CodeUnitMetadata,
+    flags: CodeFlags,
+    max_stackdepth: u32,
+    nlocalsplus: usize,
+    mut instr_sequence: InstructionSequence,
+    debug_ranges: bool,
+) -> crate::InternalResult<CodeObject> {
     let localsplusinfo = compute_localsplus_info(&metadata, nlocalsplus, flags)?;
     let CodeUnitMetadata {
         name: obj_name,
@@ -4273,7 +4278,6 @@ pub fn assemble_for_tests(
         cellvars: _,
         freevars: freevar_cache,
         fast_hidden: _,
-        fast_hidden_final: _,
         argcount: arg_count,
         posonlyargcount: posonlyarg_count,
         kwonlyargcount: kwonlyarg_count,
@@ -4299,10 +4303,11 @@ pub fn assemble_for_tests(
         posonlyarg_count,
         arg_count: code_arg_count,
         kwonlyarg_count,
-        source_path: filename,
+        source_path,
         first_line_number: Some(first_line_number),
         obj_name: obj_name.clone(),
         qualname: qualname.unwrap_or(obj_name),
+        // Room for one value is always reserved, even where nothing is pushed.
         max_stackdepth: max_stackdepth.max(1),
         instructions: CodeUnits::from(assembled.instructions),
         locations,
@@ -4316,7 +4321,6 @@ pub fn assemble_for_tests(
         exceptiontable: assembled.exceptiontable,
     })
 }
-
 impl CodeInfo {
     pub fn finalize_code(
         mut self,
@@ -4332,85 +4336,17 @@ impl CodeInfo {
             nlocals,
             nparams,
         )?;
-        let (max_stackdepth, nlocalsplus, mut instr_sequence) =
+        let (max_stackdepth, nlocalsplus, instr_sequence) =
             optimized_cfg_to_instruction_sequence(&self.metadata, self.flags, &mut self.blocks)?;
-        let localsplusinfo = compute_localsplus_info(&self.metadata, nlocalsplus, self.flags)?;
-
-        let Self {
-            flags,
-            source_path,
-            private: _, // private is only used during compilation
-
-            blocks: _,
-            current_block: _,
-            instr_sequence: _,
-            instr_sequence_label_map: _,
-            annotations_instr_sequence: _,
-            metadata,
-            static_attributes: _,
-            in_inlined_comp: _,
-            fblock: _,
-            symbol_table_index: _,
-            nparams: _,
-            in_conditional_block: _,
-            next_conditional_annotation_index: _,
-        } = self;
-
-        let CodeUnitMetadata {
-            name: obj_name,
-            qualname,
-            consts: constants,
-            names: name_cache,
-            varnames: varname_cache,
-            cellvars: _,
-            freevars: freevar_cache,
-            fast_hidden: _,
-            fast_hidden_final: _,
-            argcount: arg_count,
-            posonlyargcount: posonlyarg_count,
-            kwonlyargcount: kwonlyarg_count,
-            firstlineno: first_line_number,
-        } = metadata;
-        let code_arg_count = posonlyarg_count
-            .checked_add(arg_count)
-            .ok_or(InternalError::MalformedControlFlowGraph)?;
-
-        resolve_unconditional_jumps(&mut instr_sequence);
-        resolve_jump_offsets(&mut instr_sequence);
-        let assembled = assemble_emit(
-            &mut instr_sequence,
-            first_line_number.get() as i32,
+        assemble_code_object(
+            self.source_path,
+            self.metadata,
+            self.flags,
+            max_stackdepth,
+            nlocalsplus,
+            instr_sequence,
             opts.debug_ranges,
-        )?;
-        let locations = rustpython_compiler_core::marshal::linetable_to_locations(
-            &assembled.linetable,
-            first_line_number.get() as i32,
-            assembled.instructions.len(),
-        );
-
-        Ok(CodeObject {
-            flags,
-            posonlyarg_count,
-            arg_count: code_arg_count,
-            kwonlyarg_count,
-            source_path,
-            first_line_number: Some(first_line_number),
-            obj_name: obj_name.clone(),
-            qualname: qualname.unwrap_or(obj_name),
-
-            // Room for one value is always reserved, even where nothing is pushed.
-            max_stackdepth: max_stackdepth.max(1),
-            instructions: CodeUnits::from(assembled.instructions),
-            locations,
-            constants: constants.into_iter().collect(),
-            names: name_cache.into_iter().collect(),
-            varnames: varname_cache.into_iter().collect(),
-            cellvars: localsplusinfo.cellvars,
-            freevars: freevar_cache.into_iter().collect(),
-            localspluskinds: localsplusinfo.kinds,
-            linetable: assembled.linetable,
-            exceptiontable: assembled.exceptiontable,
-        })
+        )
     }
 }
 
@@ -4453,7 +4389,7 @@ fn insert_prefix_instructions(
                 InstructionInfo {
                     instr: Opcode::MakeCell.into(),
                     arg: OpArg::new(oldindex as u32),
-                    target: BlockIdx::NULL,
+                    target: None,
                     location: SourceLocation::default(),
                     end_location: SourceLocation::default(),
                     except_handler: None,
@@ -4471,7 +4407,7 @@ fn insert_prefix_instructions(
             InstructionInfo {
                 instr: Opcode::CopyFreeVars.into(),
                 arg: OpArg::new(nfreevars as u32),
-                target: BlockIdx::NULL,
+                target: None,
                 location: SourceLocation::default(),
                 end_location: SourceLocation::default(),
                 except_handler: None,
@@ -4692,46 +4628,47 @@ fn fold_const_binop(
 }
 
 /// flowgraph.c get_const_value
-fn get_const_value(metadata: &CodeUnitMetadata, info: &InstructionInfo) -> Option<ConstantData> {
-    match info.instr.real_opcode() {
+fn get_const_value<'a>(
+    metadata: &'a CodeUnitMetadata,
+    info: &InstructionInfo,
+) -> Option<Cow<'a, ConstantData>> {
+    let constant = match info.instr.real_opcode() {
         Some(Opcode::LoadCommonConstant) => {
             use oparg::CommonConstant;
             match CommonConstant::try_from(u32::from(info.arg)).ok()? {
-                CommonConstant::None => Some(ConstantData::None),
-                CommonConstant::EmptyStr => Some(ConstantData::Str {
+                CommonConstant::None => ConstantData::None,
+                CommonConstant::EmptyStr => ConstantData::Str {
                     value: Wtf8Buf::new(),
-                }),
-                CommonConstant::True => Some(ConstantData::Boolean { value: true }),
-                CommonConstant::False => Some(ConstantData::Boolean { value: false }),
-                CommonConstant::MinusOne => Some(ConstantData::Integer {
+                },
+                CommonConstant::True => ConstantData::Boolean { value: true },
+                CommonConstant::False => ConstantData::Boolean { value: false },
+                CommonConstant::MinusOne => ConstantData::Integer {
                     value: BigInt::from(-1),
-                }),
-                _ => None,
+                },
+                _ => return None,
             }
         }
-        Some(Opcode::LoadSmallInt) => {
-            let v = u32::from(info.arg) as i32;
-            Some(ConstantData::Integer {
-                value: BigInt::from(v),
-            })
-        }
+        Some(Opcode::LoadSmallInt) => ConstantData::Integer {
+            value: BigInt::from(u32::from(info.arg) as i32),
+        },
         _ if info.instr.has_const() => {
             let idx = u32::from(info.arg) as usize;
-            metadata.consts.get_index(idx).cloned()
+            return metadata.consts.get_index(idx).map(Cow::Borrowed);
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Cow::Owned(constant))
 }
 
 /// flowgraph.c const_folding_check_complexity
-fn const_folding_check_complexity(obj: &ConstantData, mut limit: isize) -> Option<isize> {
-    if let ConstantData::Tuple { elements } = obj {
-        limit -= isize::try_from(elements.len()).ok()?;
-        if limit < 0 {
-            return None;
-        }
-        for element in elements {
-            limit = const_folding_check_complexity(element, limit)?;
+fn const_folding_check_complexity(elements: &[ConstantData], mut limit: isize) -> Option<isize> {
+    limit -= isize::try_from(elements.len()).ok()?;
+    if limit < 0 {
+        return None;
+    }
+    for element in elements {
+        if let ConstantData::Tuple { elements } = element {
+            limit = const_folding_check_complexity(elements, limit)?;
         }
     }
     Some(limit)
@@ -4746,12 +4683,15 @@ fn repeat_wtf8(value: &Wtf8Buf, n: usize) -> Option<Wtf8Buf> {
     Some(result)
 }
 
-fn checked_repeat_count(n: &BigInt, item_size: usize) -> Option<usize> {
+fn checked_repeat_count(n: &BigInt, item_size: usize, budget: usize) -> Option<usize> {
+    // PyNumber_Multiply converts a sequence repeat count to Py_ssize_t
+    // even for an empty sequence. Once converted, an empty input needs no work.
     let n = n.to_isize()?;
-    if item_size != 0 && (n < 0 || n as usize > MAX_STR_SIZE / item_size) {
-        return None;
+    if item_size == 0 {
+        return Some(0);
     }
-    Some(n.max(0) as usize)
+    let n = usize::try_from(n).ok()?;
+    (n <= budget / item_size).then_some(n)
 }
 
 /// flowgraph.c const_folding_safe_multiply
@@ -4767,7 +4707,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             Some(ConstantData::Float { value: l * r })
         }
         (ConstantData::Str { value: s }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, s.code_points().count())?;
+            let n = checked_repeat_count(n, s.code_points().count(), MAX_STR_SIZE)?;
             Some(ConstantData::Str {
                 value: repeat_wtf8(s, n)?,
             })
@@ -4776,7 +4716,7 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Bytes { value: b }, ConstantData::Integer { value: n }) => {
-            let n = checked_repeat_count(n, b.len())?;
+            let n = checked_repeat_count(n, b.len(), MAX_STR_SIZE)?;
             let mut value = Vec::new();
             value.try_reserve_exact(b.len().checked_mul(n)?).ok()?;
             for _ in 0..n {
@@ -4788,20 +4728,10 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
             const_folding_safe_multiply(right, left)
         }
         (ConstantData::Tuple { elements }, ConstantData::Integer { value: n }) => {
-            if elements.is_empty() {
-                return Some(ConstantData::Tuple {
-                    elements: Vec::new(),
-                });
-            }
-            let n = n.to_usize()?;
+            let n = checked_repeat_count(n, elements.len(), MAX_COLLECTION_SIZE)?;
             if n != 0 {
-                if n > MAX_COLLECTION_SIZE / elements.len() {
-                    return None;
-                }
                 const_folding_check_complexity(
-                    &ConstantData::Tuple {
-                        elements: elements.clone(),
-                    },
+                    elements,
                     MAX_TOTAL_ITEMS / isize::try_from(n).ok()?,
                 )?;
             }
@@ -4825,27 +4755,39 @@ fn const_folding_safe_multiply(left: &ConstantData, right: &ConstantData) -> Opt
 fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option<ConstantData> {
     match (left, right) {
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
-            if r < &BigInt::from(0) {
-                if l.is_zero() {
+            if r.is_negative() {
+                // long_pow delegates negative exponents to float_pow. powi
+                // can overflow before taking the reciprocal, losing subnormals.
+                let base = bigint_to_finite_float(l)?;
+                let exponent = bigint_to_finite_float(r)?;
+                let magnitude = base.abs();
+                if magnitude == 0.0 {
                     return None;
                 }
-                let base = l.to_f64()?;
-                if !base.is_finite() {
-                    return None;
-                }
-                let result = if let Some(exp) = r.to_i32() {
-                    base.powi(exp)
+                let result = if magnitude == 1.0 {
+                    1.0
                 } else {
-                    base.powf(r.to_f64()?)
+                    magnitude.powf(exponent)
                 };
-                if !result.is_finite() {
-                    return None;
-                }
-                return Some(ConstantData::Float { value: result });
+                let result = if base < 0.0 && exponent.abs() % 2.0 == 1.0 {
+                    -result
+                } else {
+                    result
+                };
+                return result
+                    .is_finite()
+                    .then_some(ConstantData::Float { value: result });
+            }
+            // CPython bypasses the exponent size guard for a zero base.
+            // Its nonnegative power is independent of the exponent's width.
+            if l.is_zero() {
+                return Some(ConstantData::Integer {
+                    value: BigInt::from(u8::from(r.is_zero())),
+                });
             }
             let exp: u64 = r.try_into().ok()?;
             let exp_usize = usize::try_from(exp).ok()?;
-            if !l.is_zero() && exp > 0 && l.bits() > MAX_INT_SIZE / exp {
+            if exp > 0 && l.bits() > MAX_INT_SIZE / exp {
                 return None;
             }
             Some(ConstantData::Integer {
@@ -4853,13 +4795,61 @@ fn const_folding_safe_power(left: &ConstantData, right: &ConstantData) -> Option
             })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
-            let result = l.powf(*r);
-            result
-                .is_finite()
-                .then_some(ConstantData::Float { value: result })
+            const_float_power(*l, *r)
         }
         _ => None,
     }
+}
+
+/// CPython floatobject.c float_pow, with errors deferred to runtime.
+fn const_float_power(base: f64, exponent: f64) -> Option<ConstantData> {
+    let magnitude = base.abs();
+    let value = if exponent == 0.0 {
+        1.0
+    } else if base.is_nan() {
+        base
+    } else if exponent.is_nan() {
+        if base == 1.0 { 1.0 } else { exponent }
+    } else if exponent.is_infinite() {
+        if magnitude == 1.0 {
+            1.0
+        } else if (exponent > 0.0) == (magnitude > 1.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else {
+        let odd = exponent.abs() % 2.0 == 1.0;
+        if base.is_infinite() {
+            let result = if exponent > 0.0 { f64::INFINITY } else { 0.0 };
+            if odd { result.copysign(base) } else { result }
+        } else if base == 0.0 {
+            if exponent < 0.0 {
+                return None;
+            }
+            if odd { base } else { 0.0 }
+        } else if base < 0.0 && exponent != exponent.floor() {
+            // _Py_c_pow for (base + 0j) ** (exponent + 0j): hypot is |base|
+            // and atan2(+0, base) is pi. Skip the general complex terms.
+            let len = magnitude.powf(exponent);
+            let phase = core::f64::consts::PI * exponent;
+            let value = Complex::new(len * phase.cos(), len * phase.sin());
+            return (!(value.re.is_infinite() || value.im.is_infinite()))
+                .then_some(ConstantData::Complex { value });
+        } else {
+            let result = if magnitude == 1.0 {
+                1.0
+            } else {
+                magnitude.powf(exponent)
+            };
+            // Unlike an infinite input, overflow from finite inputs raises.
+            if result.is_infinite() {
+                return None;
+            }
+            if base < 0.0 && odd { -result } else { result }
+        }
+    };
+    Some(ConstantData::Float { value })
 }
 
 /// flowgraph.c const_folding_safe_lshift
@@ -4868,9 +4858,18 @@ fn const_folding_safe_lshift(left: &ConstantData, right: &ConstantData) -> Optio
     else {
         return None;
     };
+    if r.is_negative() {
+        return None;
+    }
+    // CPython's size guard applies only when neither operand is zero.
+    // The integer operation itself handles a zero left operand before
+    // converting the shift count to a native integer.
+    if l.is_zero() || r.is_zero() {
+        return Some(ConstantData::Integer { value: l.clone() });
+    }
     let shift: u64 = r.try_into().ok()?;
     let shift_usize = usize::try_from(shift).ok()?;
-    if shift > MAX_INT_SIZE || (!l.is_zero() && l.bits() > MAX_INT_SIZE - shift) {
+    if shift > MAX_INT_SIZE || l.bits() > MAX_INT_SIZE - shift {
         return None;
     }
     Some(ConstantData::Integer {
@@ -4889,52 +4888,16 @@ fn const_folding_safe_mod(left: &ConstantData, right: &ConstantData) -> Option<C
             if r.is_zero() {
                 return None;
             }
-            let rem = l.clone() % r.clone();
-            let value = if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                rem + r
-            } else {
-                rem
-            };
-            Some(ConstantData::Integer { value })
+            Some(ConstantData::Integer {
+                value: l.mod_floor(r),
+            })
         }
         (ConstantData::Float { value: l }, ConstantData::Float { value: r }) => {
-            let (_, modulo) = float_div_mod(*l, *r)?;
+            let (_, modulo) = rustpython_literal::float::divmod(*l, *r)?;
             Some(ConstantData::Float { value: modulo })
         }
         _ => None,
     }
-}
-
-fn float_div_mod(left: f64, right: f64) -> Option<(f64, f64)> {
-    if right == 0.0 {
-        return None;
-    }
-
-    let mut modulo = left % right;
-    let div = (left - modulo) / right;
-    let floordiv = if modulo != 0.0 {
-        let div = if (right < 0.0) != (modulo < 0.0) {
-            modulo += right;
-            div - 1.0
-        } else {
-            div
-        };
-        let mut floordiv = div.floor();
-        if div - floordiv > 0.5 {
-            floordiv += 1.0;
-        }
-        floordiv
-    } else {
-        modulo = 0.0f64.copysign(right);
-        0.0f64.copysign(left / right)
-    };
-
-    Some((floordiv, modulo))
-}
-
-/// flowgraph.c eval_const_binop complex result construction
-fn eval_const_complex_const(value: Complex<f64>) -> Option<ConstantData> {
-    (value.re.is_finite() && value.im.is_finite()).then_some(ConstantData::Complex { value })
 }
 
 /// flowgraph.c eval_const_binop complex operations
@@ -4947,55 +4910,67 @@ fn eval_const_complex_binop(
 
     let value = match op {
         BinOp::Add => left + right,
-        BinOp::Subtract => {
-            let re = left.re - right.re;
-            // Preserve signed-zero behavior for real-zero
-            // minus zero-complex expressions such as `0 - 0j`.
-            let im = if left.re == 0.0
-                && left.im == 0.0
-                && right.re == 0.0
-                && right.im == 0.0
-                && !right.im.is_sign_negative()
-            {
-                -0.0
-            } else {
-                left.im - right.im
-            };
+        BinOp::Subtract => left - right,
+        BinOp::Multiply => {
+            let (re, im) =
+                rustpython_literal::complex::multiply((left.re, left.im), (right.re, right.im));
             Complex::new(re, im)
         }
-        BinOp::Multiply => left * right,
         BinOp::TrueDivide => {
-            if right == Complex::new(0.0, 0.0) {
-                return None;
-            }
-            left / right
+            let (re, im) =
+                rustpython_literal::complex::divide((left.re, left.im), (right.re, right.im))?;
+            Complex::new(re, im)
         }
         BinOp::Power => {
-            if left == Complex::new(0.0, 0.0) {
-                if right.im != 0.0 || right.re < 0.0 {
-                    return None;
-                }
-
-                return eval_const_complex_const(if right.re == 0.0 {
-                    Complex::new(1.0, 0.0)
-                } else {
-                    Complex::new(0.0, 0.0)
-                });
+            let (re, im) =
+                rustpython_literal::complex::power((left.re, left.im), (right.re, right.im))?;
+            // Keep nonfinite powers at runtime, where floating-point errors
+            // are handled; successful finite results may be folded.
+            if !re.is_finite() || !im.is_finite() {
+                return None;
             }
-
-            if right.im == 0.0
-                && right.re.fract() == 0.0
-                && right.re >= f64::from(i32::MIN)
-                && right.re <= f64::from(i32::MAX)
-            {
-                left.powi(right.re as i32)
-            } else {
-                left.powc(right)
-            }
+            Complex::new(re, im)
         }
         _ => return None,
     };
-    eval_const_complex_const(value)
+    Some(ConstantData::Complex { value })
+}
+
+// Python keeps real/complex operands distinct; coercing the real operand to
+// a zero-imaginary complex changes signed zeros and nonfinite multiplication.
+fn eval_const_mixed_complex_binop(
+    real: f64,
+    value: Complex<f64>,
+    real_left: bool,
+    op: oparg::BinaryOperator,
+) -> Option<ConstantData> {
+    use oparg::BinaryOperator as BinOp;
+    let result = match op {
+        BinOp::Add if real_left => Complex::new(real + value.re, value.im),
+        BinOp::Add => Complex::new(value.re + real, value.im),
+        BinOp::Subtract if real_left => Complex::new(real - value.re, -value.im),
+        BinOp::Subtract => Complex::new(value.re - real, value.im),
+        BinOp::Multiply if real_left => Complex::new(real * value.re, real * value.im),
+        BinOp::Multiply => Complex::new(value.re * real, value.im * real),
+        BinOp::TrueDivide if real_left => {
+            let (re, im) = rustpython_literal::complex::real_divide(real, (value.re, value.im))?;
+            Complex::new(re, im)
+        }
+        BinOp::TrueDivide => {
+            if real == 0.0 {
+                return None;
+            }
+            Complex::new(value.re / real, value.im / real)
+        }
+        _ => {
+            return if real_left {
+                eval_const_complex_binop(Complex::new(real, 0.0), value, op)
+            } else {
+                eval_const_complex_binop(value, Complex::new(real, 0.0), op)
+            };
+        }
+    };
+    Some(ConstantData::Complex { value: result })
 }
 
 /// flowgraph.c eval_const_binop subscript index conversion
@@ -5026,8 +5001,9 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let len = i64::try_from(len).ok()?;
     let start = slice_bound(&slice[0])?;
     let stop = slice_bound(&slice[1])?;
-    let step = slice_bound(&slice[2])?.unwrap_or(1);
-    if step == 0 || step == i64::MIN {
+    // PySlice_Unpack clips the minimum step to -PY_SSIZE_T_MAX.
+    let step = slice_bound(&slice[2])?.unwrap_or(1).max(-i64::MAX);
+    if step == 0 {
         return None;
     }
 
@@ -5035,7 +5011,10 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let lower = if step_is_negative { -1 } else { 0 };
     let upper = if step_is_negative { len - 1 } else { len };
     let adjust = |value: Option<i64>, default: i64| {
-        let mut value = value.unwrap_or(default);
+        // A missing bound is already normalized; an explicit -1 is not.
+        let Some(mut value) = value else {
+            return default;
+        };
         if value < 0 {
             value = value.saturating_add(len);
             if value < 0 {
@@ -5101,38 +5080,34 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
             ConstantData::Str { value },
             ConstantData::Integer { .. } | ConstantData::Boolean { .. },
         ) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let index = adjusted_const_index(chars.len(), index)?;
-            Some(ConstantData::Str {
-                value: chars[index].to_string().into(),
-            })
+            // Python strings index code points, including surrogate code
+            // points. Take the selected point directly from the WTF-8 string.
+            let index = constant_as_index(index)?;
+            let mut points = value.code_points();
+            let point = if index < 0 {
+                points.nth_back(usize::try_from(index.unsigned_abs() - 1).ok()?)
+            } else {
+                points.nth(usize::try_from(index).ok()?)
+            }?;
+            let mut result = Wtf8Buf::new();
+            result.try_reserve_exact(point.len_wtf8()).ok()?;
+            result.push(point);
+            Some(ConstantData::Str { value: result })
         }
         (ConstantData::Str { value }, ConstantData::Slice { elements }) => {
-            let string = value.to_string();
-            if string.contains(char::REPLACEMENT_CHARACTER) {
-                return None;
-            }
-            let mut chars = Vec::new();
-            chars.try_reserve_exact(string.chars().count()).ok()?;
-            chars.extend(string.chars());
-            let indices = adjusted_slice_indices(chars.len(), elements)?;
+            let mut points = Vec::new();
+            points.try_reserve_exact(value.code_points().count()).ok()?;
+            points.extend(value.code_points());
+            let indices = adjusted_slice_indices(points.len(), elements)?;
             let capacity = indices.iter().try_fold(0usize, |capacity, &index| {
-                capacity.checked_add(chars[index].len_utf8())
+                capacity.checked_add(points[index].len_wtf8())
             })?;
-            let mut result = String::new();
+            let mut result = Wtf8Buf::new();
             result.try_reserve_exact(capacity).ok()?;
             for index in indices {
-                result.push(chars[index]);
+                result.push(points[index]);
             }
-            Some(ConstantData::Str {
-                value: result.into(),
-            })
+            Some(ConstantData::Str { value: result })
         }
         (
             ConstantData::Bytes { value },
@@ -5172,13 +5147,85 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
     }
 }
 
-/// flowgraph.c eval_const_binop bool/int coercion
-fn constant_as_int(value: &ConstantData) -> Option<(BigInt, bool)> {
-    match value {
-        ConstantData::Boolean { value } => Some((BigInt::from(u8::from(*value)), true)),
-        ConstantData::Integer { value } => Some((value.clone(), false)),
-        _ => None,
+/// Bound the work of scanning and comparing compile-time set members.
+fn check_foldable_frozenset_elements(
+    elements: &[ConstantData],
+    remaining: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    *remaining = remaining.checked_sub(elements.len())?;
+    for element in elements {
+        match element {
+            ConstantData::Tuple { elements } | ConstantData::Frozenset { elements } => {
+                check_foldable_frozenset_elements(elements, remaining, depth)?;
+            }
+            // The compiler does not have enough object identity information
+            // to distinguish identical from distinct NaNs in these operands.
+            ConstantData::Float { value } if value.is_nan() => return None,
+            ConstantData::Complex { value } if value.re.is_nan() || value.im.is_nan() => {
+                return None;
+            }
+            ConstantData::Str { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Bytes { value } if value.len() > MAX_STR_SIZE => return None,
+            ConstantData::Code { .. } | ConstantData::Slice { .. } => return None,
+            _ => {}
+        }
     }
+    Some(())
+}
+
+/// flowgraph.c eval_const_binop calls the frozenset number slots.
+fn eval_const_frozenset_binop(
+    left: &[ConstantData],
+    right: &[ConstantData],
+    op: oparg::BinaryOperator,
+) -> Option<ConstantData> {
+    use oparg::BinaryOperator as BinOp;
+
+    if !matches!(op, BinOp::Or | BinOp::And | BinOp::Subtract | BinOp::Xor)
+        || left.len().checked_add(right.len())? > MAX_COLLECTION_SIZE
+    {
+        return None;
+    }
+    let mut remaining = MAX_TOTAL_ITEMS as usize;
+    check_foldable_frozenset_elements(left, &mut remaining, 16)?;
+    check_foldable_frozenset_elements(right, &mut remaining, 16)?;
+    let contains = |set: &[ConstantData], key: &ConstantData| {
+        set.iter()
+            .any(|item| ConstantPool::set_element_eq(item, key))
+    };
+
+    let mut elements = Vec::new();
+    elements.try_reserve_exact(left.len() + right.len()).ok()?;
+    match op {
+        // set_or copies the left operand first, so equal right elements
+        // don't replace the left representative.
+        BinOp::Or => {
+            elements.extend_from_slice(left);
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+        }
+        BinOp::And => {
+            // set_intersection traverses the smaller collection, taking the
+            // right operand on a tie. Keep those elements, not their matches.
+            let (source, target) = if left.len() < right.len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            elements.extend(source.iter().filter(|key| contains(target, key)).cloned());
+        }
+        BinOp::Subtract => {
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        // set_symmetric_difference starts with the right operand.
+        BinOp::Xor => {
+            elements.extend(right.iter().filter(|key| !contains(left, key)).cloned());
+            elements.extend(left.iter().filter(|key| !contains(right, key)).cloned());
+        }
+        _ => unreachable!(),
+    }
+    Some(ConstantData::Frozenset { elements })
 }
 
 /// flowgraph.c eval_const_binop
@@ -5193,39 +5240,39 @@ fn eval_const_binop(
         return eval_const_subscript(left, right);
     }
 
-    if let (Some((left_int, left_is_bool)), Some((right_int, right_is_bool))) =
-        (constant_as_int(left), constant_as_int(right))
-        && (left_is_bool || right_is_bool)
+    // bool overrides the three bitwise operators only for another bool;
+    // otherwise it participates as an int in numeric dispatch and sequence
+    // repetition (via the inherited index slot).
+    if let (ConstantData::Boolean { value: left }, ConstantData::Boolean { value: right }) =
+        (left, right)
     {
-        if left_is_bool && right_is_bool {
-            match op {
-                BinOp::And => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() & !right_int.is_zero(),
-                    });
-                }
-                BinOp::Or => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() | !right_int.is_zero(),
-                    });
-                }
-                BinOp::Xor => {
-                    return Some(ConstantData::Boolean {
-                        value: !left_int.is_zero() ^ !right_int.is_zero(),
-                    });
-                }
-                _ => {}
-            }
+        let value = match op {
+            BinOp::And => Some(*left && *right),
+            BinOp::Or => Some(*left || *right),
+            BinOp::Xor => Some(*left ^ *right),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Some(ConstantData::Boolean { value });
         }
-
-        return eval_const_binop(
-            &ConstantData::Integer { value: left_int },
-            &ConstantData::Integer { value: right_int },
-            op,
-        );
     }
 
+    let bool_as_int = |operand: &ConstantData| match operand {
+        ConstantData::Boolean { value } => Some(ConstantData::Integer {
+            value: BigInt::from(u8::from(*value)),
+        }),
+        _ => None,
+    };
+    let left_int = bool_as_int(left);
+    let right_int = bool_as_int(right);
+    let left = left_int.as_ref().unwrap_or(left);
+    let right = right_int.as_ref().unwrap_or(right);
+
     match (left, right) {
+        (
+            ConstantData::Frozenset { elements: left },
+            ConstantData::Frozenset { elements: right },
+        ) => eval_const_frozenset_binop(left, right, op),
         (ConstantData::Integer { value: l }, ConstantData::Integer { value: r }) => {
             let result = match op {
                 BinOp::Add => l + r,
@@ -5237,9 +5284,13 @@ fn eval_const_binop(
                     if r.is_zero() {
                         return None;
                     }
-                    let l_f = l.to_f64()?;
-                    let r_f = r.to_f64()?;
-                    let result = l_f / r_f;
+                    // Python divides first and rounds the quotient once. Converting
+                    // large operands independently can change the rounded value.
+                    let result = if l.bits().max(r.bits()) <= u64::from(f64::MANTISSA_DIGITS) {
+                        l.to_f64()? / r.to_f64()?
+                    } else {
+                        rustpython_literal::float::true_div(l, r)
+                    };
                     if !result.is_finite() {
                         return None;
                     }
@@ -5249,20 +5300,23 @@ fn eval_const_binop(
                     if r.is_zero() {
                         return None;
                     }
-                    // Python floor division: round towards negative infinity
-                    let (q, rem) = (l.clone() / r.clone(), l.clone() % r.clone());
-                    if !rem.is_zero() && (rem < BigInt::from(0)) != (*r < BigInt::from(0)) {
-                        q - 1
-                    } else {
-                        q
-                    }
+                    // As in the VM's int floor division, let the backend
+                    // compute the floored quotient without a second division.
+                    l.div_floor(r)
                 }
                 BinOp::Remainder => return const_folding_safe_mod(left, right),
                 BinOp::Power => return const_folding_safe_power(left, right),
                 BinOp::Lshift => return const_folding_safe_lshift(left, right),
                 BinOp::Rshift => {
-                    let shift: u32 = r.try_into().ok()?;
-                    l >> (shift as usize)
+                    if r.is_negative() {
+                        return None;
+                    }
+                    // Bits beyond the magnitude are the sign extension, even
+                    // when the shift count exceeds the native integer range.
+                    match r.to_u64() {
+                        Some(shift) if shift < l.bits() => l >> usize::try_from(shift).ok()?,
+                        _ => BigInt::from(if l.is_negative() { -1 } else { 0 }),
+                    }
                 }
                 BinOp::And => l & r,
                 BinOp::Or => l | r,
@@ -5283,21 +5337,18 @@ fn eval_const_binop(
                     l / r
                 }
                 BinOp::FloorDivide => {
-                    let (floordiv, _) = float_div_mod(*l, *r)?;
+                    let (floordiv, _) = rustpython_literal::float::divmod(*l, *r)?;
                     floordiv
                 }
                 BinOp::Remainder => return const_folding_safe_mod(left, right),
                 BinOp::Power => return const_folding_safe_power(left, right),
                 _ => return None,
             };
-            if matches!(op, BinOp::Power) && !result.is_finite() {
-                return None;
-            }
             Some(ConstantData::Float { value: result })
         }
         // Int op Float or Float op Int → Float
         (ConstantData::Integer { value: l }, ConstantData::Float { value: r }) => {
-            let l_f = l.to_f64()?;
+            let l_f = bigint_to_finite_float(l)?;
             eval_const_binop(
                 &ConstantData::Float { value: l_f },
                 &ConstantData::Float { value: *r },
@@ -5305,7 +5356,7 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Float { value: l }, ConstantData::Integer { value: r }) => {
-            let r_f = r.to_f64()?;
+            let r_f = bigint_to_finite_float(r)?;
             eval_const_binop(
                 &ConstantData::Float { value: *l },
                 &ConstantData::Float { value: r_f },
@@ -5313,16 +5364,16 @@ fn eval_const_binop(
             )
         }
         (ConstantData::Integer { value: l }, ConstantData::Complex { value: r }) => {
-            eval_const_complex_binop(Complex::new(l.to_f64()?, 0.0), *r, op)
+            eval_const_mixed_complex_binop(bigint_to_finite_float(l)?, *r, true, op)
         }
         (ConstantData::Complex { value: l }, ConstantData::Integer { value: r }) => {
-            eval_const_complex_binop(*l, Complex::new(r.to_f64()?, 0.0), op)
+            eval_const_mixed_complex_binop(bigint_to_finite_float(r)?, *l, false, op)
         }
         (ConstantData::Float { value: l }, ConstantData::Complex { value: r }) => {
-            eval_const_complex_binop(Complex::new(*l, 0.0), *r, op)
+            eval_const_mixed_complex_binop(*l, *r, true, op)
         }
         (ConstantData::Complex { value: l }, ConstantData::Float { value: r }) => {
-            eval_const_complex_binop(*l, Complex::new(*r, 0.0), op)
+            eval_const_mixed_complex_binop(*r, *l, false, op)
         }
         (ConstantData::Complex { value: l }, ConstantData::Complex { value: r }) => {
             eval_const_complex_binop(*l, *r, op)
@@ -5428,7 +5479,7 @@ fn fold_tuple_of_constants(
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
-        elements.push(element);
+        elements.push(element.into_owned());
     }
 
     block.nop_out(&operand_indices);
@@ -5451,8 +5502,12 @@ fn fold_constant_sequence_into_load_const(
         {
             (true, false)
         }
-        Some(Instruction::ListAppend { .. }) => (false, false),
-        Some(Instruction::SetAdd { .. }) => (false, true),
+        Some(Instruction::ListAppend { .. }) if u32::from(block.instructions[i].arg) == 1 => {
+            (false, false)
+        }
+        Some(Instruction::SetAdd { .. }) if u32::from(block.instructions[i].arg) == 1 => {
+            (false, true)
+        }
         _ => return Ok(false),
     };
 
@@ -5489,7 +5544,7 @@ fn fold_constant_sequence_into_load_const(
                     let Some(value) = get_const_value(metadata, &block.instructions[idx]) else {
                         return Ok(false);
                     };
-                    elements.push(value);
+                    elements.push(value.into_owned());
                 }
             }
             debug_assert_eq!(elements.len(), consts_found);
@@ -5582,7 +5637,7 @@ fn optimize_lists_and_sets(
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
-        elements.push(element);
+        elements.push(element.into_owned());
     }
 
     let const_data = if is_list {
@@ -5637,6 +5692,13 @@ fn is_swappable(instr: AnyInstruction) -> bool {
     )
 }
 
+fn loaded_const(metadata: &CodeUnitMetadata, instr: InstructionInfo) -> Option<&ConstantData> {
+    let Some(Instruction::LoadConst { consti }) = instr.instr.real() else {
+        return None;
+    };
+    metadata.consts.get_index(consti.get(instr.arg).as_usize())
+}
+
 /// flowgraph.c basicblock_optimize_load_const
 fn basicblock_optimize_load_const(
     metadata: &mut CodeUnitMetadata,
@@ -5646,12 +5708,8 @@ fn basicblock_optimize_load_const(
     let mut effective_oparg = OpArg::new(0);
     for i in 0..block.instruction_used {
         'instruction: {
-            if matches!(
-                block.instructions[i].instr.real(),
-                Some(Instruction::LoadConst { .. })
-            ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-            {
-                block.instructions[i].maybe_instr_make_load_smallint(&constant);
+            if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+                block.instructions[i].maybe_instr_make_load_smallint(constant);
             }
 
             let curr = block.instructions[i];
@@ -5782,12 +5840,8 @@ fn basicblock_optimize_load_const(
                 break 'instruction;
             }
         }
-        if matches!(
-            block.instructions[i].instr.real_opcode(),
-            Some(Opcode::LoadConst)
-        ) && let Some(constant) = get_const_value(metadata, &block.instructions[i])
-        {
-            block.instructions[i].maybe_instr_make_load_common_const(&constant);
+        if let Some(constant) = loaded_const(metadata, block.instructions[i]) {
+            block.instructions[i].maybe_instr_make_load_common_const(constant);
         }
     }
     Ok(())
@@ -5798,12 +5852,12 @@ fn optimize_load_const(
     metadata: &mut CodeUnitMetadata,
     blocks: &mut Blocks,
 ) -> crate::InternalResult<()> {
-    let mut block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let next_block = blocks[block_idx].next;
         let block = &mut blocks[block_idx];
         basicblock_optimize_load_const(metadata, block)?;
-        block_idx = next_block;
+        cursor = next_block;
     }
     Ok(())
 }
@@ -5812,8 +5866,8 @@ fn optimize_load_const(
 impl CodeInfo {
     fn debug_block_dump(&self) -> String {
         let mut out = String::new();
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             use core::fmt::Write;
             let block = &self.blocks[block_idx];
             let block_return = if block.basicblock_returns() {
@@ -5825,11 +5879,9 @@ impl CodeInfo {
                 out,
                 "block {} next={} cold={} except={} preserve_lasti={} start_depth={}{}",
                 u32::from(block_idx),
-                if block.next == BlockIdx::NULL {
-                    String::from("NULL")
-                } else {
-                    u32::from(block.next).to_string()
-                },
+                block
+                    .next
+                    .map_or_else(|| String::from("NULL"), |next| u32::from(next).to_string()),
                 block.cold,
                 block.except_handler,
                 block.preserve_lasti,
@@ -5855,14 +5907,13 @@ impl CodeInfo {
                     info.lineno_override,
                     info.instr,
                     u32::from(info.arg),
-                    if info.target == BlockIdx::NULL {
-                        String::from("NULL")
-                    } else {
-                        u32::from(info.target).to_string()
-                    }
+                    info.target.map_or_else(
+                        || String::from("NULL"),
+                        |target| u32::from(target).to_string()
+                    )
                 );
             }
-            block_idx = block.next;
+            cursor = block.next;
         }
         out
     }
@@ -5894,12 +5945,12 @@ impl CodeInfo {
             "after_optimize_load_const".to_owned(),
             self.debug_block_dump(),
         ));
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let next_block = self.blocks[block_idx].next;
             self.blocks
                 .optimize_basic_block(&mut self.metadata, block_idx)?;
-            block_idx = next_block;
+            cursor = next_block;
         }
         trace.push((
             "after_optimize_basic_block".to_owned(),
@@ -5976,8 +6027,8 @@ impl InstrDisplayContext for CodeInfo {
         &self.metadata.consts[consti.as_usize()]
     }
 
-    fn get_name(&self, i: usize) -> &str {
-        self.metadata.names[i].as_ref()
+    fn get_name(&self, namei: oparg::NameIdx) -> &str {
+        self.metadata.names[namei.as_usize()].as_ref()
     }
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str {
@@ -6106,7 +6157,6 @@ fn load_fast_push_block(
     target: BlockIdx,
     start_depth: usize,
 ) {
-    debug_assert!(target != BlockIdx::NULL);
     debug_assert!(blocks[target].start_depth >= 0);
     debug_assert_eq!(blocks[target].start_depth as usize, start_depth,);
     if !blocks[target].visited {
@@ -6489,7 +6539,7 @@ fn is_conditional_jump_opcode(instr: AnyInstruction) -> bool {
 struct CfgBuilder {
     blocks: Blocks,
     entry: BlockIdx,
-    block_list: BlockIdx,
+    block_list: Option<BlockIdx>,
     current: BlockIdx,
     current_label: InstructionSequenceLabel,
 }
@@ -6499,39 +6549,29 @@ fn cfg_builder_new_block(g: &mut CfgBuilder) -> crate::InternalResult<BlockIdx> 
     let block = g.blocks.blocks_new_block()?;
     g.blocks[block].allocation_next = g.block_list;
     g.blocks[block].cpython_label = InstructionSequenceLabel::NO_LABEL;
-    g.block_list = block;
+    g.block_list = Some(block);
     Ok(block)
 }
 
 /// flowgraph.c cfg_builder_use_next_block
 fn cfg_builder_use_next_block(g: &mut CfgBuilder, block: BlockIdx) -> BlockIdx {
-    debug_assert!(block != BlockIdx::NULL);
-    g.blocks[g.current].next = block;
+    g.blocks[g.current].next = Some(block);
     g.current = block;
     block
 }
 
-/// flowgraph.c init_cfg_builder
-fn init_cfg_builder(g: &mut CfgBuilder) -> crate::InternalResult<()> {
-    g.block_list = BlockIdx::NULL;
-    let block = cfg_builder_new_block(g)?;
-    g.entry = block;
-    g.current = block;
-    g.current_label = InstructionSequenceLabel::NO_LABEL;
-    Ok(())
-}
-
-/// flowgraph.c _PyCfgBuilder_New
+/// flowgraph.c _PyCfgBuilder_New and init_cfg_builder
 fn cfg_builder_new() -> crate::InternalResult<CfgBuilder> {
-    let mut builder = CfgBuilder {
-        blocks: Blocks::default(),
-        entry: BlockIdx::NULL,
-        block_list: BlockIdx::NULL,
-        current: BlockIdx::NULL,
+    let mut blocks = Blocks::default();
+    let block = blocks.blocks_new_block()?;
+    blocks[block].cpython_label = InstructionSequenceLabel::NO_LABEL;
+    Ok(CfgBuilder {
+        blocks,
+        entry: block,
+        block_list: Some(block),
+        current: block,
         current_label: InstructionSequenceLabel::NO_LABEL,
-    };
-    init_cfg_builder(&mut builder)?;
-    Ok(builder)
+    })
 }
 
 /// flowgraph.c cfg_builder_current_block_is_terminated
@@ -6579,10 +6619,9 @@ fn cfg_builder_addop(g: &mut CfgBuilder, info: InstructionInfo) -> crate::Intern
 
 /// flowgraph.c cfg_builder_check
 fn cfg_builder_check(g: &CfgBuilder) -> bool {
-    debug_assert!(g.entry != BlockIdx::NULL);
     debug_assert!(g.blocks[g.entry].instruction_used != 0);
-    let mut block = g.block_list;
-    while block != BlockIdx::NULL {
+    let mut cursor = g.block_list;
+    while let Some(block) = cursor {
         debug_assert!(block.idx() < g.blocks.len());
         let block_ref = &g.blocks[block];
         let has_instr_array = block_ref.instruction_allocation > 0;
@@ -6597,22 +6636,20 @@ fn cfg_builder_check(g: &CfgBuilder) -> bool {
             debug_assert_eq!(block_ref.instruction_used, 0);
             debug_assert_eq!(block_ref.instruction_allocation, 0);
         }
-        block = block_ref.allocation_next;
+        cursor = block_ref.allocation_next;
     }
     true
 }
 
 /// flowgraph.c _PyCfgBuilder_CheckSize
 fn cfg_builder_check_size(g: &CfgBuilder) -> crate::InternalResult<()> {
-    debug_assert!(g.entry != BlockIdx::NULL);
-    debug_assert!(g.block_list != BlockIdx::NULL);
-    debug_assert!(g.current != BlockIdx::NULL);
+    debug_assert!(g.block_list.is_some());
     let mut nblocks = 0usize;
-    let mut block = g.block_list;
-    while block != BlockIdx::NULL {
+    let mut cursor = g.block_list;
+    while let Some(block) = cursor {
         debug_assert!(block.idx() < g.blocks.len());
         nblocks += 1;
-        block = g.blocks[block].allocation_next;
+        cursor = g.blocks[block].allocation_next;
     }
     debug_assert_eq!(nblocks, g.blocks.len());
     if nblocks > usize::MAX / core::mem::size_of::<usize>() {
@@ -6630,35 +6667,34 @@ fn translate_jump_labels_to_targets(blocks: &mut Blocks) -> crate::InternalResul
     }
     let mut label_to_block = Vec::new();
     vec_try_reserve_exact(&mut label_to_block, label_count)?;
-    label_to_block.resize(label_count, BlockIdx::NULL);
+    label_to_block.resize(label_count, None);
 
-    let mut block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let block = &blocks[block_idx];
         if is_label(block.cpython_label) {
             let label_id = block.cpython_label;
             debug_assert!(label_id.0 <= max_label);
-            label_to_block[label_id.idx()] = block_idx;
+            label_to_block[label_id.idx()] = Some(block_idx);
         }
-        block_idx = block.next;
+        cursor = block.next;
     }
 
-    block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let next = blocks[block_idx].next;
         for i in 0..blocks[block_idx].instruction_used {
             let info = &mut blocks[block_idx].instructions[i];
-            debug_assert_eq!(info.target, BlockIdx::NULL);
+            debug_assert_eq!(info.target, None);
             if info.instr.has_target() {
                 let lbl = u32::from(info.arg) as i32;
                 debug_assert!(lbl >= 0 && lbl <= max_label);
-                let target = label_to_block[lbl as usize];
-                debug_assert!(target != BlockIdx::NULL);
-                info.target = target;
+                let target = label_to_block[lbl as usize].expect("jump label maps to a block");
+                info.target = Some(target);
                 debug_assert_eq!(blocks[target].cpython_label, InstructionSequenceLabel(lbl));
             }
         }
-        block_idx = next;
+        cursor = next;
     }
     Ok(())
 }
@@ -6710,7 +6746,7 @@ fn cfg_from_instruction_sequence(
                 {
                     debug_assert!(!ann_entry.info.instr.has_target());
                     let mut info = ann_entry.info;
-                    info.target = BlockIdx::NULL;
+                    info.target = None;
                     cfg_builder_addop(&mut builder, info)?;
                 }
                 offset += annotations_code.instr_used as i32 - 1;
@@ -6736,7 +6772,7 @@ fn cfg_from_instruction_sequence(
         }
         entry.info.instr = opcode;
         entry.info.arg = oparg;
-        entry.info.target = BlockIdx::NULL;
+        entry.info.target = None;
         cfg_builder_addop(&mut builder, entry.info)?;
         i += 1;
     }
@@ -6753,8 +6789,6 @@ fn maybe_push(
     block: BlockIdx,
     unsafe_mask: u64,
 ) {
-    debug_assert!(block != BlockIdx::NULL);
-
     let both = blocks[block].unsafe_locals_mask | unsafe_mask;
     if blocks[block].unsafe_locals_mask != both {
         blocks[block].unsafe_locals_mask = both;
@@ -6820,8 +6854,9 @@ fn scan_block_for_locals(
         }
     }
 
-    let next = blocks[idx].next;
-    if next != BlockIdx::NULL && blocks[idx].bb_has_fallthrough() {
+    if let Some(next) = blocks[idx].next
+        && blocks[idx].bb_has_fallthrough()
+    {
         maybe_push(blocks, worklist, next, unsafe_mask);
     }
 
@@ -6829,8 +6864,7 @@ fn scan_block_for_locals(
     if let Some(last) = last
         && last.is_jump()
     {
-        let target = last.target;
-        debug_assert!(target != BlockIdx::NULL);
+        let target = last.target.expect("jump has a target");
         maybe_push(blocks, worklist, target, unsafe_mask);
     }
 }
@@ -6844,8 +6878,8 @@ fn fast_scan_many_locals(blocks: &mut Blocks, nlocals: usize) -> crate::Internal
         .map_err(|_| InternalError::MalformedControlFlowGraph)?;
     states.resize(nlocals - LOCAL_UNSAFE_MASK_BITS, 0usize);
     let mut blocknum = 0usize;
-    let mut current = BlockIdx(0);
-    while current != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(current) = cursor {
         blocknum += 1;
         for i in 0..blocks[current].instruction_used {
             let info = &mut blocks[current].instructions[i];
@@ -6877,7 +6911,7 @@ fn fast_scan_many_locals(blocks: &mut Blocks, nlocals: usize) -> crate::Internal
                 _ => {}
             }
         }
-        current = blocks[current].next;
+        cursor = blocks[current].next;
     }
     Ok(())
 }
@@ -6902,12 +6936,12 @@ fn add_checks_for_loads_of_uninitialized_variables(
     for i in nparams..nlocals {
         start_mask |= 1u64 << i;
     }
-    maybe_push(blocks, &mut worklist, BlockIdx(0), start_mask);
+    maybe_push(blocks, &mut worklist, BlockIdx::MIN, start_mask);
 
-    let mut current = BlockIdx(0);
-    while current != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(current) = cursor {
         scan_block_for_locals(blocks, current, &mut worklist);
-        current = blocks[current].next;
+        cursor = blocks[current].next;
     }
 
     while let Some(block_idx) = worklist.pop() {
@@ -6918,9 +6952,11 @@ fn add_checks_for_loads_of_uninitialized_variables(
 }
 
 /// Follow chain of empty blocks to find first non-empty block.
-fn next_nonempty_block(blocks: &Blocks, mut idx: BlockIdx) -> BlockIdx {
-    while idx != BlockIdx::NULL && blocks[idx].instruction_used == 0 {
-        idx = blocks[idx].next;
+fn next_nonempty_block(blocks: &Blocks, mut idx: Option<BlockIdx>) -> Option<BlockIdx> {
+    while let Some(block) = idx
+        && blocks[block].instruction_used == 0
+    {
+        idx = blocks[block].next;
     }
     idx
 }
@@ -6934,19 +6970,19 @@ const MAX_COPY_SIZE: usize = 4;
 /// flowgraph.c get_max_label
 fn get_max_label(blocks: &Blocks) -> i32 {
     let mut lbl = -1;
-    let mut current = BlockIdx(0);
-    while current != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(current) = cursor {
         let cpython_label = blocks[current].cpython_label;
         lbl = lbl.max(cpython_label.0);
-        current = blocks[current].next;
+        cursor = blocks[current].next;
     }
     lbl
 }
 
 /// flowgraph.c make_except_stack
 fn make_except_stack() -> CfgExceptStack {
-    let handlers = [BlockIdx::NULL; CO_MAXBLOCKS + 2];
-    debug_assert_eq!(handlers[0], BlockIdx::NULL);
+    let handlers = [None; CO_MAXBLOCKS + 2];
+    debug_assert_eq!(handlers[0], None);
     CfgExceptStack { handlers, depth: 0 }
 }
 
@@ -6962,10 +6998,7 @@ fn copy_except_stack(stack: &CfgExceptStack) -> CfgExceptStack {
 /// flowgraph.c except_stack_top
 fn except_stack_top(stack: &CfgExceptStack, blocks: &Blocks) -> Option<ExceptHandlerInfo> {
     debug_assert!(stack.depth <= CO_MAXBLOCKS + 1);
-    let handler_block = stack.handlers[stack.depth];
-    if handler_block == BlockIdx::NULL {
-        return None;
-    }
+    let handler_block = stack.handlers[stack.depth]?;
     Some(ExceptHandlerInfo {
         handler_block,
         preserve_lasti: blocks[handler_block].preserve_lasti,
@@ -6980,8 +7013,7 @@ fn push_except_block(
 ) -> Option<ExceptHandlerInfo> {
     debug_assert!(setup.is_block_push());
     let instr = setup.instr;
-    let target = setup.target;
-    debug_assert!(target != BlockIdx::NULL);
+    let target = setup.target.expect("jump has a target");
     if matches!(
         instr.pseudo(),
         Some(PseudoInstruction::SetupWith { .. } | PseudoInstruction::SetupCleanup { .. })
@@ -6990,7 +7022,7 @@ fn push_except_block(
     }
     debug_assert!(stack.depth <= CO_MAXBLOCKS);
     stack.depth += 1;
-    stack.handlers[stack.depth] = target;
+    stack.handlers[stack.depth] = Some(target);
     debug_assert!(stack.depth <= CO_MAXBLOCKS + 1);
     except_stack_top(stack, blocks)
 }
@@ -7006,7 +7038,7 @@ fn pop_except_block(stack: &mut CfgExceptStack, blocks: &Blocks) -> Option<Excep
 pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalResult<()> {
     let mut todo = blocks.make_cfg_traversal_stack()?;
 
-    todo.push(BlockIdx(0));
+    todo.push(BlockIdx::MIN);
     blocks[0].visited = true;
     blocks[0].except_stack = Some(make_except_stack());
 
@@ -7031,7 +7063,7 @@ pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalRes
             let arg = info.arg;
 
             if info.is_block_push() {
-                debug_assert!(target != BlockIdx::NULL);
+                let target = target.expect("block push has a target");
                 if !blocks[target].visited {
                     blocks[target].except_stack = Some(copy_except_stack(
                         stack.as_ref().expect("active exception stack"),
@@ -7054,7 +7086,7 @@ pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalRes
                 // CPython label_exception_targets(): copy the except stack
                 // when this block can also fall through, otherwise transfer it
                 // to the jump target.
-                debug_assert!(target != BlockIdx::NULL);
+                let target = target.expect("jump has a target");
                 if !blocks[target].visited {
                     if blocks[bi].bb_has_fallthrough() {
                         blocks[target].except_stack = Some(copy_except_stack(
@@ -7094,8 +7126,10 @@ pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalRes
 
         let next = blocks[bi].next;
         if !stack_transferred && blocks[bi].bb_has_fallthrough() {
-            debug_assert!(next != BlockIdx::NULL);
-            if next != BlockIdx::NULL && !blocks[next].visited {
+            debug_assert!(next.is_some());
+            if let Some(next) = next
+                && !blocks[next].visited
+            {
                 blocks[next].except_stack = stack.take();
                 todo.push(next);
                 blocks[next].visited = true;
@@ -7104,11 +7138,11 @@ pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalRes
     }
     #[cfg(debug_assertions)]
     {
-        let mut block_idx = BlockIdx(0);
-        while block_idx != BlockIdx::NULL {
+        let mut cursor = Some(BlockIdx::MIN);
+        while let Some(block_idx) = cursor {
             let block = &blocks[block_idx];
             debug_assert!(block.except_stack.is_none());
-            block_idx = block.next;
+            cursor = block.next;
         }
     }
     Ok(())
@@ -7117,8 +7151,8 @@ pub(crate) fn label_exception_targets(blocks: &mut Blocks) -> crate::InternalRes
 /// Convert remaining pseudo ops to real instructions or NOP.
 /// flowgraph.c convert_pseudo_ops
 pub(crate) fn convert_pseudo_ops(blocks: &mut Blocks) -> crate::InternalResult<()> {
-    let mut block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let next = blocks[block_idx].next;
         let block = &mut blocks[block_idx];
         for i in 0..block.instruction_used {
@@ -7145,7 +7179,7 @@ pub(crate) fn convert_pseudo_ops(blocks: &mut Blocks) -> crate::InternalResult<(
                 info.instr = Opcode::StoreFast.into();
             }
         }
-        block_idx = next;
+        cursor = next;
     }
     // CPython flowgraph.c::convert_pseudo_ops() finishes by calling
     // remove_redundant_nops_and_jumps().
@@ -7202,8 +7236,8 @@ pub(crate) fn fix_cell_offsets(
         }
     }
 
-    let mut block_idx = BlockIdx(0);
-    while block_idx != BlockIdx::NULL {
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(block_idx) = cursor {
         let next = blocks[block_idx].next;
         let block = &mut blocks[block_idx];
         for i in 0..block.instruction_used {
@@ -7231,7 +7265,7 @@ pub(crate) fn fix_cell_offsets(
                 _ => {}
             }
         }
-        block_idx = next;
+        cursor = next;
     }
     numdropped
 }
@@ -7249,6 +7283,174 @@ mod tests {
 
     fn nan_const() -> ConstantData {
         ConstantData::Float { value: f64::NAN }
+    }
+
+    #[test]
+    fn omitted_reverse_slice_stop_differs_from_explicit_negative_one() {
+        let minus_one = ConstantData::Integer {
+            value: BigInt::from(-1),
+        };
+        let mut slice = [ConstantData::None, ConstantData::None, minus_one.clone()];
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![2, 1, 0]));
+        slice[1] = minus_one;
+        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![]));
+    }
+
+    #[test]
+    fn minimum_constant_slice_step_is_clipped_like_cpython() {
+        for step in [BigInt::from(i64::MIN), BigInt::from(i64::MIN) - 1u8] {
+            let slice = [
+                ConstantData::None,
+                ConstantData::None,
+                ConstantData::Integer { value: step },
+            ];
+            assert_eq!(adjusted_slice_indices(2, &slice), Some(vec![1]));
+            assert_eq!(adjusted_slice_indices(0, &slice), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn constant_tuple_repeat_respects_nested_item_budget() {
+        for (items, folds) in [(255, true), (256, false)] {
+            let tuple = ConstantData::Tuple {
+                elements: vec![ConstantData::Tuple {
+                    elements: vec![int_const(1); items],
+                }],
+            };
+            let repetitions = int_const(4);
+            assert_eq!(
+                const_folding_safe_multiply(&tuple, &repetitions).is_some(),
+                folds
+            );
+            assert_eq!(
+                const_folding_safe_multiply(&repetitions, &tuple).is_some(),
+                folds
+            );
+            assert_eq!(
+                const_folding_safe_multiply(&tuple, &int_const(0)),
+                Some(ConstantData::Tuple { elements: vec![] })
+            );
+        }
+    }
+
+    #[test]
+    fn empty_sequence_repeat_validates_the_signed_size() {
+        let empty = [
+            ConstantData::Str {
+                value: Wtf8Buf::new(),
+            },
+            ConstantData::Bytes { value: Vec::new() },
+            ConstantData::Tuple {
+                elements: Vec::new(),
+            },
+        ];
+        let valid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX),
+        };
+        let invalid = ConstantData::Integer {
+            value: BigInt::from(isize::MAX) + 1,
+        };
+        for sequence in &empty {
+            for count in [&valid, &int_const(-3)] {
+                assert_eq!(
+                    const_folding_safe_multiply(sequence, count).as_ref(),
+                    Some(sequence)
+                );
+                assert_eq!(
+                    const_folding_safe_multiply(count, sequence).as_ref(),
+                    Some(sequence)
+                );
+            }
+            assert!(const_folding_safe_multiply(sequence, &invalid).is_none());
+            assert!(const_folding_safe_multiply(&invalid, sequence).is_none());
+        }
+    }
+
+    #[test]
+    fn constant_shifts_apply_zero_and_sign_extension_before_size_limits() {
+        use oparg::BinaryOperator;
+        let huge = ConstantData::Integer {
+            value: BigInt::from(1) << 80usize,
+        };
+        assert_eq!(
+            eval_const_binop(&int_const(0), &huge, BinaryOperator::Lshift),
+            Some(int_const(0))
+        );
+        for left in [&huge, &int_const(1), &int_const(-3)] {
+            assert_eq!(
+                eval_const_binop(left, &int_const(0), BinaryOperator::Lshift).as_ref(),
+                Some(left)
+            );
+        }
+        for (left, expected) in [(1, 0), (-3, -1), (0, 0)] {
+            assert_eq!(
+                eval_const_binop(&int_const(left), &huge, BinaryOperator::Rshift),
+                Some(int_const(expected))
+            );
+            for op in [BinaryOperator::Lshift, BinaryOperator::Rshift] {
+                assert!(eval_const_binop(&int_const(left), &int_const(-1), op).is_none());
+            }
+        }
+        assert!(eval_const_binop(&int_const(1), &huge, BinaryOperator::Lshift).is_none());
+    }
+
+    #[test]
+    fn mixed_numeric_folding_leaves_overflow_to_runtime() {
+        let integer = ConstantData::Integer {
+            value: BigInt::from(1) << 1024usize,
+        };
+        let float = ConstantData::Float { value: 0.0 };
+        assert!(eval_const_binop(&integer, &float, oparg::BinaryOperator::Add).is_none());
+        assert!(eval_const_binop(&float, &integer, oparg::BinaryOperator::Add).is_none());
+        let exponent = ConstantData::Integer {
+            value: -(BigInt::from(1) << 1024usize),
+        };
+        assert!(const_folding_safe_power(&int_const(2), &exponent).is_none());
+        assert!(matches!(
+            const_folding_safe_power(&int_const(2), &int_const(-1075)),
+            Some(ConstantData::Float { value: 0.0 })
+        ));
+    }
+
+    #[test]
+    fn frozenset_operator_folding_retains_numeric_representatives() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let a = ConstantData::Boolean { value: true };
+        let b = ConstantData::Float { value: 1.0 };
+        let c = int_const(2);
+        let d = int_const(3);
+        let left = frozen(vec![a.clone(), c.clone()]);
+        let right = frozen(vec![b.clone(), d.clone()]);
+
+        for (op, expected) in [
+            (BinOp::Or, vec![a.clone(), c.clone(), d.clone()]),
+            (BinOp::And, vec![b]),
+            (BinOp::Subtract, vec![c.clone()]),
+            (BinOp::Xor, vec![d, c]),
+        ] {
+            assert_eq!(eval_const_binop(&left, &right, op), Some(frozen(expected)));
+        }
+        assert_eq!(
+            eval_const_binop(&frozen(vec![a.clone()]), &right, BinOp::And),
+            Some(frozen(vec![a]))
+        );
+    }
+
+    #[test]
+    fn frozenset_operator_folding_defers_identity_and_cost_sensitive_cases() {
+        use oparg::BinaryOperator as BinOp;
+
+        let frozen = |elements| ConstantData::Frozenset { elements };
+        let empty = frozen(vec![]);
+        let nan = frozen(vec![ConstantData::Tuple {
+            elements: vec![ConstantData::Float { value: f64::NAN }],
+        }]);
+        let larger = frozen(vec![int_const(0); MAX_COLLECTION_SIZE + 1]);
+        assert!(eval_const_binop(&nan, &nan, BinOp::Subtract).is_none());
+        assert!(eval_const_binop(&larger, &empty, BinOp::Or).is_none());
+        assert!(eval_const_binop(&empty, &empty, BinOp::Add).is_none());
     }
 
     #[test]
@@ -7303,7 +7505,7 @@ mod tests {
         InstructionInfo {
             instr: instr.into(),
             arg: OpArg::new(0),
-            target: BlockIdx::NULL,
+            target: None,
             location: test_location(line),
             end_location: test_location(line),
             except_handler: None,
@@ -7315,21 +7517,21 @@ mod tests {
     fn test_jump(target: BlockIdx, line: u32) -> InstructionInfo {
         let mut instr = test_instr(Instruction::Nop, line);
         instr.instr = PseudoOpcode::Jump.into();
-        instr.target = target;
+        instr.target = Some(target);
         instr
     }
 
     fn test_cond_jump(target: BlockIdx, line: u32) -> InstructionInfo {
         let mut instr = test_instr(Instruction::Nop, line);
         instr.instr = PseudoOpcode::JumpIfFalse.into();
-        instr.target = target;
+        instr.target = Some(target);
         instr
     }
 
     fn test_true_cond_jump(target: BlockIdx, line: u32) -> InstructionInfo {
         let mut instr = test_instr(Instruction::Nop, line);
         instr.instr = PseudoOpcode::JumpIfTrue.into();
-        instr.target = target;
+        instr.target = Some(target);
         instr
     }
 
@@ -7359,7 +7561,6 @@ mod tests {
                 cellvars: IndexSet::default(),
                 freevars: IndexSet::default(),
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
@@ -7372,6 +7573,145 @@ mod tests {
             nparams: 0,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
+        }
+    }
+
+    fn test_sequence_block(instructions: &[(Opcode, u32)]) -> Block {
+        let mut block = Block::default();
+        for (i, &(op, arg)) in instructions.iter().enumerate() {
+            let mut instr = test_instr(op.into(), i as u32 + 1);
+            instr.arg = OpArg::new(arg);
+            test_block_push(&mut block, instr);
+        }
+        block
+    }
+
+    #[test]
+    fn constant_folding_borrows_pool_entries_and_owns_inline_values() {
+        let mut info = test_code_info(Block::default());
+        let constant = ConstantData::Tuple {
+            elements: vec![int_const(3), int_const(5)],
+        };
+        let idx = add_const(&mut info.metadata, constant).unwrap();
+        let block =
+            test_sequence_block(&[(Opcode::LoadConst, idx as u32), (Opcode::LoadSmallInt, 5)]);
+        let stored = info.metadata.consts.get_index(idx).unwrap();
+
+        match get_const_value(&info.metadata, &block.instructions[0]) {
+            Some(Cow::Borrowed(value)) => assert!(core::ptr::eq(value, stored)),
+            _ => panic!("constant pool entry should be borrowed"),
+        }
+        match get_const_value(&info.metadata, &block.instructions[1]) {
+            Some(Cow::Owned(value)) => assert_eq!(value, int_const(5)),
+            _ => panic!("small integer should be decoded in place"),
+        }
+    }
+
+    #[test]
+    fn constant_append_sequences_fold_for_iteration_and_membership() {
+        for (build, append) in [
+            (Opcode::BuildList, Opcode::ListAppend),
+            (Opcode::BuildSet, Opcode::SetAdd),
+        ] {
+            for consumer in [Opcode::GetIter, Opcode::ContainsOp] {
+                for intrinsic in [false, true] {
+                    if intrinsic && build == Opcode::BuildSet {
+                        continue;
+                    }
+                    let mut instructions = vec![(build, 0)];
+                    for value in [3, 1, 3] {
+                        instructions.extend([(Opcode::LoadSmallInt, value), (append, 1)]);
+                    }
+                    if intrinsic {
+                        instructions.push((
+                            Opcode::CallIntrinsic1,
+                            IntrinsicFunction1::ListToTuple as u32,
+                        ));
+                    }
+                    let folded_index = instructions.len() - 1;
+                    instructions.push((consumer, 0));
+                    let mut info = test_code_info(test_sequence_block(&instructions));
+                    info.blocks
+                        .optimize_basic_block(&mut info.metadata, BlockIdx::new(0))
+                        .unwrap();
+                    let block = &info.blocks[0];
+                    let expected = if build == Opcode::BuildSet {
+                        ConstantData::Frozenset {
+                            elements: vec![int_const(3), int_const(1)],
+                        }
+                    } else {
+                        ConstantData::Tuple {
+                            elements: vec![int_const(3), int_const(1), int_const(3)],
+                        }
+                    };
+                    assert_eq!(
+                        get_const_value(&info.metadata, &block.instructions[folded_index])
+                            .as_deref(),
+                        Some(&expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_append_sequences_require_unaliased_matching_constant_elements() {
+        for instructions in [
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::LoadName, 0),
+                (Opcode::ListAppend, 1),
+            ],
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::LoadSmallInt, 1),
+                (Opcode::SetAdd, 1),
+            ],
+            vec![
+                (Opcode::BuildSet, 0),
+                (Opcode::LoadSmallInt, 1),
+                (Opcode::ListAppend, 1),
+            ],
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::LoadSmallInt, 1),
+                (Opcode::ListAppend, 2),
+            ],
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::BuildList, 0),
+                (Opcode::ListAppend, 1),
+            ],
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::Copy, 1),
+                (Opcode::LoadSmallInt, 1),
+                (Opcode::ListAppend, 1),
+            ],
+            vec![
+                (Opcode::BuildList, 0),
+                (Opcode::LoadConst, 0),
+                (Opcode::ListAppend, 1),
+                (Opcode::LoadSmallInt, 1),
+                (Opcode::ListAppend, 1),
+            ],
+        ] {
+            let mut block = test_sequence_block(&instructions);
+            let mut metadata = test_code_info(Block::default()).metadata;
+            assert!(
+                !fold_constant_sequence_into_load_const(
+                    &mut metadata,
+                    &mut block,
+                    instructions.len() - 1,
+                )
+                .unwrap()
+            );
+            assert!(metadata.consts.is_empty());
+            for (instr, (op, arg)) in block.instructions.iter().zip(instructions) {
+                assert_eq!(instr.instr.real_opcode(), Some(op));
+                assert_eq!(u32::from(instr.arg), arg);
+            }
         }
     }
 
@@ -7436,6 +7776,41 @@ mod tests {
     }
 
     #[test]
+    fn float_divmod_folds_quotient_and_remainder_independently() {
+        use oparg::BinaryOperator::{FloorDivide, Remainder};
+
+        let float = |value| ConstantData::Float { value };
+        let smallest = f64::from_bits(1);
+        for (left, right, quotient, remainder) in [
+            (2.0, 2.0, 1.0, 0.0),
+            (2.0, -2.0, -1.0, -0.0),
+            (-2.0, -2.0, 1.0, -0.0),
+            (-2.0, -3.0, 0.0, -2.0),
+            (-0.0, 2.0, -0.0, 0.0),
+            (smallest, smallest, 1.0, 0.0),
+            (1.0, 0.1, 9.0, f64::from_bits(0x3fb9_9999_9999_9996)),
+            (2.0, f64::NEG_INFINITY, -1.0, f64::NEG_INFINITY),
+            (f64::INFINITY, 2.0, f64::NAN, f64::NAN),
+            (f64::NAN, -2.0, f64::NAN, f64::NAN),
+        ] {
+            for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
+                let Some(ConstantData::Float { value: result }) =
+                    eval_const_binop(&float(left), &float(right), op)
+                else {
+                    panic!("expected float constant");
+                };
+                if expected.is_nan() {
+                    assert!(result.is_nan());
+                } else {
+                    assert_eq!(result.to_bits(), expected.to_bits());
+                }
+            }
+        }
+        assert!(eval_const_binop(&float(2.0), &float(-0.0), FloorDivide).is_none());
+        assert!(eval_const_binop(&float(2.0), &float(0.0), Remainder).is_none());
+    }
+
+    #[test]
     fn get_stack_effects_rejects_cpython_deopt_opcodes() {
         match get_stack_effects(Instruction::BinaryOpAddInt.into(), OpArg::new(0), 0) {
             Err(InternalError::InvalidStackEffect) => {}
@@ -7469,11 +7844,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             instruction_sequence_label_map_resolve_label(&labels, first),
-            first
+            Some(first)
         );
         assert_eq!(
             instruction_sequence_label_map_resolve_label(&labels, second),
-            first
+            Some(first)
         );
     }
 
@@ -7482,7 +7857,7 @@ mod tests {
         let mut stack = make_except_stack();
         assert_eq!(stack.depth, 0);
         assert_eq!(stack.handlers.len(), CO_MAXBLOCKS + 2);
-        assert_eq!(stack.handlers[0], BlockIdx::NULL);
+        assert_eq!(stack.handlers[0], None);
 
         let mut blocks = Blocks::from([Block::default(), Block::default()]);
         assert!(except_stack_top(&stack, &blocks).is_none());
@@ -7490,7 +7865,7 @@ mod tests {
         let setup = InstructionInfo {
             instr: PseudoOpcode::SetupWith.into(),
             arg: OpArg::new(0),
-            target: BlockIdx::new(1),
+            target: Some(BlockIdx::new(1)),
             location: SourceLocation::default(),
             end_location: SourceLocation::default(),
             except_handler: None,
@@ -7499,7 +7874,7 @@ mod tests {
         };
         let handler = push_except_block(&mut stack, setup, &mut blocks).unwrap();
         assert_eq!(stack.depth, 1);
-        assert_eq!(stack.handlers[1], BlockIdx::new(1));
+        assert_eq!(stack.handlers[1], Some(BlockIdx::new(1)));
         assert_eq!(handler.handler_block, BlockIdx::new(1));
         assert!(handler.preserve_lasti);
         assert!(blocks[1].preserve_lasti);
@@ -7547,7 +7922,7 @@ mod tests {
     #[test]
     fn cfg_traversal_stack_resets_visited_and_allocates_for_blocks() {
         let mut blocks = Blocks::from([Block::default(), Block::default()]);
-        blocks[0].next = BlockIdx::new(1);
+        blocks[0].next = Some(BlockIdx::new(1));
         blocks[0].visited = true;
         blocks[1].visited = true;
 
@@ -7638,26 +8013,164 @@ mod tests {
     }
 
     #[test]
-    fn basicblock_addop_reuses_cpython_spare_except_handler_slot() {
+    fn compact_constants_moves_payloads_and_remaps_live_loads() {
+        let bytes = vec![b'x'; 256];
+        let allocation = bytes.as_ptr();
+        let retained = ConstantData::Bytes { value: bytes };
+        let mut consts = ConstantPool {
+            constants: vec![
+                ConstantData::None, // Preserve slot zero even without a load.
+                ConstantData::Ellipsis,
+                retained,
+                ConstantData::Boolean { value: true },
+                ConstantData::Integer { value: 1024.into() },
+            ],
+        };
+        let mut block = Block::default();
+        for index in [4, 2, 4] {
+            let mut load = test_instr(Opcode::LoadConst.into(), 1);
+            load.arg = OpArg::new(index);
+            test_block_push(&mut block, load);
+        }
+        let mut blocks = Blocks::from([block]);
+        blocks.remove_unused_consts(&mut consts).unwrap();
+
+        assert_eq!(consts.len(), 3);
+        assert_eq!(consts.constants[0], ConstantData::None);
+        let ConstantData::Bytes { value } = &consts.constants[1] else {
+            panic!("the first retained payload changed order");
+        };
+        assert_eq!(value.as_ptr(), allocation);
+        assert_eq!(
+            consts.constants[2],
+            ConstantData::Integer { value: 1024.into() }
+        );
+        let indices = blocks[0].instructions[..3]
+            .iter()
+            .map(|instr| u32::from(instr.arg))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, [2, 1, 2]);
+    }
+
+    #[test]
+    fn redundant_nop_compaction_clears_vacated_instruction_metadata() {
         let handler = ExceptHandlerInfo {
-            handler_block: BlockIdx::new(7),
+            handler_block: BlockIdx::new(2),
             preserve_lasti: true,
         };
         let mut block = Block::default();
-        let mut stale = test_instr(Instruction::Nop, 11);
-        stale.except_handler = Some(handler);
-        test_block_push(&mut block, stale);
-        block.basicblock_clear();
+        for _ in 0..2 {
+            let mut nop = test_instr(Instruction::Nop, 10);
+            nop.lineno_override = Some(NO_LOCATION_OVERRIDE);
+            nop.target = Some(BlockIdx::new(1));
+            nop.except_handler = Some(handler);
+            test_block_push(&mut block, nop);
+        }
+        let mut jump = test_instr(Opcode::PopJumpIfTrue.into(), 10);
+        jump.target = Some(BlockIdx::new(1));
+        jump.except_handler = Some(handler);
+        test_block_push(&mut block, jump);
+        let mut blocks = Blocks::from([block, Block::default(), Block::default()]);
 
-        block
-            .basicblock_addop(test_instr(Instruction::PopTop, 12))
-            .expect("basicblock_addop succeeds");
+        assert_eq!(blocks.basicblock_remove_redundant_nops(BlockIdx::new(0)), 2);
+        assert_eq!(blocks[0].instructions[0].target, jump.target);
+        assert_eq!(blocks[0].instructions[0].except_handler, Some(handler));
+        for slot in &blocks[0].instructions[1..3] {
+            assert_eq!(slot.target, None);
+            assert_eq!(slot.except_handler, None);
+        }
 
-        // CPython `basicblock_addop()` writes opcode/oparg/target/location into
-        // the reused `b_instr[b_iused]` slot, but does not clear `i_except`.
-        assert_eq!(block.instruction_used, 1);
-        assert_eq!(block.instructions[0].except_handler, Some(handler));
-        assert_eq!(block.instructions[0].target, BlockIdx::NULL);
+        blocks.normalize_jumps_in_block(BlockIdx::new(0)).unwrap();
+        let not_taken = &blocks[0].instructions[1];
+        assert_eq!(not_taken.instr.real_opcode(), Some(Opcode::NotTaken));
+        assert_eq!(not_taken.except_handler, Some(handler));
+    }
+
+    #[test]
+    fn basicblock_addop_overwrites_spare_exception_handler() {
+        let stale = ExceptHandlerInfo {
+            handler_block: BlockIdx::new(7),
+            preserve_lasti: true,
+        };
+        let replacement = ExceptHandlerInfo {
+            handler_block: BlockIdx::new(8),
+            preserve_lasti: false,
+        };
+        for new_handler in [None, Some(replacement)] {
+            let mut block = Block::default();
+            let mut old = test_instr(Instruction::Nop, 11);
+            old.except_handler = Some(stale);
+            test_block_push(&mut block, old);
+            block.basicblock_clear();
+
+            let mut new = test_instr(Instruction::PopTop, 12);
+            new.except_handler = new_handler;
+            block
+                .basicblock_addop(new)
+                .expect("basicblock_addop succeeds");
+
+            assert_eq!(block.instruction_used, 1);
+            assert_eq!(block.instructions[0].except_handler, new_handler);
+            assert_eq!(block.instructions[0].target, None);
+        }
+    }
+
+    #[test]
+    fn basicblock_optimizer_looks_ahead_only_to_used_instructions() {
+        // CPython's optimize_basic_block treats the last live instruction as
+        // having no successor inside the block, even if its array is reused.
+        for (first, arg, second, expected) in [
+            (Opcode::LoadGlobal, 0, Opcode::PushNull, Opcode::LoadGlobal),
+            (
+                Opcode::CompareOp,
+                u8::from(oparg::ComparisonOperator::Less).into(),
+                Opcode::ToBool,
+                Opcode::Nop,
+            ),
+            (Opcode::IsOp, 0, Opcode::UnaryNot, Opcode::Nop),
+        ] {
+            let block_idx = BlockIdx::new(0);
+            let setup = [(first, arg), (second, 0)];
+            let mut reused = test_sequence_block(&setup);
+            reused.basicblock_clear();
+            let mut instr = test_instr(first.into(), 1);
+            instr.arg = OpArg::new(arg);
+            test_block_push(&mut reused, instr);
+            assert_eq!(reused.instructions[1].instr.real_opcode(), Some(second));
+
+            let mut info = test_code_info(reused);
+            info.blocks
+                .optimize_basic_block(&mut info.metadata, block_idx)
+                .unwrap();
+            let live = info.blocks[block_idx].used_instructions();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].instr.real_opcode(), Some(first));
+            assert_eq!(u32::from(live[0].arg), arg);
+
+            // With both instructions live, the same peephole still applies.
+            let mut control = test_code_info(test_sequence_block(&setup));
+            control
+                .blocks
+                .optimize_basic_block(&mut control.metadata, block_idx)
+                .unwrap();
+            let live = control.blocks[block_idx].used_instructions();
+            assert_eq!(live[0].instr.real_opcode(), Some(expected));
+            match first {
+                Opcode::LoadGlobal => {
+                    assert_eq!(u32::from(live[0].arg), 1);
+                    assert_eq!(live[1].instr.real_opcode(), Some(Opcode::Nop));
+                }
+                Opcode::CompareOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg | oparg::COMPARE_OP_BOOL_MASK);
+                }
+                Opcode::IsOp => {
+                    assert_eq!(live[1].instr.real_opcode(), Some(first));
+                    assert_eq!(u32::from(live[1].arg), arg ^ 1);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -7703,64 +8216,6 @@ mod tests {
     }
 
     #[test]
-    fn basicblock_clear_preserves_cpython_spare_slots() {
-        let handler = ExceptHandlerInfo {
-            handler_block: BlockIdx::new(3),
-            preserve_lasti: true,
-        };
-        let mut block = Block::default();
-        let mut stale = test_instr(Instruction::PopTop, 31);
-        stale.except_handler = Some(handler);
-        test_block_push(&mut block, stale);
-
-        block.basicblock_clear();
-        block
-            .basicblock_addop(test_instr(Instruction::Nop, 32))
-            .expect("basicblock_addop succeeds");
-
-        // CPython `remove_unreachable()` sets `b_iused = 0` without clearing the
-        // backing `b_instr` slot. A later `basicblock_addop()` reuses that slot
-        // and does not overwrite `i_except`.
-        assert_eq!(block.instruction_used, 1);
-        assert_eq!(block.instructions[0].except_handler, Some(handler));
-    }
-
-    #[test]
-    fn basicblock_clear_reuses_cpython_spare_slots_in_offset_order() {
-        let mut block = Block::default();
-        for i in 0..3 {
-            let mut stale = test_instr(Instruction::Nop, 35 + i);
-            stale.except_handler = Some(ExceptHandlerInfo {
-                handler_block: BlockIdx::new(i + 1),
-                preserve_lasti: false,
-            });
-            test_block_push(&mut block, stale);
-        }
-
-        block.basicblock_clear();
-        for i in 0..3 {
-            block
-                .basicblock_addop(test_instr(Instruction::PopTop, 38 + i))
-                .expect("basicblock_addop succeeds");
-        }
-
-        let handlers = block
-            .used_instructions()
-            .iter()
-            .map(|instr| {
-                instr
-                    .except_handler
-                    .expect("reused CPython slot")
-                    .handler_block
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            handlers,
-            [BlockIdx::new(1), BlockIdx::new(2), BlockIdx::new(3)]
-        );
-    }
-
-    #[test]
     fn basicblock_append_instructions_overwrites_cpython_spare_slot() {
         let handler = ExceptHandlerInfo {
             handler_block: BlockIdx::new(5),
@@ -7789,11 +8244,11 @@ mod tests {
         let mut info = test_jump(BlockIdx::new(1), 50);
         info.set_to_nop();
 
-        assert_eq!(info.target, BlockIdx::new(1));
+        assert_eq!(info.target, Some(BlockIdx::new(1)));
 
         let mut blocks = Blocks::from([Block::default(), Block::default()]);
         test_block_push(&mut blocks[0], info);
-        blocks[0].next = BlockIdx::new(1);
+        blocks[0].next = Some(BlockIdx::new(1));
 
         let mut instr_sequence = instruction_sequence_new();
         blocks
@@ -7802,11 +8257,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "target_block != BlockIdx::NULL")]
+    #[should_panic(expected = "jump has a target")]
     fn cfg_to_instruction_sequence_requires_target_for_target_opcodes() {
         let mut block = Block::default();
-        test_block_push(&mut block, test_jump(BlockIdx::NULL, 51));
+        let mut jump = test_jump(BlockIdx::new(0), 51);
+        jump.target = None;
+        test_block_push(&mut block, jump);
         let mut blocks = Blocks::from([block]);
 
         let mut instr_sequence = instruction_sequence_new();
@@ -7966,6 +8422,33 @@ mod tests {
     }
 
     #[test]
+    fn optimize_load_fast_traverses_empty_fallthrough_blocks() {
+        let mut tail = Block::default();
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 10));
+        test_block_push(&mut tail, test_instr(Instruction::PopTop, 10));
+        test_block_push(&mut tail, test_instr(Opcode::LoadFast.into(), 11));
+        test_block_push(&mut tail, test_instr(Opcode::StoreFast.into(), 11));
+
+        let mut blocks = Blocks::from([Block::default(), Block::default(), tail]);
+        blocks[0].next = Some(BlockIdx::new(1));
+        blocks[1].next = Some(BlockIdx::new(2));
+        blocks[1].start_depth = 0;
+        blocks[2].start_depth = 0;
+        blocks
+            .optimize_load_fast()
+            .expect("optimize_load_fast succeeds");
+
+        assert!(matches!(
+            blocks[2].instructions[0].instr.real(),
+            Some(Instruction::LoadFastBorrow { .. })
+        ));
+        assert!(matches!(
+            blocks[2].instructions[2].instr.real(),
+            Some(Instruction::LoadFast { .. })
+        ));
+    }
+
+    #[test]
     fn optimize_load_fast_records_no_input_opcode_ref_at_cpython_instruction_index() {
         let mut block = Block::default();
         test_block_push(&mut block, test_instr(Opcode::LoadFast.into(), 10));
@@ -7986,6 +8469,83 @@ mod tests {
             code.blocks[0].instructions[0].instr.real(),
             Some(Instruction::LoadFastBorrow { .. })
         ));
+    }
+
+    #[test]
+    fn integer_true_division_folds_the_exact_quotient() {
+        use oparg::BinaryOperator::TrueDivide;
+
+        let ten_to_310 = BigInt::from(10_u8).pow(310_u32);
+        let ten_to_400 = BigInt::from(10_u8).pow(400_u32);
+        let integer = |value| ConstantData::Integer { value };
+        let cases = [
+            (
+                BigInt::from((1_u64 << 53) + 1),
+                BigInt::from(3),
+                Some(0x4325_5555_5555_5556),
+            ),
+            (
+                BigInt::from(1),
+                ten_to_310.clone(),
+                Some(0x0000_1268_8b70_e62b),
+            ),
+            (ten_to_310.clone(), ten_to_310, Some(1.0_f64.to_bits())),
+            (BigInt::from(0), -&ten_to_400, Some((-0.0_f64).to_bits())),
+            (
+                BigInt::from(-1),
+                ten_to_400.clone(),
+                Some((-0.0_f64).to_bits()),
+            ),
+            (ten_to_400, BigInt::from(2), None),
+            (BigInt::from(1), BigInt::from(0), None),
+        ];
+
+        for (numerator, denominator, expected) in cases {
+            let result = eval_const_binop(&integer(numerator), &integer(denominator), TrueDivide);
+            assert_eq!(
+                result.map(|result| match result {
+                    ConstantData::Float { value } => value.to_bits(),
+                    other => panic!("expected float, got {other:?}"),
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn integer_floor_operations_fold_with_divisor_sign() {
+        use oparg::BinaryOperator::{FloorDivide, Remainder};
+
+        let large = BigInt::from(1_u8) << 256usize;
+        let numerator = &large * &large + BigInt::from(1_u8);
+        let integer = |value| ConstantData::Integer { value };
+        for (left, right, quotient, remainder) in [
+            (
+                numerator.clone(),
+                large.clone(),
+                large.clone(),
+                BigInt::from(1),
+            ),
+            (-&numerator, large.clone(), -&large - 1, &large - 1),
+            (numerator.clone(), -&large, -&large - 1, 1 - &large),
+            (-&numerator, -&large, large.clone(), BigInt::from(-1)),
+            (-&large, large, BigInt::from(-1), BigInt::from(0)),
+        ] {
+            let (left, right) = (integer(left), integer(right));
+            for (op, expected) in [(FloorDivide, quotient), (Remainder, remainder)] {
+                let Some(ConstantData::Integer { value }) = eval_const_binop(&left, &right, op)
+                else {
+                    panic!("expected folded {op:?}");
+                };
+                assert_eq!(value, expected);
+            }
+        }
+        for op in [FloorDivide, Remainder] {
+            assert!(
+                eval_const_binop(&integer(numerator.clone()), &integer(BigInt::from(0)), op)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -8013,9 +8573,9 @@ mod tests {
         blocks[0].cpython_label = InstructionSequenceLabel::from_index(0);
         blocks[1].cpython_label = InstructionSequenceLabel::from_index(1);
         blocks[2].cpython_label = InstructionSequenceLabel::from_index(2);
-        blocks[0].next = BlockIdx::new(1);
+        blocks[0].next = Some(BlockIdx::new(1));
         test_block_push(&mut blocks[0], test_cond_jump(exit, 10));
-        blocks[1].next = exit;
+        blocks[1].next = Some(exit);
         test_block_push(&mut blocks[1], test_jump(exit, 20));
         test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
         blocks[2].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
@@ -8029,14 +8589,14 @@ mod tests {
 
         // CPython `duplicate_exits_without_lineno()` copies a shared exit block
         // reached by jumps so each copy can inherit its sole predecessor's line.
-        let duplicate = blocks[0].instructions[0].target;
+        let duplicate = blocks[0].instructions[0].target.unwrap();
         assert_ne!(duplicate, exit);
         assert_eq!(
             blocks[duplicate].cpython_label,
             InstructionSequenceLabel::from_index(3)
         );
         assert_eq!(blocks[duplicate].instructions[0].instruction_lineno(), 10);
-        assert_eq!(blocks[1].instructions[0].target, exit);
+        assert_eq!(blocks[1].instructions[0].target, Some(exit));
         assert_eq!(blocks[exit].instructions[0].instruction_lineno(), 20);
     }
 
@@ -8070,25 +8630,52 @@ mod tests {
     }
 
     #[test]
-    fn propagate_line_numbers_updates_empty_jump_target_raw_slot_like_cpython() {
-        let mut blocks = Blocks::from([Block::default(), Block::default(), Block::default()]);
-        blocks[0].next = BlockIdx::new(2);
-        test_block_push(&mut blocks[0], test_cond_jump(BlockIdx::new(1), 10));
-        test_block_push(&mut blocks[1], test_instr(Instruction::Nop, 20));
-        blocks[1].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
-        blocks[1].basicblock_clear();
-        test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
+    fn propagate_line_numbers_crosses_only_single_predecessor_empty_targets() {
+        for shared_target in [false, true] {
+            let mut blocks = Blocks::from([
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+                Block::default(),
+            ]);
+            let empty = BlockIdx::new(2);
+            blocks[0].next = Some(BlockIdx::new(1));
+            blocks[1].next = Some(empty);
+            blocks[2].next = Some(BlockIdx::new(3));
+            blocks[3].next = Some(BlockIdx::new(4));
+            test_block_push(&mut blocks[0], test_cond_jump(empty, 10));
+            if shared_target {
+                test_block_push(&mut blocks[1], test_jump(empty, 11));
+            } else {
+                test_block_push(&mut blocks[1], test_instr(Instruction::ReturnValue, 11));
+            }
+            for i in [2, 3] {
+                test_block_push(&mut blocks[i], test_instr(Instruction::Nop, 20));
+                blocks[i].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
+                blocks[i].basicblock_clear();
+            }
+            test_block_push(&mut blocks[4], test_instr(Instruction::ReturnValue, 30));
+            blocks[4].instructions[0].lineno_override = Some(NO_LOCATION_OVERRIDE);
 
-        blocks
-            .remove_unreachable()
-            .expect("remove_unreachable succeeds");
-        blocks.propagate_line_numbers();
+            blocks.remove_unreachable().expect("reachable graph");
+            blocks.propagate_line_numbers();
 
-        // CPython `propagate_line_numbers()` directly reads `target->b_instr[0]`
-        // for jump targets without checking `b_iused`. If
-        // `remove_redundant_nops()` emptied the target, that writes the stale
-        // backing slot rather than an active instruction.
-        assert_eq!(blocks[1].instructions[0].instruction_lineno(), 10);
+            // Skipped blocks' inactive instruction slots are not locations.
+            for i in [2, 3] {
+                assert_eq!(
+                    blocks[i].instructions[0].lineno_override,
+                    Some(NO_LOCATION_OVERRIDE)
+                );
+            }
+            assert_eq!(
+                blocks[4].instructions[0].lineno_override,
+                shared_target.then_some(NO_LOCATION_OVERRIDE)
+            );
+            if !shared_target {
+                assert_eq!(blocks[4].instructions[0].instruction_lineno(), 10);
+            }
+        }
     }
 
     #[test]
@@ -8116,9 +8703,9 @@ mod tests {
         for (i, block) in blocks.iter_mut().enumerate() {
             block.cpython_label = InstructionSequenceLabel::from_index(i as i32);
         }
-        blocks[0].next = BlockIdx::new(1);
-        blocks[1].next = BlockIdx::new(2);
-        blocks[2].next = BlockIdx::new(3);
+        blocks[0].next = Some(BlockIdx::new(1));
+        blocks[1].next = Some(BlockIdx::new(2));
+        blocks[2].next = Some(BlockIdx::new(3));
         test_block_push(&mut blocks[0], test_jump(BlockIdx::new(1), 10));
         test_block_push(&mut blocks[1], test_jump(BlockIdx::new(2), 20));
         test_block_push(&mut blocks[2], test_jump(BlockIdx::new(3), 30));
@@ -8136,7 +8723,7 @@ mod tests {
             threaded.instr.pseudo(),
             Some(PseudoInstruction::Jump { .. })
         ));
-        assert_eq!(threaded.target, BlockIdx::new(3));
+        assert_eq!(threaded.target, Some(BlockIdx::new(3)));
         assert_eq!(u32::from(threaded.arg), 3);
     }
 
@@ -8146,8 +8733,8 @@ mod tests {
         for (i, block) in blocks.iter_mut().enumerate() {
             block.cpython_label = InstructionSequenceLabel::from_index(i as i32);
         }
-        blocks[0].next = BlockIdx::new(1);
-        blocks[1].next = BlockIdx::new(2);
+        blocks[0].next = Some(BlockIdx::new(1));
+        blocks[1].next = Some(BlockIdx::new(2));
         test_block_push(&mut blocks[0], test_cond_jump(BlockIdx::new(1), 10));
         test_block_push(&mut blocks[1], test_cond_jump(BlockIdx::new(1), 20));
         test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
@@ -8160,7 +8747,7 @@ mod tests {
         // Only rewrite JUMP_IF_FALSE -> JUMP_IF_TRUE through
         // target->b_next. For same-direction jumps, a failed jump_thread()
         // leaves the original target unchanged.
-        assert_eq!(blocks[0].instructions[0].target, BlockIdx::new(1));
+        assert_eq!(blocks[0].instructions[0].target, Some(BlockIdx::new(1)));
         assert!(matches!(
             blocks[0].instructions[0].instr.pseudo(),
             Some(PseudoInstruction::JumpIfFalse { .. })
@@ -8173,8 +8760,8 @@ mod tests {
         for (i, block) in blocks.iter_mut().enumerate() {
             block.cpython_label = InstructionSequenceLabel::from_index(i as i32);
         }
-        blocks[0].next = BlockIdx::new(1);
-        blocks[1].next = BlockIdx::new(2);
+        blocks[0].next = Some(BlockIdx::new(1));
+        blocks[1].next = Some(BlockIdx::new(2));
         test_block_push(&mut blocks[0], test_cond_jump(BlockIdx::new(1), 10));
         test_block_push(&mut blocks[1], test_true_cond_jump(BlockIdx::new(2), 20));
         test_block_push(&mut blocks[2], test_instr(Instruction::ReturnValue, 30));
@@ -8184,6 +8771,6 @@ mod tests {
             .optimize_basic_block(&mut metadata, BlockIdx::new(0))
             .expect("valid conditional jump chain");
 
-        assert_eq!(blocks[0].instructions[0].target, BlockIdx::new(2));
+        assert_eq!(blocks[0].instructions[0].target, Some(BlockIdx::new(2)));
     }
 }

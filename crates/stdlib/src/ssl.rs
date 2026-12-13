@@ -64,11 +64,12 @@ mod _ssl {
             },
             convert::IntoPyException,
             function::{
-                ArgBytesLike, ArgMemoryBuffer, Either, FsPath, FuncArgs, OptionalArg,
-                PyComparisonValue, PySetterValue,
+                ArgBytesLike, ArgIndex, ArgIntoBool, ArgIntoFloat, ArgMemoryBuffer,
+                ArgStrOrBytesLike, Either, FsPath, FuncArgs, OptionalArg, PyComparisonValue,
+                PySetterValue,
             },
             stdlib::_warnings,
-            types::{Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, PyComparisonOp},
         },
     };
 
@@ -110,8 +111,8 @@ mod _ssl {
         TlsConnection,
     };
 
-    /// Caps unsent TLS so BIO writes stay inside asyncio's 64 KiB
-    /// socket-transport high-water mark when SO_SNDBUF is small.
+    // Bound rustls' internal staging and nonblocking socket writes. MemoryBIO
+    // writes drain these chunks into the caller-owned outgoing BIO.
     const TLS_IO_BUFFER_LIMIT: Option<usize> = Some(4 * 1024);
 
     // Import certificate operations module
@@ -420,7 +421,7 @@ mod _ssl {
     #[derive(FromArgs)]
     struct WrapSocketArgs {
         sock: PyObjectRef,
-        server_side: bool,
+        server_side: ArgIntoBool,
         #[pyarg(any, optional)]
         server_hostname: Option<PyUtf8StrRef>,
         #[pyarg(named, optional)]
@@ -433,7 +434,7 @@ mod _ssl {
     struct WrapBioArgs {
         incoming: PyRef<PyMemoryBIO>,
         outgoing: PyRef<PyMemoryBIO>,
-        server_side: bool,
+        server_side: ArgIntoBool,
         #[pyarg(any, optional)]
         server_hostname: Option<PyUtf8StrRef>,
         #[pyarg(named, optional)]
@@ -464,18 +465,27 @@ mod _ssl {
 
     #[derive(FromArgs)]
     struct GetCertArgs {
-        #[pyarg(positional, default)]
-        der: bool,
+        #[pyarg(positional, default = ArgIntoBool::FALSE)]
+        der: ArgIntoBool,
     }
 
     #[derive(FromArgs)]
     struct GetCaCertsArgs {
-        #[pyarg(any, default)]
-        binary_form: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        binary_form: ArgIntoBool,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLContext {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn invalidate_policy(&self) {
             // Old SSLSession configurations must never override later policy.
             // Replace the identity after mutation so concurrent snapshots also
@@ -576,7 +586,15 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_check_hostname(zelf: &Py<Self>, value: bool) {
+        fn set_check_hostname(
+            zelf: &Py<Self>,
+            value: PySetterValue<ArgIntoBool>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'check_hostname' cannot be deleted")
+            })?;
+            let value = value.into_bool();
             *zelf.check_hostname.write() = value;
             // When check_hostname is enabled, ensure verify_mode is at least CERT_REQUIRED
             if value {
@@ -586,17 +604,27 @@ mod _ssl {
                 }
             }
             zelf.invalidate_policy();
+            Ok(())
         }
 
         #[pygetset]
-        fn _host_flags(zelf: &Py<Self>) -> i32 {
-            *zelf.host_flags.read()
+        fn _host_flags(zelf: &Py<Self>) -> u32 {
+            *zelf.host_flags.read() as u32
         }
 
         #[pygetset(setter)]
-        fn set__host_flags(zelf: &Py<Self>, value: i32) {
+        fn set__host_flags(
+            zelf: &Py<Self>,
+            value: PySetterValue<ArgIndex>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute '_host_flags' cannot be deleted")
+            })?;
+            let value = value.as_unsigned_bitfield::<32>(vm)? as i32;
             *zelf.host_flags.write() = value;
             zelf.invalidate_policy();
+            Ok(())
         }
 
         #[pygetset]
@@ -605,7 +633,14 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_verify_mode(zelf: &Py<Self>, mode: i32, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_verify_mode(
+            zelf: &Py<Self>,
+            mode: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let mode = mode.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'verify_mode' cannot be deleted")
+            })?;
             if !(CERT_NONE..=CERT_REQUIRED).contains(&mode) {
                 return Err(vm.new_value_error("invalid verify mode"));
             }
@@ -631,9 +666,17 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_verify_flags(zelf: &Py<Self>, value: i32) {
+        fn set_verify_flags(
+            zelf: &Py<Self>,
+            value: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'verify_flags' cannot be deleted")
+            })?;
             *zelf.verify_flags.write() = value;
             zelf.invalidate_policy();
+            Ok(())
         }
 
         #[pygetset]
@@ -642,9 +685,18 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_post_handshake_auth(zelf: &Py<Self>, value: bool) {
+        fn set_post_handshake_auth(
+            zelf: &Py<Self>,
+            value: PySetterValue<ArgIntoBool>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'post_handshake_auth' cannot be deleted")
+            })?;
+            let value = value.into_bool();
             *zelf.post_handshake_auth.write() = value;
             zelf.invalidate_policy();
+            Ok(())
         }
 
         #[pygetset]
@@ -653,7 +705,14 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_num_tickets(zelf: &Py<Self>, value: i32, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_num_tickets(
+            zelf: &Py<Self>,
+            value: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'num_tickets' cannot be deleted")
+            })?;
             if value < 0 {
                 return Err(vm.new_value_error("num_tickets must be a non-negative integer"));
             }
@@ -673,7 +732,13 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_options(zelf: &Py<Self>, value: i32, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_options(
+            zelf: &Py<Self>,
+            value: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value
+                .ok_or_else(|| vm.new_attribute_error("attribute 'options' cannot be deleted"))?;
             // Validate that the value is non-negative
             if value < 0 {
                 return Err(vm.new_value_error("options must be non-negative"));
@@ -714,7 +779,14 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_minimum_version(zelf: &Py<Self>, value: i32, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_minimum_version(
+            zelf: &Py<Self>,
+            value: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'minimum_version' cannot be deleted")
+            })?;
             // Validate that the value is a valid TLS version constant
             // Valid values: 0 (default), -2 (MINIMUM_SUPPORTED), -1 (MAXIMUM_SUPPORTED),
             // or 0x0300-0x0304 (SSLv3-TLSv1.3)
@@ -748,7 +820,14 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_maximum_version(zelf: &Py<Self>, value: i32, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_maximum_version(
+            zelf: &Py<Self>,
+            value: PySetterValue<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'maximum_version' cannot be deleted")
+            })?;
             // Validate that the value is a valid TLS version constant
             // Valid values: 0 (default), -2 (MINIMUM_SUPPORTED), -1 (MAXIMUM_SUPPORTED),
             // or 0x0300-0x0304 (SSLv3-TLSv1.3)
@@ -1497,9 +1576,12 @@ mod _ssl {
         #[pygetset(setter)]
         fn set_sni_callback(
             zelf: &Py<Self>,
-            callback: Option<PyObjectRef>,
+            callback: PySetterValue<Option<PyObjectRef>>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            let callback = callback.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'sni_callback' cannot be deleted")
+            })?;
             // Validate callback is callable or None
             if let Some(ref cb) = callback
                 && !cb.is(vm.ctx.types.none_type)
@@ -1518,7 +1600,7 @@ mod _ssl {
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             // Alias for set_sni_callback
-            Self::set_sni_callback(zelf, callback, vm)
+            Self::set_sni_callback(zelf, PySetterValue::Assign(callback), vm)
         }
 
         #[pygetset]
@@ -1568,17 +1650,19 @@ mod _ssl {
                     let _ = exc.as_object().set_attr("filename", value.clone(), vm);
                     exc
                 })?;
-            let old_filename = zelf.keylog_filename.write().replace(value);
-            drop(old_filename);
+            let _old_filename = zelf.keylog_filename.write().replace(value);
             Ok(())
         }
 
         #[pygetset(setter)]
         fn set__msg_callback(
             zelf: &Py<Self>,
-            callback: Option<PyObjectRef>,
+            callback: PySetterValue<Option<PyObjectRef>>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            let callback = callback.ok_or_else(|| {
+                vm.new_attribute_error("attribute '_msg_callback' cannot be deleted")
+            })?;
             // Validate callback is callable or None
             if let Some(ref cb) = callback
                 && !cb.is(vm.ctx.types.none_type)
@@ -1596,7 +1680,7 @@ mod _ssl {
             args: GetCaCertsArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyListRef> {
-            let binary_form = args.binary_form;
+            let binary_form = args.binary_form.into_bool();
             let ca_certs_der = zelf.ca_certs_der.read();
 
             let mut certs = Vec::new();
@@ -1641,6 +1725,8 @@ mod _ssl {
             path: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            // Py_fopen audits before filesystem conversion or opening.
+            vm.audit("open", || (path.clone(), "rb", 0))?;
             // Validate filepath is not None
             if vm.is_none(&path) {
                 return Err(vm.new_type_error("DH params filepath cannot be None"));
@@ -1726,6 +1812,7 @@ mod _ssl {
             args: WrapSocketArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<PySSLSocket>> {
+            let server_side = args.server_side.into_bool();
             let socket_mod = vm.import("socket", 0)?;
             let socket_class = socket_mod.get_attr("socket", vm)?;
 
@@ -1741,7 +1828,7 @@ mod _ssl {
             };
 
             // Validate socket type and context protocol
-            if args.server_side && zelf.protocol == PROTOCOL_TLS_CLIENT {
+            if server_side && zelf.protocol == PROTOCOL_TLS_CLIENT {
                 return Err(vm
                     .new_os_subtype_error(
                         PySSLError::class(&vm.ctx).to_owned(),
@@ -1750,7 +1837,7 @@ mod _ssl {
                     )
                     .upcast());
             }
-            if !args.server_side && zelf.protocol == PROTOCOL_TLS_SERVER {
+            if !server_side && zelf.protocol == PROTOCOL_TLS_SERVER {
                 return Err(vm
                     .new_os_subtype_error(
                         PySSLError::class(&vm.ctx).to_owned(),
@@ -1770,10 +1857,10 @@ mod _ssl {
                 record_cursor: PyMutex::new(RecordCursor::default()),
                 key_log: Arc::new(super::keylog::ConnectionKeyLog::new(zelf.key_log.clone())),
                 context: PyRwLock::new(zelf),
-                server_side: args.server_side,
+                server_side,
                 server_hostname: PyRwLock::new(hostname),
                 connection: PyMutex::new(None),
-                state: PyMutex::new(TlsState::new(args.server_side)),
+                state: PyMutex::new(TlsState::new(server_side)),
                 got_eof_error: AtomicBool::new(false),
                 session_was_reused: PyMutex::new(false),
                 owner: PyRwLock::new(args.owner.map(|o| o.downgrade(None, vm)).transpose()?),
@@ -1796,7 +1883,7 @@ mod _ssl {
             if let Some(session) = args.session
                 && !vm.is_none(&session)
             {
-                PySSLSocket::set_session(&ssl_socket_ref, session, vm)?;
+                PySSLSocket::set_session(&ssl_socket_ref, PySetterValue::Assign(session), vm)?;
             }
 
             Ok(ssl_socket_ref)
@@ -1819,7 +1906,7 @@ mod _ssl {
                 None => None,
             };
 
-            let server_side = args.server_side;
+            let server_side = args.server_side.into_bool();
 
             // Validate socket type and context protocol
             if server_side && zelf.protocol == PROTOCOL_TLS_CLIENT {
@@ -1876,7 +1963,7 @@ mod _ssl {
             if let Some(session) = args.session
                 && !vm.is_none(&session)
             {
-                PySSLSocket::set_session(&ssl_socket_ref, session, vm)?;
+                PySSLSocket::set_session(&ssl_socket_ref, PySetterValue::Assign(session), vm)?;
             }
 
             Ok(ssl_socket_ref)
@@ -2061,10 +2148,10 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLContext {
+    impl PySSLContext {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<SSLContext(protocol={})>", zelf.protocol)
         }
     }
 
@@ -2321,8 +2408,17 @@ mod _ssl {
         deferred_cert_error: Arc<ParkingRwLock<Option<String>>>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLSocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         // Call only for transport/protocol failures. User message callbacks
         // may raise SSLEOFError without closing the connection.
         fn remember_eof(
@@ -2354,6 +2450,24 @@ mod _ssl {
         /// across socket or MemoryBIO I/O.
         pub(crate) fn connection(&self) -> &PyMutex<Option<TlsConnection>> {
             &self.connection
+        }
+
+        pub(crate) fn check_write_state(&self, vm: &VirtualMachine) -> PyResult<()> {
+            // Application data cannot follow our close_notify.
+            if matches!(
+                *self.state.lock(),
+                TlsState::ShuttingDown | TlsState::ShutDown
+            ) {
+                return Err(vm
+                    .new_os_subtype_error(
+                        PySSLError::class(&vm.ctx).to_owned(),
+                        None,
+                        "cannot write after shutdown",
+                    )
+                    .upcast());
+            }
+
+            Ok(())
         }
 
         pub(crate) fn write_buffered_len(&self) -> usize {
@@ -2784,12 +2898,18 @@ mod _ssl {
                         read.map_err(|error| self.remember_eof(error, vm))?;
                     }
                     TlsState::SendingAlert { error } => {
-                        let result = self.flush_pending_tls_output(vm, None);
-                        *self.state.lock() = TlsState::SendingAlert {
-                            error: error.clone(),
-                        };
-                        result?;
+                        if let Err(output_error) = self.flush_pending_tls_output(vm, None) {
+                            *self.state.lock() = TlsState::SendingAlert { error };
+                            return Err(output_error);
+                        }
+                        // Once the alert is sent, do not retain the exception:
+                        // its traceback can point back to this SSL object.
+                        *self.state.lock() = TlsState::Failed;
                         return Err(self.remember_eof(error, vm));
+                    }
+                    TlsState::Failed => {
+                        *self.state.lock() = TlsState::Failed;
+                        return Err(self.remember_eof(create_ssl_eof_error(vm).upcast(), vm));
                     }
                     state @ (TlsState::Handshaking
                     | TlsState::Connected
@@ -3190,7 +3310,10 @@ mod _ssl {
                         vm,
                     ) {
                         drop(conn_guard);
-                        if matches!(*zelf.state.lock(), TlsState::SendingAlert { .. }) {
+                        if matches!(
+                            *zelf.state.lock(),
+                            TlsState::SendingAlert { .. } | TlsState::Failed
+                        ) {
                             return Err(error);
                         }
                         zelf.reject_connection(error, super::handshake::sni_alert(40), vm);
@@ -3560,19 +3683,7 @@ mod _ssl {
                 Self::do_handshake(zelf, vm)?;
             }
 
-            // Application data cannot follow our close_notify.
-            if matches!(
-                *zelf.state.lock(),
-                TlsState::ShuttingDown | TlsState::ShutDown
-            ) {
-                return Err(vm
-                    .new_os_subtype_error(
-                        PySSLError::class(&vm.ctx).to_owned(),
-                        None,
-                        "cannot write after shutdown",
-                    )
-                    .upcast());
-            }
+            zelf.check_write_state(vm)?;
 
             // Call ssl_write (matches CPython's SSL_write_ex loop)
             let result = crate::ssl::compat::ssl_write(zelf, data_bytes.as_ref(), vm);
@@ -3604,7 +3715,7 @@ mod _ssl {
             args: GetCertArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyObjectRef>> {
-            let binary = args.der;
+            let binary = args.der.into_bool();
 
             // Check if handshake is complete
             if !zelf.handshake_completed() {
@@ -3761,7 +3872,13 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_owner(zelf: &Py<Self>, owner: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_owner(
+            zelf: &Py<Self>,
+            owner: PySetterValue<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let owner = owner
+                .ok_or_else(|| vm.new_attribute_error("attribute 'owner' cannot be deleted"))?;
             *zelf.owner.write() = Some(owner.downgrade(None, vm)?);
             Ok(())
         }
@@ -3777,12 +3894,19 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_context(zelf: &Py<Self>, value: PyRef<PySSLContext>, _vm: &VirtualMachine) {
+        fn set_context(
+            zelf: &Py<Self>,
+            value: PySetterValue<PyRef<PySSLContext>>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value
+                .ok_or_else(|| vm.new_attribute_error("attribute 'context' cannot be deleted"))?;
             zelf.key_log.set_sink(value.key_log.clone());
             // Update context reference immediately
             // SSL_set_SSL_CTX allows context changes at any time,
             // even after handshake completion
             *zelf.context.write() = value;
+            Ok(())
         }
 
         #[pygetset]
@@ -3793,9 +3917,12 @@ mod _ssl {
         #[pygetset(setter)]
         fn set_server_hostname(
             zelf: &Py<Self>,
-            value: Option<PyUtf8StrRef>,
+            value: PySetterValue<Option<PyUtf8StrRef>>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            let value = value.ok_or_else(|| {
+                vm.new_attribute_error("attribute 'server_hostname' cannot be deleted")
+            })?;
             // Check if handshake is already done
             if zelf.handshake_completed() {
                 return Err(
@@ -3823,7 +3950,13 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_session(zelf: &Py<Self>, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        fn set_session(
+            zelf: &Py<Self>,
+            value: PySetterValue<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let value = value
+                .ok_or_else(|| vm.new_attribute_error("attribute 'session' cannot be deleted"))?;
             let session = value
                 .downcast_ref::<PySSLSession>()
                 .ok_or_else(|| vm.new_type_error("Value is not a SSLSession."))?;
@@ -4168,10 +4301,10 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLSocket {
+    impl PySSLSocket {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSocket>".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "<SSLSocket>".to_owned()
         }
     }
 
@@ -4266,13 +4399,6 @@ mod _ssl {
         }
     }
 
-    impl Representable for PyMemoryBIO {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<MemoryBIO>".to_owned())
-        }
-    }
-
     impl Constructor for PyMemoryBIO {
         type Args = ();
 
@@ -4353,13 +4479,6 @@ mod _ssl {
                     Ok(PyComparisonValue::NotImplemented)
                 }
             })
-        }
-    }
-
-    impl Representable for PySSLSession {
-        #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<SSLSession>".to_owned())
         }
     }
 
@@ -4485,9 +4604,8 @@ mod _ssl {
     }
 
     #[pyfunction]
-    fn RAND_add(_string: PyObjectRef, _entropy: f64) {
+    fn RAND_add(_string: ArgStrOrBytesLike, _entropy: ArgIntoFloat) {
         // No-op: the configured rustls provider handles its own entropy.
-        // Accept any type (str, bytes, bytearray)
     }
 
     #[pyfunction]
@@ -4571,11 +4689,47 @@ mod _ssl {
 
     // Windows-specific certificate store enumeration functions
     #[cfg(windows)]
+    #[derive(FromArgs)]
+    struct CertificateStoreArgs {
+        #[pyarg(any)]
+        store_name: PyObjectRef,
+    }
+
+    #[cfg(windows)]
+    impl CertificateStoreArgs {
+        fn validated_name(self, function: &str, vm: &VirtualMachine) -> PyResult<PyUtf8StrRef> {
+            // Keep conversion after the complete argument-shape check, including
+            // unexpected keywords, and before any certificate store is opened.
+            if self
+                .store_name
+                .downcast_ref::<crate::vm::builtins::PyStr>()
+                .is_none()
+            {
+                let actual = if vm.is_none(&self.store_name) {
+                    "None".to_owned()
+                } else {
+                    let name = self.store_name.class().name();
+                    name[..name.floor_char_boundary(name.len().min(50))].to_owned()
+                };
+                return Err(vm.new_type_error(format!(
+                    "{function}() argument 'store_name' must be str, not {actual}"
+                )));
+            }
+            let name = PyUtf8StrRef::try_from_object(vm, self.store_name)?;
+            if name.as_str().contains('\0') {
+                return Err(vm.new_value_error("embedded null character"));
+            }
+            Ok(name)
+        }
+    }
+
+    #[cfg(windows)]
     #[pyfunction]
     fn enum_certificates(
-        store_name: PyUtf8StrRef,
+        args: CertificateStoreArgs,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<PyObjectRef>> {
+        let store_name = args.validated_name("enum_certificates", vm)?;
         let store_name_str = store_name.as_str();
         let certs = rustpython_host_env::cert_store::enum_certificates(store_name_str);
         if !certs.had_open_store {
@@ -4615,7 +4769,8 @@ mod _ssl {
 
     #[cfg(windows)]
     #[pyfunction]
-    fn enum_crls(store_name: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+    fn enum_crls(args: CertificateStoreArgs, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let store_name = args.validated_name("enum_crls", vm)?;
         let store_name_str = store_name.as_str();
         let crls = rustpython_host_env::cert_store::enum_crls(store_name_str).map_err(|_| {
             vm.new_os_error(format!(
@@ -4660,18 +4815,40 @@ mod _ssl {
         }
     }
 
-    #[pyclass(
-        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
-    )]
+    #[derive(FromArgs)]
+    struct CertificatePublicBytesArgs {
+        #[pyarg(any, default = ENCODING_PEM, py_default = "Encoding.PEM")]
+        format: i32,
+    }
+
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let mut hasher = DefaultHasher::new();
+            zelf.der_bytes.hash(&mut hasher);
+            Ok(hasher.finish() as PyHash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn public_bytes(
             zelf: &Py<Self>,
-            format: OptionalArg<i32>,
+            args: CertificatePublicBytesArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyObjectRef> {
-            let format = format.unwrap_or(ENCODING_PEM);
+            let format = args.format;
 
             match format {
                 x if x == ENCODING_DER => {
@@ -4712,19 +4889,9 @@ mod _ssl {
         }
     }
 
-    // Implement Hashable trait for PySSLCertificate
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            let mut hasher = DefaultHasher::new();
-            zelf.der_bytes.hash(&mut hasher);
-            Ok(hasher.finish() as PyHash)
-        }
-    }
-
-    // Implement Representable trait for PySSLCertificate
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             // Try to parse and show subject
             match zelf.parse() {
                 Ok(cert) => {
@@ -4735,9 +4902,9 @@ mod _ssl {
                         .next()
                         .and_then(|attr| attr.as_str().ok())
                         .unwrap_or("Unknown");
-                    Ok(format!("<Certificate(subject=CN={cn})>"))
+                    format!("<Certificate(subject=CN={cn})>")
                 }
-                Err(_) => Ok("<Certificate(invalid)>".to_owned()),
+                Err(_) => "<Certificate(invalid)>".to_owned(),
             }
         }
     }

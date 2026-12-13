@@ -8,13 +8,14 @@ pub(crate) mod _signal {
 
     use crate::{
         Py, PyObjectRef, PyResult, VirtualMachine,
-        signal::{self, SignalHandlers, SignalNum},
+        function::ArgIntoBool,
+        signal::{self, SignalNum},
     };
     use core::sync::atomic::{self, Ordering};
 
     cfg_select! {
         any(unix, windows, target_os = "wasi") => {
-            use crate::convert::{IntoPyException, TryFromBorrowedObject};
+            use crate::{convert::IntoPyException, function::ArgCInt};
             use rustpython_host_env::signal as host_signal;
         }
         _ => {}
@@ -24,9 +25,9 @@ pub(crate) mod _signal {
         unix => {
             use crate::{
                 builtins::{PyBaseExceptionRef, PyTypeRef},
-                function::ArgIntoFloat,
+                stdlib::time::pytime::{self, Round},
             };
-            use rustpython_host_env::signal::{double_to_timeval, itimerval_to_tuple};
+            use rustpython_host_env::signal::itimerval_to_tuple;
 
             use std::os::fd::AsFd;
         }
@@ -41,6 +42,8 @@ pub(crate) mod _signal {
 
     cfg_select! {
         windows => {
+            use crate::convert::TryFromBorrowedObject;
+
             type WakeupFdRaw = libc::SOCKET;
             struct WakeupFd(WakeupFdRaw);
             const INVALID_WAKEUP: libc::SOCKET = host_signal::INVALID_SOCKET;
@@ -55,19 +58,9 @@ pub(crate) mod _signal {
                     vm: &VirtualMachine,
                     obj: &'a crate::PyObject,
                 ) -> PyResult<Self> {
-                    use num_traits::One;
-
-                    let fd: &crate::Py<crate::builtins::PyInt> = obj.try_to_value(vm)?;
-                    match fd.try_to_primitive::<usize>(vm) {
-                        Ok(fd) => Ok(Self(fd as _)),
-                        Err(e) => {
-                            if (-fd.as_bigint()).is_one() {
-                                Ok(Self(INVALID_WAKEUP))
-                            } else {
-                                Err(e)
-                            }
-                        }
-                    }
+                    // PyLong_AsSocket_t converts through a signed pointer-sized
+                    // integer, including __index__, before casting to SOCKET.
+                    isize::try_from_borrowed_object(vm, obj).map(|fd| Self(fd as _))
                 }
             }
         }
@@ -166,8 +159,12 @@ pub(crate) mod _signal {
     }
 
     #[cfg(unix)]
-    fn new_itimer_error(msg: &str, vm: &VirtualMachine) -> PyBaseExceptionRef {
-        vm.new_os_subtype_error(itimer_error(vm), None, msg)
+    fn new_itimer_error(err: std::io::Error, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        let errno = err.raw_os_error();
+        let message = errno
+            .and_then(rustpython_host_env::errno::strerror_string)
+            .unwrap_or_else(|| err.to_string());
+        vm.new_os_subtype_error(itimer_error(vm), errno, message)
             .upcast()
     }
 
@@ -181,7 +178,11 @@ pub(crate) mod _signal {
     ) {
         // Process-global signal disposition is owned by the main interpreter only.
         // Subinterpreters (PEP 734) must not reinstall SIGINT / probe handlers.
-        if vm.state.is_main_interpreter() && vm.state.config.settings.install_signal_handlers {
+        let install = vm.state.config.settings.install_signal_handlers;
+        // Unix can query dispositions without changing them, even when the
+        // embedder opts out of installing Python's SIGINT handler. The other
+        // backends temporarily change the disposition to probe it.
+        if vm.state.is_main_interpreter() && (cfg!(unix) || install) {
             let sig_dfl = vm.new_pyobj(SIG_DFL as u8);
             let sig_ign = vm.new_pyobj(SIG_IGN as u8);
 
@@ -207,17 +208,71 @@ pub(crate) mod _signal {
                 // SAFETY: Trust `SignalNum::VALID_RANGE`
                 let signum = unsafe { SignalNum::new_unchecked(signum) };
 
-                vm.signal_handlers
-                    .get_or_init(SignalHandlers::default)
-                    .borrow_mut()[signum] = py_handler;
+                signal::INTERRUPT_IGNORED[signum.as_usize()]
+                    .store(is_default || is_ignored, Ordering::Relaxed);
+                let signal_handlers = &vm.state.signal_handlers;
+                let _old_handler =
+                    core::mem::replace(&mut signal_handlers.lock()[signum], py_handler);
+                // Replacing a handler can run its destructor, which may install
+                // another handler. Release the table lock before dropping it.
             }
 
-            let int_handler = module
-                .get_attr("default_int_handler", vm)
-                .expect("_signal does not have this attr?");
+            let sigint_handler = vm.state.signal_handlers.lock()[SignalNum::SIGINT].clone();
+            let default_sigint = sigint_handler
+                .is_some_and(|handler| handler_disposition(&handler, vm) == Some(SIG_DFL));
+            if install && default_sigint {
+                let int_handler = module
+                    .get_attr("default_int_handler", vm)
+                    .expect("_signal does not have this attr?");
 
-            signal(SignalNum::SIGINT, int_handler, vm).expect("Failed to set sigint handler");
+                // An inherited ignored or foreign native handler is not ours
+                // to replace, even when installing Python's default handlers.
+                signal(SignalNum::SIGINT.into(), int_handler, vm)
+                    .expect("Failed to set sigint handler");
+            }
         }
+    }
+
+    /// CPython's _PySignal_Fini: disable native callbacks before user objects
+    /// are collected, but allow simulated interrupts to report missing handlers.
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    pub(crate) fn finalize_signal_handlers(vm: &VirtualMachine) {
+        if !vm.state.is_main_interpreter() {
+            return;
+        }
+        for raw in SignalNum::VALID_RANGE {
+            // SAFETY: The range excludes invalid signal table indices.
+            let signum = unsafe { SignalNum::new_unchecked(raw) };
+            signal::TRIGGERS[signum.as_usize()].store(false, Ordering::Relaxed);
+            let handler = {
+                let mut handlers = vm.state.signal_handlers.lock();
+                signal::INTERRUPT_IGNORED[signum.as_usize()].store(false, Ordering::Relaxed);
+                handlers[signum].take()
+            };
+            if let Some(handler) = handler {
+                if !vm.is_none(&handler) && handler_disposition(&handler, vm).is_none() {
+                    let default = cfg_select! {
+                        target_os = "wasi" => host_signal::Handler::Default,
+                        _ => SIG_DFL,
+                    };
+                    // SAFETY: Only dispositions installed by Python are reset.
+                    let _ = unsafe { host_signal::install_handler(raw, default) };
+                }
+                // A destructor may register another handler. Do not hold the
+                // table lock or overwrite its disposition after dropping it.
+                drop(handler);
+            }
+        }
+    }
+
+    pub(crate) fn handler_disposition(
+        handler: &crate::PyObject,
+        vm: &VirtualMachine,
+    ) -> Option<sighandler_t> {
+        handler
+            .downcast_ref_if_exact::<crate::builtins::PyInt>(vm)
+            .and_then(|value| usize::try_from(value.as_bigint()).ok())
+            .filter(|&value| matches!(value, SIG_DFL | SIG_IGN))
     }
 
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
@@ -233,15 +288,25 @@ pub(crate) mod _signal {
     #[cfg(any(unix, windows, target_os = "wasi"))]
     #[pyfunction]
     pub fn signal(
-        signalnum: SignalNum,
+        signalnum: i32,
         handler: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<Option<PyObjectRef>> {
-        if !vm.is_main_thread() {
+        #[cfg(windows)]
+        if !matches!(
+            signalnum,
+            SIGABRT | SIGBREAK | SIGFPE | SIGILL | SIGINT | SIGSEGV | SIGTERM
+        ) {
+            return Err(vm.new_value_error("invalid signal value"));
+        }
+
+        if !vm.is_main_thread() || !vm.state.is_main_interpreter() {
             return Err(
                 vm.new_value_error("signal only works in main thread of the main interpreter")
             );
         }
+
+        let signalnum = SignalNum::try_from(signalnum).map_err(|msg| vm.new_value_error(msg))?;
 
         let sig_handler = if handler.is_callable() {
             let callback = run_signal as *const () as sighandler_t;
@@ -253,10 +318,8 @@ pub(crate) mod _signal {
             const MSG: &str =
                 "signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object";
 
-            let disposition = usize::try_from_borrowed_object(vm, &handler)
-                .ok()
-                .filter(|&v| matches!(v, SIG_DFL | SIG_IGN))
-                .ok_or_else(|| vm.new_type_error(MSG))?;
+            let disposition =
+                handler_disposition(&handler, vm).ok_or_else(|| vm.new_type_error(MSG))?;
             cfg_select! {
                 target_os = "wasi" => {
                     if disposition == SIG_DFL {
@@ -274,23 +337,30 @@ pub(crate) mod _signal {
         unsafe { host_signal::install_handler(signalnum.into(), sig_handler) }
             .map_err(|err| err.into_pyexception(vm))?;
 
-        let signal_handlers = vm.signal_handlers.get_or_init(SignalHandlers::default);
-        let old_handler = signal_handlers.borrow_mut()[signalnum].replace(handler);
+        let signal_handlers = &vm.state.signal_handlers;
+        let old_handler = {
+            let mut handlers = signal_handlers.lock();
+            signal::INTERRUPT_IGNORED[signalnum.as_usize()].store(
+                handler_disposition(&handler, vm).is_some(),
+                Ordering::Relaxed,
+            );
+            handlers[signalnum].replace(handler)
+        };
         Ok(old_handler)
     }
 
     #[pyfunction]
     fn getsignal(signalnum: SignalNum, vm: &VirtualMachine) -> PyObjectRef {
-        let signal_handlers = vm.signal_handlers.get_or_init(SignalHandlers::default);
-        signal_handlers.borrow()[signalnum]
+        let signal_handlers = &vm.state.signal_handlers;
+        signal_handlers.lock()[signalnum]
             .clone()
             .unwrap_or_else(|| vm.ctx.none())
     }
 
     #[cfg(unix)]
     #[pyfunction]
-    fn alarm(seconds: u32) -> u32 {
-        rustpython_host_env::signal::alarm(seconds)
+    fn alarm(seconds: i32) -> u32 {
+        rustpython_host_env::signal::alarm(seconds as u32)
     }
 
     #[cfg(unix)]
@@ -307,9 +377,9 @@ pub(crate) mod _signal {
         #[pyarg(positional)]
         which: i32,
         #[pyarg(positional)]
-        seconds: ArgIntoFloat,
-        #[pyarg(positional, default = 0.0)]
-        interval: ArgIntoFloat,
+        seconds: PyObjectRef,
+        #[pyarg(positional, optional, py_default = "0.0")]
+        interval: crate::function::OptionalArg<PyObjectRef>,
     }
 
     #[cfg(unix)]
@@ -320,15 +390,39 @@ pub(crate) mod _signal {
             seconds,
             interval,
         } = args;
-        let seconds: f64 = seconds.into();
-        let interval: f64 = interval.into();
+        let it_value = timer_timeval(&seconds, vm)?;
+        let it_interval = match interval {
+            crate::function::OptionalArg::Present(interval) => timer_timeval(&interval, vm)?,
+            crate::function::OptionalArg::Missing => libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+        };
         let new = libc::itimerval {
-            it_value: double_to_timeval(seconds),
-            it_interval: double_to_timeval(interval),
+            it_value,
+            it_interval,
         };
         host_signal::setitimer(which, &new)
             .map(|old| itimerval_to_tuple(&old))
-            .map_err(|err| new_itimer_error(&err.to_string(), vm))
+            .map_err(|err| new_itimer_error(err, vm))
+    }
+
+    #[cfg(unix)]
+    fn timer_timeval(object: &crate::PyObject, vm: &VirtualMachine) -> PyResult<libc::timeval> {
+        let nanoseconds = pytime::from_seconds_object(object, Round::Ceiling, vm)?;
+        let microseconds = Round::Ceiling.divide(nanoseconds, 1_000);
+        let seconds = microseconds.div_euclid(1_000_000);
+        #[allow(
+            clippy::useless_conversion,
+            reason = "time_t may be narrower on 32-bit targets"
+        )]
+        let tv_sec = seconds
+            .try_into()
+            .map_err(|_| vm.new_overflow_error("timestamp out of range for platform time_t"))?;
+        Ok(libc::timeval {
+            tv_sec,
+            tv_usec: microseconds.rem_euclid(1_000_000) as _,
+        })
     }
 
     #[cfg(unix)]
@@ -336,34 +430,30 @@ pub(crate) mod _signal {
     fn getitimer(which: i32, vm: &VirtualMachine) -> PyResult<(f64, f64)> {
         host_signal::getitimer(which)
             .map(|old| itimerval_to_tuple(&old))
-            .map_err(|err| new_itimer_error(&err.to_string(), vm))
+            .map_err(|err| new_itimer_error(err, vm))
     }
 
     #[pyfunction]
-    fn default_int_handler(
-        _signalnum: PyObjectRef,
-        _frame: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult {
+    fn default_int_handler(_signalnum: i32, _frame: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
     }
 
     #[derive(FromArgs)]
     struct SetWakeupFdArgs {
         #[pyarg(positional)]
-        fd: WakeupFd,
-        #[pyarg(named, default = true)]
-        warn_on_full_buffer: bool,
+        fd: PyObjectRef,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        warn_on_full_buffer: ArgIntoBool,
     }
 
     #[pyfunction]
     fn set_wakeup_fd(args: SetWakeupFdArgs, vm: &VirtualMachine) -> PyResult<i64> {
-        let fd = cfg_select! {
-            windows => args.fd.0,
-            _ => args.fd,
-        };
+        // The keyword truth value is parsed before the fd conversion in CPython.
+        let fd = args.fd.try_to_value::<WakeupFd>(vm)?;
+        #[cfg(windows)]
+        let fd = fd.0;
 
-        if !vm.is_main_thread() {
+        if !vm.is_main_thread() || !vm.state.is_main_interpreter() {
             return Err(vm.new_value_error(
                 "set_wakeup_fd only works in main thread of the main interpreter",
             ));
@@ -393,7 +483,7 @@ pub(crate) mod _signal {
         }
 
         let old_fd = WAKEUP.swap(fd, Ordering::Relaxed);
-        WARN_ON_FULL_BUFFER.store(args.warn_on_full_buffer, Ordering::Relaxed);
+        WARN_ON_FULL_BUFFER.store(args.warn_on_full_buffer.into_bool(), Ordering::Relaxed);
 
         #[cfg(windows)]
         WAKEUP_IS_SOCKET.store(is_socket, Ordering::Relaxed);
@@ -407,50 +497,65 @@ pub(crate) mod _signal {
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    use crate::function::OptionalArg;
+    #[derive(FromArgs)]
+    struct PidfdSendSignalArgs {
+        #[pyarg(positional)]
+        pidfd: ArgCInt,
+        #[pyarg(positional)]
+        signalnum: ArgCInt,
+        #[pyarg(positional, default = None)]
+        siginfo: Option<PyObjectRef>,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "0")]
+        flags: ArgCInt,
+    }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[pyfunction]
     fn pidfd_send_signal(
-        pidfd: i32,
-        sig: SignalNum,
-        siginfo: OptionalArg<PyObjectRef>,
-        flags: OptionalArg<u32>,
+        PidfdSendSignalArgs {
+            pidfd,
+            signalnum,
+            siginfo,
+            flags,
+        }: PidfdSendSignalArgs,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        if let OptionalArg::Present(obj) = siginfo
-            && !vm.is_none(&obj)
-        {
+        if siginfo.is_some() {
             return Err(vm.new_type_error("siginfo must be None"));
         }
 
-        let flags = flags.unwrap_or(0);
-        host_signal::pidfd_send_signal(pidfd, sig.into(), flags)
-            .map_err(|_| vm.new_last_errno_error())
+        host_signal::pidfd_send_signal(
+            pidfd.into_primitive(),
+            signalnum.into_primitive(),
+            flags.into_primitive() as u32,
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
-    #[pyfunction(name = "siginterrupt")]
-    fn py_siginterrupt(signalnum: SignalNum, flag: i32, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyfunction]
+    fn siginterrupt(signalnum: SignalNum, flag: i32, vm: &VirtualMachine) -> PyResult<()> {
         host_signal::siginterrupt(signalnum.into(), flag).map_err(|_| vm.new_last_errno_error())
     }
 
     #[cfg(any(unix, windows, target_os = "wasi"))]
     #[pyfunction]
-    fn raise_signal(signalnum: i32, vm: &VirtualMachine) -> PyResult<()> {
-        let signalnum = SignalNum::try_from(signalnum).map_err(cfg_select! {
-            windows => |_| {
-                vm.new_errno_error(libc::EINVAL, "Invalid argument")
-                    .upcast()
-            },
-            _ => |msg| vm.new_value_error(msg),
-        })?;
+    fn raise_signal(signalnum: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        let signalnum = signalnum.into_primitive();
+        // Passing zero probes the current process without delivering a
+        // signal. Keep validation for real signals until the VM's supported
+        // range matches the host's.
+        if !cfg!(unix) || signalnum != 0 {
+            SignalNum::try_from(signalnum).map_err(cfg_select! {
+                windows => |_| {
+                    vm.new_errno_error(libc::EINVAL, "Invalid argument").upcast()
+                },
+                _ => |msg| vm.new_value_error(msg),
+            })?;
+        }
 
-        vm.allow_threads(|| host_signal::raise_signal(signalnum.into()))
-            .map_err(|_| vm.new_os_error(format!("raise_signal failed for signal {signalnum}")))?;
-
-        // Check if a signal was triggered and handle it
-
+        vm.allow_threads(|| host_signal::raise_signal(signalnum))
+            .map_err(|err| err.into_pyexception(vm))?;
         signal::check_signals(vm)?;
 
         Ok(())

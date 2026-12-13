@@ -8,8 +8,6 @@ use crate::fs;
 pub use crate::posix::rename;
 #[cfg(any(unix, target_os = "wasi"))]
 pub use crate::posix_unix_like::rename;
-#[cfg(any(unix, windows))]
-use core::ffi::CStr;
 use core::str::Utf8Error;
 #[cfg(windows)]
 use core::time::Duration;
@@ -74,7 +72,7 @@ pub const AT_EACCESS: i32 = 0x200;
 pub use libc::{ST_NOSUID, ST_RDONLY};
 
 /// `open(2)` flags. libc on hosts that bind them; Darwin/BSD numbers on
-/// `wasm32-unknown-unknown`, matching the guest errno table.
+/// `wasm32-unknown-unknown`. These flags are independent of errno values.
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub use libc::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 
@@ -487,14 +485,34 @@ pub fn device_encoding(_fd: i32) -> Option<String> {
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console;
-        let cp = match _fd {
-            0 => unsafe { Console::GetConsoleCP() },
-            1 | 2 => unsafe { Console::GetConsoleOutputCP() },
-            _ => 0,
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
+            System::Console,
         };
-
-        Some(format!("cp{cp}"))
+        let handle = crate::nt::handle_from_fd(_fd);
+        if handle == INVALID_HANDLE_VALUE || unsafe { GetFileType(handle) } != FILE_TYPE_CHAR {
+            return None;
+        }
+        let mut mode = 0;
+        let cp = unsafe {
+            if Console::GetConsoleMode(handle, &mut mode) == 0 {
+                // Like CPython, an access-denied console handle is assumed to be output.
+                if GetLastError() != ERROR_ACCESS_DENIED {
+                    return None;
+                }
+                Console::GetConsoleOutputCP()
+            } else if Console::GetNumberOfConsoleInputEvents(handle, &mut mode) != 0 {
+                Console::GetConsoleCP()
+            } else {
+                Console::GetConsoleOutputCP()
+            }
+        };
+        match cp {
+            0 => None,
+            65001 => Some("utf-8".to_owned()),
+            _ => Some(format!("cp{cp}")),
+        }
     }
 
     #[cfg(not(any(
@@ -569,7 +587,13 @@ pub fn isatty(_fd: i32) -> bool {
 }
 
 #[cfg(any(unix, windows))]
-pub fn system(command: &CStr) -> libc::c_int {
+#[cfg(not(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+)))]
+pub fn system(command: &core::ffi::CStr) -> libc::c_int {
     unsafe { libc::system(command.as_ptr()) }
 }
 
@@ -846,7 +870,17 @@ pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
     Ok(std::ffi::OsStr::from_bytes(b))
 }
 
-#[cfg(not(any(unix, all(target_os = "wasi", not(target_env = "p2")))))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
+    // SAFETY: this target stores OsStr as an unvalidated byte string.
+    Ok(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
+}
+
+#[cfg(not(any(
+    unix,
+    all(target_os = "wasi", not(target_env = "p2")),
+    all(target_arch = "wasm32", target_os = "unknown"),
+)))]
 pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
     Ok(core::str::from_utf8(b)?.as_ref())
 }
@@ -940,7 +974,7 @@ pub fn errno_to_winerror(errno: i32) -> i32 {
 // errno: https://learn.microsoft.com/cpp/c-runtime-library/errno-constants?view=msvc-170
 #[cfg(windows)]
 #[must_use]
-pub fn winerror_to_errno(winerror: i32) -> i32 {
+pub fn winerror_to_errno(mut winerror: i32) -> i32 {
     use libc::*;
     use windows_sys::Win32::{
         Foundation::*,
@@ -950,9 +984,9 @@ pub fn winerror_to_errno(winerror: i32) -> i32 {
         },
     };
     // Unwrap FACILITY_WIN32 HRESULT errors.
-    // if ((winerror & 0xFFFF0000) == 0x80070000) {
-    //     winerror &= 0x0000FFFF;
-    // }
+    if winerror as u32 & 0xffff_0000 == 0x8007_0000 {
+        winerror &= 0xffff;
+    }
 
     // Winsock error codes (10000-11999) are errno values.
     if (10000..12000).contains(&winerror) {

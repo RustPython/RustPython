@@ -2,7 +2,7 @@ use crate::object::define_py_check;
 use crate::util::{CStrExt, FfiPtrExt};
 use crate::{PyObject, pystate::with_vm};
 use core::convert::Infallible;
-use core::ffi::{c_char, c_int};
+use core::ffi::{VaList, c_char, c_int};
 use core::slice;
 use rustpython_vm::builtins::{PyBaseException, PyTraceback, PyTuple, PyType};
 use rustpython_vm::exceptions::ExceptionZoo;
@@ -102,8 +102,7 @@ define_py_check!(fn PyExceptionInstance_Check, exceptions.base_exception_type);
 pub extern "C" fn PyErr_Occurred() -> *mut PyObject {
     with_vm(|vm| {
         vm.raised_exception()
-            .map(|exc| exc.class().as_object().as_raw())
-            .unwrap_or_default()
+            .map_or_default(|exc| exc.class().as_object().as_raw())
     })
 }
 
@@ -111,8 +110,7 @@ pub extern "C" fn PyErr_Occurred() -> *mut PyObject {
 pub extern "C" fn PyErr_GetRaisedException() -> *mut PyObject {
     with_vm(|vm| {
         vm.take_raised_exception()
-            .map(|exc| exc.into_object().into_raw().as_ptr())
-            .unwrap_or_default()
+            .map_or_default(|exc| exc.into_object().into_raw().as_ptr())
     })
 }
 
@@ -268,8 +266,7 @@ pub unsafe extern "C" fn PyException_GetTraceback(exc: *mut PyObject) -> *mut Py
         let exc = unsafe { exc.assume_borrowed_and_cast::<PyBaseException>(vm) }?;
         let tb = exc
             .traceback()
-            .map(|tb| tb.into_object().into_raw().as_ptr())
-            .unwrap_or_default();
+            .map_or_default(|tb| tb.into_object().into_raw().as_ptr());
         Ok(tb)
     })
 }
@@ -280,8 +277,7 @@ pub unsafe extern "C" fn PyException_GetCause(exc: *mut PyObject) -> *mut PyObje
         let exc = unsafe { exc.assume_borrowed_and_cast::<PyBaseException>(vm) }?;
         let cause = exc
             .__cause__()
-            .map(|cause| cause.into_object().into_raw().as_ptr())
-            .unwrap_or_default();
+            .map_or_default(|cause| cause.into_object().into_raw().as_ptr());
         Ok(cause)
     })
 }
@@ -292,8 +288,7 @@ pub unsafe extern "C" fn PyException_GetContext(exc: *mut PyObject) -> *mut PyOb
         let exc = unsafe { exc.assume_borrowed_and_cast::<PyBaseException>(vm) }?;
         let context = exc
             .__context__()
-            .map(|context| context.into_object().into_raw().as_ptr())
-            .unwrap_or_default();
+            .map_or_default(|context| context.into_object().into_raw().as_ptr());
         Ok(context)
     })
 }
@@ -379,6 +374,45 @@ pub unsafe extern "C" fn PyException_SetTraceback(exc: *mut PyObject, tb: *mut P
         exc.set_traceback(traceback);
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyOS_snprintf(
+    str: *mut c_char,
+    size: usize,
+    format: *const c_char,
+    args: ...
+) -> c_int {
+    unsafe { PyOS_vsnprintf(str, size, format, args) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyOS_vsnprintf(
+    str: *mut c_char,
+    size: usize,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> c_int {
+    unsafe extern "C" {
+        fn vsnprintf(
+            str: *mut c_char,
+            size: usize,
+            format: *const c_char,
+            args: VaList<'_>,
+        ) -> c_int;
+    }
+
+    let len = if size > (c_int::MAX as usize - 1) {
+        -666
+    } else {
+        unsafe { vsnprintf(str, size, format, args) }
+    };
+
+    if size > 0 && !str.is_null() {
+        unsafe { *str.add(size - 1) = 0 };
+    }
+
+    len
 }
 
 #[cfg(test)]

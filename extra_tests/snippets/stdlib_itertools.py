@@ -1,4 +1,5 @@
 import itertools
+import sys
 
 from testutils import assert_raises
 
@@ -86,6 +87,27 @@ assert next(c) == -19
 c = itertools.count(5, 0)
 assert next(c) == 5
 assert next(c) == 5
+
+c = itertools.count(True)
+assert repr(c) == "count(1)"
+assert type(next(c)) is int
+
+c = itertools.count(True, 2)
+assert repr(c) == "count(True, 2)"
+assert next(c) is True
+
+
+class RaisingAdd(int):
+    def __add__(self, other):
+        raise RuntimeError
+
+    def __radd__(self, other):
+        raise RuntimeError
+
+
+c = itertools.count(RaisingAdd(0), RaisingAdd(1))
+assert next(c) == 0
+assert next(c) == 1
 
 # itertools.count TODOs: kwargs and floats
 
@@ -367,6 +389,48 @@ t = itertools.tee([1, 2, 3])
 assert list(t[0]) == [1, 2, 3]
 assert list(t[0]) == []
 
+
+class NoneIter:
+    def __iter__(self):
+        return None
+
+
+with assert_raises(ValueError):
+    itertools.tee(NoneIter(), -1)
+assert itertools.tee(NoneIter(), 0) == ()
+
+
+class BadIterator:
+    def __iter__(self):
+        return None
+
+    def __next__(self):
+        return None
+
+
+class BadIterable:
+    def __iter__(self):
+        return BadIterator()
+
+
+with assert_raises(TypeError):
+    itertools.tee(BadIterable())
+
+
+class CopyRaisingIterator:
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        raise StopIteration
+
+    def __copy__(self):
+        raise RuntimeError
+
+
+t0, t1 = itertools.tee(CopyRaisingIterator())
+assert list(t0) == list(t1) == []
+
 # itertools.product
 
 product_source = iter([1])
@@ -541,9 +605,9 @@ for factory in (
     with assert_raises(OverflowError):
         factory(range(5), 2**64)
 
-with assert_raises(MemoryError):
+with assert_raises(MemoryError if sys.maxsize >= 2**44 else OverflowError):
     itertools.combinations(range(5), 2**44)
-with assert_raises(MemoryError):
+with assert_raises(MemoryError if sys.maxsize >= 2**44 else OverflowError):
     itertools.combinations_with_replacement(range(5), 2**44)
 
 # repeat is an arbitrary Python int: a negative one is refused, and one whose
@@ -556,7 +620,7 @@ with assert_raises(OverflowError):
 
 # The pools are filled by their own count, so a repeat with nothing to repeat
 # answers at once instead of counting up to it.
-assert list(itertools.product(repeat=2**62)) == [()]
+assert list(itertools.product(repeat=min(2**62, sys.maxsize))) == [()]
 assert list(itertools.product(repeat=0)) == [()]
 
 
@@ -703,3 +767,138 @@ for _ in range(199):
     next(tee_left)
     next(tee_right)
 assert tee_ref() is None
+
+
+def check_positional_constructor_binding():
+    events = []
+
+    class Source:
+        def __iter__(self):
+            events.append("iter")
+            return iter(())
+
+    for base, prefix in (
+        (itertools.cycle, ()),
+        (itertools.starmap, (None,)),
+        (itertools.takewhile, (None,)),
+        (itertools.dropwhile, (None,)),
+        (itertools.filterfalse, (None,)),
+        (itertools.pairwise, ()),
+    ):
+        for constructor, leading in ((base, ()), (base.__new__, (base,))):
+            events.clear()
+            with assert_raises(TypeError):
+                constructor(*leading, *prefix, Source(), unexpected=True)
+            assert events == [], (base, events)
+
+            with assert_raises(TypeError):
+                constructor(*leading, *prefix, Source(), None)
+            assert events == [], (base, events)
+
+            constructor(*leading, *prefix, Source())
+            assert events == ["iter"], (base, events)
+
+        class Subclass(base):
+            def __init__(self, *args, label):
+                events.append(label)
+
+        events.clear()
+        Subclass(*prefix, Source(), label="init")
+        assert events == ["iter", "init"], (base, events)
+
+
+check_positional_constructor_binding()
+
+
+def check_tee_source_lifetime():
+    for construct, leading in (
+        (itertools._tee, ()),
+        (itertools._tee.__new__, (itertools._tee,)),
+    ):
+        original = itertools._tee(range(3))
+        events = []
+
+        class Source:
+            def __iter__(self):
+                return original
+
+            def __del__(self):
+                events.append(next(original))
+
+        copied = construct(*leading, Source())
+        assert events == [0], events
+        assert next(copied) == 0
+        assert next(original) == 1
+
+
+check_tee_source_lifetime()
+
+
+# Source finalizers can reenter after the iterator has published terminal/replay
+# state. No state lock may remain held when the finalizer runs.
+def check_cycle_source_finalizer():
+    events = []
+
+    class Source:
+        def __init__(self):
+            self.items = iter((1, 2))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.items)
+
+        def __del__(self):
+            events.append(next(cycled))
+
+    source = Source()
+    source_ref = weakref.ref(source)
+    cycled = itertools.cycle(source)
+    del source
+    assert next(cycled) == 1
+    assert next(cycled) == 2
+    assert next(cycled) == 1
+    assert source_ref() is None
+    assert events == [1]
+    # The outer call retains its own replay index across finalizer reentry.
+    assert next(cycled) == 2
+
+
+check_cycle_source_finalizer()
+
+
+def check_pairwise_source_finalizer(count):
+    events = []
+
+    class Item:
+        def __del__(self):
+            events.append(("item", next(pairs, None)))
+
+    items = iter([Item()] if count else [])
+
+    class Source:
+        # A native next avoids a Python traceback retaining self at exhaustion.
+        __next__ = staticmethod(items.__next__)
+
+        def __iter__(self):
+            return self
+
+        def __del__(self):
+            events.append(("source", next(pairs, None)))
+
+    source = Source()
+    source_ref = weakref.ref(source)
+    pairs = itertools.pairwise(source)
+    del source
+    assert next(pairs, None) is None
+    assert source_ref() is None
+    expected = [("source", None)]
+    if count:
+        expected.append(("item", None))
+    assert events == expected
+    assert next(pairs, None) is None
+
+
+check_pairwise_source_finalizer(0)
+check_pairwise_source_finalizer(1)

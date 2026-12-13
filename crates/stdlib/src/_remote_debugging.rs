@@ -7,14 +7,15 @@ mod _remote_debugging {
     use super::binary;
     use crate::vm::{
         AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyDictRef, PyFloat, PyList, PyTuple, PyType},
+        builtins::{PyBaseExceptionRef, PyDictRef, PyFloat, PyList, PyListRef, PyTuple, PyType},
         common::{lock::PyMutex, rc::PyRc},
         convert::{IntoPyException, ToPyObject},
-        function::{FsPath, FuncArgs},
+        function::{FsPath, FuncArgs, OptionalArg},
         types::{Constructor, DefaultConstructor, Initializer, PyStructSequence},
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use num_traits::ToPrimitive;
 
     #[pystruct_sequence_data]
     struct LocationInfoData {
@@ -150,6 +151,75 @@ mod _remote_debugging {
         ))
     }
 
+    #[derive(FromArgs)]
+    struct GetChildPidsArgs {
+        #[pyarg(any)]
+        pid: PyObjectRef,
+        #[pyarg(named, optional, py_default = "True")]
+        recursive: OptionalArg<PyObjectRef>,
+    }
+
+    /// Return a snapshot of a process's children, optionally including descendants.
+    #[pyfunction]
+    fn get_child_pids(args: GetChildPidsArgs, vm: &VirtualMachine) -> PyResult<PyListRef> {
+        // Complete argument binding first, then preserve CPython's conversion order.
+        let pid = args
+            .pid
+            .try_index(vm)?
+            .as_bigint()
+            .to_i32()
+            .ok_or_else(|| vm.new_overflow_error("Python int too large to convert to C int"))?;
+        let recursive = args
+            .recursive
+            .into_option()
+            .map(|value| value.try_to_bool(vm))
+            .transpose()?
+            .unwrap_or(true);
+        let pids = rustpython_host_env::remote_debugging::get_child_pids(pid, recursive).map_err(
+            |error| {
+                use rustpython_host_env::remote_debugging::ChildPidsError;
+                match error {
+                    ChildPidsError::Unsupported => vm.new_not_implemented_error(
+                        "Subprocess enumeration not supported on this platform",
+                    ),
+                    ChildPidsError::Memory => {
+                        vm.new_exception_empty(vm.ctx.exceptions.memory_error.to_owned())
+                    }
+                    ChildPidsError::Message(message) => vm.new_os_error(message),
+                    ChildPidsError::Os(error) => error.into_pyexception(vm),
+                    ChildPidsError::Proc { error, operation } => {
+                        // Preserve errno/subtype and filename. CPython wraps read/close
+                        // errors with context, but never hides PermissionError.
+                        let description = error
+                            .raw_os_error()
+                            .and_then(rustpython_host_env::errno::strerror_string)
+                            .unwrap_or_else(|| error.to_string());
+                        let cause = error.into_pyexception(vm);
+                        let _ = cause
+                            .as_object()
+                            .set_attr("filename", vm.ctx.new_str("/proc"), vm);
+                        match operation {
+                            Some(operation)
+                                if !cause.fast_isinstance(vm.ctx.exceptions.permission_error) =>
+                            {
+                                let outer = vm.new_os_error(format!(
+                                    "Failed to {operation} process directory '/proc': {description}"
+                                ));
+                                outer.set_context(Some(cause.clone()));
+                                outer.set_cause(Some(cause));
+                                outer
+                            }
+                            _ => cause,
+                        }
+                    }
+                }
+            },
+        )?;
+        Ok(vm
+            .ctx
+            .new_list(pids.into_iter().map(|pid| pid.to_pyobject(vm)).collect()))
+    }
+
     #[pyfunction]
     fn zstd_available() -> bool {
         false
@@ -176,7 +246,9 @@ mod _remote_debugging {
         match error {
             binary::Error::Io(error) => error.into_pyexception(vm),
             binary::Error::Value(message) => vm.new_value_error(message),
-            binary::Error::Overflow(message) => vm.new_overflow_error(message),
+            binary::Error::Overflow(message) | binary::Error::Limit(message) => {
+                vm.new_overflow_error(message)
+            }
             binary::Error::Memory => vm.new_memory_error("unable to allocate profiling data"),
             binary::Error::Runtime(message) => vm.new_runtime_error(message),
         }
@@ -260,10 +332,20 @@ mod _remote_debugging {
         capture_features: i32,
     }
 
+    #[derive(Debug, Default, PartialEq, Eq)]
+    enum WriterStatus {
+        #[default]
+        Open,
+        LimitReached,
+        Broken,
+    }
+
     #[derive(Debug, Default)]
     struct WriterState {
         writer: Option<binary::Writer>,
         cached_total_samples: u64,
+        status: WriterStatus,
+        generation: u64,
     }
 
     #[pyattr]
@@ -284,14 +366,22 @@ mod _remote_debugging {
             if !(-1..=31).contains(&args.capture_features) {
                 return Err(vm.new_value_error("invalid capture features"));
             }
-            let path =
-                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
             let old = {
                 let mut state = zelf.state.lock();
                 state.cached_total_samples = 0;
+                state.status = WriterStatus::Open;
+                state.generation = state.generation.wrapping_add(1);
                 state.writer.take()
             };
             drop(old);
+            if args.compression == 1 {
+                return Err(vm.new_runtime_error(
+                    "zstd compression requested but not available (HAVE_ZSTD not defined)",
+                ));
+            }
+            vm.audit("open", || (args.filename.clone(), "wb", 0))?;
+            let path =
+                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
             let writer = binary::Writer::create(
                 &path,
                 args.sample_interval_us,
@@ -313,8 +403,8 @@ mod _remote_debugging {
 
     #[derive(FromArgs)]
     struct BinaryExitArgs {
-        #[pyarg(any, optional)]
-        exc_type: Option<PyObjectRef>,
+        #[pyarg(any, optional, name = "exc_type")]
+        _exc_type: Option<PyObjectRef>,
         #[pyarg(any, optional, name = "exc_val")]
         _exc_value: Option<PyObjectRef>,
         #[pyarg(any, optional, name = "exc_tb")]
@@ -365,12 +455,57 @@ mod _remote_debugging {
                 timestamp_us,
             } = args;
             let timestamp_us = timestamp_us.try_into_value::<u64>(vm)?;
-            if zelf.state.lock().writer.is_none() {
-                return Err(vm.new_value_error("Writer is closed"));
+            let (generation, error) = {
+                let mut state = zelf.state.lock();
+                let error = if state.writer.is_none() {
+                    Some("Writer is closed")
+                } else if state.status == WriterStatus::Broken {
+                    Some("Writer is broken")
+                } else {
+                    state.status = WriterStatus::Open;
+                    None
+                };
+                (state.generation, error)
+            };
+            if let Some(error) = error {
+                return Err(vm.new_value_error(error));
             }
-            for interpreter in list_items(&stack_frames, "stack_frames", vm)? {
+            let result =
+                Self::write_sample_inner(zelf, &stack_frames, timestamp_us, generation, vm);
+            if result.is_err() {
+                let mut state = zelf.state.lock();
+                if state.generation == generation
+                    && state.writer.is_some()
+                    && state.status != WriterStatus::LimitReached
+                {
+                    state.status = WriterStatus::Broken;
+                }
+            }
+            result
+        }
+
+        fn write_sample_inner(
+            zelf: &Py<Self>,
+            stack_frames: &PyObject,
+            timestamp_us: u64,
+            generation: u64,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            for interpreter in list_items(stack_frames, "stack_frames", vm)? {
                 let fields = record_fields(&interpreter, 2, "interpreter", vm)?;
-                let interpreter_id = fields[0].try_to_value::<u32>(vm)?;
+                let interpreter_id = fields[0].try_to_value::<u64>(vm)?;
+                let interpreter_id = u32::try_from(interpreter_id).map_err(|_| {
+                    {
+                        let mut state = zelf.state.lock();
+                        if state.generation == generation && state.writer.is_some() {
+                            state.status = WriterStatus::LimitReached;
+                        }
+                    }
+                    vm.new_overflow_error(format!(
+                        "interpreter_id {interpreter_id} exceeds maximum value {}",
+                        u32::MAX
+                    ))
+                })?;
                 for thread in list_items(&fields[1], "threads", vm)? {
                     let fields = record_fields(&thread, 3, "thread", vm)?;
                     let thread_id = fields[0].try_to_value::<u64>(vm)?;
@@ -399,14 +534,26 @@ mod _remote_debugging {
                     // All Python conversions above have finished before borrowing file state.
                     let result = {
                         let mut state = zelf.state.lock();
-                        state
-                            .writer
-                            .as_mut()
-                            .map(|writer| writer.write_sample(&sample))
+                        if state.generation == generation {
+                            state
+                                .writer
+                                .as_mut()
+                                .map(|writer| writer.write_sample(&sample))
+                        } else {
+                            None
+                        }
                     };
                     result
                         .ok_or_else(|| vm.new_value_error("Writer is closed"))?
-                        .map_err(|error| codec_error(error, vm))?;
+                        .map_err(|error| {
+                            if matches!(error, binary::Error::Limit(_)) {
+                                let mut state = zelf.state.lock();
+                                if state.generation == generation && state.writer.is_some() {
+                                    state.status = WriterStatus::LimitReached;
+                                }
+                            }
+                            codec_error(error, vm)
+                        })?;
                 }
             }
             Ok(())
@@ -442,23 +589,26 @@ mod _remote_debugging {
         fn finalize(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             let result = {
                 let mut state = zelf.state.lock();
-                if let Some(writer) = state.writer.as_mut() {
+                if state.writer.is_some() && state.status == WriterStatus::Broken {
+                    Err(Some(binary::Error::Value("Writer is broken".to_owned())))
+                } else if let Some(writer) = state.writer.as_mut() {
                     match writer.finalize() {
                         Ok(()) => {
                             state.cached_total_samples = writer.total_samples();
+                            state.generation = state.generation.wrapping_add(1);
                             Ok(state.writer.take())
                         }
-                        Err(error) => Err(Some(error)),
+                        Err(error) => {
+                            state.status = WriterStatus::Broken;
+                            Err(Some(error))
+                        }
                     }
                 } else {
                     Err(None)
                 }
             };
             match result {
-                Ok(writer) => {
-                    drop(writer);
-                    Ok(())
-                }
+                Ok(_writer) => Ok(()),
                 Err(Some(error)) => Err(codec_error(error, vm)),
                 Err(None) => Err(vm.new_value_error("Writer is already closed")),
             }
@@ -466,8 +616,17 @@ mod _remote_debugging {
 
         #[pymethod]
         fn close(zelf: &Py<Self>) {
-            let writer = zelf.state.lock().writer.take();
-            drop(writer);
+            let _writer = {
+                let mut state = zelf.state.lock();
+                state.generation = state.generation.wrapping_add(1);
+                state.writer.take()
+            };
+        }
+
+        #[pygetset]
+        fn limit_reached(zelf: &Py<Self>) -> bool {
+            let state = zelf.state.lock();
+            state.writer.is_some() && state.status == WriterStatus::LimitReached
         }
 
         #[pygetset]
@@ -517,15 +676,16 @@ mod _remote_debugging {
         }
 
         #[pymethod]
-        fn __exit__(zelf: &Py<Self>, args: BinaryExitArgs, vm: &VirtualMachine) -> PyResult<bool> {
-            if args.exc_type.as_ref().is_none_or(|value| vm.is_none(value)) {
-                let is_open = zelf.state.lock().writer.is_some();
-                if is_open && let Err(error) = Self::finalize(zelf, vm) {
-                    Self::close(zelf);
-                    return Err(error);
-                }
-            } else {
+        fn __exit__(zelf: &Py<Self>, _args: BinaryExitArgs, vm: &VirtualMachine) -> PyResult<bool> {
+            let (is_open, broken) = {
+                let state = zelf.state.lock();
+                (state.writer.is_some(), state.status == WriterStatus::Broken)
+            };
+            if broken {
                 Self::close(zelf);
+            } else if is_open && let Err(error) = Self::finalize(zelf, vm) {
+                Self::close(zelf);
+                return Err(error);
             }
             Ok(false)
         }
@@ -563,10 +723,11 @@ mod _remote_debugging {
     impl Initializer for BinaryReader {
         type Args = BinaryReaderArgs;
         fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let path =
-                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
             let old = zelf.state.lock().take();
             drop(old);
+            vm.audit("open", || (args.filename.clone(), "rb", 0))?;
+            let path =
+                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
             let reader = binary::Reader::open(&path)
                 .map_err(|error| codec_path_error(error, args.filename, vm))?;
             *zelf.state.lock() = Some(PyRc::new(ReaderOpen {
@@ -647,8 +808,7 @@ mod _remote_debugging {
 
         #[pymethod]
         fn close(zelf: &Py<Self>) {
-            let old = zelf.state.lock().take();
-            drop(old);
+            let _old = zelf.state.lock().take();
         }
 
         #[pygetset]

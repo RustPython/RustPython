@@ -35,10 +35,9 @@ impl Node for ast::name::Name {
         if !object.class().is(vm.ctx.types.str_type) {
             return Err(vm.new_type_error("AST identifier must be of type str"));
         }
-        object
-            .downcast::<PyStr>()
-            .map(Self::new)
-            .map_err(|_| vm.new_type_error("AST identifier must be of type str"))
+        // Ruff's Name requires UTF-8, unlike a general Python str.
+        let name = PyUtf8StrRef::try_from_object(vm, object)?;
+        Ok(Self::new(name.as_str()))
     }
 }
 

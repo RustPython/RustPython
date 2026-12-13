@@ -1,35 +1,43 @@
 //! Implementation of the python bytearray object.
+use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{
-    PositionIterInternal, PyBytes, PyDictRef, PyGenericAlias, PyInt, PyStrRef, PyTuple, PyTupleRef,
-    PyType, PyTypeRef, iter::builtins_iter, locked_next,
+    PyBytes, PyGenericAlias, PyInt, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
+    iter::builtins_iter,
 };
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
     VirtualMachine,
     anystr::{self, AnyStr, StringRange},
     atomic_func,
+    builtins::PyBaseExceptionRef,
     byte::{bytearray_extend_from_object, bytearray_from_object, value_from_object},
     bytes_inner::{
         ByteInnerFindOptions, ByteInnerHexOptions, ByteInnerNewOptions, ByteInnerPaddingOptions,
         ByteInnerReplaceOptions, ByteInnerSplitOptions, ByteInnerStripOptions, ByteInnerSub,
-        ByteInnerTranslateOptions, ByteOr, BytesJoin, DecodeArgs, PyBytesInner, bytes_decode,
+        ByteInnerTranslateOptions, ByteOr, BytesJoin, PyBytesInner, bytes_decode,
     },
     class::PyClassImpl,
+    codecs::TextCodecArgs,
     common::lock::{
         PyDetachingRwLock, PyDetachingRwLockReadGuard, PyDetachingRwLockWriteGuard,
         PyMappedDetachingRwLockReadGuard, PyMappedDetachingRwLockWriteGuard, PyMutex,
     },
     convert::{ToPyObject, ToPyResult},
-    function::{ArgBytesLike, FuncArgs, OptionalArg, PyComparisonValue, PySsize},
+    function::{
+        ArgBytesLike, ArgIndex, ArgumentError, FromArgs, FuncArgs, OptionalArg, Param,
+        PyComparisonValue, PySsize,
+    },
     protocol::{
         BufferDescriptor, BufferFlags, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn,
-        PyMappingMethods, PyNumberMethods, PySequenceMethods,
+        PyMappingMethods, PyNumber, PyNumberMethods, PySequenceMethods,
     },
-    sliceable::{NameBytearray, SequenceIndex, SliceableSequenceMutOp, SliceableSequenceOp},
+    sliceable::{
+        NameBytearray, SaturatedSlice, SaturatedSliceIter, SequenceIndex, SequenceIndexOp,
+        SliceableSequenceMutOp, SliceableSequenceOp,
+    },
     types::{
         AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor,
-        DefaultConstructor, Initializer, IterNext, Iterable, PyComparisonOp, Representable,
-        SelfIter,
+        DefaultConstructor, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
@@ -92,6 +100,15 @@ enum ResizeAccess<'a> {
     Exported { len: usize },
 }
 
+impl ResizeAccess<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Exclusive(inner) => inner.elements.len(),
+            Self::Exported { len } => *len,
+        }
+    }
+}
+
 pub(crate) type PyByteArrayRef = PyRef<PyByteArray>;
 
 impl From<PyBytesInner> for PyByteArray {
@@ -118,13 +135,6 @@ impl PyPayload for PyByteArray {
 struct ByteArrayBuffers {
     first: Option<PyBuffer>,
     second: Option<PyBuffer>,
-}
-
-impl Drop for ByteArrayBuffers {
-    fn drop(&mut self) {
-        drop(self.first.take());
-        drop(self.second.take());
-    }
 }
 
 /// Fill bytearray class methods dictionary.
@@ -187,12 +197,14 @@ impl PyByteArray {
         // the same decision, without borrowing the payload a second time.
         let exported_len = { self.exports.lock().snapshot() };
         match exported_len {
-            Some(len) => {
-                drop(inner);
-                ResizeAccess::Exported { len }
-            }
+            Some(len) => ResizeAccess::Exported { len },
             None => ResizeAccess::Exclusive(inner),
         }
+    }
+
+    fn len_snapshot(&self) -> usize {
+        let exported_len = { self.exports.lock().snapshot() };
+        exported_len.unwrap_or_else(|| self.inner().elements.len())
     }
 
     fn with_export<R>(&self, f: impl FnOnce(usize) -> R) -> R {
@@ -227,7 +239,6 @@ impl PyByteArray {
                 None => ByteInnerSub::try_from_object(vm, sub.to_owned())?.into_vec(vm)?,
             };
             let result = search(&self.borrow_buf(), &needle, range);
-            drop(buffer);
             Ok(result)
         })
     }
@@ -266,7 +277,6 @@ impl PyByteArray {
                         }
                     })
                 };
-                drop(buffer);
                 Ok(result)
             };
             if let Some(tuple) = affix.downcast_ref::<PyTuple>() {
@@ -293,12 +303,36 @@ impl PyByteArray {
     }
 
     fn repeat(&self, value: isize, vm: &VirtualMachine) -> PyResult<Self> {
-        self.inner().mul(value, vm).map(|x| x.into())
+        self.inner().mul_bytearray(value, vm).map(|x| x.into())
     }
 
-    fn _setitem_by_index(&self, i: isize, value: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+    fn index_out_of_range(vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.new_index_error("bytearray index out of range")
+    }
+
+    fn _getitem_by_index(&self, index: isize, vm: &VirtualMachine) -> PyResult<u8> {
+        let bytes = self.borrow_buf();
+        let pos = index
+            .wrapped_at(bytes.len())
+            .ok_or_else(|| Self::index_out_of_range(vm))?;
+        Ok(bytes[pos])
+    }
+
+    fn _setitem_by_index(
+        &self,
+        index: isize,
+        value: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        // __index__ may run Python, so take the buffer and check its current
+        // length only after converting the assigned byte.
         let value = value_from_object(vm, value)?;
-        self.borrow_buf_mut().setitem_by_index(vm, i, value)
+        let mut bytes = self.borrow_buf_mut();
+        let pos = index
+            .wrapped_at(bytes.len())
+            .ok_or_else(|| Self::index_out_of_range(vm))?;
+        bytes[pos] = value;
+        Ok(())
     }
 
     fn _setitem(
@@ -309,18 +343,30 @@ impl PyByteArray {
     ) -> PyResult<()> {
         match SequenceIndex::try_from_borrowed_object::<NameBytearray>(vm, needle)? {
             SequenceIndex::Int(i) => zelf._setitem_by_index(i, value, vm),
-            SequenceIndex::Slice(slice) => {
-                let items = if zelf.is(&value) {
-                    zelf.borrow_buf().to_vec()
+            SequenceIndex::Slice(mut slice) => {
+                // A distinct bytearray supplies its storage directly, including
+                // subclasses with an overridden buffer protocol. Every other
+                // source is copied before CPython unpacks the slice again.
+                let direct = value.downcast_ref::<Self>().filter(|_| !zelf.is(value));
+                let (items, unpack_again) = if let Some(bytes) = direct {
+                    (bytes.borrow_buf().to_vec(), false)
                 } else {
-                    bytearray_from_object(vm, value)?
+                    if PyNumber::check(value) || value.fast_isinstance(vm.ctx.types.str_type) {
+                        return Err(vm.new_type_error(
+                            "can assign only bytes, buffers, or iterables of ints in range(0, 256)",
+                        ));
+                    }
+                    (bytearray_from_object(vm, value)?, true)
                 };
-                if let Some(mut w) = zelf.try_resizable_opt() {
-                    w.elements.setitem_by_slice(vm, slice, &items)
-                } else {
-                    zelf.borrow_buf_mut()
-                        .setitem_by_slice_no_resize(vm, slice, &items)
+                if unpack_again {
+                    let SequenceIndex::Slice(repeated) =
+                        SequenceIndex::try_from_borrowed_object::<NameBytearray>(vm, needle)?
+                    else {
+                        unreachable!("an unpacked slice remains a slice");
+                    };
+                    slice = repeated;
                 }
+                zelf.assign_slice(slice, &items, vm)
             }
         }
     }
@@ -328,8 +374,7 @@ impl PyByteArray {
     fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
         match SequenceIndex::try_from_borrowed_object::<NameBytearray>(vm, needle)? {
             SequenceIndex::Int(i) => self
-                .borrow_buf()
-                .getitem_by_index(vm, i)
+                ._getitem_by_index(i, vm)
                 .map(|x| vm.ctx.new_int(x).into()),
             SequenceIndex::Slice(slice) => self
                 .borrow_buf()
@@ -341,51 +386,127 @@ impl PyByteArray {
     pub fn _delitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
         match SequenceIndex::try_from_borrowed_object::<NameBytearray>(vm, needle)? {
             SequenceIndex::Int(i) => self.delitem_by_index(i, vm),
-            SequenceIndex::Slice(slice) => {
-                // TODO: delete 0 elements don't need resizable
-                self.try_resizable(vm)?.elements.delitem_by_slice(vm, slice)
-            }
+            SequenceIndex::Slice(slice) => self.assign_slice(slice, &[], vm),
         }
+    }
+
+    fn check_slice_assignment(
+        slice: SaturatedSlice,
+        len: usize,
+        needed: usize,
+        resizable: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<(core::ops::Range<usize>, isize, usize)> {
+        let (range, step, slice_len) = slice.adjust_indices(len);
+        // Empty extended-slice assignment means deletion, not a length
+        // mismatch. Nonempty assignments validate their size before exports.
+        let resize = if step == 1 {
+            needed != slice_len
+        } else if needed == 0 {
+            // CPython checks exports even for an empty extended deletion.
+            true
+        } else if needed != slice_len {
+            return Err(vm.new_value_error(format!(
+                "attempt to assign bytes of size {needed} to extended slice of size {slice_len}",
+            )));
+        } else {
+            false
+        };
+        if resize && !resizable {
+            return Err(vm.new_buffer_error("Existing exports of data: object cannot be re-sized"));
+        }
+        Ok((range, step, slice_len))
+    }
+
+    fn assign_slice(
+        &self,
+        slice: SaturatedSlice,
+        items: &[u8],
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let (mut inner, resizable) = match self.resize_access() {
+            ResizeAccess::Exclusive(inner) => (inner, true),
+            ResizeAccess::Exported { len } => {
+                // Reject resizing without waiting on an exported payload. A
+                // codec callback may already hold its read lock.
+                Self::check_slice_assignment(slice, len, items.len(), false, vm)?;
+                if items.is_empty() {
+                    return Ok(());
+                }
+                let inner = self.inner.write();
+                // The export epoch may have ended while we waited. Validate
+                // again against the locked payload, not the old length.
+                let resizable = self.exports.lock().snapshot().is_none();
+                (inner, resizable)
+            }
+        };
+        let elements = &mut inner.elements;
+        let (range, step, slice_len) =
+            Self::check_slice_assignment(slice, elements.len(), items.len(), resizable, vm)?;
+        if items.is_empty() {
+            elements.delitem_by_slice(vm, slice)
+        } else if step == 1 {
+            if slice_len == items.len() {
+                // Same-size replacement must keep exported storage intact.
+                elements[range].copy_from_slice(items);
+            } else {
+                elements
+                    .try_reserve(items.len().saturating_sub(slice_len))
+                    .map_err(|_| vm.no_memory_error())?;
+                elements.splice(range, items.iter().copied());
+            }
+            Ok(())
+        } else {
+            elements.do_set_indexes(
+                SaturatedSliceIter::from_adjust_indices(range, step, slice_len),
+                items,
+            );
+            Ok(())
+        }
+    }
+
+    fn remove_by_index(&self, index: isize, pop: bool, vm: &VirtualMachine) -> PyResult<u8> {
+        let access = self.resize_access();
+        let len = access.len();
+        let index = index.wrapped_at(len).ok_or_else(|| {
+            let message = if !pop {
+                "bytearray index out of range"
+            } else if len == 0 {
+                "pop from empty bytearray"
+            } else {
+                "pop index out of range"
+            };
+            vm.new_index_error(message)
+        })?;
+        // The exported length permits exact bounds checking without waiting
+        // on a payload lock already held by a codec callback.
+        let ResizeAccess::Exclusive(mut inner) = access else {
+            return Err(vm.new_buffer_error("Existing exports of data: object cannot be re-sized"));
+        };
+        Ok(inner.elements.remove(index))
     }
 
     fn delitem_by_index(&self, index: isize, vm: &VirtualMachine) -> PyResult<()> {
-        // Validate before export rejection when the bytes are available without
-        // waiting. A codec callback may already hold a read guard with a writer
-        // queued, so a blocking read here could deadlock before that rejection.
-        let valid = self
-            .inner
-            .try_read()
-            .map(|inner| inner.elements.wrap_index(index).is_some());
-        if valid == Some(false) {
-            return Err(vm.new_index_error("bytearray index out of range"));
-        }
-        let mut inner = self.try_resizable(vm)?;
-        // Another thread may have resized the bytearray between the locks.
-        let index = inner
-            .elements
-            .wrap_index(index)
-            .ok_or_else(|| vm.new_index_error("bytearray index out of range"))?;
-        inner.elements.remove(index);
-        Ok(())
+        self.remove_by_index(index, false, vm).map(drop)
     }
 
     fn irepeat(zelf: &Py<Self>, n: isize, vm: &VirtualMachine) -> PyResult<()> {
+        if n <= 0 {
+            return zelf.clear(vm);
+        }
         if n == 1 {
             return Ok(());
         }
-        let mut w = match zelf.try_resizable(vm) {
-            Ok(w) => w,
-            Err(err) => {
-                return if zelf.borrow_buf().is_empty() {
-                    // We can multiple an empty vector by any integer
-                    Ok(())
-                } else {
-                    Err(err)
-                };
-            }
+        let access = zelf.resize_access();
+        let len = access.len();
+        vm.check_repeat_or_overflow_error(len, n)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let ResizeAccess::Exclusive(mut inner) = access else {
+            return Err(vm.new_buffer_error("Existing exports of data: object cannot be re-sized"));
         };
-
-        w.imul(n, vm)
+        inner.imul(n, vm)
     }
 }
 
@@ -426,12 +547,30 @@ impl PyByteArray {
 
     fn __iadd__(
         zelf: PyRef<Self>,
-        other: ArgBytesLike,
+        other: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyRef<Self>> {
-        zelf.try_resizable(vm)?
-            .elements
-            .extend(&*other.borrow_buf());
+        let buffer = ArgBytesLike::try_from_object(vm, other.clone()).map_err(|_| {
+            vm.new_type_error(format!(
+                "can't concat {} to {}",
+                other.class().name(),
+                zelf.class().name()
+            ))
+        })?;
+        if !buffer.is_empty() {
+            // Reject aliases before reading their payload: a codec callback
+            // may already hold that read lock with a writer queued behind it.
+            drop(zelf.try_resizable(vm)?);
+            // Snapshot before locking the destination, but retain the export
+            // until the write finishes, then recheck exports in assign_slice.
+            let buffer = PyBuffer::from(buffer);
+            let items = Self::buffer_snapshot(&buffer, vm)?;
+            zelf.assign_slice(
+                SaturatedSlice::from_parts(isize::MAX, isize::MAX, 1),
+                &items,
+                vm,
+            )?;
+        }
         Ok(zelf)
     }
 
@@ -485,16 +624,42 @@ impl PyByteArray {
         AsMapping,
         AsSequence,
         AsNumber,
-        Iterable,
-        Representable
+        Iterable
     )
 )]
-impl PyByteArray {}
+impl PyByteArray {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[derive(FromArgs)]
 struct ByteArrayReduceExArgs {
-    #[pyarg(positional, default)]
-    proto: usize,
+    #[pyarg(positional, optional, py_default = "0")]
+    proto: OptionalArg<ArgIndex>,
+}
+
+#[derive(FromArgs)]
+struct TakeBytesArgs {
+    #[pyarg(positional, default = None)]
+    n: Option<PyObjectRef>,
+}
+
+// Expose the actual split parameters without converting them before the
+// method acquires its export guard.
+struct ByteArraySplitArgs(FuncArgs);
+
+impl FromArgs for ByteArraySplitArgs {
+    const PARAMS: Option<&'static [Param]> = ByteInnerSplitOptions::PARAMS;
+
+    fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+        FuncArgs::from_args(vm, args).map(Self)
+    }
 }
 
 #[derive(FromArgs)]
@@ -516,11 +681,7 @@ impl Py<PyByteArray> {
 
     #[pymethod]
     fn pop(&self, index: PopArgs, vm: &VirtualMachine) -> PyResult<u8> {
-        let elements = &mut self.try_resizable(vm)?.elements;
-        let index = elements
-            .wrap_index(index.index)
-            .ok_or_else(|| vm.new_index_error("index out of range"))?;
-        Ok(elements.remove(index))
+        self.remove_by_index(index.index, true, vm)
     }
 
     #[pymethod]
@@ -528,6 +689,7 @@ impl Py<PyByteArray> {
         let value = value_from_object(vm, &item)?;
         let elements = &mut self.try_resizable(vm)?.elements;
         let index = elements.saturate_index(index);
+        elements.try_reserve(1).map_err(|_| vm.no_memory_error())?;
         elements.insert(index, value);
         Ok(())
     }
@@ -535,14 +697,34 @@ impl Py<PyByteArray> {
     #[pymethod]
     fn append(&self, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         let value = value_from_object(vm, &item)?;
-        self.try_resizable(vm)?.elements.push(value);
+        let elements = &mut self.try_resizable(vm)?.elements;
+        elements.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+        elements.push(value);
         Ok(())
     }
 
     #[pymethod]
     fn remove(&self, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         let byte = value_from_object(vm, &value)?;
-        let elements = &mut self.try_resizable(vm)?.elements;
+        let mut inner = match self.resize_access() {
+            ResizeAccess::Exclusive(inner) => inner,
+            ResizeAccess::Exported { len } => {
+                // Missing values precede export rejection. Do not wait for a
+                // read lock: a reentrant codec can have a writer queued behind
+                // its existing read guard.
+                let missing = len == 0
+                    || self
+                        .inner
+                        .try_read()
+                        .is_some_and(|inner| inner.elements.find_byte(byte).is_none());
+                return Err(if missing {
+                    vm.new_value_error("value not found in bytearray")
+                } else {
+                    vm.new_buffer_error("Existing exports of data: object cannot be re-sized")
+                });
+            }
+        };
+        let elements = &mut inner.elements;
         let index = elements
             .find_byte(byte)
             .ok_or_else(|| vm.new_value_error("value not found in bytearray"))?;
@@ -555,6 +737,13 @@ impl Py<PyByteArray> {
         if self.is(&iterable_of_ints) {
             return PyByteArray::irepeat(self, 2, vm);
         }
+        // Buffer acquisition can mutate self. The buffer path inserts at the
+        // old end, whereas the iterable path appends after all conversions.
+        let start = if iterable_of_ints.check_buffer() {
+            self.len_snapshot() as isize
+        } else {
+            isize::MAX
+        };
         // bytearray_setslice keeps the export alive across the resize, so a value
         // looking at this bytearray is what stops it from growing.
         let buffer = iterable_of_ints
@@ -571,21 +760,26 @@ impl Py<PyByteArray> {
             })
             .transpose()?;
         let items = match &buffer {
-            Some(buffer) => buffer
-                .as_contiguous()
-                .ok_or_else(|| {
-                    vm.new_buffer_error("non-contiguous buffer is not a bytes-like object")
-                })?
-                .to_vec(),
+            Some(buffer) => {
+                if !buffer.desc.is_contiguous() {
+                    return Err(
+                        vm.new_buffer_error("non-contiguous buffer is not a bytes-like object")
+                    );
+                }
+                if buffer.desc.len == 0 {
+                    return Ok(());
+                }
+                drop(self.try_resizable(vm)?);
+                PyByteArray::buffer_snapshot(buffer, vm)?
+            }
             None => bytearray_extend_from_object(vm, &iterable_of_ints)?,
         };
-        self.try_resizable(vm)?.elements.extend(items);
-        Ok(())
+        self.assign_slice(SaturatedSlice::from_parts(start, start, 1), &items, vm)
     }
 
     #[pymethod]
     fn clear(&self, vm: &VirtualMachine) -> PyResult<()> {
-        let old = match self.resize_access() {
+        let _old = match self.resize_access() {
             ResizeAccess::Exported { len: 0 } => return Ok(()),
             ResizeAccess::Exported { .. } => {
                 return Err(
@@ -599,15 +793,18 @@ impl Py<PyByteArray> {
                 core::mem::take(&mut inner.elements)
             }
         };
-        drop(old);
         Ok(())
     }
 
     #[pymethod]
-    fn take_bytes(&self, n: OptionalArg, vm: &VirtualMachine) -> PyResult<PyBytes> {
+    fn take_bytes(
+        &self,
+        TakeBytesArgs { n }: TakeBytesArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytes> {
         // __index__ can resize self or acquire/release exports. Convert before
         // observing either the payload or the export epoch.
-        let n = match n.into_option().filter(|n| !vm.is_none(n)) {
+        let n = match n {
             None => None,
             Some(n) => {
                 let index = n
@@ -622,10 +819,7 @@ impl Py<PyByteArray> {
             }
         };
         let access = self.resize_access();
-        let len = match &access {
-            ResizeAccess::Exclusive(inner) => inner.elements.len(),
-            ResizeAccess::Exported { len } => *len,
-        };
+        let len = access.len();
         // Vec<u8> lengths fit isize. Adding a nonnegative length to a negative
         // index cannot overflow; preserve the adjusted index in the error.
         let to_take = match n {
@@ -657,7 +851,6 @@ impl Py<PyByteArray> {
             inner.elements.drain(..to_take);
             result
         };
-        drop(inner);
         Ok(PyBytes::from(result))
     }
 
@@ -666,19 +859,44 @@ impl Py<PyByteArray> {
         &self,
         args: ByteArrayReduceExArgs,
         vm: &VirtualMachine,
-    ) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        let _ = args.proto;
-        self.__reduce__(vm)
+    ) -> PyResult<(PyTypeRef, PyTupleRef, PyObjectRef)> {
+        let proto = match args.proto {
+            OptionalArg::Present(proto) => {
+                proto.as_ref().as_bigint().to_i32().ok_or_else(|| {
+                    vm.new_overflow_error("Python int too large to convert to C int")
+                })?
+            }
+            OptionalArg::Missing => 0,
+        };
+        self.common_reduce(proto, vm)
     }
 
     #[pymethod]
-    fn __reduce__(&self, vm: &VirtualMachine) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        let bytes = PyBytes::from(self.borrow_buf().to_vec()).to_pyobject(vm);
-        (
-            self.class().to_owned(),
-            PyTuple::new_ref(vec![bytes], &vm.ctx),
-            self.as_object().dict(),
-        )
+    fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<(PyTypeRef, PyTupleRef, PyObjectRef)> {
+        self.common_reduce(2, vm)
+    }
+
+    fn common_reduce(
+        &self,
+        proto: i32,
+        vm: &VirtualMachine,
+    ) -> PyResult<(PyTypeRef, PyTupleRef, PyObjectRef)> {
+        // Like CPython's _common_reduce, get state before reading the buffer:
+        // an overridden __getstate__ may change the bytearray contents.
+        let state = self
+            .as_object()
+            .get_attr(identifier!(vm, __getstate__), vm)?
+            .call((), vm)?;
+        let bytes = self.borrow_buf();
+        let args = if bytes.is_empty() {
+            PyTuple::new_ref(Vec::new(), &vm.ctx)
+        } else if proto < 3 {
+            let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
+            vm.new_tuple((vm.ctx.new_str(text), "latin-1"))
+        } else {
+            vm.new_tuple((PyBytes::from(bytes.to_vec()).to_pyobject(vm),))
+        };
+        Ok((self.class().to_owned(), args, state))
     }
 
     #[cfg(debug_assertions)]
@@ -697,8 +915,8 @@ impl Py<PyByteArray> {
         size_of::<PyByteArray>() + self.borrow_buf().len() * size_of::<u8>()
     }
 
-    #[pyslot]
-    fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    #[pymethod]
+    fn __str__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf
             .downcast_ref::<PyByteArray>()
             .expect("expected bytearray");
@@ -854,8 +1072,8 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
-    fn endswith(&self, options: anystr::StartsEndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
-        self.starts_ends_with(options, true, vm)
+    fn endswith(&self, options: anystr::EndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
+        self.starts_ends_with(options.inner, true, vm)
     }
 
     #[pymethod]
@@ -935,7 +1153,6 @@ impl Py<PyByteArray> {
         };
         let delete = PyByteArray::buffer_snapshot(buffers.second.as_ref().unwrap(), vm)?;
         let result = self.inner().translate_with(&table, &delete).into();
-        drop(buffers);
         Ok(result)
     }
 
@@ -955,7 +1172,11 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
-    fn split(&self, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+    fn split(
+        &self,
+        ByteArraySplitArgs(args): ByteArraySplitArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<PyObjectRef>> {
         // Converting the separator runs Python, which must not resize this
         // bytearray, so the arguments are bound with the buffer exported.
         let _export = self.begin_export();
@@ -965,7 +1186,11 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
-    fn rsplit(&self, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+    fn rsplit(
+        &self,
+        ByteArraySplitArgs(args): ByteArraySplitArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<PyObjectRef>> {
         let _export = self.begin_export();
         let options: ByteInnerSplitOptions = args.bind_for(vm, "rsplit")?;
         self.inner()
@@ -999,8 +1224,12 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
-    fn expandtabs(&self, options: anystr::ExpandTabsArgs) -> PyByteArray {
-        self.inner().expandtabs(options).into()
+    fn expandtabs(
+        &self,
+        options: anystr::ExpandTabsArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyByteArray> {
+        self.inner().expandtabs(options, vm).map(Into::into)
     }
 
     #[pymethod]
@@ -1020,7 +1249,14 @@ impl Py<PyByteArray> {
         options: ByteInnerReplaceOptions,
         vm: &VirtualMachine,
     ) -> PyResult<PyByteArray> {
-        Ok(self.inner().replace(options, vm)?.into_owned().into())
+        let inner = self.inner();
+        let result = match inner.replace(options, vm)? {
+            alloc::borrow::Cow::Owned(result) => result,
+            alloc::borrow::Cow::Borrowed(result) => {
+                crate::bytes_inner::copy_replace_output(result, vm)?
+            }
+        };
+        Ok(result.into())
     }
 
     #[pymethod]
@@ -1046,16 +1282,25 @@ impl Py<PyByteArray> {
         let size = size as usize;
         // An export's stable length avoids re-entering the payload lock.
         let access = self.resize_access();
-        let len = match &access {
-            ResizeAccess::Exclusive(inner) => inner.elements.len(),
-            ResizeAccess::Exported { len } => *len,
-        };
+        let len = access.len();
         if size == len {
             return Ok(());
         }
         let ResizeAccess::Exclusive(mut inner) = access else {
             return Err(vm.new_buffer_error("Existing exports of data: object cannot be re-sized"));
         };
+        // CPython 3.15's PyByteArray_SIZE_MAX subtracts _PyBytesObject_SIZE.
+        // The normal GIL build has four pointer-sized header fields and a
+        // trailing null byte. Vec accepts larger lengths on 32-bit targets.
+        const MAX_SIZE: usize = isize::MAX as usize - size_of::<[usize; 4]>() - 1;
+        if size > MAX_SIZE {
+            return Err(vm.no_memory_error());
+        }
+        if size == 0 {
+            let _old = core::mem::take(&mut inner.elements);
+            drop(inner);
+            return Ok(());
+        }
         let elements = &mut inner.elements;
         elements
             .try_reserve_exact(size.saturating_sub(elements.len()))
@@ -1094,7 +1339,7 @@ impl PyRef<PyByteArray> {
     }
 
     #[pymethod]
-    fn decode(self, args: DecodeArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    fn decode(self, args: TextCodecArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         bytes_decode(self.into(), args, vm)
     }
 }
@@ -1153,7 +1398,6 @@ impl Comparable for PyByteArray {
             op.eval_eq(|| left == right)
                 .unwrap_or_else(|| op.eval_ord(left.cmp(&right)))
         };
-        drop(buffers);
         Ok(result.into())
     }
 }
@@ -1257,7 +1501,6 @@ impl AsSequence for PyByteArray {
                     Ok(buffer) => buffer,
                     Err(_) => {
                         let error = concat_error();
-                        drop(left);
                         return Err(error);
                     }
                 };
@@ -1277,7 +1520,6 @@ impl AsSequence for PyByteArray {
                 })();
                 // Buffer release can run Python too; all slice guards are gone.
                 drop(left);
-                drop(right);
                 result
             }),
             repeat: atomic_func!(|seq, n, vm| {
@@ -1287,9 +1529,8 @@ impl AsSequence for PyByteArray {
             }),
             item: atomic_func!(|seq, i, vm| {
                 PyByteArray::sequence_downcast(seq)
-                    .borrow_buf()
-                    .getitem_by_index(vm, i)
-                    .map(|x| vm.ctx.new_bytes(vec![x]).into())
+                    ._getitem_by_index(i, vm)
+                    .map(|x| vm.ctx.new_int(x).into())
             }),
             ass_item: atomic_func!(|seq, i, value, vm| {
                 let zelf = PyByteArray::sequence_downcast(seq);
@@ -1303,9 +1544,8 @@ impl AsSequence for PyByteArray {
                 PyByteArray::sequence_downcast(seq).__contains__(other.to_owned(), vm)
             }),
             inplace_concat: atomic_func!(|seq, other, vm| {
-                let other = ArgBytesLike::try_from_object(vm, other.to_owned())?;
                 let zelf = PyByteArray::sequence_downcast(seq).to_owned();
-                PyByteArray::__iadd__(zelf, other, vm).map(|x| x.into())
+                PyByteArray::__iadd__(zelf, other.to_owned(), vm).map(|x| x.into())
             }),
             inplace_repeat: atomic_func!(|seq, n, vm| {
                 let zelf = PyByteArray::sequence_downcast(seq).to_owned();
@@ -1336,13 +1576,13 @@ impl AsNumber for PyByteArray {
 impl Iterable for PyByteArray {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyByteArrayIterator {
-            internal: PyMutex::new(PositionIterInternal::new(zelf, 0)),
+            internal: NativeSequenceIter::new(zelf, NativeIterKind::ByteArray, 0),
         }
         .into_pyobject(vm))
     }
 }
 
-impl Representable for PyByteArray {
+impl PyByteArray {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let class = zelf.class();
@@ -1351,10 +1591,10 @@ impl Representable for PyByteArray {
     }
 }
 
-#[pyclass(module = false, name = "bytearray_iterator")]
+#[pyclass(module = false, name = "bytearray_iterator", traverse)]
 #[derive(Debug)]
 pub(crate) struct PyByteArrayIterator {
-    internal: PyMutex<PositionIterInternal<PyByteArrayRef>>,
+    internal: NativeSequenceIter<PyByteArrayRef>,
 }
 
 impl PyPayload for PyByteArrayIterator {
@@ -1368,14 +1608,14 @@ impl PyPayload for PyByteArrayIterator {
 impl Py<PyByteArrayIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().length_hint(|obj| obj.__len__())
+        self.internal.length_hint(|obj| obj.__len__())
     }
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let func = builtins_iter(vm)?;
-        Ok(self.internal.lock().reduce(
+        Ok(self.internal.reduce(
             func,
-            |x| x.clone().into(),
+            |x| x.into(),
             |vm| vm.ctx.empty_tuple.clone().into(),
             vm,
         ))
@@ -1383,21 +1623,19 @@ impl Py<PyByteArrayIterator> {
 
     #[pymethod]
     fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        self.internal
-            .lock()
-            .set_state(&object, |obj, pos| pos.min(obj.__len__()), vm)
+        self.internal.set_state(&object, |obj| obj.__len__(), vm)
     }
 }
 
 impl SelfIter for PyByteArrayIterator {}
 impl IterNext for PyByteArrayIterator {
     fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        locked_next(&zelf.internal, |bytearray, pos| {
-            let buf = bytearray.borrow_buf();
-            Ok(PyIterReturn::from_result(
-                buf.get(pos).map(|&x| vm.new_pyobj(x)).ok_or(None),
-            ))
-        })
+        let byte = zelf
+            .internal
+            .next(|bytearray, pos| bytearray.borrow_buf().get(pos).copied());
+        Ok(PyIterReturn::from_result(
+            byte.map(|byte| vm.new_pyobj(byte)).ok_or(None),
+        ))
     }
 }
 

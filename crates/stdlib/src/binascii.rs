@@ -2,7 +2,7 @@
 
 mod base_n;
 
-pub(super) use decl::crc32;
+pub(super) use decl::crc32_impl;
 pub(crate) use decl::module_def;
 
 use rustpython_common::binascii::{Base64DecodeError, Error};
@@ -12,53 +12,16 @@ use rustpython_vm::{VirtualMachine, builtins::PyBaseExceptionRef};
 mod decl {
     use super::{base_n, new_binascii_error};
     use crate::vm::{
-        AsObject, Py, PyObjectRef, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBytes, PyBytesRef, PyDict, PyModule, PyTypeRef},
-        function::{
-            ArgAsciiBuffer, ArgBytesLike, ArgIndex, ArgIntoBool, ItemDoc, OptionalArg, PyMethodDef,
-            PyMethodFlags,
-        },
+        AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
+        builtins::{PyBytes, PyBytesRef, PyDict, PyModule, PyStr, PyTypeRef},
+        function::{ArgAsciiBuffer, ArgBytesLike, ArgIndex, ArgIntoBool, OptionalArg},
     };
     use rustpython_common::binascii;
 
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
         __module_exec(vm, module);
         module.set_native_state(vm.ctx.new_dict().into());
-        const DECODE: &PyMethodDef = &PyMethodDef::new_const(
-            "a2b_base64",
-            a2b_base64,
-            PyMethodFlags::empty(),
-            ItemDoc::static_text(
-                "a2b_base64($module, data, /, *, strict_mode=<unrepresentable>, padded=True, alphabet=BASE64_ALPHABET, ignorechars=<unrepresentable>, canonical=False)\n--\n\nDecode a line of base64 data.",
-            ),
-        );
-        const DECODE32: &PyMethodDef = &PyMethodDef::new_const(
-            "a2b_base32",
-            a2b_base32,
-            PyMethodFlags::empty(),
-            ItemDoc::static_text(
-                "a2b_base32($module, data, /, *, padded=True, alphabet=BASE32_ALPHABET, ignorechars=b'', canonical=False)\n--\n\nDecode a line of base32 data.",
-            ),
-        );
-        const DECODE85: &PyMethodDef = &PyMethodDef::new_const(
-            "a2b_base85",
-            a2b_base85,
-            PyMethodFlags::empty(),
-            ItemDoc::static_text(
-                "a2b_base85($module, data, /, *, alphabet=BASE85_ALPHABET, ignorechars=b'', canonical=False)\n--\n\nDecode a line of Base85 data.",
-            ),
-        );
-        for (name, definition) in [
-            ("a2b_base64", DECODE),
-            ("a2b_base32", DECODE32),
-            ("a2b_base85", DECODE85),
-        ] {
-            let function = definition.build_bound_function(&vm.ctx, module.to_owned().into());
-            function
-                .as_object()
-                .set_attr("__module__", vm.ctx.new_str("binascii"), vm)?;
-            module.dict().set_item(name, function.into(), vm)?;
-        }
         Ok(())
     }
 
@@ -161,8 +124,8 @@ mod decl {
         #[pyarg(any)]
         data: ArgBytesLike,
         #[pyarg(any, optional)]
-        sep: OptionalArg<ArgAsciiBuffer>,
-        #[pyarg(any, optional)]
+        sep: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional, py_default = "1")]
         bytes_per_sep: OptionalArg<isize>,
     }
 
@@ -174,20 +137,33 @@ mod decl {
             sep,
             bytes_per_sep,
         } = args;
-        let sep = match sep {
-            OptionalArg::Present(sep) => sep.with_ref(|sep| {
-                let [sep] = sep else {
+        let sep_byte = match &sep {
+            OptionalArg::Present(sep) => {
+                if sep.length(vm)? != 1 {
                     return Err(vm.new_value_error("sep must be length 1."));
-                };
-                if !sep.is_ascii() {
-                    return Err(vm.new_value_error("sep must be ASCII."));
                 }
-                Ok(Some(*sep))
-            })?,
+                let byte = if let Some(string) = sep.downcast_ref::<PyStr>() {
+                    if string.kind().is_ascii() {
+                        string.as_bytes().first().copied().unwrap_or_default()
+                    } else {
+                        let mut chars = string.as_wtf8().code_points();
+                        let first = chars.next().map_or(0, |ch| ch.to_u32());
+                        if first > u8::MAX as u32 || chars.any(|ch| ch.to_u32() > u8::MAX as u32) {
+                            return Err(vm.new_value_error("sep must be ASCII."));
+                        }
+                        first as u8
+                    }
+                } else if let Some(bytes) = sep.downcast_ref::<PyBytes>() {
+                    bytes.as_bytes().first().copied().unwrap_or_default()
+                } else {
+                    return Err(vm.new_type_error("sep must be str or bytes."));
+                };
+                Some(byte)
+            }
             OptionalArg::Missing => None,
         };
         let bytes_per_sep = bytes_per_sep.unwrap_or(1);
-        Ok(data.with_ref(|bytes| binascii::hexlify(bytes, sep, bytes_per_sep)))
+        Ok(data.with_ref(|bytes| binascii::hexlify(bytes, sep_byte, bytes_per_sep)))
     }
 
     #[derive(FromArgs)]
@@ -218,15 +194,15 @@ mod decl {
         crc: ArgIndex,
     }
 
-    pub(crate) fn crc32(data: ArgBytesLike, crc: ArgIndex) -> u32 {
+    pub(crate) fn crc32_impl(data: ArgBytesLike, crc: ArgIndex) -> u32 {
         let crc = crc.into_int_ref().as_u32_mask();
         data.with_ref(|bytes| binascii::crc32(bytes, crc))
     }
 
-    #[pyfunction(name = "crc32")]
-    fn crc32_py(args: Crc32Args) -> u32 {
+    #[pyfunction]
+    fn crc32(args: Crc32Args) -> u32 {
         let Crc32Args { data, crc } = args;
-        crc32(data, crc)
+        crc32_impl(data, crc)
     }
 
     #[pyfunction]
@@ -251,7 +227,7 @@ mod decl {
         data: ArgAsciiBuffer,
         #[pyarg(named, optional)]
         strict_mode: OptionalArg<ArgIntoBool>,
-        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "True")]
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
         padded: ArgIntoBool,
         #[pyarg(named, optional, py_default = "BASE64_ALPHABET")]
         alphabet: OptionalArg<PyBytesRef>,
@@ -261,8 +237,9 @@ mod decl {
         canonical: OptionalArg<PyObjectRef>,
     }
 
+    #[pyfunction]
     fn a2b_base64(
-        module: PyRef<PyModule>,
+        module: &Py<PyModule>,
         args: A2bBase64Args,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
@@ -287,7 +264,7 @@ mod decl {
             const DEFAULT_TABLE: [u8; 256] =
                 binascii::base64_reverse_table(binascii::BASE64_ALPHABET);
             let table = match &alphabet {
-                OptionalArg::Present(value) => reverse_table(&module, value, 64, Some(b'='), vm)?,
+                OptionalArg::Present(value) => reverse_table(module, value, 64, Some(b'='), vm)?,
                 OptionalArg::Missing => DEFAULT_TABLE,
             };
             let mut ignored = [false; 256];
@@ -314,7 +291,6 @@ mod decl {
         })();
         // Match Argument Clinic cleanup order, including failures in __bool__.
         drop(data);
-        drop(ignorechars);
         result
     }
 
@@ -322,11 +298,11 @@ mod decl {
     struct B2aBase64Args {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "True")]
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
         padded: ArgIntoBool,
         #[pyarg(named, default = 0)]
         wrapcol: usize,
-        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "True")]
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
         newline: ArgIntoBool,
         #[pyarg(named, optional, py_default = "BASE64_ALPHABET")]
         alphabet: OptionalArg<ArgBytesLike>,
@@ -363,7 +339,6 @@ mod decl {
             .map_err(|e| new_binascii_error(e, vm))
         });
         drop(data);
-        drop(alphabet);
         result
     }
 
@@ -413,7 +388,7 @@ mod decl {
     struct B2aBase32Args {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "True")]
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
         padded: ArgIntoBool,
         #[pyarg(named, default = 0)]
         wrapcol: usize,
@@ -425,7 +400,7 @@ mod decl {
     struct A2bBase32Args {
         #[pyarg(positional)]
         data: ArgAsciiBuffer,
-        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "True")]
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
         padded: ArgIntoBool,
         #[pyarg(named, optional, py_default = "BASE32_ALPHABET")]
         alphabet: OptionalArg<PyBytesRef>,
@@ -435,8 +410,9 @@ mod decl {
         canonical: OptionalArg<PyObjectRef>,
     }
 
+    #[pyfunction]
     fn a2b_base32(
-        module: PyRef<PyModule>,
+        module: &Py<PyModule>,
         args: A2bBase32Args,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
@@ -452,7 +428,7 @@ mod decl {
             // and reach ordered cleanup even when __bool__ raises.
             let canonical = canonical_argument(&canonical, vm)?;
             let table = match &alphabet {
-                OptionalArg::Present(value) => reverse_table(&module, value, 32, Some(b'='), vm)?,
+                OptionalArg::Present(value) => reverse_table(module, value, 32, Some(b'='), vm)?,
                 OptionalArg::Missing => base_n::reverse_table(base_n::BASE32, Some(b'=')),
             };
             let ignore = ignored_argument(&ignorechars);
@@ -489,7 +465,7 @@ mod decl {
     struct B2aBase85Args {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         pad: ArgIntoBool,
         #[pyarg(named, default = 0)]
         wrapcol: usize,
@@ -509,8 +485,9 @@ mod decl {
         canonical: OptionalArg<PyObjectRef>,
     }
 
+    #[pyfunction]
     fn a2b_base85(
-        module: PyRef<PyModule>,
+        module: &Py<PyModule>,
         args: A2bBase85Args,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
@@ -525,7 +502,7 @@ mod decl {
             // and reach ordered cleanup even when __bool__ raises.
             let canonical = canonical_argument(&canonical, vm)?;
             let table = match &alphabet {
-                OptionalArg::Present(value) => reverse_table(&module, value, 85, None, vm)?,
+                OptionalArg::Present(value) => reverse_table(module, value, 85, None, vm)?,
                 OptionalArg::Missing => base_n::reverse_table(base_n::BASE85, None),
             };
             let ignore = ignored_argument(&ignorechars);
@@ -569,13 +546,13 @@ mod decl {
     struct B2aAscii85Args {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         foldspaces: ArgIntoBool,
         #[pyarg(named, default = 0)]
         wrapcol: usize,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         pad: ArgIntoBool,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         adobe: ArgIntoBool,
     }
 
@@ -583,9 +560,9 @@ mod decl {
     struct A2bAscii85Args {
         #[pyarg(positional)]
         data: ArgAsciiBuffer,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         foldspaces: ArgIntoBool,
-        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
         adobe: ArgIntoBool,
         #[pyarg(named, optional, py_default = "b''")]
         ignorechars: OptionalArg<ArgBytesLike>,
@@ -652,26 +629,26 @@ mod decl {
     struct A2bQpArgs {
         #[pyarg(any)]
         data: ArgAsciiBuffer,
-        #[pyarg(any, default)]
-        header: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        header: ArgIntoBool,
     }
 
     #[pyfunction]
     fn a2b_qp(args: A2bQpArgs) -> Vec<u8> {
         let A2bQpArgs { data, header } = args;
-        data.with_ref(|buffer| binascii::a2b_qp(buffer, header))
+        data.with_ref(|buffer| binascii::a2b_qp(buffer, header.into_bool()))
     }
 
     #[derive(FromArgs)]
     struct B2aQpArgs {
         #[pyarg(any)]
         data: ArgBytesLike,
-        #[pyarg(any, default)]
-        quotetabs: bool,
-        #[pyarg(any, default = true)]
-        istext: bool,
-        #[pyarg(any, default)]
-        header: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        quotetabs: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        istext: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        header: ArgIntoBool,
     }
 
     #[pyfunction]
@@ -682,7 +659,14 @@ mod decl {
             istext,
             header,
         } = args;
-        data.with_ref(|buf| binascii::b2a_qp(buf, quotetabs, istext, header))
+        data.with_ref(|buf| {
+            binascii::b2a_qp(
+                buf,
+                quotetabs.into_bool(),
+                istext.into_bool(),
+                header.into_bool(),
+            )
+        })
     }
 
     #[pyfunction]
@@ -693,8 +677,8 @@ mod decl {
 
     #[derive(FromArgs)]
     struct BacktickArg {
-        #[pyarg(named, default)]
-        backtick: bool,
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
+        backtick: ArgIntoBool,
     }
 
     #[pyfunction]
@@ -703,7 +687,7 @@ mod decl {
         BacktickArg { backtick }: BacktickArg,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
-        data.with_ref(|b| binascii::b2a_uu(b, backtick))
+        data.with_ref(|b| binascii::b2a_uu(b, backtick.into_bool()))
             .map_err(|e| new_binascii_error(e, vm))
     }
 }

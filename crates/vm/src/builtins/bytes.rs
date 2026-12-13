@@ -1,21 +1,22 @@
+use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{
-    PositionIterInternal, PyDictRef, PyGenericAlias, PyStrRef, PyTuple, PyTupleRef, PyType,
-    PyTypeRef, iter::builtins_iter, locked_next,
+    PyDictRef, PyGenericAlias, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
+    iter::builtins_iter,
 };
 use crate::common::lock::LazyLock;
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
-    TryFromBorrowedObject, VirtualMachine,
-    anystr::{self, AnyStr},
-    atomic_func,
+    TryFromBorrowedObject, VirtualMachine, anystr, atomic_func,
     byte::bytes_from_object,
     bytes_inner::{
-        ByteInnerFindOptions, ByteInnerHexOptions, ByteInnerNewOptions, ByteInnerPaddingOptions,
-        ByteInnerReplaceOptions, ByteInnerSplitOptions, ByteInnerStripOptions, ByteInnerSub,
-        ByteInnerTranslateOptions, BytesJoin, DecodeArgs, PyBytesInner, bytes_decode,
+        ByteInnerBuffer, ByteInnerFindOptions, ByteInnerHexOptions, ByteInnerNewOptions,
+        ByteInnerPaddingOptions, ByteInnerReplaceOptions, ByteInnerSplitOptions,
+        ByteInnerStripOptions, ByteInnerSub, ByteInnerTranslateOptions, BytesJoin, PyBytesInner,
+        bytes_decode,
     },
     class::{PyClassDef, PyClassImpl},
-    common::{hash::PyHash, lock::PyMutex},
+    codecs::TextCodecArgs,
+    common::hash::PyHash,
     convert::{ToPyObject, ToPyResult},
     function::{ArgBytesLike, ArgIndex, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::{
@@ -24,13 +25,14 @@ use crate::{
     },
     sliceable::{NameByte, SequenceIndex, SliceableSequenceOp},
     types::{
-        AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Hashable,
-        IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+        AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, IterNext,
+        Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
 use core::{mem::size_of, ops::Deref};
 use memchr::memchr;
+use rustpython_common::wtf8::wtf8_concat;
 
 #[pyclass(module = false, name = "bytes")]
 #[derive(Clone, Debug)]
@@ -130,15 +132,23 @@ impl Constructor for PyBytes {
             && let Some(bytes_method) = vm.get_method(obj.clone(), identifier!(vm, __bytes__))
         {
             let bytes = bytes_method?.call((), vm)?;
-            // If exact bytes type and __bytes__ returns bytes, use it directly
-            if cls.is(vm.ctx.types.bytes_type)
-                && let Ok(b) = bytes.clone().downcast::<Self>()
-            {
-                return Ok(b.into());
+            let bytes = bytes.downcast::<Self>().map_err(|result| {
+                match (
+                    obj.class().fully_qualified_name(vm),
+                    result.class().fully_qualified_name(vm),
+                ) {
+                    (Ok(source), Ok(result)) => vm.new_type_error(wtf8_concat!(
+                        source,
+                        ".__bytes__() must return a bytes, not ",
+                        result
+                    )),
+                    (Err(error), _) | (_, Err(error)) => error,
+                }
+            })?;
+            if cls.is(vm.ctx.types.bytes_type) {
+                return Ok(bytes.into());
             }
-            // Otherwise convert to Vec<u8>
-            let inner = PyBytesInner::try_from_borrowed_object(vm, &bytes)?;
-            let payload = Self::py_new(&cls, inner.elements, vm)?;
+            let payload = Self::py_new(&cls, bytes.as_bytes().to_vec(), vm)?;
             return payload.into_ref_with_type(vm, cls).map(Into::into);
         }
 
@@ -192,9 +202,7 @@ impl PyRef<PyBytes> {
             // This only works for `bytes` itself, not its subclasses.
             return Ok(self);
         }
-        self.payload
-            .inner
-            .mul(count, vm)
+        crate::sequence::repeat_byte_slice(self.as_bytes(), count, vm)
             .map(|x| PyBytes::from(x).into_ref(&vm.ctx))
     }
 }
@@ -241,19 +249,35 @@ impl PyBytes {
         PyRef,
         AsMapping,
         AsSequence,
-        Hashable,
         Comparable,
         AsBuffer,
         Iterable,
         Constructor,
         AsNumber,
-        Representable,
     )
 )]
-impl PyBytes {}
+impl PyBytes {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<PyBytes> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyBytes>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.payload.inner.hash(vm))
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.payload().as_bytes()
@@ -280,7 +304,7 @@ impl Py<PyBytes> {
     #[pymethod]
     fn __reduce_ex__(
         &self,
-        _proto: usize,
+        _protocol: usize,
         vm: &VirtualMachine,
     ) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
         self.__reduce__(vm)
@@ -301,8 +325,8 @@ impl Py<PyBytes> {
         size_of::<PyBytes>() + self.len() * size_of::<u8>()
     }
 
-    #[pyslot]
-    fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    #[pymethod]
+    fn __str__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let zelf = zelf.downcast_ref::<PyBytes>().expect("expected bytes");
         PyBytesInner::warn_on_str("str() on a bytes instance", vm)?;
         Ok(vm.ctx.new_str(zelf.payload.inner.repr_bytes(vm)?))
@@ -422,17 +446,16 @@ impl Py<PyBytes> {
     }
 
     #[pymethod]
-    fn endswith(&self, options: anystr::StartsEndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
-        let (affix, substr) =
-            match options.prepare(self.as_bytes(), self.len(), |s, r| s.get_bytes(r)) {
-                Some(x) => x,
-                None => return Ok(false),
-            };
-        substr.py_starts_ends_with(
-            &affix,
+    fn endswith(&self, options: anystr::EndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
+        options.inner.matches(
+            self.len(),
             "endswith",
             "bytes",
-            |s, x: PyBytesInner| s.ends_with(x.as_bytes()),
+            |affix: ByteInnerBuffer<'_>, range| {
+                self.as_bytes()
+                    .get(range.unwrap_or(0..self.len()))
+                    .is_some_and(|text| affix.with_ref(|affix| text.ends_with(affix)))
+            },
             vm,
         )
     }
@@ -443,16 +466,15 @@ impl Py<PyBytes> {
         options: anystr::StartsEndsWithArgs,
         vm: &VirtualMachine,
     ) -> PyResult<bool> {
-        let (affix, substr) =
-            match options.prepare(self.as_bytes(), self.len(), |s, r| s.get_bytes(r)) {
-                Some(x) => x,
-                None => return Ok(false),
-            };
-        substr.py_starts_ends_with(
-            &affix,
+        options.matches(
+            self.len(),
             "startswith",
             "bytes",
-            |s, x: PyBytesInner| s.starts_with(x.as_bytes()),
+            |affix: ByteInnerBuffer<'_>, range| {
+                self.as_bytes()
+                    .get(range.unwrap_or(0..self.len()))
+                    .is_some_and(|text| affix.with_ref(|affix| text.starts_with(affix)))
+            },
             vm,
         )
     }
@@ -479,15 +501,6 @@ impl Py<PyBytes> {
     fn rindex(&self, options: ByteInnerFindOptions, vm: &VirtualMachine) -> PyResult<usize> {
         let index = self.inner.find(options, |h, n| h.rfind(n), vm)?;
         index.ok_or_else(|| vm.new_value_error("substring not found"))
-    }
-
-    #[pymethod]
-    fn translate(
-        &self,
-        options: ByteInnerTranslateOptions,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyBytes> {
-        Ok(self.inner.translate(options, vm)?.into())
     }
 
     #[pymethod]
@@ -541,8 +554,12 @@ impl Py<PyBytes> {
     }
 
     #[pymethod]
-    fn expandtabs(&self, options: anystr::ExpandTabsArgs) -> PyBytes {
-        self.inner.expandtabs(options).into()
+    fn expandtabs(
+        &self,
+        options: anystr::ExpandTabsArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytes> {
+        self.inner.expandtabs(options, vm).map(Into::into)
     }
 
     #[pymethod]
@@ -596,14 +613,27 @@ impl PyRef<PyBytes> {
     #[pymethod]
     fn replace(self, options: ByteInnerReplaceOptions, vm: &VirtualMachine) -> PyResult<Self> {
         Ok(match self.inner.replace(options, vm)? {
-            alloc::borrow::Cow::Borrowed(result) => self.result_from_slice(result, vm),
+            alloc::borrow::Cow::Borrowed(_) if self.class().is(vm.ctx.types.bytes_type) => self,
+            alloc::borrow::Cow::Borrowed(result) => vm
+                .ctx
+                .new_bytes(crate::bytes_inner::copy_replace_output(result, vm)?),
             alloc::borrow::Cow::Owned(result) => vm.ctx.new_bytes(result),
         })
     }
 
     #[pymethod]
+    fn translate(self, options: ByteInnerTranslateOptions, vm: &VirtualMachine) -> PyResult<Self> {
+        let result = self.inner.translate(options, vm)?;
+        if self.class().is(vm.ctx.types.bytes_type) && result == self.as_bytes() {
+            Ok(self)
+        } else {
+            Ok(vm.ctx.new_bytes(result))
+        }
+    }
+
+    #[pymethod]
     fn __bytes__(self, vm: &VirtualMachine) -> Self {
-        if self.is(vm.ctx.types.bytes_type) {
+        if self.class().is(vm.ctx.types.bytes_type) {
             self
         } else {
             PyBytes::from(self.payload.inner.clone()).into_ref(&vm.ctx)
@@ -622,7 +652,7 @@ impl PyRef<PyBytes> {
 
     // currently, only 'utf-8' and 'ascii' implemented
     #[pymethod]
-    fn decode(self, args: DecodeArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    fn decode(self, args: TextCodecArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         bytes_decode(self.into(), args, vm)
     }
 }
@@ -693,7 +723,7 @@ impl AsSequence for PyBytes {
                 PyBytes::sequence_downcast(seq)
                     .as_bytes()
                     .getitem_by_index(vm, i)
-                    .map(|x| vm.ctx.new_bytes(vec![x]).into())
+                    .map(|x| vm.ctx.new_int(x).into())
             }),
             contains: atomic_func!(|seq, other, vm| {
                 PyBytes::sequence_downcast(seq).__contains__(other.to_owned(), vm)
@@ -717,13 +747,6 @@ impl AsNumber for PyBytes {
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
-    }
-}
-
-impl Hashable for PyBytes {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        Ok(zelf.payload.inner.hash(vm))
     }
 }
 
@@ -755,23 +778,23 @@ impl Comparable for PyBytes {
 impl Iterable for PyBytes {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyBytesIterator {
-            internal: PyMutex::new(PositionIterInternal::new(zelf, 0)),
+            internal: NativeSequenceIter::new(zelf, NativeIterKind::Sequence, 0),
         }
         .into_pyobject(vm))
     }
 }
 
-impl Representable for PyBytes {
+impl PyBytes {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         zelf.payload.inner.repr_bytes(vm)
     }
 }
 
-#[pyclass(module = false, name = "bytes_iterator")]
+#[pyclass(module = false, name = "bytes_iterator", traverse)]
 #[derive(Debug)]
 pub(crate) struct PyBytesIterator {
-    internal: PyMutex<PositionIterInternal<PyBytesRef>>,
+    internal: NativeSequenceIter<PyBytesRef>,
 }
 
 impl PyPayload for PyBytesIterator {
@@ -785,15 +808,15 @@ impl PyPayload for PyBytesIterator {
 impl Py<PyBytesIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().length_hint(|obj| obj.as_bytes().len())
+        self.internal.length_hint(|obj| obj.as_bytes().len())
     }
 
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let func = builtins_iter(vm)?;
-        Ok(self.internal.lock().reduce(
+        Ok(self.internal.reduce(
             func,
-            |x| x.clone().into(),
+            |x| x.into(),
             |vm| vm.ctx.empty_tuple.clone().into(),
             vm,
         ))
@@ -802,23 +825,19 @@ impl Py<PyBytesIterator> {
     #[pymethod]
     fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         self.internal
-            .lock()
-            .set_state(&object, |obj, pos| pos.min(obj.as_bytes().len()), vm)
+            .set_state(&object, |obj| obj.as_bytes().len(), vm)
     }
 }
 
 impl SelfIter for PyBytesIterator {}
 impl IterNext for PyBytesIterator {
     fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        locked_next(&zelf.internal, |bytes, pos| {
-            Ok(PyIterReturn::from_result(
-                bytes
-                    .as_bytes()
-                    .get(pos)
-                    .map(|&x| vm.new_pyobj(x))
-                    .ok_or(None),
-            ))
-        })
+        let byte = zelf
+            .internal
+            .next(|bytes, pos| bytes.as_bytes().get(pos).copied());
+        Ok(PyIterReturn::from_result(
+            byte.map(|byte| vm.new_pyobj(byte)).ok_or(None),
+        ))
     }
 }
 

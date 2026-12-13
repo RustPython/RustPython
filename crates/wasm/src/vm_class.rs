@@ -203,13 +203,8 @@ impl VMStore {
 
     pub fn destroy(id: String) {
         STORED_VMS.with_borrow_mut(|vms| {
-            if let Some(stored_vm) = vms.remove(&id) {
-                // for f in stored_vm.drop_handlers.iter() {
-                //     f();
-                // }
-                // deallocate the VM
-                drop(stored_vm);
-            }
+            // Deallocate the VM after removing it from the registry.
+            let _stored_vm = vms.remove(&id);
         });
     }
 
@@ -388,7 +383,7 @@ impl WASMVirtualMachine {
             )
             .into_js(vm)?;
 
-            let module = vm.new_module(&name, attrs, None);
+            let module = vm.try_new_module(&name, attrs, None).into_js(vm)?;
 
             let sys_modules = vm.sys_module.get_attr("modules", vm).into_js(vm)?;
             sys_modules.set_item(&name, module.into(), vm).into_js(vm)?;

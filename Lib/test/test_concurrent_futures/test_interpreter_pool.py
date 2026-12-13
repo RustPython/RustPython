@@ -145,7 +145,6 @@ class InterpreterPoolExecutorTest(
         with self.assertRaises(ValueError):
             self.executor_type(initializer='pass', initargs=('spam',))
 
-    @unittest.skipIf(sys.platform == "win32", "TODO: RUSTPYTHON; missing os.get_blocking/set_blocking leaves a worker running during cleanup")
     def test_init_func(self):
         msg = b'step: init'
         r, w = self.pipe()

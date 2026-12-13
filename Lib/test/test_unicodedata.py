@@ -107,7 +107,6 @@ class UnicodeMethodsTest(unittest.TestCase):
 
 class BaseUnicodeFunctionsTest:
 
-    @unittest.skip("TODO: RUSTPYTHON; AssertionError: '7bda75e48a961a01ab328358980cefc5c0a1666d' != '68cd01e2c680b851c1fcab012efb5635'")
     def test_function_checksum(self):
         db = self.db
         data = []
@@ -199,7 +198,6 @@ class BaseUnicodeFunctionsTest:
             char = chr(i)
             self.assertRaises(ValueError, self.db.name, char)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: KeyError not raised by lookup
     def test_lookup_nonexistant(self):
         # just make sure that lookup can fail
         for nonexistent in [
@@ -360,7 +358,6 @@ class BaseUnicodeFunctionsTest:
         self.assertEqual(self.db.bidirectional('\U0001FFFE'), '' if self.old else 'BN')
         self.assertEqual(self.db.bidirectional('\U00010D01'), '' if self.old else 'AL')
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: '<compat> 03A3 != ''
     def test_decomposition(self):
         self.assertEqual(self.db.decomposition('\uFFFE'),'')
         self.assertEqual(self.db.decomposition('\u00bc'), '<fraction> 0031 2044 0034')
@@ -700,7 +697,6 @@ class BaseUnicodeFunctionsTest:
         # New in 17.0.0
         self.assertEqual(eaw('\U00016FF2'), 'N' if self.old else 'W')
 
-    @unittest.skip("TODO: RUSTPYTHON; AssertionError: 'N' != 'W' (passed on latest, fails on 3.2)")
     def test_east_asian_width_unassigned(self):
         eaw = self.db.east_asian_width
         # unassigned
@@ -769,7 +765,6 @@ class UnicodeFunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
         for cp in range(0, sys.maxunicode + 1):
             self.assertEqual(self.db.name(chr(cp), None), names_ref.get(cp))
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AttributeError: module 'unicodedata' has no attribute 'isxidstart'
     def test_isxidstart(self):
         self.assertTrue(self.db.isxidstart('S'))
         self.assertTrue(self.db.isxidstart('\u0AD0'))  # GUJARATI OM
@@ -783,7 +778,6 @@ class UnicodeFunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
         self.assertRaises(TypeError, self.db.isxidstart)
         self.assertRaises(TypeError, self.db.isxidstart, 'xx')
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AttributeError: module 'unicodedata' has no attribute 'isxidcontinue'
     def test_isxidcontinue(self):
         self.assertTrue(self.db.isxidcontinue('S'))
         self.assertTrue(self.db.isxidcontinue('_'))
@@ -1013,7 +1007,6 @@ class UnicodeFunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
             'a\U0001F1FA\U0001F1E6\U0001F1FA\U0001F1F3'),
             ['a', '\U0001F1FA\U0001F1E6', '\U0001F1FA\U0001F1F3'])
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AttributeError: module 'unicodedata' has no attribute 'block'
     def test_block(self):
         self.assertEqual(self.db.block('\u0000'), 'Basic Latin')
         self.assertEqual(self.db.block('\u0041'), 'Basic Latin')
@@ -1098,29 +1091,12 @@ class UnicodeFunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
         self.assertEqual(self.db.block('\U00100000'), 'Supplementary Private Use Area-B')
         self.assertEqual(self.db.block('\U0010FFFF'), 'Supplementary Private Use Area-B')
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AttributeError: module 'unicodedata' has no attribute 'block'
     def test_block_invalid_input(self):
         self.assertRaises(TypeError, self.db.block)
         self.assertRaises(TypeError, self.db.block, b'x')
         self.assertRaises(TypeError, self.db.block, 120)
         self.assertRaises(TypeError, self.db.block, '')
         self.assertRaises(TypeError, self.db.block, 'xx')
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; + N
-    def test_east_asian_width_9_0_changes(self):
-        return super().test_east_asian_width_9_0_changes()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: 'D4CC 11B6' != '1111 1171 11B6'
-    def test_decomposition(self):
-        return super().test_decomposition()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: KeyError not raised by lookup
-    def test_lookup_nonexistant(self):
-        return super().test_lookup_nonexistant()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AttributeError: module 'unicodedata' has no attribute 'digit'
-    def test_function_checksum(self):
-        return super().test_function_checksum()
 
 
 class Unicode_3_2_0_FunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
@@ -1129,14 +1105,6 @@ class Unicode_3_2_0_FunctionsTest(unittest.TestCase, BaseUnicodeFunctionsTest):
     expectedchecksum = ('883824cb6c0ccf994e4451ebf281e2d6d479af47'
                         if quicktest else
                         '68cd01e2c680b851c1fcab012efb5635b2229c2b')
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_normalization(self):
-        return super().test_normalization()
-
-    @unittest.expectedSuccess  # TODO: RUSTPYTHON
-    def test_combining(self):
-        return super().test_combining()
 
 
 class UnicodeMiscTest(unittest.TestCase):
@@ -1147,7 +1115,6 @@ class UnicodeMiscTest(unittest.TestCase):
         # Ensure that the type disallows instantiation (bpo-43916)
         check_disallow_instantiation(self, unicodedata.UCD)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; ---
     @force_not_colorized
     def test_failed_import_during_compiling(self):
         # Issue 4367
@@ -1165,7 +1132,6 @@ class UnicodeMiscTest(unittest.TestCase):
             "(can't load unicodedata module)"
         self.assertIn(error, result.err.decode("ascii"))
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError Process return code is 1
     def test_unicodedata_unload_reload(self):
         # gh-149449: dropping unicodedata and running gc must not leave the
         # cached _ucnhash_CAPI pointer dangling.
@@ -1285,7 +1251,6 @@ class NormalizationTest(unittest.TestCase):
         with testdata:
             self.run_normalization_tests(testdata, unicodedata)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: False is not true : 2F868;2136A;2136A;2136A;2136A
     @requires_resource('cpu')
     def test_normalization_3_2_0(self):
         testdatafile = findfile('NormalizationTest-3.2.0.txt')

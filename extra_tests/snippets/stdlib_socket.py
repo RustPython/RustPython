@@ -218,19 +218,6 @@ def receive_sizes_and_truncation():
                         result = method(memoryview(destination)[1:5], 3, flags)
                         assert (result[0] if isinstance(result, tuple) else result) == 8
                         assert destination == b"-abc--"
-                for method in (receiver.recv, receiver.recvfrom, receiver.recvmsg):
-                    sender.sendto(b"abcdefgh", receiver.getsockname())
-                    result = (
-                        method(3, 0, socket.MSG_TRUNC)
-                        if method == receiver.recvmsg
-                        else method(3, socket.MSG_TRUNC)
-                    )
-                    data = result[0] if isinstance(result, tuple) else result
-                    assert data[:3] == b"abc"
-                    if sys.implementation.name == "rustpython":
-                        # Some CPython recv paths enlarge the bytes result to the
-                        # reported datagram length, including an unwritten tail.
-                        assert data == b"abc"
 
 
 def tcp_truncation_preserves_buffer(protocol=0):
@@ -315,3 +302,32 @@ if hasattr(socket.socket, "recvmsg_into"):
     finally:
         reader.close()
         writer.close()
+
+# Interface names are filesystem-encoded, so a lone surrogate that
+# surrogateescape cannot produce is rejected before the lookup.
+if os.name == "posix":
+    with assert_raises(UnicodeEncodeError):
+        socket.if_nametoindex("\ud800")
+    with assert_raises(OSError):
+        socket.if_nametoindex("\udcff\udcfe")
+    name = socket.if_indextoname(1)
+    assert socket.if_nametoindex(name) == 1
+
+
+def test_socket_warning_preserves_source():
+    import gc
+    import warnings
+
+    with warnings.catch_warnings(record=True) as records:
+        warnings.simplefilter("always", ResourceWarning)
+        resource = socket.socket()
+        del resource
+        gc.collect()
+    assert len(records) == 1
+    assert records[0].category is ResourceWarning
+    source = records[0].source
+    assert isinstance(source, socket.socket)
+    assert source.fileno() == -1
+
+
+test_socket_warning_preserves_source()

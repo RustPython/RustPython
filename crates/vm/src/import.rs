@@ -2,7 +2,7 @@
 
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
-    builtins::{PyCode, PyStr, PyStrRef, PyUtf8Str, traceback::PyTraceback},
+    builtins::{PyCode, PyDict, PyModule, PyStr, PyStrRef, PyUtf8Str, traceback::PyTraceback},
     exceptions::types::PyBaseException,
     scope::Scope,
     vm::{VirtualMachine, resolve_frozen_alias, thread},
@@ -10,6 +10,101 @@ use crate::{
 
 use core::{cell::Cell, sync::atomic::Ordering, time::Duration};
 use std::{io::Write, time::Instant};
+
+/// Import for side effects and return the exact named module (PyImport_Import).
+/// Unlike ordinary imports, this re-reads globals' builtins and passes globals
+/// as both namespace arguments to the selected importer.
+pub fn import_module(vm: &VirtualMachine, module_name: &Py<PyStr>) -> PyResult {
+    let from_list = vm.ctx.new_list(vec![]);
+    let mut importer: Option<PyObjectRef> = None;
+    let mut builtins: Option<PyObjectRef> = None;
+    let mut globals: Option<PyObjectRef> = crate::frame::current_globals().map(Into::into);
+    let has_globals = globals.is_some();
+    // Keep the selected module/error alive across callback-capable cleanup on
+    // every path, including lookup and invocation failures.
+    (|| {
+        let globals = globals.get_or_insert_with(|| vm.ctx.new_dict().into());
+        let builtins = builtins.insert(if has_globals {
+            globals.get_item(identifier!(vm, __builtins__), vm)?
+        } else {
+            // Bootstrap without calling this helper or the frame's importer.
+            let builtins = import_module_level(vm.ctx.intern_str("builtins"), None, None, 0, vm)?;
+            globals.set_item(identifier!(vm, __builtins__), builtins.clone(), vm)?;
+            builtins
+        });
+        let importer = importer.insert(if builtins.downcast_ref::<PyDict>().is_some() {
+            // Dict subclasses keep their subscription callbacks, but every
+            // lookup failure is replaced, not just KeyError.
+            builtins
+                .get_item(identifier!(vm, __import__), vm)
+                .map_err(|_err| vm.new_key_error(identifier!(vm, __import__).to_owned().into()))?
+        } else {
+            builtins.get_attr(identifier!(vm, __import__), vm)?
+        });
+        let imported = importer.call(
+            (
+                module_name.to_owned(),
+                globals.clone(),
+                globals.clone(),
+                from_list.clone(),
+                0,
+            ),
+            vm,
+        )?;
+        drop(imported);
+
+        let modules = vm.sys_modules();
+        let selected = match modules.get_item(module_name, vm) {
+            Ok(module) => Ok(Some(module)),
+            Err(err) if err.fast_isinstance(vm.ctx.exceptions.key_error) => Ok(None),
+            Err(err) => Err(err),
+        };
+        drop(modules);
+        selected?.ok_or_else(|| vm.new_key_error(module_name.to_owned().into()))
+    })()
+}
+
+/// Return a module from `sys.modules`, creating it if absent or not a module.
+///
+/// Exact dictionaries use conditional mutations so concurrent callers agree on
+/// the installed module. Dictionary subclasses retain their mapping callbacks;
+/// this does not extend the current dictionary-only `sys.modules` contract.
+pub fn add_module(vm: &VirtualMachine, name: &str) -> PyResult<PyRef<PyModule>> {
+    let sys_modules = vm.sys_modules();
+    let modules = sys_modules.try_downcast_ref::<PyDict>(vm)?;
+
+    if !sys_modules.class().is(vm.ctx.types.dict_type) {
+        if let Some(current) = modules.get_item_opt(name, vm)?
+            && let Some(module) = current.downcast_ref::<PyModule>()
+        {
+            return Ok(module.to_owned());
+        }
+        let module = vm.new_module(name, vm.ctx.new_dict(), None);
+        sys_modules.set_item(name, module.clone().into(), vm)?;
+        return Ok(module);
+    }
+
+    let key = vm.ctx.new_str(name);
+    loop {
+        // The factory runs outside the payload guard. setdefault re-probes after
+        // construction, returning the winner if another caller inserted first.
+        let current = modules.get_or_insert(vm, key.as_object(), || {
+            vm.new_module(name, vm.ctx.new_dict(), None).into()
+        })?;
+        if let Some(module) = current.downcast_ref::<PyModule>() {
+            return Ok(module.to_owned());
+        }
+
+        let replacement = vm.new_module(name, vm.ctx.new_dict(), None);
+        // Keep the observed value alive across the identity check. Both module
+        // construction and destruction of replaced references stay unlocked.
+        if modules.replace_if_identity(&key, &current, replacement.clone().into(), vm)? {
+            return Ok(replacement);
+        }
+        // A competing replacement or removal won. Look up its result instead
+        // of overwriting a module installed by another caller.
+    }
+}
 
 /// Nested imports are timed per thread, so concurrent imports do not subtract
 /// each other's elapsed time. The output header belongs to the interpreter.
@@ -162,16 +257,16 @@ pub(crate) fn init_importlib_package(vm: &VirtualMachine, importlib: &PyObject) 
 
         let install_external = importlib.get_attr("_install_external_importers", vm)?;
         install_external.call((), vm)?;
-        let zipimport_res = (|| -> PyResult<()> {
+        let zipimport_res = (|| -> PyResult<_> {
             let zipimport = vm.import("zipimport", 0)?;
             let zipimporter = zipimport.get_attr("zipimporter", vm)?;
             let path_hooks = vm.sys_module.get_attr("path_hooks", vm)?;
             let path_hooks = PyListRef::try_from_object(vm, path_hooks)?;
-            path_hooks.insert(0, zipimporter);
-            Ok(())
+            Ok((path_hooks, zipimporter))
         })();
-        if zipimport_res.is_err() {
-            warn!("couldn't init zipimport")
+        match zipimport_res {
+            Ok((path_hooks, zipimporter)) => path_hooks.insert(0, zipimporter, vm)?,
+            Err(_) => warn!("couldn't init zipimport"),
         }
         Ok(())
     })
@@ -207,7 +302,7 @@ pub fn import_frozen(vm: &VirtualMachine, module_name: &str) -> PyResult {
 }
 
 pub fn import_builtin(vm: &VirtualMachine, module_name: &str) -> PyResult {
-    let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+    let sys_modules = vm.sys_modules();
 
     // Check if already in sys.modules (handles recursive imports)
     if let Ok(module) = sys_modules.get_item(module_name, vm) {
@@ -276,28 +371,49 @@ pub fn import_source(vm: &VirtualMachine, module_name: &str, content: &str) -> P
 /// import path below and by [`crate::VirtualMachine::import`]'s
 /// `sys.modules`-cache fast path).
 pub(crate) fn is_module_initializing(module: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
-    match vm.get_attribute_opt(module, vm.ctx.intern_str("__spec__"))? {
-        Some(spec) => match vm.get_attribute_opt(&spec, vm.ctx.intern_str("_initializing"))? {
-            Some(v) => v.try_to_bool(vm),
-            None => Ok(false),
-        },
+    let spec = vm.get_attribute_opt(module, vm.ctx.intern_str("__spec__"))?;
+    is_spec_initializing(spec.as_deref(), vm)
+}
+
+pub(crate) fn is_spec_initializing(spec: Option<&PyObject>, vm: &VirtualMachine) -> PyResult<bool> {
+    let Some(spec) = spec else {
+        return Ok(false);
+    };
+    match vm.get_attribute_opt(spec, "_initializing")? {
+        Some(value) => value.try_to_bool(vm),
         None => Ok(false),
     }
 }
 
 /// If `__spec__._initializing` is true, wait for the module to finish
-/// initializing by calling `_lock_unlock_module`.
+/// initializing by calling `_lock_unlock_module`, and return whether it was initializing.
 fn import_ensure_initialized(
     module: &PyObject,
     name: &Py<PyStr>,
     vm: &VirtualMachine,
-) -> PyResult<()> {
-    if is_module_initializing(module, vm)? {
+) -> PyResult<bool> {
+    let initializing = is_module_initializing(module, vm)?;
+    if initializing {
         let lock_unlock = vm.importlib.get_attr("_lock_unlock_module", vm)?;
         lock_unlock.call((name.to_owned(),), vm)?;
     }
     report_cached_import(name, vm);
-    Ok(())
+    Ok(initializing)
+}
+
+/// Recheck after inspecting `__spec__` or waiting for initialization: a failed
+/// import may have removed or replaced the module while we held its reference.
+pub(crate) fn is_cached_module(
+    modules: &PyObject,
+    name: &Py<PyStr>,
+    module: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<bool> {
+    match modules.get_item(name, vm) {
+        Ok(current) => Ok(current.is(module)),
+        Err(error) if error.fast_isinstance(vm.ctx.exceptions.key_error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn import_code_obj(
@@ -322,7 +438,7 @@ pub fn import_code_obj(
     let module = vm.new_module(module_name, attrs.clone(), None);
 
     // Store module in cache to prevent infinite loop with mutual importing libs:
-    let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+    let sys_modules = vm.sys_modules();
     sys_modules.set_item(module_name, module.clone().into(), vm)?;
 
     // Execute main code in module:
@@ -342,14 +458,14 @@ fn remove_importlib_frames_inner(
         return (None, false);
     };
 
-    let file_name = traceback.frame.iframe().code().source_path().as_str();
+    let file_name = traceback.frame.iframe().code().source_path().as_bytes();
 
     let (inner_tb, mut now_in_importlib) =
         remove_importlib_frames_inner(vm, traceback.next.lock().clone(), always_trim);
-    if file_name == "<frozen importlib._bootstrap>"
-        || file_name == "<frozen importlib._bootstrap_external>"
-        || file_name == "_frozen_importlib"
-        || file_name == "_frozen_importlib_external"
+    if file_name == b"<frozen importlib._bootstrap>"
+        || file_name == b"<frozen importlib._bootstrap_external>"
+        || file_name == b"_frozen_importlib"
+        || file_name == b"_frozen_importlib_external"
     {
         if traceback.frame.iframe().code().obj_name.as_str() == "_call_with_frames_removed" {
             now_in_importlib = true;
@@ -391,36 +507,37 @@ pub fn remove_importlib_frames(vm: &VirtualMachine, exc: &Py<PyBaseException>) {
 }
 
 /// Get origin path from a module spec, checking has_location first.
-pub(crate) fn get_spec_file_origin(spec: Option<&PyObject>, vm: &VirtualMachine) -> Option<String> {
-    let spec = spec?;
-
-    let has_location = spec
-        .get_attr("has_location", vm)
-        .ok()
-        .and_then(|v| v.try_to_bool(vm).ok())
-        .unwrap_or(false);
+pub(crate) fn get_spec_file_origin(
+    spec: Option<&PyObject>,
+    vm: &VirtualMachine,
+) -> PyResult<Option<PyStrRef>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let Some(has_location_value) = vm.get_attribute_opt(spec, "has_location")? else {
+        return Ok(None);
+    };
+    let has_location = has_location_value.try_to_bool(vm)?;
+    drop(has_location_value);
     if !has_location {
-        return None;
+        return Ok(None);
     }
-    spec.get_attr("origin", vm).ok().and_then(|origin| {
-        if vm.is_none(&origin) {
-            None
-        } else {
-            origin
-                .downcast_ref::<PyStr>()
-                .and_then(|s| s.to_str().map(|s| s.to_owned()))
-        }
-    })
+    Ok(vm
+        .get_attribute_opt(spec, "origin")?
+        .and_then(|origin| origin.downcast::<PyStr>().ok()))
 }
 
 /// Check if a module file possibly shadows another module of the same name.
 /// Compares the module's directory with the original sys.path[0] (derived from sys.argv[0]).
-pub(crate) fn is_possibly_shadowing_path(origin: &str, vm: &VirtualMachine) -> bool {
+pub(crate) fn is_possibly_shadowing_path(origin: &Py<PyStr>, vm: &VirtualMachine) -> bool {
     use std::path::Path;
 
     if vm.state.config.settings.safe_path {
         return false;
     }
+    let Some(origin) = origin.to_str() else {
+        return false;
+    };
 
     let origin_path = Path::new(origin);
     let parent = match origin_path.parent() {
@@ -571,12 +688,18 @@ pub(crate) fn import_module_level(
     };
 
     // import_get_module + import_find_and_load
-    let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+    let sys_modules = vm.sys_modules();
     let module = match sys_modules.get_item(&*abs_name, vm) {
         Ok(m) if !vm.is_none(&m) => {
-            import_ensure_initialized(&m, &abs_name, vm)?;
-            crate::lazy_import::clear_submodule(&abs_name, true, vm)?;
-            m
+            let initializing = import_ensure_initialized(&m, &abs_name, vm)?;
+            if !is_cached_module(&sys_modules, &abs_name, &m, vm)? {
+                find_and_load(&abs_name, "_find_and_load", vm)?
+            } else {
+                if !initializing {
+                    crate::lazy_import::clear_submodule(&abs_name, true, vm)?;
+                }
+                m
+            }
         }
         Ok(_) => find_and_load(&abs_name, "_find_and_load", vm)?,
         Err(error) if error.fast_isinstance(vm.ctx.exceptions.key_error) => {
@@ -710,8 +833,7 @@ fn calc_package(globals: Option<&PyObject>, vm: &VirtualMachine) -> PyResult<PyS
         {
             let parent_repr = parent
                 .repr_utf8(vm)
-                .map(|s| s.as_str().to_owned())
-                .unwrap_or_default();
+                .map_or_default(|s| s.as_str().to_owned());
             let msg = format!(
                 "__package__ != __spec__.parent ('{}' != {})",
                 pkg_str.as_wtf8(),
@@ -794,7 +916,7 @@ pub(crate) fn import_from_attribute(
         let mod_name = module.get_attr(identifier!(vm, __name__), vm).ok()?;
         let mod_name = mod_name.downcast_ref::<PyUtf8Str>()?;
         let full_mod_name = vm.ctx.new_utf8_str(format!("{}.{name}", mod_name.as_str()));
-        let sys_modules = vm.sys_module.get_attr("modules", vm).ok()?;
+        let sys_modules = vm.sys_modules();
         sys_modules.get_item(&*full_mod_name, vm).ok()
     })();
 
@@ -811,12 +933,9 @@ pub(crate) fn import_from_attribute(
         .and_then(|n| n.downcast_ref::<PyUtf8Str>());
     let module_name = mod_name.map_or("<unknown module name>", |s| s.as_str());
 
-    let spec = module
-        .get_attr("__spec__", vm)
-        .ok()
-        .filter(|s| !vm.is_none(s));
+    let spec = vm.get_attribute_opt(module, vm.ctx.intern_str("__spec__"))?;
 
-    let origin = get_spec_file_origin(spec.as_deref(), vm);
+    let origin = get_spec_file_origin(spec.as_deref(), vm)?;
 
     let is_possibly_shadowing = origin
         .as_ref()
@@ -840,7 +959,7 @@ pub(crate) fn import_from_attribute(
                  and prevents importing that standard library module)"
         )
     } else {
-        let is_init = is_module_initializing(module, vm).unwrap_or(false);
+        let is_init = is_spec_initializing(spec.as_deref(), vm)?;
         if is_init {
             if is_possibly_shadowing {
                 let origin = origin.as_ref().unwrap();
@@ -875,9 +994,7 @@ pub(crate) fn import_from_attribute(
     );
 
     if let Some(ref path) = origin {
-        let _ignore = err
-            .as_object()
-            .set_attr("path", vm.ctx.new_str(path.as_str()), vm);
+        let _ignore = err.as_object().set_attr("path", path.clone(), vm);
     }
 
     // name_from = the attribute name that failed to import (best-effort metadata)

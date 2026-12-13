@@ -3,17 +3,30 @@
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt, PyList, PyStr, PyTuple,
+        PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt, PyListRef, PyStr, PyTuple,
         PyTupleRef, PyType, PyTypeRef, PyUtf8Str, int::check_int_to_str_digits, pystr::AsPyStr,
     },
     common::{hash::PyHash, str::to_ascii},
     convert::ToPyObject,
     dict_inner::DictKey,
     function::{Either, FuncArgs, PyArithmeticValue, PySetterValue},
-    object::PyPayload,
     protocol::PyIter,
     types::{Constructor, PyComparisonOp},
 };
+
+/// Converts an index key the way a sequence does before it refuses the
+/// operation, so an error from `__index__` or the size check wins.
+pub(crate) fn sequence_index_key(key: &PyObject, vm: &VirtualMachine) -> PyResult<Option<isize>> {
+    let Some(index) = key.try_index_opt(vm) else {
+        return Ok(None);
+    };
+    index?.try_to_primitive(vm).map(Some).map_err(|_| {
+        vm.new_index_error(format!(
+            "cannot fit '{}' into an index-sized integer",
+            key.class().name()
+        ))
+    })
+}
 
 // RustPython doesn't need these items
 // PyObject *Py_NotImplemented
@@ -56,26 +69,20 @@ impl PyObjectRef {
     }
 
     // PyObject *PyObject_Dir(PyObject *o)
-    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyList> {
-        let attributes = self.class().get_attributes(&vm.ctx);
-
-        let dict = PyDict::from_attributes(attributes, vm)?.into_ref(&vm.ctx);
-
-        if let Some(object_dict) = self.dict() {
-            vm.call_method(
-                dict.as_object(),
-                identifier!(vm, update).as_str(),
-                (object_dict,),
-            )?;
-        }
-
-        let attributes = dict.into_iter().map(|(k, _v)| k).collect::<Vec<_>>();
-
-        Ok(PyList::from(attributes))
+    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyListRef> {
+        vm.dir(Some(self))
     }
 }
 
 impl PyObject {
+    /// Return the truth value of an optional abstract-method marker.
+    pub(crate) fn is_abstract(&self, vm: &VirtualMachine) -> PyResult<bool> {
+        match vm.get_attribute_opt(self, "__isabstractmethod__")? {
+            Some(marker) => marker.try_to_bool(vm),
+            None => Ok(false),
+        }
+    }
+
     /// Takes an object and returns an iterator for it.
     /// This is typically a new iterator but if the argument is an iterator, this
     /// returns itself.
@@ -812,6 +819,10 @@ impl PyObject {
             return f(seq, i, Some(value), vm);
         }
 
+        // Every heap type carries a sequence table.
+        if seq.slots().has_any() || self.class().heaptype_ext().is_some() {
+            sequence_index_key(&needle.to_pyobject(vm), vm)?;
+        }
         Err(vm.new_type_error(format!(
             "'{}' object does not support item assignment",
             self.class().slot_name()
@@ -836,8 +847,11 @@ impl PyObject {
 
         // A type carrying a sequence table turns the deletion down in
         // PySequence_DelItem's words instead; every heap type carries one.
+        let index_key = (seq.slots().has_any() || self.class().heaptype_ext().is_some())
+            && sequence_index_key(&needle.to_pyobject(vm), vm)?.is_some();
+        // Read the name only now: the key's __index__ may have renamed the type.
         let name = self.class().slot_name();
-        let msg = if seq.slots().has_any() || self.class().heaptype_ext().is_some() {
+        let msg = if index_key {
             format!("'{name}' object doesn't support item deletion")
         } else {
             format!("'{name}' object does not support item deletion")

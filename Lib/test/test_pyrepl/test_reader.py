@@ -15,8 +15,6 @@ from _pyrepl.readline import ReadlineAlikeReader, ReadlineConfig
 from _pyrepl.reader import Reader
 from _colorize import default_theme
 
-import unittest  # XXX: RUSTPYTHON; importing to be able to skip tests
-
 
 overrides = {"reset": "z", "soft_keyword": "K"}
 colors = {overrides.get(k, k[0].lower()): v for k, v in default_theme.syntax.items()}
@@ -596,7 +594,6 @@ class TestReaderInColor(ScreenEqualMixin, TestCase):
         self.assert_screen_equal(reader, code, clean=True)
         self.assert_screen_equal(reader, expected)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: Lists differ
     def test_syntax_highlighting_literal_brace_in_fstring_or_tstring(self):
         code = dedent(
             """\

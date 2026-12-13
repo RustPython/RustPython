@@ -7,14 +7,13 @@ use crate::protocol::{
 use crate::types::{AsBuffer, AsMapping, AsNumber, AsSequence, Constructor, Initializer};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-    builtins::{PyInt, PyList, PySlice, PyStr, PyType, PyTypeRef},
+    builtins::{PyInt, PyList, PySlice, PyType, PyTypeRef},
     function::{FuncArgs, OptionalArg},
 };
 use alloc::borrow::Cow;
 use num_traits::ToPrimitive;
 use rustpython_host_env::ctypes::{
-    AddressValue, IntegerValue, pointer_item_address, read_pointer_char_slice,
-    read_pointer_wchar_slice,
+    pointer_item_address, read_pointer_char_slice, read_pointer_wchar_slice,
 };
 
 #[pyclass(name = "PyCPointerType", base = PyType, module = "_ctypes")]
@@ -73,7 +72,7 @@ impl Initializer for PyCPointerType {
             stg_info.format = Some(format!("&{shape_str}{current_format}"));
         }
 
-        let _ = new_type.init_type_data(stg_info);
+        let _ = new_type.init_traced_type_data(stg_info);
 
         // Cache: set target_type.__pointer_type__ = self (via StgInfo, not as inheritable attr)
         if let Ok(type_attr) = new_type.as_object().get_attr("_type_", vm)
@@ -81,7 +80,8 @@ impl Initializer for PyCPointerType {
             && let Some(mut target_info) = target_type.get_type_data_mut::<StgInfo>()
         {
             let zelf_obj: PyObjectRef = zelf.to_owned().into();
-            target_info.pointer_type = Some(zelf_obj);
+            let _old = target_info.pointer_type.replace(zelf_obj);
+            drop(target_info);
         }
 
         Ok(())
@@ -90,47 +90,36 @@ impl Initializer for PyCPointerType {
 
 #[pyclass(flags(BASETYPE, IMMUTABLETYPE), with(AsSequence, Initializer))]
 impl PyCPointerType {
-    #[pygetset(name = "__pointer_type__")]
-    fn pointer_type(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
+    #[pygetset]
+    fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
     }
 
-    #[pygetset(name = "__pointer_type__", setter)]
-    fn set_pointer_type(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    #[pygetset(setter)]
+    fn set___pointer_type__(
+        zelf: PyTypeRef,
+        value: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         super::base::pointer_type_set(&zelf, value, vm)
     }
 
     #[pymethod]
-    fn from_param(zelf: PyObjectRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // zelf is the pointer type class that from_param was called on
-        let cls = zelf
-            .downcast::<PyType>()
-            .map_err(|_| vm.new_type_error("from_param: expected a type"))?;
-
-        // 1. None is allowed for pointer types
+    fn from_param(cls: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        // None is allowed for pointer types
         if vm.is_none(&value) {
             return Ok(value);
         }
 
-        // 1.5 CArgObject (from byref()) - check if underlying obj is instance of _type_
-        if let Some(carg) = value.downcast_ref::<super::_ctypes::CArgObject>()
-            && let Ok(type_attr) = cls.as_object().get_attr("_type_", vm)
-            && let Ok(type_ref) = type_attr.downcast::<PyType>()
-            && carg.obj.is_instance(type_ref.as_object(), vm)?
-        {
-            return Ok(value);
-        }
+        // Conversion follows the initialized prototype, not a later assignment
+        // to _type_. Release the metadata borrow before instance/subclass checks.
+        let proto = cls.stg_info(vm)?.proto.clone().ok_or_else(|| {
+            vm.new_type_error("cannot convert argument: POINTER _type_ type is not set")
+        })?;
 
-        // 2. If already an instance of the requested type, return it
-        if value.is_instance(cls.as_object(), vm)? {
-            return Ok(value);
-        }
-
-        // 3. If value is an instance of _type_ (the pointed-to type), wrap with byref
-        if let Ok(type_attr) = cls.as_object().get_attr("_type_", vm)
-            && let Ok(type_ref) = type_attr.downcast::<PyType>()
-            && value.is_instance(type_ref.as_object(), vm)?
-        {
+        // A direct referent is implicitly passed by reference. This special
+        // conversion does not apply to values found through _as_parameter_.
+        if value.is_instance(proto.as_object(), vm)? {
             // Return byref(value)
             return super::_ctypes::byref(
                 super::_ctypes::ByRefArgs {
@@ -141,39 +130,20 @@ impl PyCPointerType {
             );
         }
 
-        // 4. Array/Pointer instances with compatible proto
+        // Array/Pointer instances with compatible proto
         // "Array instances are also pointers when the item types are the same."
-        let is_pointer_or_array = value.downcast_ref::<PyCPointer>().is_some()
-            || value.downcast_ref::<super::array::PyCArray>().is_some();
-
-        if is_pointer_or_array {
-            let is_compatible = {
-                if let Some(value_stginfo) = value.class().stg_info_opt()
-                    && let Some(ref value_proto) = value_stginfo.proto
-                    && let Some(cls_stginfo) = cls.stg_info_opt()
-                    && let Some(ref cls_proto) = cls_stginfo.proto
-                {
-                    // Check if value's proto is a subclass of target's proto
-                    value_proto.fast_issubclass(cls_proto)
-                } else {
-                    false
-                }
-            };
-            if is_compatible {
+        if value.downcast_ref::<PyCPointer>().is_some()
+            || value.downcast_ref::<super::array::PyCArray>().is_some()
+        {
+            let value_proto = value.class().stg_info(vm)?.proto.clone();
+            if let Some(value_proto) = value_proto
+                && value_proto.as_object().is_subclass(proto.as_object(), vm)?
+            {
                 return Ok(value);
             }
         }
 
-        // 5. Check for _as_parameter_ attribute
-        if let Ok(as_parameter) = value.get_attr("_as_parameter_", vm) {
-            return Self::from_param(cls.as_object().to_owned(), as_parameter, vm);
-        }
-
-        Err(vm.new_type_error(format!(
-            "expected {} instance instead of {}",
-            cls.name(),
-            value.class().name()
-        )))
+        PyCData::from_param(cls, value, vm)
     }
 
     // PyCPointerType_set_type: Complete an incomplete pointer type
@@ -213,7 +183,8 @@ impl PyCPointerType {
 
         // 5. Cache: set target_type.__pointer_type__ = self (via StgInfo)
         if let Some(mut target_info) = typ_type.get_type_data_mut::<StgInfo>() {
-            target_info.pointer_type = Some(zelf.into());
+            let _old = target_info.pointer_type.replace(zelf.into());
+            drop(target_info);
         }
 
         Ok(())
@@ -231,11 +202,22 @@ impl AsSequence for PyCPointerType {
     name = "_Pointer",
     base = PyCData,
     metaclass = "PyCPointerType",
-    module = "_ctypes"
+    module = "_ctypes",
+    traverse = "manual"
 )]
 #[derive(Debug)]
 #[repr(transparent)]
 pub(crate) struct PyCPointer(pub PyCData);
+
+// SAFETY: this transparent wrapper owns exactly the references in its base.
+unsafe impl crate::object::Traverse for PyCPointer {
+    fn traverse(&self, tracer: &mut crate::object::TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        self.0.clear(out);
+    }
+}
 
 impl Constructor for PyCPointer {
     type Args = FuncArgs;
@@ -396,34 +378,27 @@ impl PyCPointer {
 
         // Direct simple types and their generated endian variants return a
         // scalar; user subclasses and aggregates return a view.
-        if super::simple::returns_scalar(proto_type)
-            && let Ok(type_attr) = proto_type.as_object().get_attr("_type_", vm)
-            && let Some(type_str) = type_attr.downcast_ref::<PyStr>()
-        {
-            let type_code = type_str.to_string();
-            if type_code == "O" || super::simple::is_swapped(proto_type) {
-                // SAFETY: as for ordinary pointer indexing below, the caller
-                // must supply a valid address covering the element's storage.
-                let bytes = unsafe {
-                    rustpython_host_env::ctypes::borrow_memory(addr as *const u8, element_size)
-                };
-                if type_code == "O" {
-                    return zelf.0.object_at(
-                        rustpython_host_env::ctypes::read_pointer_from_buffer(bytes),
-                        Some(index as usize),
-                        vm,
-                    );
-                }
+        if super::simple::returns_scalar(proto_type) {
+            // SAFETY: pointer indexing requires valid native storage covering
+            // the element. Ownership of arbitrary addresses remains the caller's
+            // responsibility, as for the view returned below.
+            let bytes = unsafe {
+                rustpython_host_env::ctypes::borrow_memory(addr as *const u8, element_size)
+            };
+            if proto_type.stg_info(vm)?.scalar_code == Some('O') {
+                return zelf.0.object_at(
+                    rustpython_host_env::ctypes::read_pointer_from_buffer(bytes),
+                    addr,
+                    Some(index as usize),
+                    vm,
+                );
+            }
+            if super::simple::is_swapped(proto_type) {
                 let mut bytes = bytes.to_vec();
                 bytes.reverse();
                 return Ok(super::base::bytes_to_pyobject(proto_type, &bytes, vm));
             }
-            return Ok(Self::read_value_at_address(
-                addr,
-                element_size,
-                Some(&type_code),
-                vm,
-            ));
+            return Ok(super::base::bytes_to_pyobject(proto_type, bytes, vm));
         }
 
         // Complex type: create instance that references the memory directly (not a copy)
@@ -507,12 +482,7 @@ impl PyCPointer {
         } else {
             rustpython_host_env::ctypes::pointer_size()
         };
-        let type_code = stg_info
-            .proto
-            .as_ref()
-            .and_then(|p| p.as_object().get_attr("_type_", vm).ok())
-            .and_then(|t| t.str(vm).ok())
-            .map(|s| s.to_string());
+        let type_code = stg_info.proto.as_ref().and_then(|p| p.type_code(vm));
 
         let ptr_value = zelf.get_ptr_value();
 
@@ -578,37 +548,39 @@ impl PyCPointer {
 
         let proto_type = zelf.class().stg_info(vm)?.proto().to_owned();
         let element_size = proto_type.stg_info(vm)?.size;
-        let prepared = super::base::CDataValue::new(
+        let addr = pointer_item_address(ptr_value, index, element_size);
+        let write = if proto_type
+            .stg_info(vm)?
+            .flags
+            .intersects(StgInfoFlags::TYPEFLAG_ISPOINTER | StgInfoFlags::TYPEFLAG_HASPOINTER)
+        {
+            PyCData::register_pyobject_writer(
+                zelf.as_object(),
+                addr,
+                element_size,
+                index as usize,
+                vm,
+            )?
+        } else {
+            super::base::CDataWrite::default()
+        };
+        let mut prepared = super::base::CDataValue::new(
             &proto_type,
             &value,
             element_size,
             super::simple::is_swapped(&proto_type),
             vm,
         )?;
-        let addr = pointer_item_address(ptr_value, index, element_size);
+        write.publish(vm)?;
         // SAFETY: pointer indexing has the same caller-provided valid-storage
         // requirement as reading the element. The source snapshot cannot overlap it.
         unsafe {
+            let previous =
+                rustpython_host_env::ctypes::borrow_memory(addr as *const u8, element_size);
+            prepared.bytes.replace(previous);
             rustpython_host_env::ctypes::copy_bytes_to_address(addr, &prepared.bytes, element_size);
         }
         prepared.keep(&zelf.0, index as usize, vm)
-    }
-
-    /// Read a value from memory address
-    fn read_value_at_address(
-        addr: usize,
-        size: usize,
-        type_code: Option<&str>,
-        vm: &VirtualMachine,
-    ) -> PyObjectRef {
-        match unsafe { rustpython_host_env::ctypes::read_value_at_address(addr, size, type_code) } {
-            AddressValue::ByteString(byte) => vm.ctx.new_bytes(vec![byte]).into(),
-            AddressValue::Integer(IntegerValue::Signed(value)) => vm.ctx.new_int(value).into(),
-            AddressValue::Integer(IntegerValue::Unsigned(value)) => vm.ctx.new_int(value).into(),
-            AddressValue::Float(value) => vm.ctx.new_float(value).into(),
-            AddressValue::Pointer(value) => vm.ctx.new_int(value).into(),
-            AddressValue::Bytes(bytes) => vm.ctx.new_bytes(bytes).into(),
-        }
     }
 }
 

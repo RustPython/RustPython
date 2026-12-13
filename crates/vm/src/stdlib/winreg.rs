@@ -9,11 +9,11 @@ mod winreg {
     use crate::common::hash::PyHash;
     use crate::convert::{ToPyException, TryFromObject};
     use crate::exceptions::nul_char_error;
-    use crate::function::FuncArgs;
+    use crate::function::PyComparisonValue;
     use crate::object::AsObject;
     use crate::protocol::PyNumberMethods;
-    use crate::types::{AsNumber, Hashable};
-    use crate::{Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine};
+    use crate::types::{AsNumber, Comparable, PyComparisonOp};
+    use crate::{Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine};
     use core::ptr;
     use crossbeam_utils::atomic::AtomicCell;
     use malachite_bigint::Sign;
@@ -33,19 +33,50 @@ mod winreg {
         std::io::Error::from_raw_os_error(code).to_pyexception(vm)
     }
 
-    /// Wrapper type for HKEY that can be created from PyHkey or int
-    struct HKEYArg(host_winreg::HKEY);
+    // Snapshot the handle during argument conversion, keeping its owner alive
+    // while later argument conversions or audit hooks can invoke Python code.
+    #[derive(Debug)]
+    struct HKEYArg(host_winreg::HKEY, #[allow(dead_code)] Option<PyRef<PyHkey>>);
 
     impl TryFromObject for HKEYArg {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
             // Try PyHkey first
-            if let Some(hkey_obj) = obj.downcast_ref::<PyHkey>() {
-                return Ok(Self(hkey_obj.hkey.load()));
+            let obj = match obj.downcast::<PyHkey>() {
+                Ok(key) => return Ok(Self(key.hkey.load(), Some(key))),
+                Err(obj) => obj,
+            };
+            if vm.is_none(&obj) {
+                return Err(vm.new_type_error("None is not a valid HKEY in this context"));
             }
-            // Then try int
-            let handle = usize::try_from_object(vm, obj)?;
-            Ok(Self(handle as host_winreg::HKEY))
+            let Some(value) = obj.downcast_ref::<PyInt>() else {
+                return Err(vm.new_type_error("The object is not a PyHKEY object"));
+            };
+            let value = value.as_bigint();
+            let negative = value.sign() == Sign::Minus;
+            let handle = if negative {
+                value.to_isize().map(|v| v as usize)
+            } else {
+                value.to_usize()
+            }
+            .ok_or_else(|| {
+                let message = if cfg!(target_pointer_width = "64") {
+                    "int too big to convert"
+                } else if negative {
+                    "Python int too large to convert to C long"
+                } else {
+                    "Python int too large to convert to C unsigned long"
+                };
+                vm.new_overflow_error(message)
+            })?;
+            Ok(Self(handle as host_winreg::HKEY, None))
         }
+    }
+
+    fn audit_wide(value: Option<&widestring::WideCStr>, vm: &VirtualMachine) -> PyObjectRef {
+        value.map_or_else(
+            || vm.ctx.none(),
+            |value| vm.ctx.new_str(Wtf8Buf::from_wide(value.as_slice())).into(),
+        )
     }
 
     // access rights
@@ -153,8 +184,17 @@ mod winreg {
         }
     }
 
-    #[pyclass(with(AsNumber, Hashable))]
+    #[pyclass(with(AsNumber, Comparable))]
     impl Py<PyHkey> {
+        #[pymethod]
+        // CPython uses PyObject_GenericHash which hashes the object's address
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<PyHkey>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Ok(zelf.get_id() as PyHash)
+        }
+
         #[pygetset]
         fn handle(&self) -> usize {
             self.hkey.load() as usize
@@ -172,15 +212,15 @@ mod winreg {
             if res == 0 {
                 Ok(())
             } else {
-                Err(vm.new_os_error(format!("RegCloseKey failed with error code: {res}")))
+                Err(os_error_from_windows_code(vm, res as i32))
             }
         }
 
         #[pymethod]
-        fn Detach(&self) -> usize {
-            // Atomically swap the handle with null and return the old value
-            let old_hkey = self.hkey.swap(core::ptr::null_mut());
-            old_hkey as usize
+        fn Detach(&self, vm: &VirtualMachine) -> PyResult<usize> {
+            vm.audit("winreg.PyHKEY.Detach", || (self.hkey.load() as isize,))?;
+            // Read again after the hook: it may have detached or closed us.
+            Ok(self.hkey.swap(core::ptr::null_mut()) as usize)
         }
 
         #[pymethod]
@@ -189,7 +229,13 @@ mod winreg {
         }
 
         #[pymethod]
-        fn __exit__(zelf: PyRef<PyHkey>, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fn __exit__(
+            zelf: PyRef<PyHkey>,
+            _exc_type: PyObjectRef,
+            _exc_value: PyObjectRef,
+            _traceback: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
             zelf.Close(vm)
         }
 
@@ -208,10 +254,23 @@ mod winreg {
         }
     }
 
-    impl Hashable for PyHkey {
-        // CPython uses PyObject_GenericHash which hashes the object's address
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            Ok(zelf.get_id() as PyHash)
+    impl Comparable for PyHkey {
+        fn cmp(
+            zelf: &Py<Self>,
+            other: &PyObject,
+            op: PyComparisonOp,
+            _vm: &VirtualMachine,
+        ) -> PyResult<PyComparisonValue> {
+            op.eq_only(|| {
+                if other.class().is(zelf.class())
+                    && let Some(other) = other.downcast_ref::<Self>()
+                {
+                    return Ok(PyComparisonValue::Implemented(
+                        zelf.hkey.load() == other.hkey.load(),
+                    ));
+                }
+                Ok(PyComparisonValue::NotImplemented)
+            })
         }
     }
 
@@ -257,17 +316,19 @@ mod winreg {
     #[pyfunction]
     fn ConnectRegistry(
         computer_name: Option<String>,
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         vm: &VirtualMachine,
     ) -> PyResult<PyHkey> {
         let computer_name = computer_name
             .map(WideCString::from_str)
             .transpose()
             .map_err(|e| e.to_pyexception(vm))?;
+        vm.audit("winreg.ConnectRegistry", || {
+            (audit_wide(computer_name.as_deref(), vm), key.0 as isize)
+        })?;
         let mut ret_key = core::ptr::null_mut();
-        let res = unsafe {
-            host_winreg::connect_registry(computer_name.as_deref(), key.hkey.load(), &mut ret_key)
-        };
+        let res =
+            unsafe { host_winreg::connect_registry(computer_name.as_deref(), key.0, &mut ret_key) };
         if res == 0 {
             Ok(PyHkey::new(ret_key))
         } else {
@@ -276,12 +337,29 @@ mod winreg {
     }
 
     #[pyfunction]
-    fn CreateKey(key: PyRef<PyHkey>, sub_key: String, vm: &VirtualMachine) -> PyResult<PyHkey> {
-        let sub_key = WideCString::from_str(sub_key).map_err(|e| e.to_pyexception(vm))?;
+    fn CreateKey(
+        key: HKEYArg,
+        sub_key: Option<PyRef<PyStr>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyHkey> {
+        let sub_key = sub_key
+            .as_ref()
+            .map(|value| value.as_wtf8().to_wide_cstring())
+            .transpose()
+            .map_err(|_| nul_char_error(vm))?;
+        vm.audit("winreg.CreateKey", || {
+            (
+                key.0 as isize,
+                audit_wide(sub_key.as_deref(), vm),
+                host_winreg::KEY_WRITE as isize,
+            )
+        })?;
         let mut out_key = core::ptr::null_mut();
-        let res = unsafe { host_winreg::create_key(key.hkey.load(), &sub_key, &mut out_key) };
+        let res = unsafe { host_winreg::create_key(key.0, sub_key.as_deref(), &mut out_key) };
         if res == 0 {
-            Ok(PyHkey::new(out_key))
+            let result = PyHkey::new(out_key);
+            vm.audit("winreg.OpenKey/result", || (out_key as isize,))?;
+            Ok(result)
         } else {
             Err(os_error_from_windows_code(vm, res as i32))
         }
@@ -290,105 +368,174 @@ mod winreg {
     #[derive(FromArgs, Debug)]
     struct CreateKeyExArgs {
         #[pyarg(any)]
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         #[pyarg(any)]
-        sub_key: String,
+        sub_key: Option<PyRef<PyStr>>,
         #[pyarg(any, default)]
-        reserved: u32,
-        #[pyarg(any, default = host_winreg::KEY_WRITE, py_default = "winreg.KEY_WRITE")]
-        access: u32,
+        reserved: i32,
+        #[pyarg(any, default = host_winreg::KEY_WRITE as i32, py_default = "winreg.KEY_WRITE")]
+        access: i32,
     }
 
     #[pyfunction]
     fn CreateKeyEx(args: CreateKeyExArgs, vm: &VirtualMachine) -> PyResult<PyHkey> {
-        let wide_sub_key = WideCString::from_str(args.sub_key).map_err(|e| e.to_pyexception(vm))?;
+        let wide_sub_key = args
+            .sub_key
+            .as_ref()
+            .map(|value| value.as_wtf8().to_wide_cstring())
+            .transpose()
+            .map_err(|_| nul_char_error(vm))?;
+        vm.audit("winreg.CreateKey", || {
+            (
+                args.key.0 as isize,
+                audit_wide(wide_sub_key.as_deref(), vm),
+                args.access as u32 as isize,
+            )
+        })?;
         let mut res: host_winreg::HKEY = core::ptr::null_mut();
         let err = unsafe {
-            let key = args.key.hkey.load();
+            let key = args.key.0;
             host_winreg::create_key_ex(
                 key,
-                &wide_sub_key,
-                args.reserved,
+                wide_sub_key.as_deref(),
+                args.reserved as u32,
                 core::ptr::null_mut(),
                 host_winreg::REG_OPTION_NON_VOLATILE,
-                args.access,
+                args.access as u32,
                 core::ptr::null(),
                 &mut res,
                 core::ptr::null_mut(),
             )
         };
         if err == 0 {
-            Ok(PyHkey {
-                #[allow(clippy::arc_with_non_send_sync)]
-                hkey: AtomicHKEY::new(res),
-            })
+            let result = PyHkey::new(res);
+            vm.audit("winreg.OpenKey/result", || (res as isize,))?;
+            Ok(result)
         } else {
-            Err(vm.new_os_error(format!("error code: {err}")))
+            Err(os_error_from_windows_code(vm, err as i32))
         }
     }
 
     #[pyfunction]
-    fn CloseKey(hkey: PyRef<PyHkey>, vm: &VirtualMachine) -> PyResult<()> {
-        hkey.Close(vm)
-    }
-
-    #[pyfunction]
-    fn DeleteKey(key: PyRef<PyHkey>, sub_key: String, vm: &VirtualMachine) -> PyResult<()> {
-        let sub_key = WideCString::from_str(sub_key).map_err(|e| e.to_pyexception(vm))?;
-        let res = unsafe { host_winreg::delete_key(key.hkey.load(), &sub_key) };
+    fn CloseKey(hkey: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        if let Some(key) = hkey.downcast_ref::<PyHkey>() {
+            return key.Close(vm);
+        }
+        if vm.is_none(&hkey) {
+            return Ok(());
+        }
+        let key = HKEYArg::try_from_object(vm, hkey)?.0;
+        let res = if key.is_null() {
+            0
+        } else {
+            host_winreg::close_key(key)
+        };
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
-    fn DeleteValue(key: PyRef<PyHkey>, value: Option<String>, vm: &VirtualMachine) -> PyResult<()> {
+    fn DeleteKey(key: HKEYArg, sub_key: String, vm: &VirtualMachine) -> PyResult<()> {
+        let sub_key = WideCString::from_str(sub_key).map_err(|e| e.to_pyexception(vm))?;
+        vm.audit("winreg.DeleteKey", || {
+            (key.0 as isize, audit_wide(Some(&sub_key), vm), 0)
+        })?;
+        let res = unsafe { host_winreg::delete_key(key.0, &sub_key) };
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(os_error_from_windows_code(vm, res as i32))
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct DeleteTreeSubKey {
+        #[pyarg(positional, optional)]
+        sub_key: Option<PyRef<PyStr>>,
+    }
+
+    #[pyfunction]
+    fn DeleteTree(
+        key: HKEYArg,
+        DeleteTreeSubKey { sub_key }: DeleteTreeSubKey,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let wide_sub_key = sub_key
+            .as_ref()
+            .map(|s| WideCString::from_vec(s.as_wtf8().encode_wide().collect::<Vec<_>>()))
+            .transpose()
+            .map_err(|_| nul_char_error(vm))?;
+        vm.audit("winreg.DeleteTree", || (key.0 as isize, sub_key))?;
+        let res = vm
+            .allow_threads(|| unsafe { host_winreg::delete_tree(key.0, wide_sub_key.as_deref()) });
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(os_error_from_windows_code(vm, res as i32))
+        }
+    }
+
+    #[pyfunction]
+    fn DeleteValue(key: HKEYArg, value: Option<String>, vm: &VirtualMachine) -> PyResult<()> {
         let wide_value = value
             .map(WideCString::from_str)
             .transpose()
             .map_err(|e| e.to_pyexception(vm))?;
-        let res = unsafe { host_winreg::delete_value(key.hkey.load(), wide_value.as_deref()) };
+        vm.audit("winreg.DeleteValue", || {
+            (key.0 as isize, audit_wide(wide_value.as_deref(), vm))
+        })?;
+        let res = unsafe { host_winreg::delete_value(key.0, wide_value.as_deref()) };
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[derive(FromArgs, Debug)]
     struct DeleteKeyExArgs {
         #[pyarg(any)]
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         #[pyarg(any)]
         sub_key: String,
-        #[pyarg(any, default = host_winreg::KEY_WOW64_64KEY, py_default = "winreg.KEY_WOW64_64KEY")]
-        access: u32,
+        #[pyarg(any, default = host_winreg::KEY_WOW64_64KEY as i32, py_default = "winreg.KEY_WOW64_64KEY")]
+        access: i32,
         #[pyarg(any, default)]
-        reserved: u32,
+        reserved: i32,
     }
 
     #[pyfunction]
     fn DeleteKeyEx(args: DeleteKeyExArgs, vm: &VirtualMachine) -> PyResult<()> {
         let wide_sub_key = WideCString::from_str(args.sub_key).map_err(|e| e.to_pyexception(vm))?;
+        vm.audit("winreg.DeleteKey", || {
+            (
+                args.key.0 as isize,
+                audit_wide(Some(&wide_sub_key), vm),
+                args.access as u32 as isize,
+            )
+        })?;
         let res = unsafe {
             host_winreg::delete_key_ex(
-                args.key.hkey.load(),
+                args.key.0,
                 &wide_sub_key,
-                args.access,
-                args.reserved,
+                args.access as u32,
+                args.reserved as u32,
             )
         };
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
-    fn EnumKey(key: PyRef<PyHkey>, index: i32, vm: &VirtualMachine) -> PyResult<String> {
+    fn EnumKey(key: HKEYArg, index: i32, vm: &VirtualMachine) -> PyResult<String> {
+        let hkey = key.0;
+        vm.audit("winreg.EnumKey", || (hkey as isize, index))?;
         // The Windows docs claim that the max key name length is 255
         // characters, plus a terminating nul character.  However,
         // empirical testing demonstrates that it is possible to
@@ -397,9 +544,8 @@ mod winreg {
         // retrieve such a key name.
         let mut tmpbuf = [0u16; 257];
         let mut len = tmpbuf.len() as u32;
-        let res = unsafe {
-            host_winreg::enum_key_ex(key.hkey.load(), index as u32, tmpbuf.as_mut_ptr(), &mut len)
-        };
+        let res =
+            unsafe { host_winreg::enum_key_ex(hkey, index as u32, tmpbuf.as_mut_ptr(), &mut len) };
         if res != 0 {
             return Err(os_error_from_windows_code(vm, res as i32));
         }
@@ -408,11 +554,12 @@ mod winreg {
     }
 
     #[pyfunction]
-    fn EnumValue(hkey: PyRef<PyHkey>, index: u32, vm: &VirtualMachine) -> PyResult {
+    fn EnumValue(key: HKEYArg, index: i32, vm: &VirtualMachine) -> PyResult {
+        vm.audit("winreg.EnumValue", || (key.0 as isize, index))?;
         // Query registry for the required buffer sizes.
         let mut ret_value_size: u32 = 0;
         let mut ret_data_size: u32 = 0;
-        let hkey: host_winreg::HKEY = hkey.hkey.load();
+        let hkey: host_winreg::HKEY = key.0;
         let rc = unsafe {
             host_winreg::query_info_key(
                 hkey,
@@ -423,7 +570,7 @@ mod winreg {
             )
         };
         if rc != 0 {
-            return Err(vm.new_os_error(format!("RegQueryInfoKeyW failed with error code {rc}")));
+            return Err(os_error_from_windows_code(vm, rc as i32));
         }
 
         // Include room for null terminators.
@@ -444,7 +591,7 @@ mod winreg {
             let rc = unsafe {
                 host_winreg::enum_value(
                     hkey,
-                    index,
+                    index as u32,
                     ret_value_buf.as_mut_ptr(),
                     &mut current_value_size as *mut u32,
                     &mut reg_type as *mut u32,
@@ -464,7 +611,7 @@ mod winreg {
                 continue;
             }
             if rc != 0 {
-                return Err(vm.new_os_error(format!("RegEnumValueW failed with error code {rc}")));
+                return Err(os_error_from_windows_code(vm, rc as i32));
             }
 
             // Convert the registry value name from UTF‑16.
@@ -477,7 +624,7 @@ mod winreg {
 
             // Slice the data buffer to the actual size returned.
             let data_slice = &ret_data_buf[..current_data_size as usize];
-            let py_data = reg_to_py(vm, data_slice, reg_type)?;
+            let py_data = reg_to_py(vm, data_slice, reg_type);
 
             // Return tuple (value_name, data, type)
             return Ok(vm
@@ -492,18 +639,18 @@ mod winreg {
     }
 
     #[pyfunction]
-    fn FlushKey(key: PyRef<PyHkey>, vm: &VirtualMachine) -> PyResult<()> {
-        let res = host_winreg::flush_key(key.hkey.load());
+    fn FlushKey(key: HKEYArg, vm: &VirtualMachine) -> PyResult<()> {
+        let res = host_winreg::flush_key(key.0);
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
     fn LoadKey(
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         sub_key: String,
         file_name: String,
         vm: &VirtualMachine,
@@ -514,40 +661,60 @@ mod winreg {
         ) else {
             return Err(nul_char_error(vm));
         };
-        let res = unsafe { host_winreg::load_key(key.hkey.load(), &sub_key, &file_name) };
+        vm.audit("winreg.LoadKey", || {
+            (
+                key.0 as isize,
+                audit_wide(Some(&sub_key), vm),
+                audit_wide(Some(&file_name), vm),
+            )
+        })?;
+        let res = unsafe { host_winreg::load_key(key.0, &sub_key, &file_name) };
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[derive(Debug, FromArgs)]
     struct OpenKeyArgs {
         #[pyarg(any)]
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         #[pyarg(any)]
-        sub_key: String,
+        sub_key: Option<PyRef<PyStr>>,
         #[pyarg(any, default)]
-        reserved: u32,
-        #[pyarg(any, default = host_winreg::KEY_READ, py_default = "winreg.KEY_READ")]
-        access: u32,
+        reserved: i32,
+        #[pyarg(any, default = host_winreg::KEY_READ as i32, py_default = "winreg.KEY_READ")]
+        access: i32,
     }
 
     #[pyfunction]
     #[pyfunction(name = "OpenKeyEx")]
     fn OpenKey(args: OpenKeyArgs, vm: &VirtualMachine) -> PyResult<PyHkey> {
-        let sub_key = WideCString::from_str(args.sub_key).map_err(|e| e.to_pyexception(vm))?;
+        let sub_key = args
+            .sub_key
+            .as_ref()
+            .map(|s| WideCString::from_vec(s.as_wtf8().encode_wide().collect::<Vec<_>>()))
+            .transpose()
+            .map_err(|_| nul_char_error(vm))?;
+        let key = args.key.0;
+        vm.audit("winreg.OpenKey", || {
+            (key as isize, args.sub_key, args.access as u32 as isize)
+        })?;
         let mut res: host_winreg::HKEY = core::ptr::null_mut();
-        let err = unsafe {
-            let key = args.key.hkey.load();
-            host_winreg::open_key_ex(key, &sub_key, args.reserved, args.access, &mut res)
-        };
+        let err = vm.allow_threads(|| unsafe {
+            host_winreg::open_key_ex(
+                key,
+                sub_key.as_deref(),
+                args.reserved as u32,
+                args.access as u32,
+                &mut res,
+            )
+        });
         if err == 0 {
-            Ok(PyHkey {
-                #[allow(clippy::arc_with_non_send_sync)]
-                hkey: AtomicHKEY::new(res),
-            })
+            let result = PyHkey::new(res);
+            vm.audit("winreg.OpenKey/result", || (res as isize,))?;
+            Ok(result)
         } else {
             Err(os_error_from_windows_code(vm, err as i32))
         }
@@ -556,8 +723,9 @@ mod winreg {
     #[pyfunction]
     fn QueryInfoKey(key: HKEYArg, vm: &VirtualMachine) -> PyResult<PyRef<PyTuple>> {
         let key = key.0;
+        vm.audit("winreg.QueryInfoKey", || (key as isize,))?;
         let info = host_winreg::query_info_key_full(key)
-            .map_err(|err| vm.new_os_error(format!("error code: {err}")))?;
+            .map_err(|err| os_error_from_windows_code(vm, err as i32))?;
         let tup: Vec<PyObjectRef> = vec![
             vm.ctx.new_int(info.sub_keys).into(),
             vm.ctx.new_int(info.values).into(),
@@ -567,8 +735,24 @@ mod winreg {
     }
 
     #[pyfunction]
-    fn QueryValue(key: HKEYArg, sub_key: Option<String>, vm: &VirtualMachine) -> PyResult<String> {
+    fn QueryValue(
+        key: HKEYArg,
+        sub_key: Option<Wtf8Buf>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<PyStr>> {
         let hkey = key.0;
+
+        let sub_key = sub_key
+            .as_ref()
+            .map(|s| s.to_wide_cstring().map_err(|_| nul_char_error(vm)))
+            .transpose()?;
+        vm.audit("winreg.QueryValue", || {
+            let sub_key: PyObjectRef = sub_key.as_ref().map_or_else(
+                || vm.ctx.none(),
+                |s| vm.ctx.new_str(Wtf8Buf::from_wide(s.as_slice())).into(),
+            );
+            (hkey as isize, sub_key, vm.ctx.none())
+        })?;
 
         if hkey == host_winreg::HKEY_PERFORMANCE_DATA {
             return Err(os_error_from_windows_code(
@@ -577,62 +761,88 @@ mod winreg {
             ));
         }
 
-        let sub_key = sub_key
-            .map(WideCString::from_str)
-            .transpose()
-            .map_err(|e| e.to_pyexception(vm))?;
-        host_winreg::query_default_value(hkey, sub_key.as_deref())
+        host_winreg::query_default_value_wtf8(hkey, sub_key.as_deref())
+            .map(|value| vm.ctx.new_str(value))
             .map_err(|err| err.to_pyexception(vm))
     }
 
     #[pyfunction]
-    fn QueryValueEx(key: HKEYArg, name: String, vm: &VirtualMachine) -> PyResult<PyRef<PyTuple>> {
+    fn QueryValueEx(
+        key: HKEYArg,
+        name: Option<PyRef<PyStr>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<PyTuple>> {
         let hkey = key.0;
-        let wide_name = WideCString::from_str(name).map_err(|e| e.to_pyexception(vm))?;
-        let (ret_buf, typ) = host_winreg::query_value_bytes(hkey, &wide_name)
+        let wide_name = name
+            .as_ref()
+            .map(|name| {
+                name.as_wtf8()
+                    .to_wide_cstring()
+                    .map_err(|_| nul_char_error(vm))
+            })
+            .transpose()?;
+        vm.audit("winreg.QueryValue", || {
+            let name: PyObjectRef = wide_name.as_ref().map_or_else(
+                || vm.ctx.none(),
+                |name| vm.ctx.new_str(Wtf8Buf::from_wide(name.as_slice())).into(),
+            );
+            (hkey as isize, vm.ctx.none(), name)
+        })?;
+        let (ret_buf, typ) = host_winreg::query_value_bytes(hkey, wide_name.as_deref())
             .map_err(|err| os_error_from_windows_code(vm, err as i32))?;
-        let obj = reg_to_py(vm, &ret_buf, typ)?;
+        let obj = reg_to_py(vm, &ret_buf, typ);
         // Return tuple (value, type)
         Ok(vm.ctx.new_tuple(vec![obj, vm.ctx.new_int(typ).into()]))
     }
 
     #[pyfunction]
-    fn SaveKey(key: PyRef<PyHkey>, file_name: String, vm: &VirtualMachine) -> PyResult<()> {
+    fn SaveKey(key: HKEYArg, file_name: String, vm: &VirtualMachine) -> PyResult<()> {
         let file_name = WideCString::from_str(file_name).map_err(|e| e.to_pyexception(vm))?;
-        let res = unsafe { host_winreg::save_key(key.hkey.load(), &file_name) };
+        vm.audit("winreg.SaveKey", || {
+            (key.0 as isize, audit_wide(Some(&file_name), vm))
+        })?;
+        let res = unsafe { host_winreg::save_key(key.0, &file_name) };
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
     fn SetValue(
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         sub_key: String,
-        typ: u32,
+        r#type: u32,
         value: String,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        if typ != host_winreg::REG_SZ {
+        if r#type != host_winreg::REG_SZ {
             return Err(vm.new_type_error("type must be winreg.REG_SZ"));
         }
 
-        let hkey = key.hkey.load();
-        if hkey == host_winreg::HKEY_PERFORMANCE_DATA {
-            return Err(os_error_from_windows_code(
-                vm,
-                host_winreg::ERROR_INVALID_HANDLE as i32,
-            ));
-        }
+        let hkey = key.0;
 
         let sub_key = WideCString::from_str(sub_key).map_err(|e| e.to_pyexception(vm))?;
         // Value can contain interior NULs.
         let mut wide_value = WideString::with_capacity(value.len() + 1);
         wide_value.push_str(&value);
         wide_value.push_str("\0");
-        let res = host_winreg::set_default_value(hkey, &sub_key, typ, &wide_value);
+        vm.audit("winreg.SetValue", || {
+            (
+                hkey as isize,
+                audit_wide(Some(&sub_key), vm),
+                r#type as isize,
+                value,
+            )
+        })?;
+        if hkey == host_winreg::HKEY_PERFORMANCE_DATA {
+            return Err(os_error_from_windows_code(
+                vm,
+                host_winreg::ERROR_INVALID_HANDLE as i32,
+            ));
+        }
+        let res = host_winreg::set_default_value(hkey, &sub_key, r#type, &wide_value);
 
         if res == 0 {
             Ok(())
@@ -641,7 +851,7 @@ mod winreg {
         }
     }
 
-    fn reg_to_py(vm: &VirtualMachine, ret_data: &[u8], typ: u32) -> PyResult {
+    fn reg_to_py(vm: &VirtualMachine, ret_data: &[u8], typ: u32) -> PyObjectRef {
         match typ {
             REG_DWORD => {
                 // If there isn’t enough data, return 0.
@@ -649,31 +859,30 @@ mod winreg {
                     .first_chunk::<4>()
                     .copied()
                     .map_or(0, u32::from_ne_bytes);
-                Ok(vm.ctx.new_int(val).into())
+                vm.ctx.new_int(val).into()
             }
             REG_QWORD => {
                 let val = ret_data
                     .first_chunk::<8>()
                     .copied()
                     .map_or(0, u64::from_ne_bytes);
-                Ok(vm.ctx.new_int(val).into())
+                vm.ctx.new_int(val).into()
             }
             REG_SZ | REG_EXPAND_SZ => {
-                let u16_slice = host_winreg::bytes_as_wide_slice(ret_data);
+                let u16_slice = host_winreg::registry_wide_units(ret_data);
                 // Only use characters up to the first NUL.
                 let len = u16_slice
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(u16_slice.len());
-                let s = String::from_utf16(&u16_slice[..len])
-                    .map_err(|e| vm.new_value_error(format!("UTF16 error: {e}")))?;
-                Ok(vm.ctx.new_str(s).into())
+                let s = Wtf8Buf::from_wide(&u16_slice[..len]);
+                vm.ctx.new_str(s).into()
             }
             REG_MULTI_SZ => {
                 if ret_data.is_empty() {
-                    Ok(vm.ctx.new_list(vec![]).into())
+                    vm.ctx.new_list(vec![]).into()
                 } else {
-                    let u16_slice = host_winreg::bytes_as_wide_slice(ret_data);
+                    let u16_slice = host_winreg::registry_wide_units(ret_data);
                     let u16_count = u16_slice.len();
 
                     // Remove trailing null if present (like countStrings)
@@ -687,41 +896,39 @@ mod winreg {
                     let mut start = 0;
                     for i in 0..len {
                         if u16_slice[i] == 0 {
-                            let s = String::from_utf16(&u16_slice[start..i])
-                                .map_err(|e| vm.new_value_error(format!("UTF16 error: {e}")))?;
+                            let s = Wtf8Buf::from_wide(&u16_slice[start..i]);
                             strings.push(vm.ctx.new_str(s).into());
                             start = i + 1;
                         }
                     }
                     // Handle last string if not null-terminated
                     if start < len {
-                        let s = String::from_utf16(&u16_slice[start..len])
-                            .map_err(|e| vm.new_value_error(format!("UTF16 error: {e}")))?;
+                        let s = Wtf8Buf::from_wide(&u16_slice[start..len]);
                         strings.push(vm.ctx.new_str(s).into());
                     }
-                    Ok(vm.ctx.new_list(strings).into())
+                    vm.ctx.new_list(strings).into()
                 }
             }
             // For REG_BINARY and any other unknown types, return a bytes object if data exists.
             _ => {
                 if ret_data.is_empty() {
-                    Ok(vm.ctx.none())
+                    vm.ctx.none()
                 } else {
-                    Ok(vm.ctx.new_bytes(ret_data.to_vec()).into())
+                    vm.ctx.new_bytes(ret_data.to_vec()).into()
                 }
             }
         }
     }
 
-    fn py2reg(value: PyObjectRef, typ: u32, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+    fn py2reg(value: &PyObjectRef, typ: u32, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+        let invalid_data =
+            || vm.new_value_error("Could not convert the data to the specified type.");
         match typ {
             REG_DWORD => {
-                if vm.is_none(&value) {
+                if vm.is_none(value) {
                     return Ok(Some(0u32.to_le_bytes().to_vec()));
                 }
-                let val = value
-                    .downcast_ref::<PyInt>()
-                    .ok_or_else(|| vm.new_type_error("value must be an integer"))?;
+                let val = value.downcast_ref::<PyInt>().ok_or_else(invalid_data)?;
                 let bigint = val.as_bigint();
                 // Check for negative value - raise OverflowError
                 if bigint.sign() == Sign::Minus {
@@ -733,12 +940,10 @@ mod winreg {
                 Ok(Some(val.to_le_bytes().to_vec()))
             }
             REG_QWORD => {
-                if vm.is_none(&value) {
+                if vm.is_none(value) {
                     return Ok(Some(0u64.to_le_bytes().to_vec()));
                 }
-                let val = value
-                    .downcast_ref::<PyInt>()
-                    .ok_or_else(|| vm.new_type_error("value must be an integer"))?;
+                let val = value.downcast_ref::<PyInt>().ok_or_else(invalid_data)?;
                 let bigint = val.as_bigint();
                 // Check for negative value - raise OverflowError
                 if bigint.sign() == Sign::Minus {
@@ -750,14 +955,14 @@ mod winreg {
                 Ok(Some(val.to_le_bytes().to_vec()))
             }
             REG_SZ | REG_EXPAND_SZ => {
-                if vm.is_none(&value) {
+                if vm.is_none(value) {
                     // Return empty string as UTF-16 null terminator
                     return Ok(Some(vec![0u8, 0u8]));
                 }
                 // Registry values are allowed to contain interior NULs.
                 let bytes: Vec<u8> = value
-                    .downcast::<PyStr>()
-                    .map_err(|_| vm.new_type_error("value must be a string"))?
+                    .downcast_ref::<PyStr>()
+                    .ok_or_else(invalid_data)?
                     .as_wtf8()
                     .encode_wide()
                     .chain([0u16])
@@ -766,74 +971,84 @@ mod winreg {
                 Ok(Some(bytes))
             }
             REG_MULTI_SZ => {
-                if vm.is_none(&value) {
-                    // Empty list = double null terminator
-                    return Ok(Some(vec![0u8, 0u8, 0u8, 0u8]));
+                if vm.is_none(value) {
+                    return Ok(Some(vec![0u8, 0u8]));
                 }
                 let list = value
-                    .downcast::<crate::builtins::PyList>()
-                    .map_err(|_| vm.new_type_error("value must be a list of strings"))?;
+                    .downcast_ref::<crate::builtins::PyList>()
+                    .ok_or_else(invalid_data)?;
 
-                let mut encoded = Vec::new();
-                for item in list.borrow_vec().iter() {
-                    // The final vector is a list of NUL terminated strings. The list itself is
-                    // NUL terminated as well. Unlike REG_SZ, interior NULs are forbidden because
-                    // it would truncate the list.
-                    // https://learn.microsoft.com/en-us/windows/win32/sysinfo/registry-value-types
+                let items = list.borrow_vec();
+                for item in items.iter() {
+                    if !item.downcastable::<PyStr>() {
+                        return Err(invalid_data());
+                    }
+                }
+                let mut encoded = Vec::<u8>::new();
+                for item in items.iter() {
                     let s = item
                         .downcast_ref::<PyStr>()
-                        .ok_or_else(|| vm.new_type_error("list items must be strings"))?
-                        .as_wtf8()
-                        .to_wide_cstring()
-                        .map(WideCString::into_vec_with_nul)
-                        .map_err(|e| e.to_pyexception(vm))?;
-                    encoded.extend(s);
+                        .expect("all list items were checked above");
+                    for unit in s.as_wtf8().encode_wide().chain([0u16]) {
+                        encoded.extend_from_slice(&unit.to_le_bytes());
+                    }
                 }
-                let bytes = encoded
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .chain(0u16.to_le_bytes())
-                    .collect();
-                Ok(Some(bytes))
+                encoded.extend_from_slice(&0u16.to_le_bytes());
+                Ok(Some(encoded))
             }
             // REG_BINARY and other types
             _ => {
-                if vm.is_none(&value) {
+                if vm.is_none(value) {
                     return Ok(None);
                 }
-                // Try to get bytes
-                if let Some(bytes) = value.downcast_ref::<crate::builtins::PyBytes>() {
+                // Exact bytes need no buffer acquisition; subclasses and other
+                // exporters must use their buffer protocol implementation.
+                if value.class().is(vm.ctx.types.bytes_type) {
+                    let bytes = value
+                        .downcast_ref::<crate::builtins::PyBytes>()
+                        .expect("the exact bytes type has a bytes payload");
                     return Ok(Some(bytes.as_bytes().to_vec()));
                 }
-                Err(vm.new_type_error(format!(
-                    "Objects of type '{}' can not be used as binary registry values",
-                    value.class().name()
-                )))
+                if !value.check_buffer() {
+                    return Err(vm.new_type_error(format!(
+                        "Objects of type '{}' can not be used as binary registry values",
+                        value.class().name()
+                    )));
+                }
+                value.try_bytes_like(vm, |bytes| Some(bytes.to_vec()))
             }
         }
     }
 
     #[pyfunction]
     fn SetValueEx(
-        key: PyRef<PyHkey>,
+        key: HKEYArg,
         value_name: Option<String>,
         _reserved: PyObjectRef,
-        typ: u32,
+        r#type: u32,
         value: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
+        let hkey = key.0;
         let value_name = value_name
             .map(WideCString::from_str)
             .transpose()
             .map_err(|e| e.to_pyexception(vm))?;
-        let reg_value = py2reg(value, typ, vm)?;
+        let reg_value = py2reg(&value, r#type, vm)?;
+        vm.audit("winreg.SetValue", || {
+            (
+                hkey as isize,
+                audit_wide(value_name.as_deref(), vm),
+                r#type as isize,
+                value,
+            )
+        })?;
         let (ptr, len) = match &reg_value {
             Some(v) => (v.as_ptr(), v.len() as u32),
             None => (core::ptr::null(), 0),
         };
-        let res = unsafe {
-            host_winreg::set_value_ex(key.hkey.load(), value_name.as_deref(), typ, ptr, len)
-        };
+        let res =
+            unsafe { host_winreg::set_value_ex(hkey, value_name.as_deref(), r#type, ptr, len) };
         if res != 0 {
             return Err(os_error_from_windows_code(vm, res as i32));
         }
@@ -841,41 +1056,50 @@ mod winreg {
     }
 
     #[pyfunction]
-    fn DisableReflectionKey(key: PyRef<PyHkey>, vm: &VirtualMachine) -> PyResult<()> {
-        let res = host_winreg::disable_reflection_key(key.hkey.load());
+    fn DisableReflectionKey(key: HKEYArg, vm: &VirtualMachine) -> PyResult<()> {
+        vm.audit("winreg.DisableReflectionKey", || (key.0 as isize,))?;
+        let res = host_winreg::disable_reflection_key(key.0);
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
-    fn EnableReflectionKey(key: PyRef<PyHkey>, vm: &VirtualMachine) -> PyResult<()> {
-        let res = host_winreg::enable_reflection_key(key.hkey.load());
+    fn EnableReflectionKey(key: HKEYArg, vm: &VirtualMachine) -> PyResult<()> {
+        vm.audit("winreg.EnableReflectionKey", || (key.0 as isize,))?;
+        let res = host_winreg::enable_reflection_key(key.0);
         if res == 0 {
             Ok(())
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
-    fn QueryReflectionKey(key: PyRef<PyHkey>, vm: &VirtualMachine) -> PyResult<bool> {
+    fn QueryReflectionKey(key: HKEYArg, vm: &VirtualMachine) -> PyResult<bool> {
+        vm.audit("winreg.QueryReflectionKey", || (key.0 as isize,))?;
         let mut result: i32 = 0;
-        let res = unsafe { host_winreg::query_reflection_key(key.hkey.load(), &mut result) };
+        let res = unsafe { host_winreg::query_reflection_key(key.0, &mut result) };
         if res == 0 {
             Ok(result != 0)
         } else {
-            Err(vm.new_os_error(format!("error code: {res}")))
+            Err(os_error_from_windows_code(vm, res as i32))
         }
     }
 
     #[pyfunction]
-    fn ExpandEnvironmentStrings(i: PyRef<PyStr>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-        let i = WideCString::from_vec(i.as_wtf8().encode_wide().collect::<Vec<_>>())
+    fn ExpandEnvironmentStrings(
+        string: PyRef<PyStr>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<PyStr>> {
+        let string = WideCString::from_vec(string.as_wtf8().encode_wide().collect::<Vec<_>>())
             .map_err(|_| nul_char_error(vm))?;
-        let expanded = host_winreg::expand_environment_strings_wide(&i)
+        vm.audit("winreg.ExpandEnvironmentStrings", || {
+            (audit_wide(Some(&string), vm),)
+        })?;
+        let expanded = host_winreg::expand_environment_strings_wide(&string)
             .map_err(|err| err.to_pyexception(vm))?;
         Ok(vm.ctx.new_str(Wtf8Buf::from_wide(&expanded)))
     }

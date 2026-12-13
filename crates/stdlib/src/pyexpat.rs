@@ -47,11 +47,9 @@
 //!   consumed everything fed so far and it is safe to return control to
 //!   Python; `ParserMsg::Finished`/`Error` mean the thread has exited.
 //! - If a handler raises, `pump` stops dispatching and propagates the error
-//!   immediately, but leaves the parser thread and channel alone (any
-//!   already-produced events stay queued) so the *next* `Parse()` call
-//!   resumes exactly where dispatch left off, mirroring libexpat (a callback
-//!   exception aborts that `XML_Parse()` call without corrupting the
-//!   parser's internal state).
+//!   immediately, clears registered handlers, and stops the backend. Like
+//!   libexpat's non-resumable callback abort, later `Parse()` calls report
+//!   that parsing has finished.
 //! - Calling `Parse()`/`ParseFile()` reentrantly (e.g. from within a
 //!   handler) would deadlock waiting on a channel that same call is meant to
 //!   drain, so it is rejected with a `RuntimeError` via a `busy` flag
@@ -118,7 +116,7 @@
 pub(crate) use _pyexpat::module_def;
 
 macro_rules! create_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let attr = $ctx.new_static_getset(
             $name,
             $class,
@@ -126,12 +124,12 @@ macro_rules! create_property {
             move |this: &Py<PyExpatLikeXmlParser>, func: PyObjectRef| *this.$element.write() = func,
         );
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
 macro_rules! create_readonly_int_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let getset = crate::vm::builtins::PyGetSet::new($name, $class, $ctx).with_get(
             move |this: &Py<PyExpatLikeXmlParser>, vm: &VirtualMachine| -> PyObjectRef {
                 vm.ctx.new_int(*this.$element.read()).into()
@@ -139,12 +137,12 @@ macro_rules! create_readonly_int_property {
         );
         let attr = crate::vm::PyRef::new_ref(getset, $ctx.types.getset_type.to_owned(), None);
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
 macro_rules! create_bool_property {
-    ($ctx: expr, $attributes: expr, $name: expr, $class: expr, $element: ident) => {
+    ($ctx: expr, $name: expr, $class: expr, $element: ident) => {
         let attr = $ctx.new_static_getset(
             $name,
             $class,
@@ -159,7 +157,7 @@ macro_rules! create_bool_property {
             },
         );
 
-        $attributes.insert($ctx.intern_str($name), attr.into());
+        $class.set_attr($ctx.intern_str($name), attr.into());
     };
 }
 
@@ -168,15 +166,19 @@ mod _pyexpat {
     use crate::vm::{
         AsObject, Context, Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
         VirtualMachine,
-        builtins::{PyException, PyModule, PyStr, PyStrRef, PyType, PyUtf8StrRef},
+        builtins::{PyException, PyInt, PyModule, PyStr, PyStrRef, PyType, PyUtf8StrRef},
         extend_module,
-        function::{ArgBytesLike, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg, OptionalOption},
+        function::{
+            ArgBytesLike, ArgIndex, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg, OptionalOption,
+            PySetterValue,
+        },
         types::Constructor,
     };
+    use alloc::borrow::Cow;
     use alloc::collections::VecDeque;
     use alloc::rc::Rc;
     use core::cell::RefCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use rustpython_common::lock::PyRwLock;
     use std::io::Read;
     use xml::common::Position;
@@ -187,7 +189,14 @@ mod _pyexpat {
 
         // Add submodules
         let model = super::_model::module_def(&vm.ctx).create_module(vm)?;
-        let errors = super::_errors::module_def(&vm.ctx).create_module(vm)?;
+        let errors_def = super::_errors::module_def(&vm.ctx);
+        let errors = errors_def.create_module(vm)?;
+        errors_def.exec_module(vm, &errors)?;
+        vm.sys_module.get_attr("modules", vm)?.set_item(
+            "pyexpat.errors",
+            errors.clone().into(),
+            vm,
+        )?;
 
         extend_module!(vm, module, {
             "model" => model,
@@ -197,7 +206,96 @@ mod _pyexpat {
         Ok(())
     }
 
+    #[pyfunction(name = "ErrorString")]
+    fn error_string(code: ArgIndex, vm: &VirtualMachine) -> PyResult<Option<&'static str>> {
+        let code = code
+            .into_int_ref()
+            .try_to_primitive::<core::ffi::c_long>(vm)?;
+        // CPython converts a C long to int before calling XML_ErrorString.
+        let index = (code as core::ffi::c_int).wrapping_sub(1) as usize;
+        Ok(super::_errors::ERRORS
+            .get(index)
+            .map(|(_, message)| *message))
+    }
+
     type MutableObject = PyRwLock<PyObjectRef>;
+
+    // Do not use Encoding::from_str here: xml-rs also accepts name prefixes.
+    fn native_encoding(name: &str) -> Option<xml::Encoding> {
+        match name.to_ascii_uppercase().as_str() {
+            "UTF-8" => Some(xml::Encoding::Utf8),
+            "UTF-16" => Some(xml::Encoding::Utf16),
+            "UTF-16LE" => Some(xml::Encoding::Utf16Le),
+            "UTF-16BE" => Some(xml::Encoding::Utf16Be),
+            "ISO-8859-1" => Some(xml::Encoding::Latin1),
+            "US-ASCII" => Some(xml::Encoding::Ascii),
+            _ => None,
+        }
+    }
+
+    /// xml-rs emits StartDocument even without a declaration and fills in
+    /// omitted values. Retain only the initial declaration to recover that
+    /// information; the backend still validates it before any callback.
+    #[derive(Debug, Default)]
+    struct DeclarationPrefix {
+        bytes: Vec<u8>,
+        complete: bool,
+    }
+
+    impl DeclarationPrefix {
+        fn text(&self) -> String {
+            PreambleLayout::detect(&self.bytes).decode(&self.bytes)
+        }
+
+        fn record(&mut self, chunk: &[u8]) {
+            if self.complete {
+                return;
+            }
+            for &byte in chunk {
+                self.bytes.push(byte);
+                if self.bytes.len() >= 2
+                    && self.bytes.len() <= 16
+                    && !PreambleLayout::UTF8_BOM.starts_with(&self.bytes)
+                {
+                    let text = self.text();
+                    if (!"<?xml".starts_with(&text) && !text.starts_with("<?xml"))
+                        || text.strip_prefix("<?xml").is_some_and(|tail| {
+                            !tail.is_empty() && !tail.starts_with([' ', '\t', '\r', '\n'])
+                        })
+                    {
+                        self.bytes.clear();
+                        self.complete = true;
+                        break;
+                    }
+                }
+                if self.bytes.ends_with(b"?>")
+                    || (self.bytes.len().is_multiple_of(2)
+                        && (self.bytes.ends_with(&[b'?', 0, b'>', 0])
+                            || self.bytes.ends_with(&[0, b'?', 0, b'>'])))
+                {
+                    self.complete = true;
+                    break;
+                }
+            }
+        }
+
+        fn take(&mut self) -> Option<String> {
+            let text = self.text();
+            self.bytes.clear();
+            self.complete = true;
+            text.strip_prefix("<?xml")
+                .filter(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
+                .map(str::to_owned)
+        }
+    }
+
+    // Extract an attribute; validate declaration grammar before callbacks or codec lookup.
+    fn declaration_value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let (_, value) = text.split_once(name)?;
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next()?;
+        value.get(1..)?.split(quote).next()
+    }
 
     #[pyattr(name = "version_info")]
     pub(super) const VERSION_INFO: (u32, u32, u32) = (2, 7, 1);
@@ -216,6 +314,14 @@ mod _pyexpat {
     pub(super) struct PyExpatLikeXmlParser {
         #[pytraverse(skip)]
         namespace_separator: Option<String>,
+        #[pytraverse(skip)]
+        encoding: Option<String>,
+        #[pytraverse(skip)]
+        declaration: PyRwLock<DeclarationPrefix>,
+        #[pytraverse(skip)]
+        initial_bytes: PyRwLock<Vec<u8>>,
+        #[pytraverse(skip)]
+        input_unicode: PyRwLock<Option<bool>>,
         #[pytraverse(skip)]
         base: PyRwLock<Option<String>>,
         // Position of the last event produced, exposed as CurrentLineNumber /
@@ -243,15 +349,40 @@ mod _pyexpat {
         // drain.
         #[pytraverse(skip)]
         busy: AtomicBool,
-        // Set once EndDocument has been observed, so further Parse() calls
-        // become harmless no-ops instead of starting a new document.
+        // Prevent creating another backend after finalization or fork failure.
         #[pytraverse(skip)]
         finished: AtomicBool,
+        // Zero while active; otherwise the error returned on another Parse call.
+        // Successful completion and callback aborts use XML_ERROR_FINISHED.
+        #[pytraverse(skip)]
+        terminal_error_code: AtomicI32,
+        #[pytraverse(skip)]
+        namespace_stack: PyRwLock<Vec<(xml::namespace::Namespace, Vec<String>)>>,
+        #[pytraverse(skip)]
+        element_depth: AtomicUsize,
+        #[pytraverse(skip)]
+        document_element_closed: AtomicBool,
+        #[pytraverse(skip)]
+        reparse_deferral_enabled: AtomicBool,
+        #[pytraverse(skip)]
+        parameter_entity_parsing: AtomicI32,
+        #[pytraverse(skip)]
+        use_foreign_dtd: AtomicBool,
+        #[pytraverse(skip)]
+        standalone: AtomicBool,
+        #[pytraverse(skip)]
+        external_subset_handled: AtomicBool,
+        #[pytraverse(skip)]
+        started: AtomicBool,
+        #[pytraverse(skip)]
+        external_entity: Option<ExternalEntity>,
+        parent: Option<PyExpatLikeXmlParserRef>,
         start_element: MutableObject,
         end_element: MutableObject,
         character_data: MutableObject,
         entity_decl: MutableObject,
-        buffer_text: MutableObject,
+        #[pytraverse(skip)]
+        character_buffer: PyRwLock<CharacterBuffer>,
         namespace_prefixes: MutableObject,
         ordered_attributes: MutableObject,
         specified_attributes: MutableObject,
@@ -277,6 +408,19 @@ mod _pyexpat {
         attlist_decl: MutableObject,
         skipped_entity: MutableObject,
     }
+    #[derive(Debug)]
+    struct CharacterBuffer {
+        size: usize,
+        data: Option<String>,
+    }
+
+    fn new_character_buffer(size: usize, vm: &VirtualMachine) -> PyResult<String> {
+        let mut data = String::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| vm.new_memory_error(""))?;
+        Ok(data)
+    }
+
     type PyExpatLikeXmlParserRef = PyRef<PyExpatLikeXmlParser>;
 
     #[inline]
@@ -294,6 +438,58 @@ mod _pyexpat {
         // silently discarded.
         handler.call(args, vm)?;
         Ok(())
+    }
+
+    #[derive(Debug)]
+    struct ExternalEntity {
+        context: Option<String>,
+        encoding: Option<String>,
+    }
+
+    struct Doctype {
+        name: String,
+        system_id: Option<String>,
+        public_id: Option<String>,
+        has_internal_subset: bool,
+    }
+
+    impl Doctype {
+        fn from_reader<R: Read>(parser: &xml::EventReader<R>, event: &XmlEvent) -> Option<Self> {
+            let XmlEvent::Doctype { syntax } = event else {
+                return None;
+            };
+            let ids = parser.doctype_ids()?;
+            let mut quote = None;
+            let has_internal_subset = syntax.chars().any(|character| {
+                if let Some(delimiter) = quote {
+                    if character == delimiter {
+                        quote = None;
+                    }
+                } else if matches!(character, '\'' | '"') {
+                    quote = Some(character);
+                } else if character == '[' {
+                    return true;
+                }
+                false
+            });
+            Some(Self {
+                name: ids.name().to_owned(),
+                system_id: ids.system_id().map(str::to_owned),
+                public_id: ids.public_id().map(str::to_owned),
+                has_internal_subset,
+            })
+        }
+    }
+
+    fn is_incomplete(error: &xml::reader::Error) -> bool {
+        match error.kind() {
+            xml::reader::ErrorKind::UnexpectedEof => true,
+            xml::reader::ErrorKind::Syntax(message) => {
+                message.starts_with("Unexpected end of stream")
+                    || message.starts_with("Unclosed <![CDATA[")
+            }
+            _ => false,
+        }
     }
 
     /// Tracks byte offsets of line starts as bytes are handed to the parser
@@ -317,6 +513,11 @@ mod _pyexpat {
     /// the previous whole-buffer implementation made.
     #[derive(Default)]
     struct LineTracker {
+        single_byte: bool,
+        previous_cr: bool,
+        prefix_remaining: usize,
+        prefix_positions: Vec<Vec<usize>>,
+        bom_column: bool,
         total_read: usize,
         line_starts: Vec<usize>,
         /// Unscanned tail of the current line (bytes at or after
@@ -331,6 +532,11 @@ mod _pyexpat {
     impl LineTracker {
         fn new() -> Self {
             Self {
+                single_byte: false,
+                previous_cr: false,
+                prefix_remaining: 0,
+                prefix_positions: Vec::new(),
+                bom_column: false,
                 total_read: 0,
                 line_starts: vec![0],
                 current_line: VecDeque::new(),
@@ -339,7 +545,47 @@ mod _pyexpat {
             }
         }
 
+        fn set_encoding(&mut self, mapping: Option<&SingleByteEncoding>) {
+            if let Some(mapping) = mapping {
+                self.single_byte = true;
+                self.bom_column = mapping.bom_column;
+                self.prefix_remaining = mapping.raw_preamble_len;
+                self.prefix_positions.clone_from(&mapping.prefix_positions);
+                if let Some(last) = self.prefix_positions.last() {
+                    self.total_read = mapping.raw_preamble_len;
+                    self.line_starts = self.prefix_positions.iter().map(|row| row[0]).collect();
+                    // Beyond the header, every decoded character occupies one raw byte.
+                    *self.line_starts.last_mut().unwrap() =
+                        mapping.raw_preamble_len - (last.len() - 1);
+                    self.line_scanned_bytes = last.len() - 1;
+                    self.line_scanned_chars = last.len() - 1;
+                }
+            }
+        }
+
         fn record(&mut self, bytes: &[u8]) {
+            let skip = self.prefix_remaining.min(bytes.len());
+            self.prefix_remaining -= skip;
+            let bytes = &bytes[skip..];
+            if self.single_byte {
+                for &byte in bytes {
+                    self.total_read += 1;
+                    if byte == b'\r' || byte == b'\n' {
+                        if byte == b'\n' && self.previous_cr {
+                            *self.line_starts.last_mut().unwrap() = self.total_read;
+                        } else {
+                            self.line_starts.push(self.total_read);
+                        }
+                        self.current_line.clear();
+                        self.line_scanned_bytes = 0;
+                        self.line_scanned_chars = 0;
+                    } else {
+                        self.current_line.push_back(byte);
+                    }
+                    self.previous_cr = byte == b'\r';
+                }
+                return;
+            }
             // Everything before the last newline in this chunk belongs to
             // lines that are already finished, so only their start offsets
             // are worth keeping; the tail after it is what a later position
@@ -386,13 +632,33 @@ mod _pyexpat {
             (bytes, chars)
         }
 
+        fn column_for(&self, pos: xml::common::TextPosition) -> i64 {
+            pos.column() as i64 + i64::from(self.bom_column && pos.row() == 0)
+        }
+
         fn byte_index_for(&mut self, pos: xml::common::TextPosition) -> i64 {
             let row = pos.row() as usize;
+            if let Some(offset) = self
+                .prefix_positions
+                .get(row)
+                .and_then(|positions| positions.get(pos.column() as usize))
+            {
+                return *offset as i64;
+            }
             let line_start = self
                 .line_starts
                 .get(row)
                 .copied()
                 .unwrap_or(self.total_read);
+            if self.single_byte && row + 1 == self.line_starts.len() {
+                let column = pos.column() as usize;
+                let consumed = column
+                    .saturating_sub(self.line_scanned_bytes)
+                    .min(self.current_line.len());
+                self.current_line.drain(..consumed);
+                self.line_scanned_bytes += consumed;
+                return (line_start + column) as i64;
+            }
             if row + 1 != self.line_starts.len() {
                 // The line's bytes have already been discarded; approximate
                 // assuming one byte per character (see doc comment above).
@@ -531,6 +797,7 @@ mod _pyexpat {
     #[cfg(not(target_arch = "wasm32"))]
     struct PreparedEvent {
         event: XmlEvent,
+        doctype: Option<Doctype>,
         line: i64,
         column: i64,
         byte_index: i64,
@@ -547,10 +814,8 @@ mod _pyexpat {
         Event(PreparedEvent),
         /// `EndDocument` was reached; the parser thread has exited.
         Finished,
-        /// xml-rs reported a parse error. Mirrors the previous
-        /// whole-buffer implementation, which silently stopped dispatching
-        /// on the first parse error rather than raising `ExpatError`.
-        Error,
+        /// xml-rs reported a parse error, to be raised on the calling thread.
+        Error(xml::reader::Error),
     }
 
     /// Set, once and permanently, by a `pthread_atfork` child hook the
@@ -628,7 +893,10 @@ mod _pyexpat {
         /// brand new parser thread there has been observed to reliably
         /// crash the process, so `Backend::new` falls back to `Backend::Sync`
         /// in that case too, exactly as if threads were unavailable.
-        fn try_spawn(config: xml::ParserConfig) -> Option<Self> {
+        fn try_spawn(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Option<Self> {
             ensure_atfork_hook_registered();
             if post_fork_child() {
                 return None;
@@ -638,7 +906,7 @@ mod _pyexpat {
             let thread_buf = alloc::sync::Arc::clone(&buf);
             let thread = std::thread::Builder::new()
                 .name("pyexpat-parser".into())
-                .spawn(move || run_parser_thread(config, thread_buf, tx))
+                .spawn(move || run_parser_thread(config, mapping, thread_buf, tx))
                 .ok()?;
             Some(Self {
                 buf: core::mem::ManuallyDrop::new(buf),
@@ -694,16 +962,20 @@ mod _pyexpat {
     #[cfg(not(target_arch = "wasm32"))]
     fn run_parser_thread(
         config: xml::ParserConfig,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
         buf: alloc::sync::Arc<FeedBuffer>,
         tx: std::sync::mpsc::Sender<ParserMsg>,
     ) {
-        let tracker = Rc::new(RefCell::new(LineTracker::new()));
+        let mut positions = LineTracker::new();
+        positions.set_encoding(mapping.as_deref());
+        let tracker = Rc::new(RefCell::new(positions));
         let reader = FeedReader {
             buf,
             tracker: Rc::clone(&tracker),
             events_tx: tx.clone(),
         };
-        let mut parser = config.create_reader(std::io::BufReader::new(reader));
+        let mut parser =
+            config.create_reader(MappedReader::new(std::io::BufReader::new(reader), mapping));
         loop {
             match parser.next() {
                 Ok(XmlEvent::EndDocument) => {
@@ -714,17 +986,18 @@ mod _pyexpat {
                     let pos = parser.position();
                     let byte_index = tracker.borrow_mut().byte_index_for(pos);
                     let msg = ParserMsg::Event(PreparedEvent {
+                        doctype: Doctype::from_reader(&parser, &event),
                         event,
                         line: pos.row() as i64 + 1,
-                        column: pos.column() as i64,
+                        column: tracker.borrow().column_for(pos),
                         byte_index,
                     });
                     if tx.send(msg).is_err() {
                         break;
                     }
                 }
-                Err(_) => {
-                    let _ = tx.send(ParserMsg::Error);
+                Err(error) => {
+                    let _ = tx.send(ParserMsg::Error(error));
                     break;
                 }
             }
@@ -752,6 +1025,211 @@ mod _pyexpat {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Utf16Order {
+        Little,
+        Big,
+    }
+
+    #[derive(Clone, Copy)]
+    struct PreambleLayout {
+        bom_len: usize,
+        utf16: Option<Utf16Order>,
+    }
+
+    impl PreambleLayout {
+        const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+
+        fn detect(raw: &[u8]) -> Self {
+            let (bom_len, utf16) = match raw {
+                [0xff, 0xfe, ..] => (2, Some(Utf16Order::Little)),
+                [0xfe, 0xff, ..] => (2, Some(Utf16Order::Big)),
+                [b'<', 0, ..] => (0, Some(Utf16Order::Little)),
+                [0, b'<', ..] => (0, Some(Utf16Order::Big)),
+                _ if raw.starts_with(&Self::UTF8_BOM) => (Self::UTF8_BOM.len(), None),
+                _ => (0, None),
+            };
+            Self { bom_len, utf16 }
+        }
+
+        fn decode(self, bytes: &[u8]) -> String {
+            let bytes = &bytes[self.bom_len..];
+            let Some(order) = self.utf16 else {
+                return String::from_utf8_lossy(bytes).into_owned();
+            };
+            let units = bytes.as_chunks::<2>().0.iter().map(|&pair| match order {
+                Utf16Order::Little => u16::from_le_bytes(pair),
+                Utf16Order::Big => u16::from_be_bytes(pair),
+            });
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
+
+        fn byte_index(self, text: &str) -> usize {
+            self.bom_len
+                + if self.utf16.is_some() {
+                    text.encode_utf16().count() * 2
+                } else {
+                    text.len()
+                }
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleByteEncoding {
+        map: [u32; 256],
+        preamble: Vec<u8>,
+        raw_preamble_len: usize,
+        prefix_positions: Vec<Vec<usize>>,
+        bom_column: bool,
+    }
+
+    impl SingleByteEncoding {
+        fn set_preamble(&mut self, raw_len: usize, text: &str, layout: PreambleLayout) {
+            self.raw_preamble_len = raw_len;
+            self.bom_column = layout.bom_len > 0;
+            self.preamble = text.as_bytes().to_vec();
+            let mut offset = layout.bom_len;
+            self.prefix_positions.push(vec![offset]);
+            let mut previous_cr = false;
+            for ch in text.chars() {
+                offset += if layout.utf16.is_some() {
+                    ch.len_utf16() * 2
+                } else {
+                    ch.len_utf8()
+                };
+                if ch == '\n' && previous_cr {
+                    self.prefix_positions.last_mut().unwrap()[0] = offset;
+                } else if ch == '\n' || ch == '\r' {
+                    self.prefix_positions.push(vec![offset]);
+                } else {
+                    self.prefix_positions.last_mut().unwrap().push(offset);
+                }
+                previous_cr = ch == '\r';
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct InvalidEncodingByte {
+        byte: usize,
+        line: usize,
+        column: usize,
+    }
+
+    impl core::fmt::Display for InvalidEncodingByte {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("invalid single-byte XML character")
+        }
+    }
+
+    impl core::error::Error for InvalidEncodingByte {}
+
+    /// Decode only as the XML reader requests input. Invalid bytes raise an I/O
+    /// error immediately, including when a nonfinal input chunk ends at that byte.
+    /// The underlying reader tracks original bytes, not the expanded UTF-8 stream.
+    struct MappedReader<R> {
+        inner: R,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        prefix_remaining: usize,
+        prefix_output: usize,
+        byte_position: usize,
+        line: usize,
+        column: usize,
+        previous_cr: bool,
+        pending: [u8; 4],
+        offset: usize,
+        length: usize,
+    }
+
+    impl<R> MappedReader<R> {
+        fn new(inner: R, mapping: Option<alloc::sync::Arc<SingleByteEncoding>>) -> Self {
+            Self {
+                inner,
+                prefix_remaining: mapping.as_ref().map_or(0, |m| m.raw_preamble_len),
+                prefix_output: 0,
+                byte_position: mapping.as_ref().map_or(0, |m| m.raw_preamble_len),
+                line: mapping
+                    .as_ref()
+                    .map_or(0, |m| m.prefix_positions.len().saturating_sub(1)),
+                column: mapping.as_ref().map_or(0, |m| {
+                    m.prefix_positions.last().map_or(0, |row| row.len() - 1)
+                        + usize::from(m.bom_column && m.prefix_positions.len() == 1)
+                }),
+                previous_cr: false,
+                mapping,
+                pending: [0; 4],
+                offset: 0,
+                length: 0,
+            }
+        }
+    }
+
+    impl<R: Read> Read for MappedReader<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(mapping) = &self.mapping else {
+                return self.inner.read(out);
+            };
+            if out.is_empty() {
+                return Ok(0);
+            }
+            if self.prefix_remaining > 0 {
+                let mut discard = [0; 256];
+                while self.prefix_remaining > 0 {
+                    let count = self.prefix_remaining.min(discard.len());
+                    let n = self.inner.read(&mut discard[..count])?;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    self.prefix_remaining -= n;
+                }
+            }
+            if self.prefix_output < mapping.preamble.len() {
+                let n = out.len().min(mapping.preamble.len() - self.prefix_output);
+                out[..n]
+                    .copy_from_slice(&mapping.preamble[self.prefix_output..self.prefix_output + n]);
+                self.prefix_output += n;
+                return Ok(n);
+            }
+            if self.offset == self.length {
+                let mut byte = [0];
+                if self.inner.read(&mut byte)? == 0 {
+                    return Ok(0);
+                }
+                let point = mapping.map[byte[0] as usize];
+                self.length = match char::from_u32(point)
+                    .filter(|_| matches!(point, 9 | 10 | 13 | 0x20..=0xd7ff | 0xe000..=0xfffd))
+                {
+                    Some(c) => c.encode_utf8(&mut self.pending).len(),
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            InvalidEncodingByte {
+                                byte: self.byte_position,
+                                line: self.line,
+                                column: self.column,
+                            },
+                        ));
+                    }
+                };
+                self.byte_position += 1;
+                if point == 13 || (point == 10 && !self.previous_cr) {
+                    self.line += 1;
+                    self.column = 0;
+                } else if point != 10 {
+                    self.column += 1;
+                }
+                self.previous_cr = point == 13;
+                self.offset = 0;
+            }
+            let n = out.len().min(self.length - self.offset);
+            out[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
     /// Single-threaded fallback backend, used on targets that cannot spawn
     /// an OS thread (e.g. `wasm32`) or if doing so failed at runtime. See
     /// the module doc comment for the accumulate-and-reparse strategy and
@@ -759,6 +1237,7 @@ mod _pyexpat {
     #[derive(Debug)]
     struct SyncParser {
         config: xml::ParserConfig,
+        mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
         buffer: Vec<u8>,
         /// Number of events (including the trailing `EndDocument`, once
         /// reached) already dispatched by a previous call, so a re-parse of
@@ -767,9 +1246,13 @@ mod _pyexpat {
     }
 
     impl SyncParser {
-        fn new(config: xml::ParserConfig) -> Self {
+        fn new(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Self {
             Self {
                 config,
+                mapping,
                 buffer: Vec::new(),
                 dispatched_events: 0,
             }
@@ -791,22 +1274,28 @@ mod _pyexpat {
         /// fall back to the synchronous backend on targets that can't spawn
         /// threads (`wasm32`) or if spawning fails at runtime, so `Parse()`
         /// never panics for lack of threads.
-        fn new(config: xml::ParserConfig) -> Self {
+        fn new(
+            config: xml::ParserConfig,
+            mapping: Option<alloc::sync::Arc<SingleByteEncoding>>,
+        ) -> Self {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if let Some(stream) = ParserStream::try_spawn(config.clone()) {
+                if let Some(stream) = ParserStream::try_spawn(config.clone(), mapping.clone()) {
                     return Self::Threaded(stream);
                 }
             }
-            Self::Sync(SyncParser::new(config))
+            Self::Sync(SyncParser::new(config, mapping))
         }
     }
 
     #[pyclass]
     impl PyExpatLikeXmlParser {
         fn new(
+            encoding: Option<String>,
             namespace_separator: Option<String>,
             intern: OptionalOption<PyObjectRef>,
+            parent: Option<PyExpatLikeXmlParserRef>,
+            external_entity: Option<ExternalEntity>,
             vm: &VirtualMachine,
         ) -> PyExpatLikeXmlParserRef {
             let intern_dict = match intern {
@@ -815,6 +1304,10 @@ mod _pyexpat {
                 OptionalArg::Present(None) => vm.ctx.none(),
             };
             Self {
+                encoding,
+                declaration: PyRwLock::new(DeclarationPrefix::default()),
+                initial_bytes: PyRwLock::new(Vec::new()),
+                input_unicode: PyRwLock::new(None),
                 namespace_separator,
                 base: PyRwLock::new(None),
                 current_line: PyRwLock::new(1),
@@ -823,11 +1316,26 @@ mod _pyexpat {
                 backend: PyRwLock::new(None),
                 busy: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                terminal_error_code: AtomicI32::new(0),
+                namespace_stack: PyRwLock::new(Vec::new()),
+                element_depth: AtomicUsize::new(0),
+                document_element_closed: AtomicBool::new(false),
+                reparse_deferral_enabled: AtomicBool::new(true),
+                parameter_entity_parsing: AtomicI32::new(XML_PARAM_ENTITY_PARSING_NEVER),
+                use_foreign_dtd: AtomicBool::new(false),
+                standalone: AtomicBool::new(false),
+                external_subset_handled: AtomicBool::new(false),
+                started: AtomicBool::new(false),
+                external_entity,
+                parent,
                 start_element: MutableObject::new(vm.ctx.none()),
                 end_element: MutableObject::new(vm.ctx.none()),
                 character_data: MutableObject::new(vm.ctx.none()),
                 entity_decl: MutableObject::new(vm.ctx.none()),
-                buffer_text: MutableObject::new(vm.ctx.new_bool(false).into()),
+                character_buffer: PyRwLock::new(CharacterBuffer {
+                    size: 8192,
+                    data: None,
+                }),
                 namespace_prefixes: MutableObject::new(vm.ctx.new_bool(false).into()),
                 ordered_attributes: MutableObject::new(vm.ctx.new_bool(false).into()),
                 specified_attributes: MutableObject::new(vm.ctx.new_bool(false).into()),
@@ -857,186 +1365,266 @@ mod _pyexpat {
 
         #[extend_class]
         fn extend_class_with_fields(ctx: &Context, class: &'static Py<PyType>) {
-            let attributes = &class.attributes;
-
-            create_property!(ctx, attributes, "StartElementHandler", class, start_element);
-            create_property!(ctx, attributes, "EndElementHandler", class, end_element);
-            create_property!(
-                ctx,
-                attributes,
+            create_property!(ctx, "StartElementHandler", class, start_element);
+            create_property!(ctx, "EndElementHandler", class, end_element);
+            let attr = ctx.new_static_getset(
                 "CharacterDataHandler",
                 class,
-                character_data
+                |this: &Py<Self>| this.character_data.read().clone(),
+                |this: &Py<Self>, value: PySetterValue<PyObjectRef>, vm: &VirtualMachine| {
+                    let PySetterValue::Assign(value) = value else {
+                        return Err(vm.new_runtime_error("Cannot delete attribute"));
+                    };
+                    this.flush_character_buffer(vm)?;
+                    let _old_handler = core::mem::replace(&mut *this.character_data.write(), value);
+                    Ok(())
+                },
             );
-            create_property!(ctx, attributes, "EntityDeclHandler", class, entity_decl);
-            create_bool_property!(ctx, attributes, "buffer_text", class, buffer_text);
-            create_bool_property!(
-                ctx,
-                attributes,
-                "namespace_prefixes",
-                class,
-                namespace_prefixes
-            );
-            create_bool_property!(
-                ctx,
-                attributes,
-                "ordered_attributes",
-                class,
-                ordered_attributes
-            );
-            create_bool_property!(
-                ctx,
-                attributes,
-                "specified_attributes",
-                class,
-                specified_attributes
-            );
-            create_readonly_int_property!(
-                ctx,
-                attributes,
-                "CurrentLineNumber",
-                class,
-                current_line
-            );
-            create_readonly_int_property!(
-                ctx,
-                attributes,
-                "CurrentColumnNumber",
-                class,
-                current_column
-            );
-            create_readonly_int_property!(
-                ctx,
-                attributes,
-                "CurrentByteIndex",
-                class,
-                current_byte_index
-            );
+            class.set_attr(ctx.intern_str("CharacterDataHandler"), attr.into());
+            create_property!(ctx, "EntityDeclHandler", class, entity_decl);
+            create_bool_property!(ctx, "namespace_prefixes", class, namespace_prefixes);
+            create_bool_property!(ctx, "ordered_attributes", class, ordered_attributes);
+            create_bool_property!(ctx, "specified_attributes", class, specified_attributes);
+            for name in ["CurrentLineNumber", "ErrorLineNumber"] {
+                create_readonly_int_property!(ctx, name, class, current_line);
+            }
+            for name in ["CurrentColumnNumber", "ErrorColumnNumber"] {
+                create_readonly_int_property!(ctx, name, class, current_column);
+            }
+            for name in ["CurrentByteIndex", "ErrorByteIndex"] {
+                create_readonly_int_property!(ctx, name, class, current_byte_index);
+            }
             // Additional handlers (stubs for compatibility)
             create_property!(
                 ctx,
-                attributes,
                 "ProcessingInstructionHandler",
                 class,
                 processing_instruction
             );
             create_property!(
                 ctx,
-                attributes,
                 "UnparsedEntityDeclHandler",
                 class,
                 unparsed_entity_decl
             );
-            create_property!(ctx, attributes, "NotationDeclHandler", class, notation_decl);
+            create_property!(ctx, "NotationDeclHandler", class, notation_decl);
             create_property!(
                 ctx,
-                attributes,
                 "StartNamespaceDeclHandler",
                 class,
                 start_namespace_decl
             );
-            create_property!(
-                ctx,
-                attributes,
-                "EndNamespaceDeclHandler",
-                class,
-                end_namespace_decl
-            );
-            create_property!(ctx, attributes, "CommentHandler", class, comment);
-            create_property!(
-                ctx,
-                attributes,
-                "StartCdataSectionHandler",
-                class,
-                start_cdata_section
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "EndCdataSectionHandler",
-                class,
-                end_cdata_section
-            );
-            create_property!(ctx, attributes, "DefaultHandler", class, default);
-            create_property!(
-                ctx,
-                attributes,
-                "DefaultHandlerExpand",
-                class,
-                default_expand
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "NotStandaloneHandler",
-                class,
-                not_standalone
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "ExternalEntityRefHandler",
-                class,
-                external_entity_ref
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "StartDoctypeDeclHandler",
-                class,
-                start_doctype_decl
-            );
-            create_property!(
-                ctx,
-                attributes,
-                "EndDoctypeDeclHandler",
-                class,
-                end_doctype_decl
-            );
-            create_property!(ctx, attributes, "XmlDeclHandler", class, xml_decl);
-            create_property!(ctx, attributes, "ElementDeclHandler", class, element_decl);
-            create_property!(ctx, attributes, "AttlistDeclHandler", class, attlist_decl);
-            create_property!(
-                ctx,
-                attributes,
-                "SkippedEntityHandler",
-                class,
-                skipped_entity
-            );
+            create_property!(ctx, "EndNamespaceDeclHandler", class, end_namespace_decl);
+            create_property!(ctx, "CommentHandler", class, comment);
+            create_property!(ctx, "StartCdataSectionHandler", class, start_cdata_section);
+            create_property!(ctx, "EndCdataSectionHandler", class, end_cdata_section);
+            create_property!(ctx, "DefaultHandler", class, default);
+            create_property!(ctx, "DefaultHandlerExpand", class, default_expand);
+            create_property!(ctx, "NotStandaloneHandler", class, not_standalone);
+            create_property!(ctx, "ExternalEntityRefHandler", class, external_entity_ref);
+            create_property!(ctx, "StartDoctypeDeclHandler", class, start_doctype_decl);
+            create_property!(ctx, "EndDoctypeDeclHandler", class, end_doctype_decl);
+            create_property!(ctx, "XmlDeclHandler", class, xml_decl);
+            create_property!(ctx, "ElementDeclHandler", class, element_decl);
+            create_property!(ctx, "AttlistDeclHandler", class, attlist_decl);
+            create_property!(ctx, "SkippedEntityHandler", class, skipped_entity);
         }
 
-        fn create_config(&self) -> xml::ParserConfig {
+        fn encoding_map(
+            &self,
+            encoding: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<alloc::sync::Arc<SingleByteEncoding>> {
+            let template: Vec<u8> = (0..=u8::MAX).collect();
+            let decoded = vm.state.codec_registry.decode_text(
+                vm.ctx.new_bytes(template).into(),
+                encoding,
+                Some(vm.ctx.new_utf8_str("replace")),
+                vm,
+            )?;
+            let points: Vec<_> = decoded
+                .as_wtf8()
+                .code_points()
+                .map(|c| c.to_u32())
+                .collect();
+            let Ok(mut map) = <[u32; 256]>::try_from(points) else {
+                return Err(vm.new_value_error("multi-byte encodings are not supported"));
+            };
+            // Expat reserves XML syntax characters, but permits remapping other
+            // ASCII and invalid XML characters (the latter fail only when read).
+            let required = |c: u32| {
+                matches!(c, 9 | 10 | 13 | 0x20..=0x7e)
+                    && !matches!(c, 0x24 | 0x40 | 0x5c | 0x5e | 0x60 | 0x7b | 0x7d | 0x7e)
+            };
+            for (byte, point) in map.iter_mut().enumerate() {
+                if *point == 0xfffd {
+                    *point = u32::MAX;
+                }
+                if (*point != u32::MAX && *point > 0xffff)
+                    || ((required(byte as u32) || required(*point)) && *point != byte as u32)
+                {
+                    return Err(self.handler_error(vm, 18, "unknown encoding")?);
+                }
+            }
+            Ok(alloc::sync::Arc::new(SingleByteEncoding {
+                map,
+                preamble: Vec::new(),
+                raw_preamble_len: 0,
+                prefix_positions: Vec::new(),
+                bom_column: false,
+            }))
+        }
+
+        fn create_config(
+            &self,
+            unicode_input: bool,
+            sniffed: Option<xml::Encoding>,
+        ) -> xml::ParserConfig {
+            let encoding = if unicode_input {
+                Some(xml::Encoding::Utf8)
+            } else {
+                self.encoding
+                    .as_deref()
+                    .and_then(native_encoding)
+                    .or(sniffed)
+            };
             xml::ParserConfig::new()
+                .override_encoding(encoding)
+                .ignore_invalid_encoding_declarations(
+                    unicode_input || self.encoding.as_deref().and_then(native_encoding).is_some(),
+                )
+                .allow_multiple_root_elements(false)
                 .cdata_to_characters(false)
                 .coalesce_characters(false)
                 .ignore_comments(false)
                 .whitespace_to_characters(true)
         }
 
+        #[pymethod(name = "GetReparseDeferralEnabled")]
+        fn get_reparse_deferral_enabled(zelf: &Py<Self>) -> bool {
+            zelf.reparse_deferral_enabled.load(Ordering::Relaxed)
+        }
+
+        #[pymethod(name = "SetReparseDeferralEnabled")]
+        fn set_reparse_deferral_enabled(zelf: &Py<Self>, enabled: bool) {
+            // The streaming backend resumes a suspended parser rather than
+            // reparsing an unfinished token, so it needs no deferral to avoid
+            // quadratic work. Preserve the setting used by callers that
+            // temporarily disable it to flush already supplied input.
+            zelf.reparse_deferral_enabled
+                .store(enabled, Ordering::Relaxed);
+        }
+
         #[pymethod(name = "SetParamEntityParsing")]
-        fn set_param_entity_parsing(_zelf: &Py<Self>, _flag: i32) -> i32 {
-            // Compatibility shim: xml.sax requires this setup API, but xml-rs
-            // does not expose Expat parameter entity parsing configuration.
+        fn set_param_entity_parsing(zelf: &Py<Self>, flag: i32) -> i32 {
+            if zelf.started.load(Ordering::Relaxed) && !zelf.finished.load(Ordering::Relaxed) {
+                return 0;
+            }
+            zelf.parameter_entity_parsing.store(flag, Ordering::Relaxed);
             1
         }
 
         #[pymethod(name = "UseForeignDTD")]
-        fn use_foreign_dtd(_zelf: &Py<Self>, _flag: OptionalArg<bool>) {
-            // Compatibility shim: CPython's implementation forwards the flag to
-            // libexpat's XML_UseForeignDTD, which lets a DTD handler splice in an
-            // external subset for documents that only declare one (e.g. via
-            // NotStandaloneHandler). The xml-rs backend used here has no such hook
-            // and always parses documents standalone, so the flag is accepted and
-            // ignored purely so callers that toggle this setting (e.g. genshi) don't
-            // fail with AttributeError.
+        fn use_foreign_dtd(
+            zelf: &Py<Self>,
+            flag: OptionalArg<bool>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            if zelf.started.load(Ordering::Relaxed) && !zelf.finished.load(Ordering::Relaxed) {
+                return Err(zelf.handler_error(
+                    vm,
+                    26,
+                    "cannot change setting once parsing has begun",
+                )?);
+            }
+            zelf.use_foreign_dtd
+                .store(flag.unwrap_or(true), Ordering::Relaxed);
+            Ok(())
+        }
+
+        #[pymethod(name = "ExternalEntityParserCreate")]
+        fn external_entity_parser_create(
+            zelf: PyRef<Self>,
+            context: Option<PyUtf8StrRef>,
+            encoding: OptionalArg<PyUtf8StrRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyExpatLikeXmlParserRef> {
+            let context = context.map(|s| s.as_str().to_owned());
+            let encoding = encoding.into_option().map(|s| s.as_str().to_owned());
+            if context.as_ref().is_some_and(|s| s.contains('\0'))
+                || encoding.as_ref().is_some_and(|s| s.contains('\0'))
+            {
+                return Err(vm.new_value_error("embedded null character"));
+            }
+            let child = Self::new(
+                encoding.clone(),
+                zelf.namespace_separator.clone(),
+                OptionalArg::Present(Some(zelf.intern.clone())),
+                Some(zelf.clone()),
+                Some(ExternalEntity { context, encoding }),
+                vm,
+            );
+            child.reparse_deferral_enabled.store(
+                zelf.reparse_deferral_enabled.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            child.parameter_entity_parsing.store(
+                zelf.parameter_entity_parsing.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            {
+                let parent = zelf.character_buffer.read();
+                *child.character_buffer.write() = CharacterBuffer {
+                    size: parent.size,
+                    data: parent
+                        .data
+                        .as_ref()
+                        .map(|_| new_character_buffer(parent.size, vm))
+                        .transpose()?,
+                };
+            }
+            for (source, target) in [
+                (&zelf.namespace_prefixes, &child.namespace_prefixes),
+                (&zelf.ordered_attributes, &child.ordered_attributes),
+                (&zelf.specified_attributes, &child.specified_attributes),
+                (&zelf.start_element, &child.start_element),
+                (&zelf.end_element, &child.end_element),
+                (&zelf.character_data, &child.character_data),
+                (&zelf.entity_decl, &child.entity_decl),
+                (&zelf.processing_instruction, &child.processing_instruction),
+                (&zelf.unparsed_entity_decl, &child.unparsed_entity_decl),
+                (&zelf.notation_decl, &child.notation_decl),
+                (&zelf.start_namespace_decl, &child.start_namespace_decl),
+                (&zelf.end_namespace_decl, &child.end_namespace_decl),
+                (&zelf.comment, &child.comment),
+                (&zelf.start_cdata_section, &child.start_cdata_section),
+                (&zelf.end_cdata_section, &child.end_cdata_section),
+                (&zelf.default, &child.default),
+                (&zelf.default_expand, &child.default_expand),
+                (&zelf.not_standalone, &child.not_standalone),
+                (&zelf.external_entity_ref, &child.external_entity_ref),
+                (&zelf.start_doctype_decl, &child.start_doctype_decl),
+                (&zelf.end_doctype_decl, &child.end_doctype_decl),
+                (&zelf.xml_decl, &child.xml_decl),
+                (&zelf.element_decl, &child.element_decl),
+                (&zelf.attlist_decl, &child.attlist_decl),
+                (&zelf.skipped_entity, &child.skipped_entity),
+            ] {
+                *target.write() = source.read().clone();
+            }
+            Ok(child)
         }
 
         #[pymethod(name = "SetBase")]
-        fn set_base(zelf: &Py<Self>, base: PyStrRef) {
+        fn set_base(zelf: &Py<Self>, base: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult<()> {
+            if base.as_str().contains('\0') {
+                return Err(vm.new_value_error("embedded null character"));
+            }
             // Store-only compatibility state for xml.sax locator APIs. The
             // xml-rs backend still does not perform Expat-style base URI
             // resolution for external entities.
-            *zelf.base.write() = Some(AsRef::<str>::as_ref(&base).to_owned());
+            *zelf.base.write() = Some(base.as_str().to_owned());
+            Ok(())
         }
 
         #[pymethod(name = "GetBase")]
@@ -1047,10 +1635,235 @@ mod _pyexpat {
             )
         }
 
+        #[pygetset]
+        fn buffer_text(zelf: &Py<Self>) -> bool {
+            zelf.character_buffer.read().data.is_some()
+        }
+
+        #[pygetset(setter)]
+        fn set_buffer_text(
+            zelf: &Py<Self>,
+            value: PySetterValue<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let PySetterValue::Assign(value) = value else {
+                return Err(vm.new_runtime_error("Cannot delete attribute"));
+            };
+            if value.is_true(vm)? {
+                let mut buffer = zelf.character_buffer.write();
+                if buffer.data.is_none() {
+                    buffer.data = Some(new_character_buffer(buffer.size, vm)?);
+                }
+            } else if zelf.character_buffer.read().data.is_some() {
+                zelf.flush_character_buffer(vm)?;
+                zelf.character_buffer.write().data = None;
+            }
+            Ok(())
+        }
+
+        #[pygetset]
+        fn buffer_size(zelf: &Py<Self>) -> usize {
+            zelf.character_buffer.read().size
+        }
+
+        #[pygetset(setter)]
+        fn set_buffer_size(
+            zelf: &Py<Self>,
+            value: PySetterValue<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let PySetterValue::Assign(value) = value else {
+                return Err(vm.new_runtime_error("Cannot delete attribute"));
+            };
+            if !value.fast_isinstance(PyInt::class(&vm.ctx)) {
+                return Err(vm.new_type_error("buffer_size must be an integer"));
+            }
+            let size = core::ffi::c_long::try_from_object(vm, value)?;
+            if size <= 0 {
+                return Err(vm.new_value_error("buffer_size must be greater than zero"));
+            }
+            if size as usize == zelf.character_buffer.read().size {
+                return Ok(());
+            }
+            if size > i32::MAX as core::ffi::c_long {
+                return Err(vm.new_value_error(format!(
+                    "buffer_size must not be greater than {}",
+                    i32::MAX
+                )));
+            }
+            zelf.flush_character_buffer(vm)?;
+            {
+                // Match CPython's release-before-allocation ordering: failure
+                // disables buffering while retaining the previous size.
+                let _old_data = zelf.character_buffer.write().data.take();
+            }
+            let data = new_character_buffer(size as usize, vm)?;
+            *zelf.character_buffer.write() = CharacterBuffer {
+                size: size as usize,
+                data: Some(data),
+            };
+            Ok(())
+        }
+
+        #[pygetset]
+        fn buffer_used(zelf: &Py<Self>) -> usize {
+            zelf.character_buffer
+                .read()
+                .data
+                .as_ref()
+                .map_or(0, String::len)
+        }
+
+        fn after_callback<T>(&self, result: PyResult<T>, vm: &VirtualMachine) -> PyResult<T> {
+            if result.is_err() {
+                // CPython call_with_frame/flag_error stops Expat without
+                // allowing resumption and clears every handler, not just the one
+                // which raised. Do not retain queued callbacks after failure.
+                self.terminal_error_code.store(36, Ordering::SeqCst);
+                self.finished.store(true, Ordering::SeqCst);
+                self.teardown_backend();
+                for handler in [
+                    &self.start_element,
+                    &self.end_element,
+                    &self.character_data,
+                    &self.entity_decl,
+                    &self.processing_instruction,
+                    &self.unparsed_entity_decl,
+                    &self.notation_decl,
+                    &self.start_namespace_decl,
+                    &self.end_namespace_decl,
+                    &self.comment,
+                    &self.start_cdata_section,
+                    &self.end_cdata_section,
+                    &self.default,
+                    &self.default_expand,
+                    &self.not_standalone,
+                    &self.external_entity_ref,
+                    &self.start_doctype_decl,
+                    &self.end_doctype_decl,
+                    &self.xml_decl,
+                    &self.element_decl,
+                    &self.attlist_decl,
+                    &self.skipped_entity,
+                ] {
+                    // Releasing a callable may execute Python; the table lock
+                    // must be gone before that callable is released.
+                    let _old_handler = core::mem::replace(&mut *handler.write(), vm.ctx.none());
+                }
+            }
+            result
+        }
+
+        fn flush_character_buffer(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let text = {
+                let mut buffer = self.character_buffer.write();
+                let Some(data) = buffer.data.as_mut().filter(|data| !data.is_empty()) else {
+                    return Ok(());
+                };
+                let text = data.clone();
+                data.clear();
+                text
+            };
+            // Clear used data before invoking Python: the callback can resize,
+            // disable buffering, or replace itself without flushing recursively.
+            self.after_callback(
+                invoke_handler(vm, &self.character_data, (vm.ctx.new_str(text),)),
+                vm,
+            )
+        }
+
+        fn character_data(&self, vm: &VirtualMachine, text: String) -> PyResult<()> {
+            if vm.is_none(&self.character_data.read()) {
+                return Ok(());
+            }
+            let needs_flush = {
+                let buffer = self.character_buffer.read();
+                buffer
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| text.len() > buffer.size - data.len())
+            };
+            if needs_flush {
+                self.flush_character_buffer(vm)?;
+                if vm.is_none(&self.character_data.read()) {
+                    return Ok(());
+                }
+            }
+            {
+                let mut buffer = self.character_buffer.write();
+                let size = buffer.size;
+                if let Some(data) = buffer.data.as_mut()
+                    && text.len() <= size - data.len()
+                {
+                    data.push_str(&text);
+                    return Ok(());
+                }
+            }
+            // An oversized backend event is delivered whole, not split into
+            // artificial chunks to imitate Expat's internal input conversion.
+            self.after_callback(
+                invoke_handler(vm, &self.character_data, (vm.ctx.new_str(text),)),
+                vm,
+            )
+        }
+
+        fn invoke_buffered_handler<T: IntoFuncArgs>(
+            &self,
+            vm: &VirtualMachine,
+            handler: &MutableObject,
+            args: T,
+        ) -> PyResult<()> {
+            if !vm.is_none(&handler.read()) {
+                self.flush_character_buffer(vm)?;
+            }
+            self.after_callback(invoke_handler(vm, handler, args), vm)
+        }
+
+        fn invoke_buffered_int_handler<T: IntoFuncArgs>(
+            &self,
+            vm: &VirtualMachine,
+            handler: &MutableObject,
+            name: &str,
+            args: T,
+        ) -> PyResult<Option<i32>> {
+            if !vm.is_none(&handler.read()) {
+                self.flush_character_buffer(vm)?;
+            }
+            let handler = handler.read().clone();
+            if vm.is_none(&handler) {
+                return Ok(None);
+            }
+            let result = self.after_callback(handler.call(args, vm), vm)?;
+            core::ffi::c_long::try_from_object(vm, result)
+                .map(|value| {
+                    // Expat callbacks convert C long to int. These types have the
+                    // same width on Windows, but differ on 64-bit Unix targets.
+                    #[allow(clippy::unnecessary_cast)]
+                    let value = value as i32;
+                    Some(value)
+                })
+                .inspect_err(|error| {
+                    let _ = error.add_note_str(
+                        vm.ctx
+                            .new_str(format!("invalid '{name}' event handler return value")),
+                        vm,
+                    );
+                })
+        }
+
         /// Construct element name with namespace if separator is set
-        fn make_name(&self, name: &xml::name::OwnedName) -> String {
+        fn make_name(&self, name: &xml::name::OwnedName, vm: &VirtualMachine) -> String {
             match (&self.namespace_separator, &name.namespace) {
-                (Some(sep), Some(ns)) => format!("{}{}{}", ns, sep, name.local_name),
+                (Some(sep), Some(ns)) if !ns.is_empty() => {
+                    let mut expanded = format!("{}{}{}", ns, sep, name.local_name);
+                    if self.namespace_prefixes.read().is(&vm.ctx.true_value)
+                        && let Some(prefix) = &name.prefix
+                    {
+                        expanded.push_str(sep);
+                        expanded.push_str(prefix);
+                    }
+                    expanded
+                }
                 (None, _) => match &name.prefix {
                     Some(prefix) => format!("{prefix}:{}", name.local_name),
                     None => name.local_name.clone(),
@@ -1087,17 +1900,131 @@ mod _pyexpat {
 
         /// Dispatch a single parser event to the registered handlers. Runs on
         /// the calling thread only -- see the module doc comment.
-        fn dispatch(&self, vm: &VirtualMachine, event: XmlEvent) -> PyResult<()> {
+        fn dispatch(
+            &self,
+            vm: &VirtualMachine,
+            event: XmlEvent,
+            doctype: Option<Doctype>,
+        ) -> PyResult<()> {
             match event {
+                XmlEvent::StartDocument { standalone, .. } => {
+                    self.standalone
+                        .store(standalone == Some(true), Ordering::Relaxed);
+                    let declaration = self.declaration.write().take();
+                    if let Some(declaration) = declaration {
+                        self.invoke_buffered_handler(
+                            vm,
+                            &self.xml_decl,
+                            (
+                                declaration_value(&declaration, "version"),
+                                declaration_value(&declaration, "encoding"),
+                                standalone.map_or(-1, i32::from),
+                            ),
+                        )?;
+                    }
+                    Ok(())
+                }
+                XmlEvent::Doctype { .. } => {
+                    if let Some(doctype) = doctype {
+                        self.external_subset_handled.store(true, Ordering::Relaxed);
+                        let parse_entities = self.parse_parameter_entities();
+                        if doctype.system_id.is_some()
+                            && !parse_entities
+                            && !self.standalone.load(Ordering::Relaxed)
+                            && self.invoke_buffered_int_handler(
+                                vm,
+                                &self.not_standalone,
+                                "NotStandalone",
+                                (),
+                            )? == Some(0)
+                        {
+                            return Err(self.handler_error(
+                                vm,
+                                22,
+                                "document is not standalone",
+                            )?);
+                        }
+                        let name = self.intern_name(vm, doctype.name);
+                        let system_id = doctype.system_id.map(|s| vm.ctx.new_str(s));
+                        let public_id = doctype.public_id.map(|s| vm.ctx.new_str(s));
+                        self.invoke_buffered_handler(
+                            vm,
+                            &self.start_doctype_decl,
+                            (
+                                name,
+                                system_id.clone(),
+                                public_id.clone(),
+                                i32::from(doctype.has_internal_subset),
+                            ),
+                        )?;
+                        if parse_entities
+                            && (system_id.is_some() || self.use_foreign_dtd.load(Ordering::Relaxed))
+                        {
+                            self.handle_external_subset(vm, system_id, public_id)?;
+                        }
+                        self.invoke_buffered_handler(vm, &self.end_doctype_decl, ())?;
+                    }
+                    Ok(())
+                }
                 XmlEvent::StartElement {
-                    name, attributes, ..
+                    name,
+                    attributes,
+                    namespace,
                 } => {
+                    self.element_depth.fetch_add(1, Ordering::Relaxed);
+                    if !self.external_subset_handled.swap(true, Ordering::Relaxed)
+                        && self.parent.is_none()
+                        && self.use_foreign_dtd.load(Ordering::Relaxed)
+                        && self.parse_parameter_entities()
+                    {
+                        self.handle_external_subset(vm, None, None)?;
+                    }
+                    if self.namespace_separator.is_some() {
+                        let declarations = {
+                            let mut stack = self.namespace_stack.write();
+                            let previous = stack.last().map(|(namespace, _)| namespace);
+                            let declarations: Vec<_> = namespace
+                                .iter()
+                                .filter(|(prefix, uri)| {
+                                    previous.map_or_else(
+                                        || {
+                                            !matches!(
+                                                (*prefix, *uri),
+                                                ("", "")
+                                                    | ("xml", xml::namespace::NS_XML_URI)
+                                                    | ("xmlns", xml::namespace::NS_XMLNS_URI)
+                                            )
+                                        },
+                                        |previous| previous.get(prefix) != Some(*uri),
+                                    )
+                                })
+                                .map(|(prefix, uri)| (prefix.to_owned(), uri.to_owned()))
+                                .collect();
+                            stack.push((
+                                namespace,
+                                declarations
+                                    .iter()
+                                    .map(|(prefix, _)| prefix.clone())
+                                    .collect(),
+                            ));
+                            declarations
+                        };
+                        for (prefix, uri) in declarations {
+                            let prefix = (!prefix.is_empty()).then(|| vm.ctx.new_str(prefix));
+                            let uri = (!uri.is_empty()).then(|| vm.ctx.new_str(uri));
+                            self.invoke_buffered_handler(
+                                vm,
+                                &self.start_namespace_decl,
+                                (prefix, uri),
+                            )?;
+                        }
+                    }
                     let ordered = self.ordered_attributes.read().is(&vm.ctx.true_value);
                     // Build the container.
                     let attrs: PyObjectRef = if ordered {
                         let mut items = Vec::with_capacity(attributes.len() * 2);
                         for attribute in attributes {
-                            let key = self.intern_name(vm, self.make_name(&attribute.name));
+                            let key = self.intern_name(vm, self.make_name(&attribute.name, vm));
                             items.push(key.into());
                             items.push(vm.ctx.new_str(attribute.value).into());
                         }
@@ -1105,7 +2032,7 @@ mod _pyexpat {
                     } else {
                         let dict = vm.ctx.new_dict();
                         for attribute in attributes {
-                            let key = self.intern_name(vm, self.make_name(&attribute.name));
+                            let key = self.intern_name(vm, self.make_name(&attribute.name, vm));
                             dict.set_item(
                                 AsRef::<str>::as_ref(&key),
                                 vm.ctx.new_str(attribute.value).into(),
@@ -1116,31 +2043,41 @@ mod _pyexpat {
                         dict.into()
                     };
 
-                    let name_str = self.intern_name(vm, self.make_name(&name));
-                    invoke_handler(vm, &self.start_element, (name_str, attrs))
+                    let name_str = self.intern_name(vm, self.make_name(&name, vm));
+                    self.invoke_buffered_handler(vm, &self.start_element, (name_str, attrs))
                 }
                 XmlEvent::EndElement { name, .. } => {
-                    let name_str = self.intern_name(vm, self.make_name(&name));
-                    invoke_handler(vm, &self.end_element, (name_str,))
+                    if self.element_depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+                        self.document_element_closed.store(true, Ordering::Relaxed);
+                    }
+                    let name_str = self.intern_name(vm, self.make_name(&name, vm));
+                    self.invoke_buffered_handler(vm, &self.end_element, (name_str,))?;
+                    let declarations = self.namespace_stack.write().pop();
+                    if let Some((_, prefixes)) = declarations {
+                        for prefix in prefixes.into_iter().rev() {
+                            let prefix = (!prefix.is_empty()).then(|| vm.ctx.new_str(prefix));
+                            self.invoke_buffered_handler(vm, &self.end_namespace_decl, (prefix,))?;
+                        }
+                    }
+                    Ok(())
                 }
-                XmlEvent::Characters(chars) => {
-                    let str = PyStr::from(chars).into_ref(&vm.ctx);
-                    invoke_handler(vm, &self.character_data, (str,))
-                }
+                XmlEvent::Characters(chars) => self.character_data(vm, chars),
                 XmlEvent::ProcessingInstruction { name, data } => {
                     let name = PyStr::from(name).into_ref(&vm.ctx);
-                    let data = PyStr::from(data.unwrap_or_default()).into_ref(&vm.ctx);
-                    invoke_handler(vm, &self.processing_instruction, (name, data))
+                    let data = data.unwrap_or_default();
+                    // Expat skips XML S between the target and data, not trailing whitespace.
+                    let data = PyStr::from(data.trim_start_matches([' ', '\t', '\r', '\n']))
+                        .into_ref(&vm.ctx);
+                    self.invoke_buffered_handler(vm, &self.processing_instruction, (name, data))
                 }
                 XmlEvent::Comment(comment) => {
                     let comment = PyStr::from(comment).into_ref(&vm.ctx);
-                    invoke_handler(vm, &self.comment, (comment,))
+                    self.invoke_buffered_handler(vm, &self.comment, (comment,))
                 }
                 XmlEvent::CData(chars) => {
-                    invoke_handler(vm, &self.start_cdata_section, ())?;
-                    let str = PyStr::from(chars).into_ref(&vm.ctx);
-                    invoke_handler(vm, &self.character_data, (str,))?;
-                    invoke_handler(vm, &self.end_cdata_section, ())
+                    self.invoke_buffered_handler(vm, &self.start_cdata_section, ())?;
+                    self.character_data(vm, chars)?;
+                    self.invoke_buffered_handler(vm, &self.end_cdata_section, ())
                 }
                 _ => Ok(()),
             }
@@ -1156,17 +2093,161 @@ mod _pyexpat {
             *guard = None;
         }
 
+        fn parse_parameter_entities(&self) -> bool {
+            let mode = self.parameter_entity_parsing.load(Ordering::Relaxed);
+            mode == XML_PARAM_ENTITY_PARSING_ALWAYS
+                || (mode == XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE
+                    && !self.standalone.load(Ordering::Relaxed))
+        }
+
+        fn handle_external_subset(
+            &self,
+            vm: &VirtualMachine,
+            system_id: Option<PyStrRef>,
+            public_id: Option<PyStrRef>,
+        ) -> PyResult<()> {
+            let base = self.base.read().as_ref().map(|s| vm.ctx.new_str(s.clone()));
+            let result = self.invoke_buffered_int_handler(
+                vm,
+                &self.external_entity_ref,
+                "ExternalEntityRef",
+                (vm.ctx.none(), base, system_id, public_id),
+            )?;
+            if result == Some(0) {
+                return Err(self.handler_error(
+                    vm,
+                    21,
+                    "error in processing external entity reference",
+                )?);
+            }
+            Ok(())
+        }
+
+        fn handler_error(
+            &self,
+            vm: &VirtualMachine,
+            code: i32,
+            description: &str,
+        ) -> PyResult<crate::vm::builtins::PyBaseExceptionRef> {
+            let line = *self.current_line.read();
+            let column = *self.current_column.read();
+            let error = vm.new_exception_msg(
+                PyExpatError::class(&vm.ctx).to_owned(),
+                format!("{description}: line {line}, column {column}").into(),
+            );
+            error
+                .as_object()
+                .set_attr("code", vm.ctx.new_int(code), vm)?;
+            error
+                .as_object()
+                .set_attr("lineno", vm.ctx.new_int(line), vm)?;
+            error
+                .as_object()
+                .set_attr("offset", vm.ctx.new_int(column), vm)?;
+            Ok(error)
+        }
+
+        fn parse_error(
+            &self,
+            vm: &VirtualMachine,
+            error: xml::reader::Error,
+        ) -> PyResult<crate::vm::builtins::PyBaseExceptionRef> {
+            let position = error.position();
+            let mapped_error = if let xml::reader::ErrorKind::Io(error) = error.kind() {
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<InvalidEncodingByte>())
+            } else {
+                None
+            };
+            let (line, column) = if let Some(error) = mapped_error {
+                *self.current_byte_index.write() = error.byte as i64;
+                (error.line as i64 + 1, error.column as i64)
+            } else {
+                (position.row() as i64 + 1, position.column() as i64)
+            };
+            *self.current_line.write() = line;
+            *self.current_column.write() = column;
+            let (code, description) = match error.kind() {
+                xml::reader::ErrorKind::UnexpectedEof => (5, "unclosed token"),
+                xml::reader::ErrorKind::Syntax(message) => {
+                    if let Some(encoding) = message.strip_prefix("Unsupported encoding: ") {
+                        // CPython's PyUnknownEncodingHandler probes all bytes using
+                        // the text codec with replacement before libexpat validates
+                        // the resulting single-byte map. Preserve codec exceptions
+                        // instead of flattening them into an XML syntax error.
+                        self.terminal_error_code.store(18, Ordering::SeqCst);
+                        let template: Vec<u8> = (0..=u8::MAX).collect();
+                        let decoded = match vm.state.codec_registry.decode_text(
+                            vm.ctx.new_bytes(template).into(),
+                            encoding,
+                            Some(vm.ctx.new_utf8_str("replace")),
+                            vm,
+                        ) {
+                            Ok(decoded) => decoded,
+                            Err(error) => return Ok(error),
+                        };
+                        if decoded.as_wtf8().code_points().count() != 256 {
+                            return Ok(vm.new_value_error("multi-byte encodings are not supported"));
+                        }
+                        // xml-rs still cannot consume custom single-byte maps.
+                        (18, "unknown encoding")
+                    } else if self.document_element_closed.load(Ordering::Relaxed)
+                        && (message.starts_with("Unexpected characters outside the root element:")
+                            || message.as_ref() == "Unexpected token: <")
+                    {
+                        (9, "junk after document element")
+                    } else if message.starts_with("Unexpected end of stream:") {
+                        (3, "no element found")
+                    } else if message.starts_with("Unexpected end of stream") {
+                        (5, "unclosed token")
+                    } else if message.starts_with("Unexpected closing tag:") {
+                        (7, "mismatched tag")
+                    } else if message.starts_with("Attribute ")
+                        && message.ends_with(" is redefined")
+                    {
+                        (8, "duplicate attribute")
+                    } else if message.starts_with("Undefined entity:") {
+                        (11, "undefined entity")
+                    } else if message.starts_with("Unclosed <![CDATA[") {
+                        (20, "unclosed CDATA section")
+                    } else if message.ends_with("prefix is unbound") {
+                        (27, "unbound prefix")
+                    } else {
+                        (2, "syntax error")
+                    }
+                }
+                xml::reader::ErrorKind::Io(error)
+                    if error.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    (4, "not well-formed (invalid token)")
+                }
+                xml::reader::ErrorKind::Utf8(_) => (4, "not well-formed (invalid token)"),
+                _ => (2, "syntax error"),
+            };
+            self.terminal_error_code.store(code, Ordering::SeqCst);
+            let message = format!("{description}: line {line}, column {column}");
+            let error =
+                vm.new_exception_msg(PyExpatError::class(&vm.ctx).to_owned(), message.into());
+            error
+                .as_object()
+                .set_attr("code", vm.ctx.new_int(code), vm)?;
+            error
+                .as_object()
+                .set_attr("lineno", vm.ctx.new_int(line), vm)?;
+            error
+                .as_object()
+                .set_attr("offset", vm.ctx.new_int(column), vm)?;
+            Ok(error)
+        }
+
         /// Drain events already produced by the parser thread (and any
         /// produced while draining), dispatching each to its handler, until
         /// the parser thread reports it is blocked waiting for more input
         /// (`NeedMore`), has finished (`Finished`), or hit a parse error
-        /// (`Error`, silently swallowed for compatibility -- see
-        /// `ParserMsg::Error`). If a handler raises, dispatching stops and
-        /// the error propagates, but the parser thread and any events it
-        /// already produced are kept around so a later `Parse()` call
-        /// resumes exactly where dispatch left off, mirroring libexpat
-        /// (a callback exception aborts that `XML_Parse()` call without
-        /// corrupting the parser's internal state). Only used by
+        /// (`Error`, raised as `ExpatError`). If a handler raises, dispatching stops and
+        /// the error propagates after clearing handlers and stopping the
+        /// backend, matching libexpat's non-resumable callback abort. Only used by
         /// `Backend::Threaded`.
         #[cfg(not(target_arch = "wasm32"))]
         fn pump(&self, vm: &VirtualMachine, min_pushes: u64) -> PyResult<()> {
@@ -1201,19 +2282,20 @@ mod _pyexpat {
                         continue;
                     }
                     ParserMsg::Finished => {
+                        self.terminal_error_code.store(36, Ordering::SeqCst);
                         self.finished.store(true, Ordering::SeqCst);
                         self.teardown_backend();
                         return Ok(());
                     }
-                    ParserMsg::Error => {
+                    ParserMsg::Error(error) => {
                         self.teardown_backend();
-                        return Ok(());
+                        return Err(self.parse_error(vm, error)?);
                     }
                     ParserMsg::Event(ev) => {
                         *self.current_line.write() = ev.line;
                         *self.current_column.write() = ev.column;
                         *self.current_byte_index.write() = ev.byte_index;
-                        self.dispatch(vm, ev.event)?;
+                        self.dispatch(vm, ev.event, ev.doctype)?;
                     }
                 }
             }
@@ -1238,7 +2320,7 @@ mod _pyexpat {
         /// buffer via `isfinal`, so it never reaches `EndDocument`
         /// prematurely).
         fn feed_sync(&self, vm: &VirtualMachine, chunk: &[u8], isfinal: bool) -> PyResult<()> {
-            let (config, buffer, skip) = {
+            let (config, mapping, buffer, skip) = {
                 let mut guard = self.backend.write();
                 let Some(Backend::Sync(sync)) = guard.as_mut() else {
                     // feed_inner only calls feed_sync once the backend has
@@ -1248,17 +2330,20 @@ mod _pyexpat {
                 sync.buffer.extend_from_slice(chunk);
                 (
                     sync.config.clone(),
+                    sync.mapping.clone(),
                     sync.buffer.clone(),
                     sync.dispatched_events,
                 )
             };
 
-            let tracker = Rc::new(RefCell::new(LineTracker::new()));
+            let mut positions = LineTracker::new();
+            positions.set_encoding(mapping.as_deref());
+            let tracker = Rc::new(RefCell::new(positions));
             let reader = TrackingReader {
                 inner: buffer.as_slice(),
                 tracker: Rc::clone(&tracker),
             };
-            let mut parser = config.create_reader(reader);
+            let mut parser = config.create_reader(MappedReader::new(reader, mapping));
 
             let mut index = 0usize;
             let result = loop {
@@ -1285,12 +2370,13 @@ mod _pyexpat {
                         let pos = parser.position();
                         let byte_index = tracker.borrow_mut().byte_index_for(pos);
                         *self.current_line.write() = pos.row() as i64 + 1;
-                        *self.current_column.write() = pos.column() as i64;
+                        *self.current_column.write() = tracker.borrow().column_for(pos);
                         *self.current_byte_index.write() = byte_index;
                         if this_index < skip {
                             continue;
                         }
-                        if let Err(e) = self.dispatch(vm, event) {
+                        let doctype = Doctype::from_reader(&parser, &event);
+                        if let Err(e) = self.dispatch(vm, event, doctype) {
                             // The handler for `this_index` was invoked (it
                             // raised, but it ran), so don't replay it next
                             // call -- mirrors `Backend::Threaded`, where an
@@ -1300,13 +2386,11 @@ mod _pyexpat {
                             break Err(e);
                         }
                     }
-                    // xml-rs is stricter than libexpat about a document
-                    // prefix that is only well-formed once more bytes
-                    // arrive (or never, if this chunk really is malformed);
-                    // mirrors `ParserMsg::Error`, which is silently
-                    // swallowed for compatibility rather than raising
-                    // `ExpatError`.
-                    Err(_) => break Ok(()),
+                    // A non-final buffer can end in the middle of a token;
+                    // defer only that incomplete-input error until more data
+                    // arrives. Malformed complete input must still fail.
+                    Err(error) if !isfinal && is_incomplete(&error) => break Ok(()),
+                    Err(error) => break Err(self.parse_error(vm, error)?),
                 }
             };
 
@@ -1317,14 +2401,25 @@ mod _pyexpat {
                 }
             }
             if isfinal {
-                // The caller has declared there is no more data coming, so
-                // (whether or not this re-parse actually reached
-                // `EndDocument`) further Parse()/ParseFile() calls become
-                // no-ops, matching libexpat/`Backend::Threaded`.
+                // Remember successful completion separately from errors;
+                // both close this backend, but only success means the parser
+                // should report XML_ERROR_FINISHED on a later call.
+                if result.is_ok() {
+                    self.terminal_error_code.store(36, Ordering::SeqCst);
+                }
                 self.finished.store(true, Ordering::SeqCst);
                 self.teardown_backend();
             }
             result
+        }
+
+        fn check_parse_state(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let code = self.terminal_error_code.load(Ordering::SeqCst);
+            if code != 0 {
+                let (_, description) = super::_errors::ERRORS[code as usize - 1];
+                return Err(self.handler_error(vm, code, description)?);
+            }
+            Ok(())
         }
 
         /// Feed another chunk of the document to the (possibly newly
@@ -1334,7 +2429,13 @@ mod _pyexpat {
         /// `xml.etree.ElementTree` reads and feeds a file 64KB at a time);
         /// see the module doc comment for how each backend stays consistent
         /// across those calls.
-        fn feed(&self, vm: &VirtualMachine, chunk: &[u8], isfinal: bool) -> PyResult<()> {
+        fn feed(
+            &self,
+            vm: &VirtualMachine,
+            chunk: &[u8],
+            isfinal: bool,
+            unicode_input: bool,
+        ) -> PyResult<()> {
             if self.busy.swap(true, Ordering::SeqCst) {
                 // Reentrant call, e.g. a handler calling Parse() on the same
                 // parser. Draining our own channel (Threaded) or re-entering
@@ -1342,23 +2443,179 @@ mod _pyexpat {
                 // corrupt state, so reject it instead, mirroring CPython.
                 return Err(vm.new_runtime_error("Parse() called before Parse() returned"));
             }
-            let result = self.feed_inner(vm, chunk, isfinal);
+            let result = self
+                .feed_inner(vm, chunk, isfinal, unicode_input)
+                .and_then(|()| self.flush_character_buffer(vm));
             self.busy.store(false, Ordering::SeqCst);
             result
         }
 
-        fn feed_inner(&self, vm: &VirtualMachine, chunk: &[u8], isfinal: bool) -> PyResult<()> {
-            if self.finished.load(Ordering::SeqCst) {
-                // The document already ended; further data is ignored, same
-                // as libexpat happily no-oping once XML_Parse has seen EOF.
-                return Ok(());
+        /// Resolve the encoding before starting xml-rs. Non-native encodings
+        /// need a byte map because xml-rs has no unknown-encoding callback.
+        fn resolve_input_encoding(
+            &self,
+            vm: &VirtualMachine,
+            unicode_input: bool,
+        ) -> PyResult<Option<alloc::sync::Arc<SingleByteEncoding>>> {
+            if unicode_input {
+                return Ok(None);
             }
-            {
-                let mut guard = self.backend.write();
-                if guard.is_none() {
-                    *guard = Some(Backend::new(self.create_config()));
+
+            let mut preamble = None;
+            let encoding = if let Some(encoding) = &self.encoding {
+                encoding.clone()
+            } else {
+                let declaration = self.declaration.read();
+                let layout = PreambleLayout::detect(&declaration.bytes);
+                let header = layout.decode(&declaration.bytes);
+                let Some(encoding) = header
+                    .strip_prefix("<?xml")
+                    .and_then(|text| declaration_value(text, "encoding"))
+                else {
+                    return Ok(None);
+                };
+                let name_offset = encoding.as_ptr() as usize - header.as_ptr() as usize;
+                let encoding = encoding.to_owned();
+                preamble = Some((declaration.bytes.len(), header, layout, name_offset));
+                encoding
+            };
+            if native_encoding(&encoding).is_some() {
+                return Ok(None);
+            }
+
+            if let Some((_, header, layout, name_offset)) = &preamble {
+                // A malformed declaration must fail before codec lookup.
+                // This reader validates only the already complete header.
+                if !encoding
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    || !encoding
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                {
+                    self.terminal_error_code.store(30, Ordering::SeqCst);
+                    return Err(self.handler_error(vm, 30, "XML declaration not well-formed")?);
+                }
+                let mut validation = xml::ParserConfig::new()
+                    .override_encoding(Some(xml::Encoding::Utf8))
+                    .ignore_invalid_encoding_declarations(true)
+                    .create_reader(header.as_bytes());
+                let event = match validation.next() {
+                    Ok(event) => event,
+                    Err(error) => return Err(self.parse_error(vm, error)?),
+                };
+                *self.current_byte_index.write() = layout.bom_len as i64;
+                *self.current_line.write() = 1;
+                *self.current_column.write() = i64::from(layout.bom_len > 0);
+                if let Err(error) = self.dispatch(vm, event, None) {
+                    self.terminal_error_code.store(18, Ordering::SeqCst);
+                    return Err(error);
+                }
+                let prefix = &header[..*name_offset];
+                *self.current_byte_index.write() = layout.byte_index(prefix) as i64;
+                let (mut line, mut column, mut previous_cr) =
+                    (1, i64::from(layout.bom_len > 0), false);
+                for character in prefix.chars() {
+                    if character == '\r' || (character == '\n' && !previous_cr) {
+                        line += 1;
+                        column = 0;
+                    } else if character != '\n' {
+                        column += 1;
+                    }
+                    previous_cr = character == '\r';
+                }
+                *self.current_line.write() = line;
+                *self.current_column.write() = column;
+            }
+            match self.encoding_map(&encoding, vm) {
+                Ok(mut map) => {
+                    if let Some((raw_len, header, layout, _)) = preamble {
+                        alloc::sync::Arc::get_mut(&mut map)
+                            .unwrap()
+                            .set_preamble(raw_len, &header, layout);
+                    }
+                    Ok(Some(map))
+                }
+                Err(error) => {
+                    self.terminal_error_code.store(18, Ordering::SeqCst);
+                    Err(error)
                 }
             }
+        }
+
+        fn feed_inner(
+            &self,
+            vm: &VirtualMachine,
+            chunk: &[u8],
+            isfinal: bool,
+            unicode_input: bool,
+        ) -> PyResult<()> {
+            if let Some(entity) = &self.external_entity {
+                // xml-rs only parses complete documents. In particular, an
+                // external DTD is not a document, and a general external
+                // entity can contain multiple top-level nodes and uses the
+                // namespace/entity context supplied by the parent. Keep
+                // construction and inherited configuration available, but
+                // never silently treat those inputs as ordinary documents.
+                let kind = if entity.context.is_none() {
+                    "external DTD"
+                } else {
+                    "external entity fragment"
+                };
+                let encoding = if entity.encoding.is_some() {
+                    " with an explicit encoding"
+                } else {
+                    ""
+                };
+                return Err(vm.new_not_implemented_error(format!(
+                    "{kind} parsing{encoding} is not supported by the xml-rs backend"
+                )));
+            }
+            self.started.store(true, Ordering::Relaxed);
+            self.check_parse_state(vm)?;
+            self.declaration.write().record(chunk);
+            if self.finished.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let mut input = Cow::Borrowed(chunk);
+            if self.backend.read().is_none() {
+                let unicode_input = *self.input_unicode.write().get_or_insert(unicode_input);
+                // Retain a split declaration until its encoding can be resolved.
+                // For documents without a declaration, the prefix detector stops
+                // after enough bytes to distinguish it (including UTF-16).
+                let mut initial = self.initial_bytes.write();
+                if !initial.is_empty() {
+                    initial.extend_from_slice(chunk);
+                    input = Cow::Owned(core::mem::take(&mut *initial));
+                }
+                if !unicode_input
+                    && self.encoding.is_none()
+                    && !self.declaration.read().complete
+                    && !isfinal
+                {
+                    initial.extend_from_slice(&input);
+                    return Ok(());
+                }
+                // Drop every parser lock before invoking a user-registered codec.
+                drop(initial);
+                let mapping = self.resolve_input_encoding(vm, unicode_input)?;
+                let sniffed = match input.as_ref() {
+                    [0, _, ..] => Some(xml::Encoding::Utf16Be),
+                    [_, 0, ..] => Some(xml::Encoding::Utf16Le),
+                    _ => None,
+                };
+                let config = self.create_config(unicode_input, sniffed);
+                let config = if mapping.is_some() {
+                    config
+                        .override_encoding(Some(xml::Encoding::Utf8))
+                        .ignore_invalid_encoding_declarations(true)
+                } else {
+                    config
+                };
+                *self.backend.write() = Some(Backend::new(config, mapping));
+            }
+            let chunk = input.as_ref();
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let is_threaded = matches!(*self.backend.read(), Some(Backend::Threaded(_)));
@@ -1408,18 +2665,27 @@ mod _pyexpat {
             vm: &VirtualMachine,
         ) -> PyResult<i32> {
             let bytes = data.borrow_bytes().to_vec();
-            zelf.feed(vm, &bytes, isfinal.unwrap_or(false))?;
+            zelf.feed(
+                vm,
+                &bytes,
+                isfinal.unwrap_or(false),
+                matches!(data, ArgStrOrBytesLike::Str(_)),
+            )?;
             Ok(1)
         }
 
         #[pymethod(name = "ParseFile")]
         fn parse_file(zelf: &Py<Self>, file: PyObjectRef, vm: &VirtualMachine) -> PyResult<i32> {
-            let read_res = vm.call_method(&file, "read", ())?;
+            let read = vm
+                .get_attribute_opt(&file, "read")?
+                .ok_or_else(|| vm.new_type_error("argument must have 'read' attribute"))?;
+            zelf.check_parse_state(vm)?;
+            let read_res = read.call((), vm)?;
             let bytes_like = ArgBytesLike::try_from_object(vm, read_res)?;
             let buf = bytes_like.borrow_buf().to_vec();
             // `file.read()` with no argument reads to EOF, so this chunk is
             // always the last one.
-            zelf.feed(vm, &buf, true)?;
+            zelf.feed(vm, &buf, true, false)?;
             Ok(1)
         }
     }
@@ -1427,11 +2693,39 @@ mod _pyexpat {
     #[derive(FromArgs)]
     struct ParserCreateArgs {
         #[pyarg(any, optional)]
-        encoding: Option<PyStrRef>,
+        encoding: Option<PyObjectRef>,
         #[pyarg(any, optional)]
-        namespace_separator: Option<PyUtf8StrRef>,
+        namespace_separator: Option<PyObjectRef>,
         #[pyarg(any, optional)]
         intern: OptionalOption<PyObjectRef>,
+    }
+
+    fn parser_create_string_arg(
+        value: Option<PyObjectRef>,
+        name: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyUtf8StrRef>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let text = value.downcast::<PyStr>().map_err(|value| {
+            let actual = {
+                let actual = value.class().slot_name();
+                let mut end = actual.len().min(50);
+                while !actual.is_char_boundary(end) {
+                    end -= 1;
+                }
+                actual[..end].to_owned()
+            };
+            vm.new_type_error(format!(
+                "ParserCreate() argument '{name}' must be str or None, not {actual}"
+            ))
+        })?;
+        let text = text.try_into_utf8(vm)?;
+        if text.as_str().contains('\0') {
+            return Err(vm.new_value_error("embedded null character"));
+        }
+        Ok(Some(text))
     }
 
     #[pyfunction(name = "ParserCreate")]
@@ -1439,23 +2733,31 @@ mod _pyexpat {
         args: ParserCreateArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyExpatLikeXmlParserRef> {
-        // Validate namespace_separator: must be at most one character
-        let ns_sep = match args.namespace_separator {
-            Some(ref s) => {
-                if s.as_str().chars().count() > 1 {
-                    return Err(vm.new_value_error(
-                        "namespace_separator must be at most one character, omitted, or None",
-                    ));
-                }
-                Some(s.as_str().to_owned())
-            }
-            None => None,
-        };
+        // Clinic converts both strings before the implementation validates
+        // the separator and the intern dictionary.
+        let encoding = parser_create_string_arg(args.encoding, "encoding", vm)?;
+        let ns_sep = parser_create_string_arg(args.namespace_separator, "namespace_separator", vm)?;
+        if ns_sep.as_ref().is_some_and(|sep| sep.as_str().len() > 1) {
+            return Err(vm.new_value_error(
+                "namespace_separator must be at most one character, omitted, or None",
+            ));
+        }
+        if let OptionalArg::Present(Some(ref intern)) = args.intern
+            && intern
+                .downcast_ref::<crate::vm::builtins::PyDict>()
+                .is_none()
+        {
+            return Err(vm.new_type_error("intern must be a dictionary"));
+        }
 
-        // encoding parameter is currently not used (xml-rs handles encoding from XML declaration)
-        let _ = args.encoding;
-
-        Ok(PyExpatLikeXmlParser::new(ns_sep, args.intern, vm))
+        Ok(PyExpatLikeXmlParser::new(
+            encoding.map(|encoding| encoding.as_str().to_owned()),
+            ns_sep.map(|sep| sep.as_str().to_owned()),
+            args.intern,
+            None,
+            None,
+            vm,
+        ))
     }
 
     // TODO: Tie this exception to the module's state.
@@ -1473,5 +2775,130 @@ mod _pyexpat {
 #[pymodule(name = "model")]
 mod _model {}
 
-#[pymodule(name = "errors")]
-mod _errors {}
+#[pymodule(name = "pyexpat.errors")]
+mod _errors {
+    use crate::vm::{Py, PyResult, VirtualMachine, builtins::PyModule, extend_module};
+
+    // CPython 3.15 Modules/pyexpat.c error_info_of; code zero has no message.
+    pub(super) const ERRORS: &[(&str, &str)] = &[
+        ("XML_ERROR_NO_MEMORY", "out of memory"),
+        ("XML_ERROR_SYNTAX", "syntax error"),
+        ("XML_ERROR_NO_ELEMENTS", "no element found"),
+        ("XML_ERROR_INVALID_TOKEN", "not well-formed (invalid token)"),
+        ("XML_ERROR_UNCLOSED_TOKEN", "unclosed token"),
+        ("XML_ERROR_PARTIAL_CHAR", "partial character"),
+        ("XML_ERROR_TAG_MISMATCH", "mismatched tag"),
+        ("XML_ERROR_DUPLICATE_ATTRIBUTE", "duplicate attribute"),
+        (
+            "XML_ERROR_JUNK_AFTER_DOC_ELEMENT",
+            "junk after document element",
+        ),
+        (
+            "XML_ERROR_PARAM_ENTITY_REF",
+            "illegal parameter entity reference",
+        ),
+        ("XML_ERROR_UNDEFINED_ENTITY", "undefined entity"),
+        (
+            "XML_ERROR_RECURSIVE_ENTITY_REF",
+            "recursive entity reference",
+        ),
+        ("XML_ERROR_ASYNC_ENTITY", "asynchronous entity"),
+        (
+            "XML_ERROR_BAD_CHAR_REF",
+            "reference to invalid character number",
+        ),
+        ("XML_ERROR_BINARY_ENTITY_REF", "reference to binary entity"),
+        (
+            "XML_ERROR_ATTRIBUTE_EXTERNAL_ENTITY_REF",
+            "reference to external entity in attribute",
+        ),
+        (
+            "XML_ERROR_MISPLACED_XML_PI",
+            "XML or text declaration not at start of entity",
+        ),
+        ("XML_ERROR_UNKNOWN_ENCODING", "unknown encoding"),
+        (
+            "XML_ERROR_INCORRECT_ENCODING",
+            "encoding specified in XML declaration is incorrect",
+        ),
+        ("XML_ERROR_UNCLOSED_CDATA_SECTION", "unclosed CDATA section"),
+        (
+            "XML_ERROR_EXTERNAL_ENTITY_HANDLING",
+            "error in processing external entity reference",
+        ),
+        ("XML_ERROR_NOT_STANDALONE", "document is not standalone"),
+        (
+            "XML_ERROR_UNEXPECTED_STATE",
+            "unexpected parser state - please send a bug report",
+        ),
+        (
+            "XML_ERROR_ENTITY_DECLARED_IN_PE",
+            "entity declared in parameter entity",
+        ),
+        (
+            "XML_ERROR_FEATURE_REQUIRES_XML_DTD",
+            "requested feature requires XML_DTD support in Expat",
+        ),
+        (
+            "XML_ERROR_CANT_CHANGE_FEATURE_ONCE_PARSING",
+            "cannot change setting once parsing has begun",
+        ),
+        ("XML_ERROR_UNBOUND_PREFIX", "unbound prefix"),
+        ("XML_ERROR_UNDECLARING_PREFIX", "must not undeclare prefix"),
+        (
+            "XML_ERROR_INCOMPLETE_PE",
+            "incomplete markup in parameter entity",
+        ),
+        ("XML_ERROR_XML_DECL", "XML declaration not well-formed"),
+        ("XML_ERROR_TEXT_DECL", "text declaration not well-formed"),
+        ("XML_ERROR_PUBLICID", "illegal character(s) in public id"),
+        ("XML_ERROR_SUSPENDED", "parser suspended"),
+        ("XML_ERROR_NOT_SUSPENDED", "parser not suspended"),
+        ("XML_ERROR_ABORTED", "parsing aborted"),
+        ("XML_ERROR_FINISHED", "parsing finished"),
+        (
+            "XML_ERROR_SUSPEND_PE",
+            "cannot suspend in external parameter entity",
+        ),
+        (
+            "XML_ERROR_RESERVED_PREFIX_XML",
+            "reserved prefix (xml) must not be undeclared or bound to another namespace name",
+        ),
+        (
+            "XML_ERROR_RESERVED_PREFIX_XMLNS",
+            "reserved prefix (xmlns) must not be declared or undeclared",
+        ),
+        (
+            "XML_ERROR_RESERVED_NAMESPACE_URI",
+            "prefix must not be bound to one of the reserved namespace names",
+        ),
+        ("XML_ERROR_INVALID_ARGUMENT", "invalid argument"),
+        (
+            "XML_ERROR_NO_BUFFER",
+            "a successful prior call to function XML_GetBuffer is required",
+        ),
+        (
+            "XML_ERROR_AMPLIFICATION_LIMIT_BREACH",
+            "limit on input amplification factor (from DTD and entities) breached",
+        ),
+        ("XML_ERROR_NOT_STARTED", "parser not started"),
+    ];
+
+    pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
+        __module_exec(vm, module);
+        let codes = vm.ctx.new_dict();
+        let messages = vm.ctx.new_dict();
+        for (index, &(name, message)) in ERRORS.iter().enumerate() {
+            let code = vm.ctx.new_int(index + 1);
+            module.set_attr(name, vm.ctx.new_str(message), vm)?;
+            codes.set_item(message, code.into(), vm)?;
+            messages.set_item(&(index + 1), vm.ctx.new_str(message).into(), vm)?;
+        }
+        extend_module!(vm, module, {
+            "__doc__" => vm.ctx.new_str("Constants used to describe error conditions."),
+            "codes" => codes,
+            "messages" => messages,
+        });
+        Ok(())
+    }
+}

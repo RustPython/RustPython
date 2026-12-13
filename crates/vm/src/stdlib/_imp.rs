@@ -199,7 +199,7 @@ fn find_frozen(name: &str, vm: &VirtualMachine) -> Result<FrozenModule, FrozenEr
 #[pymodule(with(lock, resources::resources))]
 mod _imp {
     use crate::{
-        AsObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult, VirtualMachine,
+        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult, VirtualMachine,
         builtins::{
             PyBytesRef, PyCode, PyDict, PyImportError, PyMemoryView, PyModule, PyStrRef,
             PyUtf8StrRef,
@@ -241,7 +241,7 @@ mod _imp {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         crate::lazy_import::clear_submodule(&name, false, vm)?;
-        vm.state.lazy_imports.modules.discard(name.into(), vm)
+        vm.state.lazy_imports.discard_module(name, vm)
     }
 
     #[pyfunction]
@@ -295,7 +295,27 @@ mod _imp {
             return Err(exc.upcast());
         }
 
-        let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+        // CPython reloads core extensions from per-interpreter initialization
+        // snapshots, using the original registry even if sys.modules is rebound.
+        if let Some(snapshot) = match name_str {
+            "sys" => vm.state.sysdict_copy.get(),
+            "builtins" => vm.state.builtins_copy.get(),
+            _ => None,
+        } {
+            if !vm.state.is_main_interpreter()
+                && vm.state.feature_flags.check_multi_interp_extensions
+            {
+                return Err(vm.new_import_error(
+                    format!("module {name_str} does not support loading in subinterpreters"),
+                    name.clone(),
+                ));
+            }
+            let module = crate::import::add_module(vm, name_str)?;
+            module.dict().merge_dict(snapshot, true, vm)?;
+            return Ok(module.into());
+        }
+
+        let sys_modules = vm.sys_modules();
         // Only registered builtins (or the two core modules) may use this cache.
         if let Ok(module) = sys_modules.get_item(&*name, vm) {
             return Ok(module);
@@ -313,7 +333,7 @@ mod _imp {
 
             // Initialize module dict and methods
             // Corresponds to PyModule_FromDefAndSpec: md_def, _add_methods_to_object, PyModule_SetDocString
-            PyModule::__init_dict_from_def(vm, &module);
+            PyModule::__init_dict_from_def(vm, &module)?;
             module.__init_methods(vm)?;
 
             // Add to sys.modules BEFORE exec (critical for circular import handling)
@@ -335,7 +355,8 @@ mod _imp {
         #[pyarg(positional)]
         spec: PyObjectRef,
         #[pyarg(positional, optional)]
-        _file: crate::function::OptionalArg<PyObjectRef>,
+        #[allow(dead_code)]
+        file: crate::function::OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
@@ -355,7 +376,7 @@ mod _imp {
             return Err(vm.new_value_error("embedded null character".to_owned()));
         }
 
-        let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+        let sys_modules = vm.sys_modules();
         if let Ok(module) = sys_modules.get_item(&*name, vm) {
             return Ok(module);
         }
@@ -403,12 +424,12 @@ mod _imp {
     }
 
     #[pyfunction]
-    fn exec_dynamic(_module: PyRef<PyModule>) -> i32 {
+    fn exec_dynamic(_imp: &Py<PyModule>, _mod: PyRef<PyModule>) -> i32 {
         0
     }
 
     #[pyfunction]
-    fn exec_builtin(_mod: PyRef<PyModule>) -> i32 {
+    fn exec_builtin(_imp: &Py<PyModule>, _mod: PyRef<PyModule>) -> i32 {
         // For multi-phase init modules, exec is already called in create_builtin
         0
     }
@@ -555,7 +576,7 @@ fn update_code_filenames(
     new_name: &'static PyStrInterned,
 ) {
     let current = code.source_path();
-    if !core::ptr::eq(current, old_name) && current.as_str() != old_name.as_str() {
+    if !core::ptr::eq(current, old_name) && current.as_wtf8() != old_name.as_wtf8() {
         return;
     }
     code.set_source_path(new_name);

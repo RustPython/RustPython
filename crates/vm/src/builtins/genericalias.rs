@@ -1,3 +1,4 @@
+use rustpython_common::wtf8::wtf8_concat;
 // spell-checker:ignore iparam gaiterobject
 use crate::common::lock::{LazyLock, PyMutex};
 
@@ -5,15 +6,16 @@ use super::type_;
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
     VirtualMachine, atomic_func,
-    builtins::{PyList, PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef},
+    builtins::{PyList, PyListRef, PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef},
     class::{PyClassDef, PyClassImpl},
-    common::hash,
+    common::{hash, wtf8::Wtf8Buf},
     convert::ToPyObject,
-    function::{FuncArgs, PyComparisonValue},
+    function::{Either, FuncArgs, PyArithmeticValue, PyComparisonValue},
     protocol::{PyMappingMethods, PyNumberMethods},
+    stdlib::_typing::typing_type_repr,
     types::{
-        AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, Hashable, IterNext,
-        Iterable, PyComparisonOp, Representable,
+        AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, IterNext, Iterable,
+        PyComparisonOp,
     },
 };
 use alloc::fmt;
@@ -34,7 +36,7 @@ static ATTR_EXCEPTIONS: [&str; 9] = [
 // Attributes that are blocked from being looked up on __origin__
 static ATTR_BLOCKED: [&str; 3] = ["__bases__", "__copy__", "__deepcopy__"];
 
-#[pyclass(module = "types", name = "GenericAlias")]
+#[pyclass(module = "types", name = "GenericAlias", traverse)]
 pub struct PyGenericAlias {
     #[pymember(name = "__origin__")]
     origin: PyObjectRef,
@@ -42,6 +44,7 @@ pub struct PyGenericAlias {
     args: PyTupleRef,
     parameters: PyMutex<Option<PyTupleRef>>,
     #[pymember(name = "__unpacked__")]
+    #[pytraverse(skip)]
     starred: bool, // for __unpacked__ attribute
 }
 
@@ -133,43 +136,13 @@ impl PyGenericAlias {
         cached_parameters(&self.parameters, &self.args, vm)
     }
 
-    fn repr(&self, vm: &VirtualMachine) -> PyResult<String> {
-        fn repr_item(obj: &PyObject, vm: &VirtualMachine) -> PyResult<String> {
-            if obj.is(&vm.ctx.ellipsis) {
-                return Ok("...".to_string());
-            }
-
-            if vm
-                .get_attribute_opt(obj, identifier!(vm, __origin__))?
-                .is_some()
-                && vm
-                    .get_attribute_opt(obj, identifier!(vm, __args__))?
-                    .is_some()
-            {
-                return Ok(obj.repr(vm)?.to_string());
-            }
-
-            match (
-                vm.get_attribute_opt(obj, identifier!(vm, __qualname__))?
-                    .and_then(|o| o.downcast_ref::<PyStr>().map(|n| n.to_string())),
-                vm.get_attribute_opt(obj, identifier!(vm, __module__))?
-                    .and_then(|o| o.downcast_ref::<PyStr>().map(|m| m.to_string())),
-            ) {
-                (None, _) | (_, None) => Ok(obj.repr(vm)?.to_string()),
-                (Some(qualname), Some(module)) => Ok(if module == "builtins" {
-                    qualname
-                } else {
-                    format!("{module}.{qualname}")
-                }),
-            }
-        }
-
-        fn repr_arg(obj: &PyObject, vm: &VirtualMachine) -> PyResult<String> {
-            // ParamSpec args can be lists - format their items with repr_item
+    fn repr(&self, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        fn repr_arg(repr: &mut Wtf8Buf, obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            // ParamSpec args can be lists - format their items as types.
             if obj.class().is(vm.ctx.types.list_type) {
                 let list = obj.downcast_ref::<crate::builtins::PyList>().unwrap();
                 let len = list.borrow_vec().len();
-                let mut parts = Vec::with_capacity(len);
+                repr.push_str("[");
                 // Use indexed access so list mutation during repr causes IndexError
                 for i in 0..len {
                     let item = list
@@ -177,42 +150,41 @@ impl PyGenericAlias {
                         .get(i)
                         .cloned()
                         .ok_or_else(|| vm.new_index_error("list index out of range"))?;
-                    parts.push(repr_item(&item, vm)?);
+                    if i > 0 {
+                        repr.push_str(", ");
+                    }
+                    typing_type_repr(repr, &item, vm)?;
                 }
-                Ok(format!("[{}]", parts.join(", ")))
+                repr.push_str("]");
+                Ok(())
             } else {
-                repr_item(obj, vm)
+                typing_type_repr(repr, obj, vm)
             }
         }
 
-        let repr_str = format!(
-            "{}[{}]",
-            repr_item(&self.origin, vm)?,
-            if self.args.as_slice().is_empty() {
-                "()".to_owned()
-            } else {
-                self.args
-                    .as_slice()
-                    .iter()
-                    .map(|o| repr_arg(o, vm))
-                    .collect::<PyResult<Vec<_>>>()?
-                    .join(", ")
-            }
-        );
-
         // Add * prefix if this is a starred GenericAlias
-        Ok(if self.starred {
-            format!("*{repr_str}")
+        let mut repr = Wtf8Buf::from(if self.starred { "*" } else { "" });
+        typing_type_repr(&mut repr, &self.origin, vm)?;
+        repr.push_str("[");
+        if self.args.as_slice().is_empty() {
+            repr.push_str("()");
         } else {
-            repr_str
-        })
+            for (i, arg) in self.args.as_slice().iter().enumerate() {
+                if i > 0 {
+                    repr.push_str(", ");
+                }
+                repr_arg(&mut repr, arg, vm)?;
+            }
+        }
+        repr.push_str("]");
+        Ok(repr)
     }
 
     fn __getitem__(zelf: &Py<Self>, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         let parameters = zelf.parameters(vm)?;
         let new_args = subs_parameters(zelf.as_object(), &zelf.args, &parameters, needle, vm)?;
 
-        Ok(Self::new(zelf.origin.clone(), new_args, false, vm)?.into_pyobject(vm))
+        Ok(Self::new(zelf.origin.clone(), new_args, zelf.starred, vm)?.into_pyobject(vm))
     }
 
     fn __ror__(zelf: PyObjectRef, other: PyObjectRef, vm: &VirtualMachine) -> PyResult {
@@ -232,13 +204,32 @@ impl PyGenericAlias {
         Comparable,
         Constructor,
         GetAttr,
-        Hashable,
-        Iterable,
-        Representable
+        Iterable
     ),
     flags(BASETYPE, HAS_WEAKREF)
 )]
 impl Py<PyGenericAlias> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAlias>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.origin.hash(vm)? ^ zelf.args.as_object().hash(vm)?)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAlias>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyGenericAlias::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __parameters__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         self.parameters(vm)
@@ -254,12 +245,12 @@ impl Py<PyGenericAlias> {
     }
 
     #[pymethod]
-    fn __dir__(&self, vm: &VirtualMachine) -> PyResult<PyList> {
+    fn __dir__(&self, vm: &VirtualMachine) -> PyResult<PyListRef> {
         let dir = vm.dir(Some(self.origin.clone()))?;
         for exc in &ATTR_EXCEPTIONS {
             let exc_obj = (*exc).to_pyobject(vm);
             if !dir.__contains__(&exc_obj, vm)? {
-                dir.append((*exc).to_pyobject(vm));
+                dir.append(exc_obj, vm)?;
             }
         }
         Ok(dir)
@@ -283,7 +274,7 @@ impl Py<PyGenericAlias> {
         } else {
             Ok(PyTuple::new_ref(
                 vec![
-                    vm.ctx.types.generic_alias_type.to_owned().into(),
+                    zelf.class().to_owned().into(),
                     PyTuple::new_ref(vec![zelf.origin.clone(), zelf.args.clone().into()], &vm.ctx)
                         .into(),
                 ],
@@ -328,10 +319,9 @@ pub(crate) fn cached_parameters(
     // Attribute lookup can re-enter this alias or union. Compute without the
     // lock, then replace even a cache populated by the re-entrant lookup.
     let parameters = make_parameters(args, vm);
-    let previous = core::mem::replace(&mut *cache.lock(), parameters.as_ref().ok().cloned());
+    let _previous = core::mem::replace(&mut *cache.lock(), parameters.as_ref().ok().cloned());
     // A failed outer lookup clears the cache populated by a nested lookup too.
     // Cached parameters can own objects with Python finalizers.
-    drop(previous);
     parameters
 }
 
@@ -607,8 +597,11 @@ pub(crate) fn subs_parameters(
                 Err(_) => {
                     let arg_type = arg.class().fully_qualified_name(vm)?;
                     let substituted_type = substituted_arg.class().fully_qualified_name(vm)?;
-                    return Err(vm.new_type_error(format!(
-                        "expected __typing_subst__ of {arg_type} objects to return a tuple, not {substituted_type}",
+                    return Err(vm.new_type_error(wtf8_concat!(
+                        "expected __typing_subst__ of ",
+                        arg_type,
+                        " objects to return a tuple, not ",
+                        substituted_type
                     )));
                 }
             };
@@ -662,34 +655,51 @@ impl Callable for PyGenericAlias {
 }
 
 impl Comparable for PyGenericAlias {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        if !matches!(op, PyComparisonOp::Eq | PyComparisonOp::Ne) {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        }
+        let (Some(zelf), Some(other)) = (zelf.downcast_ref::<Self>(), other.downcast_ref::<Self>())
+        else {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        };
+        let equal = if zelf.starred != other.starred
+            || !zelf
+                .origin
+                .rich_compare_bool(&other.origin, PyComparisonOp::Eq, vm)?
+        {
+            vm.ctx.new_bool(false).into()
+        } else {
+            // Tuple subclasses can return a non-bool result from equality.
+            zelf.args
+                .as_object()
+                .rich_compare(other.args.as_object(), PyComparisonOp::Eq, vm)?
+        };
+        if op == PyComparisonOp::Ne {
+            // ga_richcompare negates identity with True, without truth conversion.
+            Ok(Either::B((!equal.is(&vm.ctx.true_value)).into()))
+        } else {
+            Ok(Either::A(equal))
+        }
+    }
+
     fn cmp(
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
         vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            let other = class_or_notimplemented!(Self, other);
-            if zelf.starred != other.starred {
-                return Ok(PyComparisonValue::Implemented(false));
-            }
-            Ok(PyComparisonValue::Implemented(
-                zelf.origin
-                    .rich_compare_bool(&other.origin, PyComparisonOp::Eq, vm)?
-                    && zelf.args.as_object().rich_compare_bool(
-                        other.args.as_object(),
-                        PyComparisonOp::Eq,
-                        vm,
-                    )?,
-            ))
-        })
-    }
-}
-
-impl Hashable for PyGenericAlias {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(zelf.origin.hash(vm)? ^ zelf.args.as_object().hash(vm)?)
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
     }
 }
 
@@ -710,9 +720,9 @@ impl GetAttr for PyGenericAlias {
     }
 }
 
-impl Representable for PyGenericAlias {
+impl PyGenericAlias {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         zelf.repr(vm)
     }
 }
@@ -727,14 +737,26 @@ impl Iterable for PyGenericAlias {
 }
 
 // gaiterobject - yields one starred GenericAlias then exhausts
-#[pyclass(module = "types", name = "generic_alias_iterator")]
+#[pyclass(module = "types", name = "generic_alias_iterator", traverse)]
 #[derive(Debug, PyPayload)]
 pub(crate) struct PyGenericAliasIterator {
     obj: crate::common::lock::PyMutex<Option<PyObjectRef>>,
 }
 
-#[pyclass(with(Representable, Iterable, IterNext))]
+#[pyclass(with(Iterable, IterNext))]
 impl Py<PyGenericAliasIterator> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyGenericAliasIterator>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyGenericAliasIterator::repr_str(zelf, vm)))
+    }
+
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let iter_fn = vm.builtins.get_attr("iter", vm)?;
@@ -751,9 +773,9 @@ impl Py<PyGenericAliasIterator> {
     }
 }
 
-impl Representable for PyGenericAliasIterator {
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok("<generic_alias_iterator>".to_owned())
+impl PyGenericAliasIterator {
+    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        "<generic_alias_iterator>".to_owned()
     }
 }
 
@@ -766,11 +788,13 @@ impl Iterable for PyGenericAliasIterator {
 impl crate::types::IterNext for PyGenericAliasIterator {
     fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<crate::protocol::PyIterReturn> {
         use crate::protocol::PyIterReturn;
-        let mut guard = zelf.obj.lock();
-        let obj = match guard.take() {
+        let obj = zelf.obj.lock().take();
+        let obj = match obj {
             Some(obj) => obj,
             None => return Ok(PyIterReturn::StopIteration(None)),
         };
+        // The consumed alias may run a subclass finalizer that re-enters us.
+        // Keep it alive through result construction, without holding the lock.
         // Create a starred GenericAlias from the original
         let alias = obj
             .downcast_ref::<PyGenericAlias>()

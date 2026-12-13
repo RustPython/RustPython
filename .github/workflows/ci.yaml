@@ -79,6 +79,9 @@ jobs:
             ':benches/**' \
             ':example_projects/**' \
             ':extra_tests/snippets/**' \
+            ':extra_tests/test_snippets.py' \
+            ':extra_tests/rustpython_wasi.sh' \
+            ':extra_tests/requirements.txt' \
             ':.github/workflows/ci.yaml' \
           ; then
               echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -227,7 +230,7 @@ jobs:
     # renames the check and drops it from the required list.
     name: Run rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 50
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-2025]
@@ -320,6 +323,10 @@ jobs:
           cargo check --locked -p rustpython-stdlib --no-default-features --features compiler
           cargo build --locked --no-default-features --features stdlib,importlib,stdio,encodings,freeze-stdlib
 
+      - name: Test FileIO without other host modules
+        if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
+        run: cargo test --locked -p rustpython-vm --no-default-features --features compiler,host_io --test host_io
+
       - name: sandbox smoke test
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
@@ -349,21 +356,22 @@ jobs:
 
       - name: Build example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
+        # Keep the examples standalone but reuse compatible artifacts in the CI cache.
         run: |
-          cargo build --manifest-path example_projects/barebone/Cargo.toml
-          cargo build --manifest-path example_projects/frozen_stdlib/Cargo.toml
+          cargo build --target-dir target --manifest-path example_projects/barebone/Cargo.toml
+          cargo build --target-dir target --manifest-path example_projects/frozen_stdlib/Cargo.toml
 
       - name: Run example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
-          example_projects/barebone/target/debug/example-barebone
-          example_projects/frozen_stdlib/target/debug/example_frozen_stdlib
+          target/debug/example-barebone
+          target/debug/example_frozen_stdlib
 
       - name: Build rustpython for update_lib tests
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: cargo build --locked
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: env.RUN_RUST_TESTS != 'true' && env.RUN_UPDATE_LIB_TESTS == 'true' && runner.os == 'Linux'
         with:
           python-version-file: .python-version
@@ -421,9 +429,7 @@ jobs:
           dependencies:
             gcc-mingw-w64-x86-64: true
         - os: macos-latest
-          target: aarch64-apple-ios
-        - os: macos-latest
-          target: x86_64-apple-darwin
+          target: aarch64-apple-ios x86_64-apple-darwin
       fail-fast: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -492,11 +498,24 @@ jobs:
       #     args: --ignore-rust-version
 
       - name: Check compilation with threading
-        run: cargo check --locked --target "${{ matrix.target }}" ${{ env.CARGO_ARGS_NO_SSL }} --features threading
+        run: |
+          read -ra targets <<< "$TARGETS"
+          cargo check --locked "${targets[@]/#/--target=}" ${{ env.CARGO_ARGS_NO_SSL }} --features threading
+        env:
+          TARGETS: ${{ matrix.target }}
+
+      # `cargo check` does not link, so it cannot catch an undefined symbol.
+      - name: Link the wasm32-wasip2 build
+        if: ${{ matrix.target == 'wasm32-wasip2' }}
+        run: cargo build --locked --target wasm32-wasip2 --no-default-features --features freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0
 
       - name: Check compilation with ssl
         if: ${{ !matrix.skip_ssl }}
-        run: cargo check --locked --target "${{ matrix.target }}" ${{ env.CARGO_ARGS }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          cargo check --locked "${targets[@]/#/--target=}" ${{ env.CARGO_ARGS }}
+        env:
+          TARGETS: ${{ matrix.target }}
 
   snippets_cpython:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip:ci') }}
@@ -571,7 +590,7 @@ jobs:
         # Windows runners randomly crashes, https://github.com/actions/cache/issues/1754
         continue-on-error: true
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
 
       - name: Install macOS dependencies
         uses: ./.github/actions/install-macos-deps
@@ -580,7 +599,16 @@ jobs:
 
       # Keep features in sync with update-caches.yml CARGO_ARGS.
       - name: build rustpython
-        run: cargo build --locked --release --verbose --features=threading,jit ${{ env.CARGO_ARGS }}
+        run: cargo build --locked --release --verbose --features=threading,jit,capi ${{ env.CARGO_ARGS }}
+
+      - name: Stage the Windows venv console launcher
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p rustpython-venvlauncher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force Lib/venv/scripts/nt | Out-Null
+          Copy-Item target/release/venvlaunchert.exe Lib/venv/scripts/nt/venvlaunchert.exe
 
       - name: run snippets
         run: python -m pip install -r requirements.txt && pytest -v
@@ -667,7 +695,7 @@ jobs:
 
       - name: Check whats_left is not broken
         shell: bash
-        run: python -I scripts/whats_left.py --rustpython target/release/rustpython
+        run: python -I scripts/whats_left.py --signature --rustpython target/release/rustpython
 
   clippy:
     # Named after the matrix entry rather than left to be named for it: a
@@ -762,7 +790,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-shear
           fallback: none
@@ -784,17 +812,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
       - name: actionlint
-        uses: reviewdog/action-actionlint@419a49378266e892f40c773b4f2fc6de9aa87499 # v1.80.4
+        uses: reviewdog/action-actionlint@ae857e78c1b42b3d0a49637181b09d3d56d402b4 # v1.84.1
 
       - name: zizmor
-        uses: zizmorcore/zizmor-action@85b2b9fb8e3325e7a23d7d0a9d7ba5ae0f999e3e # v0.7.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
 
       - name: restore prek cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -804,7 +832,7 @@ jobs:
 
       - name: install prek
         id: prek
-        uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           cache: false
           show-verbose-logs: false
@@ -839,7 +867,7 @@ jobs:
 
       - name: reviewdog
         if: ${{ !cancelled() }}
-        uses: reviewdog/action-suggester@ac5ce6d94e35c00530447dc63c271e38e4fd36c6 # v1.26.3
+        uses: reviewdog/action-suggester@fd22a83b1ebc13fd8aee5d57b06793fce6f20fb9 # v1.27.1
         with:
           level: warning
           fail_level: error
@@ -944,7 +972,7 @@ jobs:
           mkdir geckodriver
           tar -xzf geckodriver-v0.36.0-linux64.tar.gz -C geckodriver
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
 
       - run: python -m pip install -r requirements.txt
         working-directory: ./wasm/tests
@@ -978,24 +1006,33 @@ jobs:
           NODE_OPTIONS: "--openssl-legacy-provider"
         working-directory: ./wasm/demo
 
-      - uses: mwilliamson/setup-wabt-action@427f2fdd70bc4dbc2e53c2eb4f19f66162d71bd2 # v4.0.0
-        with:
-          wabt-version: "1.0.36"
-
       - name: Build wasm32-unknown without js
         working-directory: example_projects/wasm32_without_js/rustpython-without-js
         run: cargo build
 
       - name: Build wasm-runtime
-        run: cargo build --release --manifest-path example_projects/wasm32_without_js/wasm-runtime/Cargo.toml
+        run: cargo build --locked --release --manifest-path example_projects/wasm32_without_js/wasm-runtime/Cargo.toml
 
       - name: Check wasm32-unknown without js
         working-directory: example_projects/wasm32_without_js
         run: |
-          if wasm-objdump -xj Import rustpython-without-js/target/wasm32-unknown-unknown/debug/rustpython_without_js.wasm; then
-            echo "ERROR: wasm32-unknown module expects imports from the host environment" >&2
-          fi
-          wasm-runtime/target/release/wasm-runtime rustpython-without-js/target/wasm32-unknown-unknown/debug/rustpython_without_js.wasm
+          python3 test_runtime.py -v \
+            --runtime wasm-runtime/target/release/wasm-runtime \
+            --module rustpython-without-js/target/wasm32-unknown-unknown/debug/rustpython_without_js.wasm
+
+      - name: Test WASI host runner
+        run: cargo test --locked --release --manifest-path example_projects/wasm32_without_js/wasm-runtime/Cargo.toml
+
+      - name: Build wasm32-unknown with host-io
+        working-directory: example_projects/wasm32_without_js/rustpython-without-js
+        run: cargo build --features host-io
+
+      - name: Check WASI FileIO contract
+        working-directory: example_projects/wasm32_without_js
+        run: |
+          python3 test_wasi_fs.py -v \
+            --runtime wasm-runtime/target/release/wasm-runtime \
+            --module rustpython-without-js/target/wasm32-unknown-unknown/debug/rustpython_without_js.wasm
 
       - name: build notebook demo
         if: github.ref == 'refs/heads/release'
@@ -1040,24 +1077,14 @@ jobs:
       # every other snippet is discovered and run automatically.
       WASM_WASI_SNIPPET_EXCLUDE: >-
         builtin_bytearray
-        builtin_bytes
-        builtin_hash
-        builtin_int
-        builtin_iter
-        builtin_list
-        builtin_map
         builtin_memoryview
-        builtin_open
         builtin_posixshmem
-        builtin_slice
-        builtin_str
         builtin_thread
         cli_int_max_str_digits
         protocol_index_argument
         recursion
         stdlib_ast
         stdlib_asyncio
-        stdlib_collections_deque
         stdlib_contextvars
         stdlib_ctypes
         stdlib_ctypes_byvalue
@@ -1066,8 +1093,6 @@ jobs:
         stdlib_genericalias
         stdlib_io
         stdlib_io_blocking_buffer
-        stdlib_itertools
-        stdlib_json
         stdlib_mmap
         stdlib_multiprocessing_condition
         stdlib_multiprocessing_fork_sharer
@@ -1080,7 +1105,6 @@ jobs:
         stdlib_sqlite
         stdlib_ssl
         stdlib_ssl_short_recv
-        stdlib_struct
         stdlib_subinterpreters
         stdlib_subprocess
         stdlib_sys
@@ -1092,7 +1116,6 @@ jobs:
         stdlib_threading_set_repr
         stdlib_threading_type_cache
         stdlib_thread_native_id
-        stdlib_types
         stdlib_typing
         stdlib_urllib_https_misaligned_recv
         stdlib_zoneinfo_cache
@@ -1101,7 +1124,8 @@ jobs:
         syntax_deep_nesting
         vm_frame_locals
         xfail_assert
-      # Passing Lib/test files under wasm32-wasip1
+      # Passing Lib/test suites under wasm32-wasip1 with the default resource
+      # policy. CPU-heavy, network and other opt-in resources stay disabled.
       WASM_WASI_TEST_FILES: >-
         test_int
         test_dict
@@ -1115,6 +1139,72 @@ jobs:
         test_genericpath
         test_grammar
         test_fstring
+        test_array
+        test_bool
+        test_bytes
+        test_codecs
+        test_complex
+        test_enumerate
+        test_float
+        test_list
+        test_long
+        test_memoryview
+        test_range
+        test_set
+        test_slice
+        test_tuple
+        test_bisect
+        test_heapq
+        test_operator
+        test_functools
+        test_str
+        test_abc
+        test_base64
+        test_binascii
+        test_colorsys
+        test_copyreg
+        test_difflib
+        test_errno
+        test_fnmatch
+        test_fractions
+        test_html
+        test_ipaddress
+        test_keyword
+        test_numeric_tower
+        test_pprint
+        test_quopri
+        test_textwrap
+        test_urlparse
+        test_hmac
+        test_random
+        test_stringprep
+        test_weakref
+        test_reprlib
+        test_contains
+        test_unary
+        test_augassign
+        test_keywordonlyarg
+        test_positional_only_arg
+        test_scope
+        test_super
+        test_property
+        test_iter
+        test_iterlen
+        test_listcomps
+        test_dictcomps
+        test_setcomps
+        test_genexps
+        test_types
+        test_typechecks
+        test_richcmp
+        test_int_literal
+        test_unpack
+        test_unpack_ex
+        test_ntpath
+        test_calendar
+        test_math
+        test_hashlib
+        test_unicodedata
     steps:
       - name: Skip wasm-wasi when rust sources did not change
         if: env.RUN_WASM_WASI != 'true'
@@ -1160,25 +1250,37 @@ jobs:
       - name: build rustpython
         if: env.RUN_WASM_WASI == 'true'
         run: cargo build --locked --profile wasm-release --target wasm32-wasip1 --no-default-features --features freeze-stdlib,stdlib,stdio,importlib,host_env,doc,ucd_3_2_0 --verbose
-      - name: run snippets
+      - name: Check WASI FileIO contract
         if: env.RUN_WASM_WASI == 'true'
         run: |
-          exclude=" $WASM_WASI_SNIPPET_EXCLUDE "
-          for path in extra_tests/snippets/*.py; do
-            name=$(basename "$path" .py)
-            case "$exclude" in
-              *" $name "*) continue ;;
-            esac
-            echo "::group::${path}"
-            wasmer run --volume "$(pwd)" target/wasm32-wasip1/wasm-release/rustpython.wasm -- "$(pwd)/${path}"
-            echo "::endgroup::"
-          done
+          python3 example_projects/wasm32_without_js/test_wasi_fs.py -v \
+            --wasmer "$(command -v wasmer)" \
+            --wasi-module target/wasm32-wasip1/wasm-release/rustpython.wasm
+      - name: Setup Python for the snippet harness
+        if: env.RUN_WASM_WASI == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Install snippet harness dependencies
+        if: env.RUN_WASM_WASI == 'true'
+        run: python -m pip install -r extra_tests/requirements.txt
+
+      - name: run snippets
+        if: env.RUN_WASM_WASI == 'true'
+        working-directory: extra_tests
+        env:
+          RUSTPYTHON: ${{ github.workspace }}/extra_tests/rustpython_wasi.sh
+          RUSTPYTHON_SNIPPET_EXCLUDE: ${{ env.WASM_WASI_SNIPPET_EXCLUDE }}
+        run: pytest -v test_snippets.py -k test_rustpython_
       - name: run cpython unittest
         if: env.RUN_WASM_WASI == 'true'
         run: |
           for name in $WASM_WASI_TEST_FILES; do
             echo "::group::Lib/test/${name}.py"
-            wasmer run --volume "$(pwd)" target/wasm32-wasip1/wasm-release/rustpython.wasm -- "$(pwd)/Lib/test/${name}.py"
+            # Load the checkout's sources, including filenames and source lines
+            # used by traceback tests, rather than the frozen test modules.
+            extra_tests/rustpython_wasi.sh -X frozen_modules=off -m test -u none "$name"
             echo "::endgroup::"
           done
 
@@ -1216,4 +1318,4 @@ jobs:
             ${{ runner.os }}-stable--
 
       - name: cargo doc
-        run: cargo doc --locked
+        run: cargo doc --locked --no-deps

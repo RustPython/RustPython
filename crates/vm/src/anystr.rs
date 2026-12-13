@@ -10,6 +10,45 @@ use crate::{
     function::{ArgIndex, PySsize},
 };
 
+pub(crate) fn checked_replace_len(
+    original: usize,
+    old: usize,
+    new: usize,
+    count: usize,
+) -> Option<usize> {
+    let result = if new >= old {
+        original.checked_add(count.checked_mul(new - old)?)?
+    } else {
+        original.checked_sub(count.checked_mul(old - new)?)?
+    };
+    isize::try_from(result).ok().map(|_| result)
+}
+
+pub(crate) fn checked_expandtabs_len(
+    original: usize,
+    chars: impl Iterator<Item = u32>,
+    tabsize: usize,
+) -> Option<usize> {
+    let mut result = original;
+    let mut column = 0;
+    for ch in chars {
+        if ch == u32::from(b'\t') {
+            let spaces = if tabsize == 0 {
+                0
+            } else {
+                tabsize - column % tabsize
+            };
+            result = checked_replace_len(result, 1, spaces, 1)?;
+            column += spaces;
+        } else if ch == u32::from(b'\r') || ch == u32::from(b'\n') {
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    Some(result)
+}
+
 #[derive(FromArgs)]
 pub struct SplitArgs<T: TryFromObject> {
     #[pyarg(any, optional)]
@@ -37,6 +76,7 @@ impl ExpandTabsArgs {
 }
 
 #[derive(FromArgs)]
+#[from_args(text_signature = "(prefix[, start[, end]], /)")]
 pub(crate) struct StartsEndsWithArgs {
     #[pyarg(positional)]
     affix: PyObjectRef,
@@ -44,6 +84,13 @@ pub(crate) struct StartsEndsWithArgs {
     start: Option<ArgIndex>,
     #[pyarg(positional, default)]
     end: Option<ArgIndex>,
+}
+
+#[derive(FromArgs)]
+#[from_args(text_signature = "(suffix[, start[, end]], /)")]
+pub(crate) struct EndsWithArgs {
+    #[pyarg(flatten)]
+    pub(crate) inner: StartsEndsWithArgs,
 }
 
 impl StartsEndsWithArgs {
@@ -60,35 +107,43 @@ impl StartsEndsWithArgs {
         (&self.affix, range)
     }
 
-    pub(crate) fn get_value(self, len: usize) -> (PyObjectRef, Option<Range<usize>>) {
-        let range = if self.start.is_some() || self.end.is_some() {
-            Some(adjust_indices(
-                self.start.as_ref().map(AsRef::as_ref),
-                self.end.as_ref().map(AsRef::as_ref),
-                len,
-            ))
-        } else {
-            None
-        };
-        (self.affix, range)
-    }
-
-    #[inline]
-    pub(crate) fn prepare<S, F>(self, s: &S, len: usize, substr: F) -> Option<(PyObjectRef, &S)>
+    pub(crate) fn matches<'a, T, F>(
+        &'a self,
+        len: usize,
+        func_name: &str,
+        py_type_name: &str,
+        predicate: F,
+        vm: &VirtualMachine,
+    ) -> PyResult<bool>
     where
-        S: ?Sized + AnyStr,
-        F: Fn(&S, Range<usize>) -> &S,
+        T: TryFromBorrowedObject<'a>,
+        F: Fn(T, Option<Range<usize>>) -> bool,
     {
-        let (affix, range) = self.get_value(len);
-        let substr = if let Some(range) = range {
-            if !range.is_normal() {
-                return None;
-            }
-            substr(s, range)
-        } else {
-            s
-        };
-        Some((affix, substr))
+        let (affix, range) = self.parts(len);
+        // Validate each affix even when the requested range cannot match. A
+        // tuple is still short-circuited after its first successful match.
+        single_or_tuple_any(
+            affix,
+            &|item| Ok(predicate(item, range.clone())),
+            &|obj, in_tuple| {
+                let name = obj.class().slot_name();
+                if py_type_name == "str" {
+                    let name = &name[..name.floor_char_boundary(100)];
+                    Some(if in_tuple {
+                        format!("tuple for {func_name} must only contain str, not {name}")
+                    } else {
+                        format!("{func_name} first arg must be str or a tuple of str, not {name}")
+                    })
+                } else if in_tuple {
+                    None
+                } else {
+                    Some(format!(
+                        "{func_name} first arg must be bytes or a tuple of bytes, not {name}"
+                    ))
+                }
+            },
+            vm,
+        )
     }
 }
 
@@ -228,35 +283,6 @@ pub(crate) trait AnyStr {
     fn py_rsplit_whitespace<F>(&self, maxsplit: isize, convert: F) -> Vec<PyObjectRef>
     where
         F: Fn(&Self) -> PyObjectRef;
-
-    #[inline]
-    fn py_starts_ends_with<'a, T, F>(
-        &self,
-        affix: &'a PyObject,
-        func_name: &str,
-        py_type_name: &str,
-        func: F,
-        vm: &VirtualMachine,
-    ) -> PyResult<bool>
-    where
-        T: TryFromBorrowedObject<'a>,
-        F: Fn(&Self, T) -> bool,
-    {
-        single_or_tuple_any(
-            affix,
-            &|s: T| Ok(func(self, s)),
-            &|o| {
-                format!(
-                    "{} first arg must be {} or a tuple of {}, not {}",
-                    func_name,
-                    py_type_name,
-                    py_type_name,
-                    o.class(),
-                )
-            },
-            vm,
-        )
-    }
 
     #[inline]
     fn py_strip<'a, S, FC, FD>(
@@ -491,13 +517,24 @@ pub(crate) fn single_or_tuple_any<'a, T, F, M>(
 where
     T: TryFromBorrowedObject<'a>,
     F: Fn(T) -> PyResult<bool>,
-    M: Fn(&PyObject) -> String,
+    M: Fn(&PyObject, bool) -> Option<String>,
 {
+    let convert = |item: &'a PyObject, in_tuple| {
+        item.try_to_value::<T>(vm).map_err(|exc| {
+            if exc.fast_isinstance(vm.ctx.exceptions.type_error)
+                && let Some(message) = message(item, in_tuple)
+            {
+                vm.new_type_error(message)
+            } else {
+                exc
+            }
+        })
+    };
     // _Py_bytes_tailmatch: a tuple is taken apart before anything is converted, and
     // each item is converted on its own terms, so a tuple of tuples is not an affix.
     if let Some(tuple) = obj.downcast_ref::<PyTuple>() {
         for item in tuple {
-            if (predicate)(item.try_to_value::<T>(vm)?)? {
+            if (predicate)(convert(item, true)?)? {
                 return Ok(true);
             }
         }
@@ -506,12 +543,38 @@ where
 
     // Only the argument simply being the wrong kind of object is reported as such;
     // whatever the conversion itself raised belongs to the caller.
-    let single = obj.try_to_value::<T>(vm).map_err(|exc| {
-        if exc.fast_isinstance(vm.ctx.exceptions.type_error) {
-            vm.new_type_error((message)(obj))
-        } else {
-            exc
-        }
-    })?;
+    let single = convert(obj, false)?;
     (predicate)(single)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_expandtabs_len, checked_replace_len};
+
+    #[test]
+    fn replacement_length_checks_signed_and_unsigned_overflow() {
+        let max = isize::MAX as usize;
+        assert_eq!(checked_replace_len(4, 0, 1, 5), Some(9));
+        assert_eq!(checked_replace_len(6, 1, 0, 4), Some(2));
+        assert_eq!(checked_replace_len(max, 0, 1, 0), Some(max));
+        assert_eq!(checked_replace_len(max, 0, 1, 1), None);
+        assert_eq!(checked_replace_len(1, 0, 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn expanded_tabs_check_the_complete_output_before_allocating() {
+        let max = isize::MAX as usize;
+        assert_eq!(
+            checked_expandtabs_len(1, "\t".chars().map(u32::from), max),
+            Some(max)
+        );
+        assert_eq!(
+            checked_expandtabs_len(3, "\t\n\t".chars().map(u32::from), max),
+            None
+        );
+        assert_eq!(
+            checked_expandtabs_len(3, "a\tb".chars().map(u32::from), 0),
+            Some(2)
+        );
+    }
 }

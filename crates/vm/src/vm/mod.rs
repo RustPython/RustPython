@@ -3,13 +3,16 @@
 //! See also:
 //!   <https://github.com/ProgVal/pythonvm-rust/blob/master/src/processor/mod.rs>
 
+mod async_exception;
 #[cfg(feature = "rustpython-compiler")]
 mod compile;
+#[cfg(feature = "ast")]
 pub(crate) mod compile_mode;
 #[cfg(feature = "rustpython-compiler")]
 pub use compile::VmCompileError;
 mod context;
 pub mod crossinterp;
+mod filesystem;
 mod interpreter;
 mod method;
 #[cfg(feature = "rustpython-compiler")]
@@ -29,8 +32,7 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         self, PyAnyDict, PyBaseExceptionRef, PyBaseObject, PyDict, PyFrozenSet, PyInt, PyList,
-        PyModule, PySet, PyStr, PyStrInterned, PyStrRef, PyTypeRef, PyUtf8Str, PyUtf8StrInterned,
-        PyWeak,
+        PyModule, PySet, PyStr, PyStrInterned, PyStrRef, PyTypeRef, PyUtf8Str, PyWeak,
         code::PyCode,
         dict::{PyDictItems, PyDictKeys, PyDictValues},
         pystr::AsPyStr,
@@ -51,20 +53,19 @@ use crate::{
     types::{GetAttr, GetattroFunc, fn_addr},
     warn::WarningsState,
 };
-use alloc::{borrow::Cow, collections::BTreeMap};
+use alloc::collections::BTreeMap;
 #[cfg(all(not(unix), feature = "threading"))]
 use core::ptr::NonNull;
+#[cfg(feature = "rustpython-compiler")]
+use core::sync::atomic::AtomicUsize;
 use core::{
-    cell::{Cell, OnceCell, RefCell},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
 use std::collections::HashMap;
-use std::{
-    collections::HashSet,
-    ffi::{OsStr, OsString},
-};
+use std::collections::HashSet;
 
 pub use context::Context;
 pub use interpreter::{Interpreter, InterpreterBuilder};
@@ -89,6 +90,8 @@ pub const MAX_MEMORY_SIZE: usize = isize::MAX as usize;
 ///
 /// To construct the main VM of an interpreter, use [`Interpreter`].
 pub struct VirtualMachine {
+    #[cfg(feature = "threading")]
+    pub(crate) thread_factory: Option<alloc::sync::Arc<thread::InterpreterThreadFactory>>,
     pub builtins: PyRef<PyModule>,
     pub sys_module: PyRef<PyModule>,
     pub ctx: PyRc<Context>,
@@ -108,7 +111,6 @@ pub struct VirtualMachine {
     pub(crate) what_event: Cell<Option<crate::stdlib::sys::monitoring::MonitoringEvent>>,
     tracing_depth: Cell<usize>,
     pub recursion_limit: Cell<usize>,
-    pub(crate) signal_handlers: OnceCell<SignalHandlers>,
     pub(crate) signal_rx: Option<signal::UserSignalReceiver>,
     pub repr_guards: RefCell<HashSet<usize>>,
     pub(crate) lazy_imports_resolving: RefCell<HashSet<usize>>,
@@ -118,9 +120,9 @@ pub struct VirtualMachine {
     startup_error: Option<PyBaseExceptionRef>,
     recursion_depth: Cell<usize>,
     /// Depth of native recursion that pushes no Python frame, counted only
-    /// where the stack pointer cannot be read. Everywhere else the native
-    /// stack itself answers, and nothing needs counting.
-    #[cfg(any(miri, target_env = "musl"))]
+    /// where the stack pointer cannot measure every stack in use. Wasm has
+    /// a separate engine call stack in addition to its linear-memory stack.
+    #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
     native_recursion_depth: Cell<usize>,
     /// C stack soft limit for detecting stack overflow (like c_stack_soft_limit)
     #[cfg_attr(any(miri, target_env = "musl"), allow(dead_code))]
@@ -158,6 +160,9 @@ pub struct VirtualMachine {
     /// UnsafeCell because the VM is per-thread and no reference into the Vec
     /// is held across anything that could push to it.
     trampoline_stack: core::cell::UnsafeCell<Vec<SuspendedFrame>>,
+    // Keep the closed state alive through the release of every other VM root.
+    // A callback during field destruction must not reserve another exception.
+    async_exception: async_exception::PendingAsyncException,
 }
 
 /// Non-owning frame pointer for the non-unix threading frames stack.
@@ -547,7 +552,6 @@ impl StopTheWorldState {
             // a thread may have suspended and notified right before we enter wait.
             let guard = self.notify_mutex.lock().unwrap();
             if self.all_non_requester_suspended(state) {
-                drop(guard);
                 break;
             }
             let _ = self
@@ -875,7 +879,13 @@ pub struct PyGlobalState {
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
+    #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
+    // Core extension reload state belongs to the interpreter, not a thread or
+    // the process-wide native module definitions.
+    pub(crate) modules: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) builtins_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) sysdict_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
     pub module_defs: BTreeMap<&'static str, &'static builtins::PyModuleDef>,
     pub frozen: FrozenModuleRegistry,
     pub stacksize: AtomicCell<usize>,
@@ -886,10 +896,24 @@ pub struct PyGlobalState {
     pub atexit_funcs: PyMutex<Vec<PyRc<(PyObjectRef, FuncArgs)>>>,
     /// `sys.addaudithook` hooks, shared by all threads of this interpreter.
     pub(crate) audit_hooks: PyMutex<Vec<PyObjectRef>>,
+    pub(crate) signal_handlers: SignalHandlers,
     pub codec_registry: CodecsRegistry,
+    pub(crate) filesystem_codec_ready: AtomicBool,
+    pub(crate) unicode_names_loaded: AtomicBool,
     pub(crate) import_time_header: AtomicBool,
     pub(crate) lazy_imports: crate::lazy_import::LazyImportsState,
     pub struct_format_cache: crate::buffer::FormatSpecCache,
+    #[cfg(all(
+        feature = "host_env",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ),
+        not(any(target_env = "musl", target_env = "sgx"))
+    ))]
+    pub(crate) ctypes_buffer_views: alloc::sync::Arc<stdlib::_ctypes::BufferViewRegistry>,
     /// Placeholder identity shared by all threads and fresh imports in this interpreter.
     pub(crate) functools_placeholder: crate::common::lock::OnceCell<PyObjectRef>,
     pub finalizing: AtomicBool,
@@ -947,6 +971,11 @@ pub struct PyGlobalState {
     pub id_refcount: AtomicI64,
     /// When true, dropping the last ID ref destroys the interpreter.
     pub require_idref: AtomicBool,
+    /// Per-interpreter subclass lists, `tp_dict`, and `tp_weaklist` for static types.
+    /// Analog of `managed_static_type_state`. Last so the bucket table
+    /// outlives other interpreter-owned objects that can still run Python
+    /// while this state is dropped.
+    pub(crate) types: builtins::type_::StaticTypesState,
 }
 
 impl PyGlobalState {
@@ -1335,6 +1364,17 @@ impl VirtualMachine {
         }
     }
 
+    // Native imports keep the interpreter's original registry. Rebinding the
+    // Python-visible sys.modules does not replace this dictionary.
+    pub(crate) fn sys_modules(&self) -> PyObjectRef {
+        self.state
+            .modules
+            .get()
+            .expect("initialized module registry")
+            .clone()
+            .into()
+    }
+
     /// Create a new `VirtualMachine` structure.
     pub(crate) fn new(ctx: PyRc<Context>, state: PyRc<PyGlobalState>) -> Self {
         flame_guard!("new VirtualMachine");
@@ -1357,7 +1397,6 @@ impl VirtualMachine {
         let importlib = ctx.none();
         let profile_func = RefCell::new(ctx.none());
         let trace_func = RefCell::new(ctx.none());
-        let signal_handlers = OnceCell::from(SignalHandlers::default());
 
         let vm = Self {
             builtins,
@@ -1374,8 +1413,9 @@ impl VirtualMachine {
             use_tracing: Cell::new(false),
             what_event: Cell::new(None),
             tracing_depth: Cell::new(0),
+            #[cfg(feature = "threading")]
+            thread_factory: None,
             recursion_limit: Cell::new(if cfg!(debug_assertions) { 256 } else { 1000 }),
-            signal_handlers,
             signal_rx: None,
             repr_guards: RefCell::default(),
             lazy_imports_resolving: RefCell::default(),
@@ -1384,7 +1424,7 @@ impl VirtualMachine {
             import_bootstrap_complete: false,
             startup_error: None,
             recursion_depth: Cell::new(0),
-            #[cfg(any(miri, target_env = "musl"))]
+            #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
             native_recursion_depth: Cell::new(0),
             c_stack_soft_limit: Cell::new(Self::calculate_c_stack_soft_limit()),
             async_gen_firstiter: RefCell::new(None),
@@ -1397,20 +1437,25 @@ impl VirtualMachine {
             pending_tailcall_owner: core::cell::UnsafeCell::new(None),
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
+            async_exception: async_exception::PendingAsyncException::default(),
         };
 
-        vm.builtins.init_dict(
-            vm.ctx.intern_str("builtins"),
-            crate::function::plain_doc(stdlib::builtins::DOC)
-                .map(|doc| vm.ctx.intern_str(doc).to_owned()),
-            &vm,
-        );
-        vm.sys_module.init_dict(
-            vm.ctx.intern_str("sys"),
-            crate::function::plain_doc(stdlib::sys::DOC)
-                .map(|doc| vm.ctx.intern_str(doc).to_owned()),
-            &vm,
-        );
+        vm.builtins
+            .init_dict(
+                vm.ctx.intern_str("builtins"),
+                crate::function::plain_doc(stdlib::builtins::DOC)
+                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
+                &vm,
+            )
+            .expect("Failed to initialize the fresh builtins dictionary");
+        vm.sys_module
+            .init_dict(
+                vm.ctx.intern_str("sys"),
+                crate::function::plain_doc(stdlib::sys::DOC)
+                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
+                &vm,
+            )
+            .expect("Failed to initialize the fresh sys dictionary");
         // let name = vm.sys_module.get_attr("__name__", &vm).unwrap();
         vm
     }
@@ -1423,11 +1468,11 @@ impl VirtualMachine {
             if self.state.config.settings.home.is_some() {
                 return import_err;
             }
-            let rustpythonpath_env = crate::host_env::os::var("RUSTPYTHONPATH").ok();
-            let pythonpath_env = crate::host_env::os::var("PYTHONPATH").ok();
+            let rustpythonpath_env = crate::host_env::os::var_os("RUSTPYTHONPATH");
+            let pythonpath_env = crate::host_env::os::var_os("PYTHONPATH");
             let env_set = rustpythonpath_env.as_ref().is_some() || pythonpath_env.as_ref().is_some();
             let path_contains_env = self.state.config.paths.module_search_paths.iter().any(|s| {
-                Some(s.as_str()) == rustpythonpath_env.as_deref() || Some(s.as_str()) == pythonpath_env.as_deref()
+                Some(s.as_os_str()) == rustpythonpath_env.as_deref() || Some(s.as_os_str()) == pythonpath_env.as_deref()
             });
 
             let guide_message = if cfg!(feature = "freeze-stdlib") {
@@ -1475,7 +1520,7 @@ impl VirtualMachine {
         // __import__("encodings.ascii") returns top-level "encodings", so
         // look up the actual submodule in sys.modules.
         self.import(ascii_module_name, 0)?;
-        let sys_modules = self.sys_module.get_attr(identifier!(self, modules), self)?;
+        let sys_modules = self.sys_modules();
         let ascii_module = sys_modules.get_item(ascii_module_name, self)?;
         let getregentry = ascii_module.get_attr("getregentry", self)?;
         let codec_info = getregentry.call((), self)?;
@@ -1512,6 +1557,143 @@ impl VirtualMachine {
         Ok(())
     }
 
+    // PyUnicode_InitEncodings completes filesystem setup before creating stdio.
+    fn init_stdio(&self) -> PyResult<()> {
+        let io = import::import_builtin(self, "_io")?;
+
+        // CPython normalizes configured stdio encodings to CodecInfo.name.
+        #[cfg(all(feature = "host_env", feature = "stdio"))]
+        let stdio_encoding: PyRef<PyUtf8Str> = {
+            let encoding = match self.state.config.settings.stdio_encoding.as_deref() {
+                Some(encoding) => self.ctx.new_utf8_str(encoding),
+                None => crate::stdlib::_io::default_text_encoding(self)?,
+            };
+            self.state
+                .codec_registry
+                .lookup(encoding.as_str(), self)?
+                .as_tuple()
+                .as_object()
+                .get_attr("name", self)?
+                .try_into_value(self)?
+        };
+
+        // Full stdio: FileIO → BufferedWriter → TextIOWrapper
+        #[cfg(all(feature = "host_env", feature = "stdio"))]
+        let make_stdio = |name: &str, fd: i32, write: bool| -> PyResult<PyObjectRef> {
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+            if self.state.config.settings.closed_stdio[fd as usize]
+                || !rustpython_host_env::fileutils::is_valid_fd(fd)
+            {
+                return Ok(self.ctx.none());
+            }
+
+            let result = (|| {
+                let buffered_stdio = self.state.config.settings.buffered_stdio;
+                let unbuffered = write && !buffered_stdio;
+                let buf = crate::stdlib::_io::open(
+                    self.ctx.new_int(fd).into(),
+                    Some(if write { "wb" } else { "rb" }),
+                    crate::stdlib::_io::OpenArgs {
+                        buffering: if unbuffered { 0 } else { -1 },
+                        closefd: false,
+                        ..Default::default()
+                    },
+                    self,
+                )?;
+                let raw = if unbuffered {
+                    buf.clone()
+                } else {
+                    buf.get_attr("raw", self)?
+                };
+                raw.set_attr("name", self.ctx.new_str(format!("<{name}>")), self)?;
+                let isatty = self.call_method(&raw, "isatty", ())?.is_true(self)?;
+                let write_through = !buffered_stdio;
+                let line_buffering = buffered_stdio && (isatty || fd == 2);
+
+                let newline = if cfg!(windows) { None } else { Some("\n") };
+                let encoding = stdio_encoding.clone();
+                // stderr always uses backslashreplace (ignores stdio_errors)
+                let errors = if fd == 2 {
+                    Some("backslashreplace")
+                } else {
+                    self.state
+                        .config
+                        .settings
+                        .stdio_errors
+                        .as_deref()
+                        .or_else(|| {
+                            Some(if self.state.config.settings.stdio_encoding.is_some() {
+                                "strict"
+                            } else {
+                                "surrogateescape"
+                            })
+                        })
+                };
+
+                let stdio = self.call_method(
+                    &io,
+                    "TextIOWrapper",
+                    (
+                        buf,
+                        encoding,
+                        errors,
+                        newline,
+                        line_buffering,
+                        write_through,
+                    ),
+                )?;
+                let mode = if write { "w" } else { "r" };
+                stdio.set_attr("mode", self.ctx.new_str(mode), self)?;
+                Ok::<_, self::PyBaseExceptionRef>(stdio)
+            })();
+
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+            if let Err(ref exc) = result
+                && exc.fast_isinstance(self.ctx.exceptions.os_error)
+                && !rustpython_host_env::fileutils::is_valid_fd(fd)
+            {
+                return Ok(self.ctx.none());
+            }
+            result
+        };
+
+        // Sandbox stdio: lightweight wrapper using Rust's std::io directly
+        #[cfg(all(not(feature = "host_env"), feature = "stdio"))]
+        let make_stdio = |name: &str, fd: i32, write: bool| {
+            let mode = if write { "w" } else { "r" };
+            let stdio = stdlib::sys::SandboxStdio {
+                fd,
+                name: format!("<{name}>"),
+                mode: mode.to_owned(),
+            }
+            .into_ref(&self.ctx);
+            Ok(stdio.into())
+        };
+
+        // No stdio: set to None (embedding use case)
+        #[cfg(not(feature = "stdio"))]
+        let make_stdio = |_name: &str, _fd: i32, _write: bool| Ok(self.ctx.none());
+
+        let set_stdio = |name, fd, write| {
+            let stdio: PyObjectRef = make_stdio(name, fd, write)?;
+            let dunder_name = self.ctx.intern_str(format!("__{name}__"));
+            self.sys_module.set_attr(
+                dunder_name, // e.g. __stdin__
+                stdio.clone(),
+                self,
+            )?;
+            self.sys_module.set_attr(name, stdio, self)?;
+            Ok(())
+        };
+        set_stdio("stdin", 0, false)?;
+        set_stdio("stdout", 1, true)?;
+        set_stdio("stderr", 2, true)?;
+
+        let io_open = io.get_attr("open", self)?;
+        self.builtins.set_attr("open", io_open, self)?;
+        Ok(())
+    }
+
     fn initialize(&mut self) {
         flame_guard!("init VirtualMachine");
 
@@ -1530,6 +1712,10 @@ impl VirtualMachine {
         drop(prewarmed_memory_errors);
 
         stdlib::builtins::init_module(self, &self.builtins);
+        let _ = self
+            .state
+            .builtins_copy
+            .set(self.builtins.dict().copy().into_ref(&self.ctx));
         // Explicit lazy imports can occur in frozen startup code.
         let lazy_callback = self.builtins.get_attr("__lazy_import__", self);
         let lazy_callback =
@@ -1537,7 +1723,14 @@ impl VirtualMachine {
         let _ = self.state.lazy_imports.default_callback.set(lazy_callback);
         let callable_cache_init = self.init_callable_cache();
         self.expect_pyresult(callable_cache_init, "failed to initialize callable cache");
-        stdlib::sys::init_module(self, &self.sys_module, &self.builtins);
+        if let Err(error) = self.check_filesystem_config() {
+            self.startup_error = Some(error);
+            return;
+        }
+        if let Err(error) = stdlib::sys::init_module(self, &self.sys_module, &self.builtins) {
+            self.startup_error = Some(error);
+            return;
+        }
         self.expect_pyresult(
             stdlib::sys::set_bootstrap_stderr(self),
             "failed to initialize bootstrap stderr",
@@ -1554,112 +1747,17 @@ impl VirtualMachine {
             let importlib = import::init_importlib_base(self)?;
             self.import_ascii_utf8_encodings()?;
 
-            {
-                let io = import::import_builtin(self, "_io")?;
-
-                // Full stdio: FileIO → BufferedWriter → TextIOWrapper
-                #[cfg(all(feature = "host_env", feature = "stdio"))]
-                let make_stdio = |name: &str, fd: i32, write: bool| -> PyResult<PyObjectRef> {
-                    let buffered_stdio = self.state.config.settings.buffered_stdio;
-                    let unbuffered = write && !buffered_stdio;
-                    let buf = crate::stdlib::_io::open(
-                        self.ctx.new_int(fd).into(),
-                        Some(if write { "wb" } else { "rb" }),
-                        crate::stdlib::_io::OpenArgs {
-                            buffering: if unbuffered { 0 } else { -1 },
-                            closefd: false,
-                            ..Default::default()
-                        },
-                        self,
-                    )?;
-                    let raw = if unbuffered {
-                        buf.clone()
-                    } else {
-                        buf.get_attr("raw", self)?
-                    };
-                    raw.set_attr("name", self.ctx.new_str(format!("<{name}>")), self)?;
-                    let isatty = self.call_method(&raw, "isatty", ())?.is_true(self)?;
-                    let write_through = !buffered_stdio;
-                    let line_buffering = buffered_stdio && (isatty || fd == 2);
-
-                    let newline = if cfg!(windows) { None } else { Some("\n") };
-                    let encoding = self.state.config.settings.stdio_encoding.as_deref();
-                    // stderr always uses backslashreplace (ignores stdio_errors)
-                    let errors = if fd == 2 {
-                        Some("backslashreplace")
-                    } else {
-                        self.state
-                            .config
-                            .settings
-                            .stdio_errors
-                            .as_deref()
-                            .or_else(|| {
-                                Some(if self.state.config.settings.stdio_encoding.is_some() {
-                                    "strict"
-                                } else {
-                                    "surrogateescape"
-                                })
-                            })
-                    };
-
-                    let stdio = self.call_method(
-                        &io,
-                        "TextIOWrapper",
-                        (
-                            buf,
-                            encoding,
-                            errors,
-                            newline,
-                            line_buffering,
-                            write_through,
-                        ),
-                    )?;
-                    let mode = if write { "w" } else { "r" };
-                    stdio.set_attr("mode", self.ctx.new_str(mode), self)?;
-                    Ok::<_, self::PyBaseExceptionRef>(stdio)
-                };
-
-                // Sandbox stdio: lightweight wrapper using Rust's std::io directly
-                #[cfg(all(not(feature = "host_env"), feature = "stdio"))]
-                let make_stdio = |name: &str, fd: i32, write: bool| {
-                    let mode = if write { "w" } else { "r" };
-                    let stdio = stdlib::sys::SandboxStdio {
-                        fd,
-                        name: format!("<{name}>"),
-                        mode: mode.to_owned(),
-                    }
-                    .into_ref(&self.ctx);
-                    Ok(stdio.into())
-                };
-
-                // No stdio: set to None (embedding use case)
-                #[cfg(not(feature = "stdio"))]
-                let make_stdio = |_name: &str, _fd: i32, _write: bool| Ok(self.ctx.none());
-
-                let set_stdio = |name, fd, write| {
-                    let stdio: PyObjectRef = make_stdio(name, fd, write)?;
-                    let dunder_name = self.ctx.intern_str(format!("__{name}__"));
-                    self.sys_module.set_attr(
-                        dunder_name, // e.g. __stdin__
-                        stdio.clone(),
-                        self,
-                    )?;
-                    self.sys_module.set_attr(name, stdio, self)?;
-                    Ok(())
-                };
-                set_stdio("stdin", 0, false)?;
-                set_stdio("stdout", 1, true)?;
-                set_stdio("stderr", 2, true)?;
-
-                let io_open = io.get_attr("open", self)?;
-                self.builtins.set_attr("open", io_open, self)?;
-            }
-
             Ok(importlib)
         };
 
         let res = essential_init();
-        let importlib = self.expect_pyresult(res, "essential initialization failed");
+        let importlib = match res {
+            Ok(importlib) => importlib,
+            Err(error) => {
+                self.startup_error = Some(error);
+                return;
+            }
+        };
         self.import_bootstrap_complete = true;
 
         #[cfg(feature = "host_env")]
@@ -1701,11 +1799,25 @@ impl VirtualMachine {
             );
         }
 
+        if let Err(error) = self.init_filesystem_codec() {
+            self.startup_error = Some(error);
+            return;
+        }
+        if let Err(error) = self.init_stdio() {
+            self.startup_error = Some(error);
+            return;
+        }
         self.initialized = true;
     }
 
+    /// Check initialization without printing diagnostics or exiting the process.
+    /// Embedding applications should call this before executing Python code.
+    pub fn check_initialization(&self) -> PyResult<()> {
+        self.startup_error.clone().map_or(Ok(()), Err)
+    }
+
     /// Report an invalid explicit standard-library configuration to a command-line
-    /// host. Embedding applications may continue using the bootstrap codecs without calling this.
+    /// host. Embedding applications can use `check_initialization` without diagnostics.
     pub fn check_stdlib_initialization(&self) -> PyResult<()> {
         let Some(error) = &self.startup_error else {
             return Ok(());
@@ -1733,13 +1845,17 @@ impl VirtualMachine {
         eprintln!("  sys.exec_prefix = {}", repr(&paths.exec_prefix));
         eprintln!("  sys.path = [");
         for path in &paths.module_search_paths {
-            eprintln!("    {},", repr(path));
+            let value = self
+                .fsdecode(path.clone())
+                .and_then(|path| path.repr(self))
+                .unwrap_or_else(|_| "?".to_owned());
+            eprintln!("    {value},");
         }
         eprintln!("  ]");
         // A startup import failure is fatal even if the imported module raised
         // SystemExit(0) or SystemExit(None). Keep its exception as the cause,
         // without passing its exit code to ordinary user-code finalization.
-        let startup_error = self.new_runtime_error("Failed to import encodings module");
+        let startup_error = self.new_runtime_error("Failed to initialize interpreter");
         startup_error.set_cause(Some(error.clone()));
         Err(startup_error)
     }
@@ -1787,7 +1903,7 @@ impl VirtualMachine {
     /// ```
     pub fn run_pyc_bytes(&self, pyc_bytes: &[u8], scope: Scope) -> PyResult<()> {
         let code = PyCode::from_pyc(pyc_bytes, Some("<pyc_bytes>"), None, None, self)?;
-        self.with_simple_run("<source>", |_module_dict| {
+        self.with_simple_run(&self.ctx.new_str("<source>"), |_module_dict| {
             self.run_code_obj(code, scope)?;
             Ok(())
         })
@@ -1816,19 +1932,18 @@ impl VirtualMachine {
 
     #[cold]
     pub fn run_unraisable(&self, e: PyBaseExceptionRef, msg: Option<String>, object: PyObjectRef) {
-        let msg = msg.map(|msg| self.ctx.new_str(msg));
+        self.run_unraisable_with_message(e, msg.map(|msg| self.ctx.new_str(msg)), object);
+    }
+
+    #[cold]
+    pub(crate) fn run_unraisable_with_message(
+        &self,
+        e: PyBaseExceptionRef,
+        msg: Option<PyStrRef>,
+        object: PyObjectRef,
+    ) {
         let write_original = || {
-            let msg = msg.as_ref().map(|msg| msg.to_string_lossy());
-            self.write_unraisable_to_stderr(&e, msg.as_deref(), &object);
-        };
-        // During finalization the hook may no longer exist.
-        if self.state.finalizing.load(Ordering::Acquire) {
-            write_original();
-            return;
-        }
-        let Some(unraisablehook) = self.sys_module.get_attr("unraisablehook", self).ok() else {
-            write_original();
-            return;
+            self.write_unraisable_to_stderr(&e, msg.clone(), &object);
         };
         let args = stdlib::sys::UnraisableHookArgsData {
             exc_type: e.class().to_owned(),
@@ -1838,12 +1953,27 @@ impl VirtualMachine {
             object: object.clone(),
         }
         .to_pyobject(self);
+        let unraisablehook = match self.sys_module.dict().get_item_opt("unraisablehook", self) {
+            Ok(Some(hook)) => hook,
+            Ok(None) => {
+                write_original();
+                return;
+            }
+            Err(error) => {
+                self.write_unraisable_to_stderr(
+                    &error,
+                    Some(self.ctx.new_str("Exception ignored in sys.unraisablehook")),
+                    &self.ctx.none(),
+                );
+                return;
+            }
+        };
         if let Err(error) = self.audit("sys.unraisablehook", || {
             (unraisablehook.clone(), args.clone())
         }) {
             self.write_unraisable_to_stderr(
                 &error,
-                Some("Exception ignored in audit hook"),
+                Some(self.ctx.new_str("Exception ignored in audit hook")),
                 &self.ctx.none(),
             );
             return;
@@ -1855,7 +1985,7 @@ impl VirtualMachine {
         if let Err(error) = unraisablehook.call((args,), self) {
             self.write_unraisable_to_stderr(
                 &error,
-                Some("Exception ignored in sys.unraisablehook"),
+                Some(self.ctx.new_str("Exception ignored in sys.unraisablehook")),
                 &unraisablehook,
             );
         }
@@ -1866,67 +1996,17 @@ impl VirtualMachine {
     fn write_unraisable_to_stderr(
         &self,
         e: &Py<PyBaseException>,
-        msg: Option<&str>,
+        msg: Option<PyStrRef>,
         object: &PyObject,
     ) {
-        // Get stderr once and reuse it
-        let stderr = crate::stdlib::sys::get_stderr(self).ok();
-
-        let write_to_stderr = |s: &str, stderr: &Option<PyObjectRef>, vm: &Self| {
-            if let Some(stderr) = stderr {
-                let _ = vm.call_method(stderr, "write", (s.to_owned(),));
-            } else {
-                eprint!("{s}");
-            }
+        let args = stdlib::sys::UnraisableHookArgsData {
+            exc_type: e.class().to_owned(),
+            exc_value: e.to_owned().into(),
+            exc_traceback: e.traceback().to_pyobject(self),
+            err_msg: msg.to_pyobject(self),
+            object: object.to_owned(),
         };
-
-        if self.is_none(object) {
-            if let Some(msg) = msg {
-                write_to_stderr(&format!("{msg}:\n"), &stderr, self);
-            }
-        } else {
-            let msg_str = if let Some(msg) = msg {
-                format!("{msg}: ")
-            } else {
-                "Exception ignored in: ".to_owned()
-            };
-            write_to_stderr(&msg_str, &stderr, self);
-
-            let repr_result = object.repr(self);
-            let repr_wtf8 = repr_result
-                .as_ref()
-                .map_or_else(|_| "<object repr failed>".as_ref(), |s| s.as_wtf8());
-            write_to_stderr(&format!("{repr_wtf8}\n"), &stderr, self);
-        }
-
-        // Print the existing traceback without importing Python modules;
-        // this path must also work while the interpreter is finalizing.
-        if let Some(traceback) = e.traceback() {
-            if let Some(stderr) = &stderr {
-                let mut writer = crate::py_io::PyWriter(stderr.clone(), self);
-                let _ = crate::exceptions::write_traceback(&mut writer, &traceback);
-            } else {
-                let mut writer = crate::py_io::IoWriter(std::io::stderr());
-                let _ = crate::exceptions::write_traceback(&mut writer, &traceback);
-            }
-        }
-        let exc_type_name = e
-            .class()
-            .fully_qualified_name(self)
-            .unwrap_or_else(|_| e.class().name().to_string());
-        let message = match e.as_object().str(self) {
-            Ok(value) if !value.as_wtf8().is_empty() => {
-                format!("{exc_type_name}: {}\n", value.as_wtf8())
-            }
-            Ok(_) => format!("{exc_type_name}\n"),
-            Err(_) => format!("{exc_type_name}: <exception str() failed>\n"),
-        };
-        write_to_stderr(&message, &stderr, self);
-
-        // Flush stderr to ensure output is visible
-        if let Some(ref stderr) = stderr {
-            let _ = self.call_method(stderr, "flush", ());
-        }
+        let _ = stdlib::sys::sys::write_unraisable(args, self);
     }
 
     /// Store a callee frame pointer for the trampoline to pick up after
@@ -2449,7 +2529,7 @@ impl VirtualMachine {
     /// Run `run` with main scope.
     fn with_simple_run(
         &self,
-        path: &str,
+        path: &Py<PyStr>,
         run: impl FnOnce(&Py<PyDict>) -> PyResult<()>,
     ) -> PyResult<()> {
         let module_dict = self.add_main_module()?.dict();
@@ -2457,11 +2537,7 @@ impl VirtualMachine {
         // Track whether we set __file__ (for cleanup)
         let set_file_name = !module_dict.contains_key(identifier!(self, __file__), self);
         if set_file_name {
-            module_dict.set_item(
-                identifier!(self, __file__),
-                self.ctx.new_str(path).into(),
-                self,
-            )?;
+            module_dict.set_item(identifier!(self, __file__), path.to_owned().into(), self)?;
         }
 
         let result = run(&module_dict);
@@ -2517,6 +2593,17 @@ impl VirtualMachine {
 
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
+        self.state.lazy_imports.clear_bookkeeping();
+        // Do not keep initialization snapshots alive after interpreter teardown.
+        for dict in [
+            &self.state.builtins_copy,
+            &self.state.sysdict_copy,
+            &self.state.modules,
+        ] {
+            if let Some(dict) = dict.get() {
+                dict.clear();
+            }
+        }
     }
 
     /// Phase 1: Set special sys attributes to None and restore stdio.
@@ -2565,10 +2652,7 @@ impl VirtualMachine {
     fn finalize_remove_modules(&self) -> Vec<(String, PyRef<PyWeak>)> {
         let mut module_weakrefs = Vec::new();
 
-        let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self) else {
-            return module_weakrefs;
-        };
-        let Some(modules_dict) = modules.downcast_ref::<PyDict>() else {
+        let Some(modules_dict) = self.state.modules.get() else {
             return module_weakrefs;
         };
 
@@ -2578,8 +2662,7 @@ impl VirtualMachine {
         for (key, value) in items {
             let name = key
                 .downcast_ref::<PyUtf8Str>()
-                .map(|s| s.as_str().to_owned())
-                .unwrap_or_default();
+                .map_or_default(|s| s.as_str().to_owned());
 
             // Save weakref to module (for later dict clearing)
             if value.downcast_ref::<PyModule>().is_some()
@@ -2597,10 +2680,8 @@ impl VirtualMachine {
 
     /// Phase 3: Clear sys.modules dict.
     fn finalize_clear_modules_dict(&self) {
-        if let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self)
-            && let Some(modules_dict) = modules.downcast_ref::<PyDict>()
-        {
-            modules_dict.clear();
+        if let Some(modules) = self.state.modules.get() {
+            modules.clear();
         }
     }
 
@@ -2683,9 +2764,16 @@ impl VirtualMachine {
     /// (`Py_C_RECURSION_LIMIT`). A native step costs far more stack than a
     /// Python one and debug builds cost more again, so this sits well under
     /// what a default stack holds rather than at what it would just fit.
-    #[cfg(any(miri, target_env = "musl"))]
-    const NATIVE_RECURSION_LIMIT_UNMEASURED: usize =
-        if cfg!(debug_assertions) { 500 } else { 1500 };
+    #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
+    const NATIVE_RECURSION_LIMIT_UNMEASURED: usize = if cfg!(target_arch = "wasm32") {
+        // The engine call stack cannot be measured by psm's linear-memory
+        // stack pointer. Keep headroom for calls between successive guards.
+        if cfg!(debug_assertions) { 64 } else { 128 }
+    } else if cfg!(debug_assertions) {
+        500
+    } else {
+        1500
+    };
 
     /// Get the stack boundaries using platform-specific APIs.
     /// Returns (base, top) where base is the lowest address and top is the highest.
@@ -2787,17 +2875,17 @@ impl VirtualMachine {
 
     /// Enter a native-recursion section equivalent to `Py_EnterRecursiveCall`.
     pub fn enter_recursive_call(&self, _where: &str) -> PyResult<()> {
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let counted_too_deep =
             self.native_recursion_depth.get() >= Self::NATIVE_RECURSION_LIMIT_UNMEASURED;
-        #[cfg(not(any(miri, target_env = "musl")))]
+        #[cfg(not(any(miri, target_env = "musl", target_arch = "wasm32")))]
         let counted_too_deep = false;
 
         if counted_too_deep || self.check_c_stack_overflow() {
             return Err(self.new_recursion_depth_error(_where));
         }
 
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         self.native_recursion_depth.update(|d| d + 1);
 
         Ok(())
@@ -2806,7 +2894,7 @@ impl VirtualMachine {
     /// Leave a native-recursion section equivalent to
     /// `Py_LeaveRecursiveCall`.
     pub fn leave_recursive_call(&self) {
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         self.native_recursion_depth.update(|d| d.saturating_sub(1));
     }
 
@@ -2818,20 +2906,20 @@ impl VirtualMachine {
     /// frame limit `sys.setrecursionlimit()` sets, so nesting counted here does
     /// not come out of what Python code has left to call with.
     pub fn with_recursion<R, F: FnOnce() -> PyResult<R>>(&self, _where: &str, f: F) -> PyResult<R> {
-        // `check_c_stack_overflow()` answers no unconditionally where the stack
-        // pointer cannot be read, which would leave this guard with nothing to
-        // stop. A count of the nesting stands in for the measurement there.
-        #[cfg(any(miri, target_env = "musl"))]
+        // Count nesting where the stack pointer is unavailable or cannot
+        // measure the engine call stack, as on Wasm. Keep the linear-memory
+        // stack probe enabled there as an independent guard.
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let counted_too_deep =
             self.native_recursion_depth.get() >= Self::NATIVE_RECURSION_LIMIT_UNMEASURED;
-        #[cfg(not(any(miri, target_env = "musl")))]
+        #[cfg(not(any(miri, target_env = "musl", target_arch = "wasm32")))]
         let counted_too_deep = false;
 
         if counted_too_deep || self.check_c_stack_overflow() {
             return Err(self.new_recursion_depth_error(_where));
         }
 
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let _native_depth_guard = {
             self.native_recursion_depth.update(|d| d + 1);
             scopeguard::guard((), |()| {
@@ -3279,7 +3367,6 @@ impl VirtualMachine {
             future_features: crate::bytecode::CodeFlags::empty(),
             dont_imply_dedent: false,
             recursion_limit: self.recursion_limit.get(),
-            build_list_from_arg: false,
         }
     }
 
@@ -3313,6 +3400,27 @@ impl VirtualMachine {
     #[inline]
     pub(crate) fn tracing_is_suppressed(&self) -> bool {
         self.tracing_depth.get() != 0
+    }
+
+    pub(crate) fn update_use_tracing(&self) {
+        let trace = !self.is_none(&self.trace_func.borrow());
+        let profile = !self.is_none(&self.profile_func.borrow());
+        self.use_tracing.set(trace || profile);
+    }
+
+    // _PyEval_CallTracing: suspend callback recursion suppression for an
+    // explicit call, then restore the surrounding callback's tracing state.
+    pub(crate) fn with_tracing_enabled(&self, f: impl FnOnce() -> PyResult) -> PyResult {
+        let depth = self.tracing_depth.replace(0);
+        let enabled =
+            !self.is_none(&self.trace_func.borrow()) || !self.is_none(&self.profile_func.borrow());
+        let previous_enabled = self.use_tracing.replace(enabled);
+        let result = f();
+        self.tracing_depth.set(depth);
+        if depth != 0 {
+            self.use_tracing.set(previous_enabled);
+        }
+        result
     }
 
     /// `where_` is empty, or a suffix that already includes the leading space.
@@ -3503,11 +3611,14 @@ impl VirtualMachine {
         let Some(name_str) = module.to_str() else {
             return Ok(None);
         };
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let Ok(found) = sys_modules.get_item(name_str, self) else {
             return Ok(None);
         };
         if self.is_none(&found) || import::is_module_initializing(&found, self)? {
+            return Ok(None);
+        }
+        if !import::is_cached_module(&sys_modules, module, &found, self)? {
             return Ok(None);
         }
         crate::lazy_import::clear_submodule(module, true, self)?;
@@ -3663,6 +3774,12 @@ impl VirtualMachine {
     where
         F: FnMut(PyObjectRef) -> PyResult<R>,
     {
+        // A subclass may override __iter__, so only the exact types are read
+        // directly.
+        let cls = obj.class();
+        if !cls.is(self.ctx.types.list_type) && !cls.is(self.ctx.types.tuple_type) {
+            return Ok(self.map_py_iter(obj, hint, f));
+        }
         match_class!(match obj {
             ref l @ PyList => {
                 let mut i: usize = 0;
@@ -3825,13 +3942,19 @@ impl VirtualMachine {
     /// `check_signals` and never park, so `stop_the_world` waits forever.
     #[inline]
     pub(crate) fn eval_breaker_tripped(&self) -> bool {
+        if self.async_exception.is_pending() {
+            return true;
+        }
         #[cfg(feature = "threading")]
         if thread::stop_requested_for_current_thread() || self.state.gc.collection_ready() {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::signal::eval_breaker_pending()
+            self.signal_rx
+                .as_ref()
+                .is_some_and(signal::UserSignalReceiver::is_pending)
+                || crate::signal::eval_breaker_pending()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -3932,9 +4055,8 @@ impl VirtualMachine {
             "set_exception called with empty exception stack"
         );
         if let Some(top) = excs.stack.last_mut() {
-            let prev = core::mem::replace(top, exc);
+            let _prev = core::mem::replace(top, exc);
             drop(excs);
-            drop(prev);
         } else {
             excs.stack.push(exc);
             drop(excs);
@@ -3976,9 +4098,8 @@ impl VirtualMachine {
     }
 
     pub fn set_raised_exception(&self, exc: Option<PyBaseExceptionRef>) {
-        let previous = core::mem::replace(&mut self.exceptions.borrow_mut().raised, exc);
+        let _previous = core::mem::replace(&mut self.exceptions.borrow_mut().raised, exc);
         // Release the RefCell borrow before dropping a potentially final reference.
-        drop(previous);
     }
 
     pub fn take_raised_exception(&self) -> Option<PyBaseExceptionRef> {
@@ -4124,55 +4245,6 @@ impl VirtualMachine {
         let run_module_as_main = runpy.get_attr("_run_module_as_main", self)?;
         run_module_as_main.call((module,), self)?;
         Ok(())
-    }
-
-    pub fn fs_encoding(&self) -> &'static PyStrInterned {
-        identifier!(self, utf_8)
-    }
-
-    pub fn fs_encode_errors(&self) -> &'static PyUtf8StrInterned {
-        if cfg!(windows) {
-            identifier_utf8!(self, surrogatepass)
-        } else {
-            identifier_utf8!(self, surrogateescape)
-        }
-    }
-
-    pub fn fsdecode(&self, s: impl Into<OsString>) -> PyStrRef {
-        match s.into().into_string() {
-            Ok(s) => self.ctx.new_str(s),
-            Err(s) => {
-                let bytes = self.ctx.new_bytes(s.into_encoded_bytes());
-                let errors = self.fs_encode_errors().to_owned();
-                let res = self.state.codec_registry.decode_text(
-                    bytes.into(),
-                    "utf-8",
-                    Some(errors),
-                    self,
-                );
-                self.expect_pyresult(res, "fsdecode should be lossless and never fail")
-            }
-        }
-    }
-
-    pub fn fsencode<'a>(&self, s: &'a Py<PyStr>) -> PyResult<Cow<'a, OsStr>> {
-        if cfg!(windows) || s.is_utf8() {
-            // XXX: this is sketchy on windows; it's not guaranteed that the
-            //      OsStr encoding will always be compatible with WTF-8.
-            let s = unsafe { OsStr::from_encoded_bytes_unchecked(s.as_bytes()) };
-            return Ok(Cow::Borrowed(s));
-        }
-        let errors = self.fs_encode_errors().to_owned();
-        let bytes = self
-            .state
-            .codec_registry
-            .encode_text(s.to_owned(), "utf-8", Some(errors), self)?
-            .as_bytes()
-            .to_vec();
-        // XXX: this is sketchy on windows; it's not guaranteed that the
-        //      OsStr encoding will always be compatible with WTF-8.
-        let s = unsafe { OsString::from_encoded_bytes_unchecked(bytes) };
-        Ok(Cow::Owned(s))
     }
 }
 

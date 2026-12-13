@@ -1,19 +1,8 @@
-use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
 use malachite_bigint::{BigInt, BigUint, Sign};
 use malachite_q::Rational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 
-#[must_use]
-pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
-    let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
-    match rational.rounding_into(RoundingMode::Nearest) {
-        // returned value is $t::MAX but still less than the original
-        (val, core::cmp::Ordering::Less) if val == f64::MAX => f64::INFINITY,
-        // returned value is $t::MIN but still greater than the original
-        (val, core::cmp::Ordering::Greater) if val == f64::MIN => f64::NEG_INFINITY,
-        (val, _) => val,
-    }
-}
+pub use rustpython_literal::float::{bigint_to_finite_float, true_div};
 
 #[must_use]
 pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
@@ -202,16 +191,27 @@ fn word_all_ascii_digits(word: u64) -> bool {
     (below | above) & 0x8080_8080_8080_8080 == 0
 }
 
-// num-bigint now returns Some(inf) for to_f64() in some cases, so just keep that the same for now
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    int.to_f64().filter(|f| f.is_finite())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn true_div_signed_zero() {
+        let denominator = BigInt::one() << 100usize;
+        assert_eq!(
+            true_div(&BigInt::zero(), &denominator).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            true_div(&BigInt::zero(), &-denominator).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        let denominator = BigInt::one() << 2000usize;
+        assert_eq!(
+            true_div(&BigInt::from(-1), &denominator).to_bits(),
+            (-0.0f64).to_bits()
+        );
+    }
 
     const DIGIT_LIMIT: usize = 4300; // Default of Cpython
 

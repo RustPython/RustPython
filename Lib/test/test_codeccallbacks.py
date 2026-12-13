@@ -755,7 +755,18 @@ class CodecCallbackTest(unittest.TestCase):
                     (s[:1], 1 + n)
                 )
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
+    def test_surrogatepass_truncated_encoding_name(self):
+        handler = codecs.lookup_error('surrogatepass')
+        for width in (16, 32):
+            encoding = f'utf-{width}-'
+            data = (0xd800).to_bytes(width // 8, 'little')
+            for exc in (UnicodeEncodeError(encoding, '\ud800', 0, 1, 'test'),
+                        UnicodeDecodeError(encoding, data, 0, len(data), 'test')):
+                with self.subTest(encoding=encoding, error=type(exc).__name__):
+                    with self.assertRaises(type(exc)) as cm:
+                        handler(exc)
+                    self.assertIs(cm.exception, exc)
+
     def test_badhandlerresults(self):
         results = ( 42, "foo", (1,2,3), ("foo", 1, 3), ("foo", None), ("foo",), ("foo", 1, 3), ("foo", None), ("foo",) )
         encs = ("ascii", "latin-1", "iso-8859-1", "iso-8859-15")
@@ -798,7 +809,6 @@ class CodecCallbackTest(unittest.TestCase):
             codecs.lookup_error("namereplace")
         )
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_encode_nonascii_replacement(self):
         def handle(exc):
             if isinstance(exc, UnicodeEncodeError):
@@ -1040,7 +1050,6 @@ class CodecCallbackTest(unittest.TestCase):
             self.assertRaises(ValueError, codecs.charmap_encode, "\xff", err, D())
             self.assertRaises(TypeError, codecs.charmap_encode, "\xff", err, {0xff: 300})
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_decodehelper_bug36819(self):
         handler = RepeatedPosReturn("x")
         codecs.register_error("test.bug36819", handler.handle)

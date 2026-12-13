@@ -2344,7 +2344,6 @@ class HTTPSTest(TestCase):
             self.assertEqual(h, c.host)
             self.assertEqual(p, c.port)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_tls13_pha(self):
         import ssl
         if not ssl.HAS_TLSv1_3 or not ssl.HAS_PHA:
@@ -2766,6 +2765,23 @@ class TunnelTests(TestCase):
             exc = e
         self.assertIsNotNone(exc)
         self.assertTrue(sock.file_closed)
+
+    def test_tunnel_nonstr_headers(self):
+        class CustomObject:
+            def __str__(self):
+                return 'custom-str'
+
+        self.conn.set_tunnel('destination.com', headers={
+            'None-Value': None,
+            'Integer-Value': 9,
+            'Custom-Value': CustomObject(),
+        })
+
+        self.conn.request('HEAD', '/', '')
+
+        self.assertIn(b'None-Value: None\r\n', self.conn.sock.data)
+        self.assertIn(b'Integer-Value: 9\r\n', self.conn.sock.data)
+        self.assertIn(b'Custom-Value: custom-str\r\n', self.conn.sock.data)
 
 
 if __name__ == '__main__':

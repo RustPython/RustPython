@@ -23,6 +23,7 @@ pub(super) struct InteractiveWarnings {
 
 #[derive(Debug)]
 pub enum VmCompileError {
+    Exception(PyBaseExceptionRef),
     Compile(CompileError),
     Warning(CompileWarningError),
 }
@@ -44,6 +45,12 @@ struct SyntaxErrorReplacement {
     end_offset: usize,
 }
 
+impl From<PyBaseExceptionRef> for VmCompileError {
+    fn from(error: PyBaseExceptionRef) -> Self {
+        Self::Exception(error)
+    }
+}
+
 impl From<CompileError> for VmCompileError {
     fn from(err: CompileError) -> Self {
         Self::Compile(err)
@@ -53,6 +60,7 @@ impl From<CompileError> for VmCompileError {
 impl fmt::Display for VmCompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Exception(_) => f.write_str("compilation raised an exception"),
             Self::Compile(err) => err.fmt(f),
             Self::Warning(_) => f.write_str("compiler warning raised as an exception"),
         }
@@ -72,15 +80,97 @@ impl VmCompileError {
     ) -> PyBaseExceptionRef {
         match self {
             Self::Compile(err) => {
+                #[cfg(feature = "parser")]
+                if let CompileError::Parse(parse_error) = &err
+                    && let Some(source) = source
+                    && let Some(exception) = vm.format_spec_decode_error(
+                        &parse_error.error,
+                        parse_error.raw_location,
+                        source,
+                    )
+                {
+                    return exception;
+                }
                 vm.new_syntax_error_maybe_incomplete(&err, source, allow_incomplete)
             }
             Self::Warning(err) => err.into_pyexception(vm, source),
+            Self::Exception(error) => error,
         }
+    }
+}
+
+#[cfg(feature = "parser")]
+impl VirtualMachine {
+    /// The format-spec grammar propagates decoder exceptions directly; unlike
+    /// the joined string's action it does not wrap them in SyntaxError.
+    pub(crate) fn format_spec_decode_error(
+        &self,
+        error: &ruff_python_parser::ParseErrorType,
+        range: ruff_text_size::TextRange,
+        source: &str,
+    ) -> Option<PyBaseExceptionRef> {
+        use core::fmt::Write as _;
+        use ruff_python_parser::{LexicalErrorType, ParseErrorType};
+
+        let ParseErrorType::Lexical(LexicalErrorType::FormatSpecDecodeError(error)) = error else {
+            return None;
+        };
+        if matches!(**error, LexicalErrorType::UnicodeNameProviderUnavailable) {
+            // The original decode has already tried importing unicodedata.
+            return Some(
+                self.new_exception_msg(
+                    self.ctx.exceptions.unicode_error.to_owned(),
+                    ruff_python_parser::UnicodeNameProviderUnavailable
+                        .to_string()
+                        .into(),
+                ),
+            );
+        }
+        let LexicalErrorType::UnicodeEscapeError { kind, start, end } = **error else {
+            return None;
+        };
+        let source = compiler::core::normalize_newlines(source);
+        let part = source.get(range.start().to_usize()..range.end().to_usize())?;
+        // Parser/string_parser.c, decode_unicode_with_escapes(): the decoder's
+        // exception object owns the expanded ASCII input, not UTF-8 bytes.
+        let mut encoded = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(mut ch) = chars.next() {
+            if ch == '\\' {
+                encoded.push(ch);
+                match chars.next() {
+                    Some(next) => {
+                        if !next.is_ascii() {
+                            encoded.push_str("u005c");
+                        }
+                        ch = next;
+                    }
+                    None => {
+                        encoded.push_str("u005c");
+                        break;
+                    }
+                }
+            }
+            if ch.is_ascii() {
+                encoded.push(ch);
+            } else {
+                write!(&mut encoded, "\\U{:08x}", u32::from(ch)).unwrap();
+            }
+        }
+        Some(self.new_unicode_decode_error(
+            self.ctx.new_str("unicodeescape"),
+            self.ctx.new_bytes(encoded.into_bytes()),
+            start as usize,
+            end as usize + 1,
+            self.ctx.new_str(kind.to_string()),
+        ))
     }
 }
 
 impl CompileWarningError {
     fn into_pyexception(self, vm: &VirtualMachine, source: Option<&str>) -> PyBaseExceptionRef {
+        let source = source.map(compiler::core::normalize_newlines);
+        let source = source.as_deref();
         if !self
             .exception
             .fast_isinstance(vm.ctx.exceptions.syntax_warning)
@@ -144,9 +234,16 @@ impl CompileWarningError {
     }
 }
 
+#[cfg(feature = "parser")]
+struct SourceEncoding {
+    name: String,
+    lineno: usize,
+    line: core::ops::Range<usize>,
+}
+
 impl VirtualMachine {
     #[cfg(feature = "parser")]
-    fn detect_source_encoding(source: &[u8]) -> Option<String> {
+    fn detect_source_encoding(source: &[u8]) -> Option<SourceEncoding> {
         fn find_encoding_in_line(line: &[u8]) -> Option<String> {
             let hash_pos = line.iter().position(|&b| b == b'#')?;
             if !line[..hash_pos]
@@ -156,40 +253,60 @@ impl VirtualMachine {
                 return None;
             }
             let after_hash = &line[hash_pos..];
-            let coding_pos = after_hash.windows(6).position(|w| w == b"coding")?;
-            let after_coding = &after_hash[coding_pos + 6..];
-            let rest = if after_coding.first() == Some(&b':') || after_coding.first() == Some(&b'=')
-            {
-                &after_coding[1..]
-            } else {
-                return None;
-            };
-            let name: String = rest
-                .iter()
-                .copied()
-                .skip_while(|&b| b == b' ' || b == b'\t')
-                .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-                .map(|b| b as char)
-                .collect();
-            (!name.is_empty()).then(|| VirtualMachine::normalize_source_encoding(&name))
+            for (coding_pos, candidate) in after_hash.windows(6).enumerate() {
+                if candidate != b"coding" {
+                    continue;
+                }
+                let after_coding = &after_hash[coding_pos + 6..];
+                if !matches!(after_coding.first(), Some(b':' | b'=')) {
+                    continue;
+                }
+                let name: String = after_coding[1..]
+                    .iter()
+                    .copied()
+                    .skip_while(|&b| b == b' ' || b == b'\t')
+                    .take_while(|&b| {
+                        b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+                    })
+                    .map(|b| b as char)
+                    .collect();
+                if !name.is_empty() {
+                    return Some(VirtualMachine::normalize_source_encoding(&name));
+                }
+            }
+            None
         }
 
-        let mut lines = source.splitn(3, |&b| b == b'\n');
-        if let Some(first) = lines.next() {
-            let first = first.strip_prefix(b"\xef\xbb\xbf").unwrap_or(first);
-            if let Some(enc) = find_encoding_in_line(first) {
-                return Some(enc);
-            }
-            let trimmed = first
+        let mut start = if source.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        };
+        for lineno in 1..=2 {
+            let end = source[start..]
                 .iter()
-                .skip_while(|&&b| b == b' ' || b == b'\t' || b == b'\x0c' || b == b'\r')
-                .copied()
-                .collect::<Vec<_>>();
-            if !trimmed.is_empty() && trimmed[0] != b'#' {
+                .position(|&b| b == b'\r' || b == b'\n')
+                .map_or(source.len(), |offset| start + offset);
+            let line = &source[start..end];
+            if let Some(name) = find_encoding_in_line(line) {
+                return Some(SourceEncoding {
+                    name,
+                    lineno,
+                    line: start..end,
+                });
+            }
+            let first_nonspace = line
+                .iter()
+                .find(|&&b| b != b' ' && b != b'\t' && b != b'\x0c');
+            if first_nonspace.is_some_and(|&b| b != b'#') || end == source.len() {
                 return None;
             }
+            start = end + 1;
+            if source[end] == b'\r' && source.get(start) == Some(&b'\n') {
+                start += 1;
+            }
         }
-        lines.next().and_then(find_encoding_in_line)
+        None
     }
 
     #[cfg(feature = "parser")]
@@ -227,7 +344,21 @@ impl VirtualMachine {
     /// the in-memory line; compiler errors read the file named by the
     /// exception, and get None when that file cannot be opened.
     #[cfg(any(feature = "parser", feature = "compiler"))]
-    pub(crate) fn program_text(&self, filename: &str, lineno: usize) -> Option<String> {
+    pub(crate) fn program_text(
+        &self,
+        filename: impl AsRef<std::path::Path>,
+        lineno: usize,
+    ) -> Option<String> {
+        self.program_text_with_newlines(filename, lineno, false)
+    }
+
+    #[cfg(any(feature = "parser", feature = "compiler"))]
+    fn program_text_with_newlines(
+        &self,
+        filename: impl AsRef<std::path::Path>,
+        lineno: usize,
+        universal: bool,
+    ) -> Option<String> {
         if lineno == 0 {
             return None;
         }
@@ -237,7 +368,7 @@ impl VirtualMachine {
             let decoded = {
                 #[cfg(feature = "parser")]
                 {
-                    let encoding = Self::detect_source_encoding(&buf);
+                    let encoding = Self::detect_source_encoding(&buf).map(|cookie| cookie.name);
                     if encoding.as_deref().is_none_or(Self::is_utf8_encoding) {
                         String::from_utf8_lossy(&buf).into_owned()
                     } else if encoding.as_deref() == Some("iso-8859-1") {
@@ -262,6 +393,11 @@ impl VirtualMachine {
             if remaining.starts_with('\u{feff}') {
                 remaining = &remaining['\u{feff}'.len_utf8()..];
             }
+            let remaining = if universal {
+                compiler::core::normalize_newlines(remaining)
+            } else {
+                alloc::borrow::Cow::Borrowed(remaining)
+            };
             remaining
                 .split_inclusive('\n')
                 .nth(lineno.checked_sub(1)?)
@@ -269,7 +405,7 @@ impl VirtualMachine {
         }
         #[cfg(not(feature = "host_env"))]
         {
-            let _ = filename;
+            let _ = (filename, universal);
             None
         }
     }
@@ -277,7 +413,7 @@ impl VirtualMachine {
     #[cfg(feature = "parser")]
     fn new_non_utf8_syntax_error(
         &self,
-        filename: &str,
+        filename: &Py<PyStr>,
         src: &[u8],
         error_at: usize,
     ) -> PyBaseExceptionRef {
@@ -294,18 +430,19 @@ impl VirtualMachine {
             .position(|&b| b == b'\n')
             .map_or(src.len(), |i| line_start + i);
         let text = String::from_utf8_lossy(&src[line_start..line_end]).into_owned();
-        let in_file = if filename.starts_with('<') {
-            String::new()
-        } else {
-            format!(" in file {filename}")
-        };
-        let msg = format!(
-            "Non-UTF-8 code starting with '\\x{bad_byte:02x}'{in_file} \
-             on line {lineno}, but no encoding declared; \
+        let mut msg = crate::common::wtf8::Wtf8Buf::from(format!(
+            "Non-UTF-8 code starting with '\\x{bad_byte:02x}'"
+        ));
+        if !filename.as_bytes().starts_with(b"<") {
+            msg.push_str(" in file ");
+            msg.push_wtf8(filename.as_wtf8());
+        }
+        msg.push_str(&format!(
+            " on line {lineno}, but no encoding declared; \
              see https://peps.python.org/pep-0263/ for details"
-        );
+        ));
         let location = self.ctx.new_tuple(vec![
-            self.ctx.new_str(filename).into(),
+            filename.to_owned().into(),
             self.ctx.new_int(lineno).into(),
             self.ctx.new_int(offset).into(),
             self.ctx.new_str(text).into(),
@@ -314,10 +451,10 @@ impl VirtualMachine {
         ]);
         self.invoke_exception(
             self.ctx.exceptions.syntax_error,
-            vec![self.ctx.new_str(msg.as_str()).into(), location.into()],
+            vec![self.ctx.new_str(msg.clone()).into(), location.into()],
         )
         .unwrap_or_else(|_| {
-            self.new_exception_msg(self.ctx.exceptions.syntax_error.to_owned(), msg.into())
+            self.new_exception_msg(self.ctx.exceptions.syntax_error.to_owned(), msg)
         })
     }
 
@@ -326,6 +463,16 @@ impl VirtualMachine {
         &self,
         source: &[u8],
         filename: &str,
+        ignore_cookie: bool,
+    ) -> PyResult<String> {
+        self.decode_source_bytes_with_filename(source, &self.ctx.new_str(filename), ignore_cookie)
+    }
+
+    #[cfg(feature = "parser")]
+    pub(crate) fn decode_source_bytes_with_filename(
+        &self,
+        source: &[u8],
+        filename: &Py<PyStr>,
         ignore_cookie: bool,
     ) -> PyResult<String> {
         // `ignore_cookie` marks source that was handed over as text. A byte
@@ -337,60 +484,94 @@ impl VirtualMachine {
         } else {
             Self::detect_source_encoding(source)
         };
-        let is_utf8 = encoding.as_deref().is_none_or(Self::is_utf8_encoding);
+        let encoding_name = encoding.as_ref().map(|cookie| cookie.name.as_str());
+        let is_utf8 = encoding_name.is_none_or(Self::is_utf8_encoding);
         if has_bom && !is_utf8 {
-            let enc = encoding.as_deref().unwrap_or("utf-8");
-            let after_bom = &source[3..];
-            let line_end = after_bom
+            let cookie = encoding.as_ref().unwrap();
+            let enc = cookie.name.as_str();
+            let line = &source[cookie.line.clone()];
+            let text = String::from_utf8_lossy(line).into_owned();
+            // CPython's string tokenizer includes the line terminator for
+            // the second coding line. Its range-error helper converts this
+            // byte column by counting non-continuation bytes in the prefix.
+            let end_byte_offset = line.len() + usize::from(cookie.lineno == 2);
+            let end_offset = 1 + line[..end_byte_offset - 1]
                 .iter()
-                .position(|&b| b == b'\n')
-                .unwrap_or(after_bom.len());
-            let text = String::from_utf8_lossy(&after_bom[..line_end]).into_owned();
-            let end_offset = text.chars().count() as i32;
+                .filter(|&&byte| byte & 0xc0 != 0x80)
+                .count();
             let msg = format!("encoding problem: {enc} with BOM");
             let location = self.ctx.new_tuple(vec![
-                self.ctx.new_str(filename).into(),
-                self.ctx.new_int(1).into(),
+                filename.to_owned().into(),
+                self.ctx.new_int(cookie.lineno).into(),
                 self.ctx.new_int(0).into(),
                 self.ctx.new_str(text).into(),
-                self.ctx.new_int(1).into(),
+                self.ctx.new_int(cookie.lineno).into(),
                 self.ctx.new_int(end_offset).into(),
             ]);
             return Err(self
                 .invoke_exception(
                     self.ctx.exceptions.syntax_error,
-                    vec![self.ctx.new_str(msg.as_str()).into(), location.into()],
+                    vec![self.ctx.new_str(msg.clone()).into(), location.into()],
                 )
                 .unwrap_or_else(|_| {
                     self.new_exception_msg(self.ctx.exceptions.syntax_error.to_owned(), msg.into())
                 }));
         }
 
-        if is_utf8 {
+        let decoded = if is_utf8 {
             let src = if has_bom { &source[3..] } else { source };
             match core::str::from_utf8(src) {
-                Ok(s) => Ok(s.to_owned()),
-                Err(e) => Err(self.new_non_utf8_syntax_error(filename, src, e.valid_up_to())),
+                Ok(s) => s.to_owned(),
+                Err(e) => {
+                    return Err(self.new_non_utf8_syntax_error(filename, src, e.valid_up_to()));
+                }
             }
         } else {
-            let encoding = encoding.as_deref().unwrap();
+            let encoding = encoding_name.unwrap();
             let bytes = self.ctx.new_bytes(source.to_vec());
             let decoded = self
                 .state
                 .codec_registry
                 .decode_text(bytes.into(), encoding, None, self)
                 .map_err(|exc| {
-                    if exc.fast_isinstance(self.ctx.exceptions.lookup_error) {
-                        self.new_exception_msg(
-                            self.ctx.exceptions.syntax_error.to_owned(),
-                            format!("unknown encoding for '{filename}': {encoding}").into(),
+                    if exc.fast_isinstance(self.ctx.exceptions.syntax_error) {
+                        match exc
+                            .as_object()
+                            .set_attr("filename", filename.to_owned(), self)
+                        {
+                            Ok(()) => exc,
+                            Err(error) => error,
+                        }
+                    } else if exc.fast_isinstance(self.ctx.exceptions.lookup_error)
+                        || exc.fast_isinstance(self.ctx.exceptions.value_error)
+                    {
+                        let message = match exc.as_object().str(self) {
+                            Ok(message) => message,
+                            Err(error) => return error,
+                        };
+                        let location = self.ctx.new_tuple(vec![
+                            filename.to_owned().into(),
+                            self.ctx.new_int(0).into(),
+                            self.ctx.new_int(-1).into(),
+                            self.ctx.none(),
+                        ]);
+                        self.invoke_exception(
+                            self.ctx.exceptions.syntax_error,
+                            vec![message.into(), location.into()],
                         )
+                        .unwrap_or_else(|error| error)
                     } else {
                         exc
                     }
                 })?;
-            Ok(decoded.to_string_lossy().into_owned())
-        }
+            decoded.to_string_lossy().into_owned()
+        };
+        // Normalize the source before parsing so literal values, warning ranges,
+        // and diagnostic text all refer to the same universal-newline input.
+        Ok(match compiler::core::normalize_newlines(&decoded) {
+            alloc::borrow::Cow::Borrowed(_) => decoded,
+            alloc::borrow::Cow::Owned(normalized) => normalized,
+        })
     }
 
     #[cfg(feature = "parser")]
@@ -466,6 +647,11 @@ impl VirtualMachine {
                     inherited_barry_as_flufl: future_features
                         .contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
                     type_comments,
+                    require_relative_import: false,
+                    // FuncType input is parsed as fragments, not one module, so
+                    // the decode hook does not see every literal. Keep the
+                    // collector's parser-origin warnings on this path.
+                    emit_parser_escapes: matches!(start, CompileStart::FuncType),
                 },
             )
             .map_err(|warning| {
@@ -489,6 +675,9 @@ impl VirtualMachine {
             .map_err(VmCompileError::Warning)
         };
         if is_ast_only {
+            let to_exception = |error: VmCompileError| {
+                error.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
+            };
             if start == CompileStart::FuncType {
                 return _ast::parse_func_type(
                     self,
@@ -498,9 +687,7 @@ impl VirtualMachine {
                     target_version,
                     &mut emit_ast_warning,
                 )
-                .map_err(|e| {
-                    e.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
-                });
+                .map_err(to_exception);
             }
             let (parser_mode, interactive) = match start {
                 CompileStart::Single => (ruff_python_parser::Mode::Module, true),
@@ -508,24 +695,33 @@ impl VirtualMachine {
                 CompileStart::Eval => (ruff_python_parser::Mode::Expression, false),
                 CompileStart::FuncType => unreachable!(),
             };
-            let parsed = _ast::parse(
-                self,
-                source,
-                filename,
-                parser_mode,
-                optimize,
-                target_version,
-                type_comments,
-                optimized_ast,
-                interactive,
-                future_features,
-                dont_imply_dedent,
-                None,
-                &mut emit_ast_warning,
-            )
-            .map_err(|e| {
-                e.into_pyexception_maybe_incomplete(self, Some(source), allow_incomplete)
-            })?;
+            let parsed = self
+                .with_literal_escape_runtime(
+                    source,
+                    filename,
+                    None,
+                    module.map(AsObject::as_object),
+                    matches!(start, CompileStart::File),
+                    |runtime| {
+                        _ast::parse(
+                            self,
+                            Some(runtime),
+                            source,
+                            filename,
+                            parser_mode,
+                            optimize,
+                            target_version,
+                            type_comments,
+                            optimized_ast,
+                            interactive,
+                            future_features,
+                            dont_imply_dedent,
+                            None,
+                            &mut emit_ast_warning,
+                        )
+                    },
+                )
+                .map_err(to_exception)?;
             if start == CompileStart::Single {
                 return _ast::wrap_interactive(self, &parsed);
             }
@@ -542,6 +738,7 @@ impl VirtualMachine {
             };
             let validation = _ast::parse(
                 self,
+                None,
                 source,
                 filename,
                 parser_mode,
@@ -562,10 +759,11 @@ impl VirtualMachine {
                 },
             );
             if let Err(error) = validation {
-                if type_comment_error_offset.is_some() {
-                    // The valid raw grammar stopped at a TYPE_COMMENT. Emit
-                    // only reached parser actions, then tokenizer recovery,
-                    // before returning the unchanged validation error.
+                // The raw grammar may have reached a relative-import action
+                // before validation failed. With no type-comment boundary,
+                // leave the established callback path alone unless there was
+                // such an action to include.
+                let emitted = if type_comment_error_offset.is_some() || source.contains("import") {
                     self.emit_ast_parser_warnings(
                         source,
                         filename,
@@ -576,13 +774,21 @@ impl VirtualMachine {
                             inherited_barry_as_flufl: future_features
                                 .contains(crate::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL),
                             type_comments: true,
+                            require_relative_import: type_comment_error_offset.is_none(),
+                            emit_parser_escapes: true,
                         },
                     )
                     .map_err(|warning| {
                         VmCompileError::Warning(warning).into_pyexception(self, Some(source))
-                    })?;
-                }
+                    })?
+                } else {
+                    Vec::new()
+                };
                 for (offset, ch) in pending_ast_warnings {
+                    if type_comment_error_offset.is_none() && emitted.binary_search(&offset).is_ok()
+                    {
+                        continue;
+                    }
                     emit_ast_warning(offset, ch).map_err(|error| {
                         error.into_pyexception_maybe_incomplete(
                             self,
@@ -645,6 +851,8 @@ impl VirtualMachine {
         original_filename: &Py<PyStr>,
         module: Option<&Py<PyStr>>,
     ) -> Result<compiler::codegen::symboltable::SymbolTable, VmCompileError> {
+        let source = compiler::core::normalize_newlines(source);
+        let source = source.as_ref();
         #[cfg(feature = "parser")]
         {
             let start = match mode {
@@ -660,12 +868,32 @@ impl VirtualMachine {
                 Some(original_filename),
                 module,
                 start,
-                escape_warnings::AstParserWarningOptions::default(),
+                escape_warnings::AstParserWarningOptions {
+                    emit_parser_escapes: false,
+                    ..Default::default()
+                },
             )
             .map_err(VmCompileError::Warning)?;
+            self.with_literal_escape_runtime(
+                source,
+                filename,
+                Some(original_filename),
+                module.map(AsObject::as_object),
+                matches!(mode, compiler::Mode::Exec),
+                |runtime| {
+                    compiler::compile_symtable_with_name_provider(
+                        source,
+                        mode,
+                        filename,
+                        Some(runtime),
+                    )
+                    .map_err(VmCompileError::Compile)
+                },
+            )
         }
         #[cfg(not(feature = "parser"))]
         let _ = (module, original_filename);
+        #[cfg(not(feature = "parser"))]
         compiler::compile_symtable(source, mode, filename).map_err(VmCompileError::Compile)
     }
 
@@ -699,14 +927,53 @@ impl VirtualMachine {
         module: Option<&PyObject>,
         emitted_escapes: &[usize],
     ) -> Result<PyRef<PyCode>, VmCompileError> {
-        let source_path = source_path.into();
+        let filename = self.ctx.new_str(source_path.into());
+        self.compile_with_python_filename(source, mode, &filename, opts, module, emitted_escapes)
+    }
+
+    pub(crate) fn compile_with_filename(
+        &self,
+        source: &str,
+        mode: compiler::Mode,
+        filename: &Py<PyStr>,
+        opts: CompileOpts,
+        module: Option<&Py<PyStr>>,
+    ) -> PyResult<PyRef<PyCode>> {
+        self.compile_with_python_filename(
+            source,
+            mode,
+            filename,
+            opts,
+            module.map(AsObject::as_object),
+            &[],
+        )
+        .map_err(|error| match error {
+            VmCompileError::Compile(error) => {
+                self.new_syntax_error_with_filename(&error, Some(source), false, Some(filename))
+            }
+            VmCompileError::Warning(error) => error.into_pyexception(self, Some(source)),
+            VmCompileError::Exception(error) => error,
+        })
+    }
+
+    fn compile_with_python_filename(
+        &self,
+        source: &str,
+        mode: compiler::Mode,
+        filename: &Py<PyStr>,
+        opts: CompileOpts,
+        module: Option<&PyObject>,
+        emitted_escapes: &[usize],
+    ) -> Result<PyRef<PyCode>, VmCompileError> {
         #[cfg(not(feature = "parser"))]
         let _ = (module, emitted_escapes);
+        let source = compiler::core::normalize_newlines(source);
+        let source = source.as_ref();
         #[cfg(feature = "parser")]
         {
             self.emit_standard_parser_warnings(
                 source,
-                &source_path,
+                filename,
                 module,
                 mode,
                 opts.future_features
@@ -715,7 +982,7 @@ impl VirtualMachine {
             )
             .map_err(VmCompileError::Warning)?;
         }
-        self.compile_after_parser_warnings_object(source, mode, source_path, opts, module)
+        self.compile_after_parser_warnings_object(source, mode, filename, opts, module)
     }
 
     pub(super) fn compile_after_parser_warnings(
@@ -729,67 +996,147 @@ impl VirtualMachine {
         self.compile_after_parser_warnings_object(
             source,
             mode,
-            source_path,
+            &self.ctx.new_str(source_path.into()),
             opts,
             module.map(AsObject::as_object),
         )
+    }
+
+    #[cfg(feature = "parser")]
+    fn with_literal_escape_runtime<T>(
+        &self,
+        source: &str,
+        filename: &str,
+        original_filename: Option<&Py<PyStr>>,
+        module: Option<&PyObject>,
+        implicit_final_newline: bool,
+        f: impl FnOnce(&crate::unicode_names::ParserUnicodeNames<'_>) -> Result<T, VmCompileError>,
+    ) -> Result<T, VmCompileError> {
+        let escalated = core::cell::Cell::new(None);
+        let runtime = crate::unicode_names::ParserUnicodeNames::new(self).with_escape_warnings(
+            source,
+            filename,
+            original_filename,
+            module,
+            implicit_final_newline,
+            &escalated,
+        );
+        let result = f(&runtime);
+        match escalated.take() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
+    /// CPython's _PyErr_EmitSyntaxWarning promotes only SyntaxWarning to
+    /// SyntaxError, retaining the compiler's full range and original message.
+    #[cfg(all(feature = "parser", feature = "compiler"))]
+    pub(crate) fn codegen_syntax_warning_handler<'a>(
+        &'a self,
+        filename: &'a Py<PyStr>,
+        module: Option<&'a PyObject>,
+        escalated: &'a core::cell::Cell<Option<PyBaseExceptionRef>>,
+    ) -> impl FnMut(
+        compiler::core::SourceLocationRange,
+        String,
+    ) -> Result<(), compiler::codegen::error::CodegenError>
+    + 'a {
+        move |location, message| {
+            let message = self.ctx.new_str(message);
+            let lineno = usize::try_from(location.line).unwrap_or(0);
+            crate::warn::warn_explicit(
+                Some(self.ctx.exceptions.syntax_warning.to_owned()),
+                message.as_object().to_owned(),
+                filename.to_owned(),
+                lineno,
+                module.map(ToOwned::to_owned),
+                self.ctx.none(),
+                None,
+                None,
+                self,
+            )
+            .map_err(|exception| {
+                let exception = if exception.fast_isinstance(self.ctx.exceptions.syntax_warning) {
+                    let text = self
+                        .fsencode(filename)
+                        .ok()
+                        .and_then(|path| self.program_text_with_newlines(path, lineno, true))
+                        .map_or_else(|| self.ctx.none(), |line| self.ctx.new_str(line).into());
+                    let details = self.ctx.new_tuple(vec![
+                        filename.to_owned().into(),
+                        self.ctx.new_int(location.line).into(),
+                        self.ctx.new_int(i64::from(location.col) + 1).into(),
+                        text,
+                        self.ctx.new_int(location.end_line).into(),
+                        self.ctx.new_int(i64::from(location.end_col) + 1).into(),
+                    ]);
+                    self.new_exception(
+                        self.ctx.exceptions.syntax_error.to_owned(),
+                        vec![message.into(), details.into()],
+                    )
+                } else {
+                    exception
+                };
+                escalated.set(Some(exception));
+                // Recovered below via `escalated`; this marker only aborts codegen.
+                compiler::codegen::error::CodegenError {
+                    location: None,
+                    end_location: None,
+                    error: compiler::codegen::error::CodegenErrorType::SyntaxError(String::new()),
+                    source_path: filename.to_string_lossy().into_owned(),
+                }
+            })
+        }
     }
 
     fn compile_after_parser_warnings_object(
         &self,
         source: &str,
         mode: compiler::Mode,
-        source_path: impl Into<String>,
+        filename: &Py<PyStr>,
         opts: CompileOpts,
         module: Option<&PyObject>,
     ) -> Result<PyRef<PyCode>, VmCompileError> {
-        let source_path = source_path.into();
+        let source_path = filename.to_string_lossy();
         #[cfg(not(feature = "parser"))]
         let _ = module;
         #[cfg(feature = "parser")]
-        let code = {
-            // A warning the filter escalates to an exception is stashed here so
-            // its precise category survives; codegen only sees an abort marker.
-            let escalated: core::cell::Cell<Option<CompileWarningError>> =
-                core::cell::Cell::new(None);
-            let mut syntax_warning_handler = |location, message| {
-                escape_warnings::warn_syntax_at_location(
-                    &source_path,
-                    module,
-                    location,
-                    message,
-                    self,
-                )
-                .map_err(|warning| {
-                    escalated.set(Some(warning));
-                    // Recovered below via `escalated`, so this is never surfaced.
-                    compiler::codegen::error::CodegenError {
-                        location: Some(location),
-                        end_location: None,
-                        error: compiler::codegen::error::CodegenErrorType::SyntaxError(
-                            String::new(),
-                        ),
-                        source_path: source_path.clone(),
-                    }
-                })
-            };
-            let result = compiler::compile_with_syntax_warning_handler(
-                source,
-                mode,
-                &source_path,
-                opts,
-                &mut syntax_warning_handler,
-            );
-            match escalated.take() {
-                Some(warning) => return Err(VmCompileError::Warning(warning)),
-                None => result,
-            }
-        };
+        let code = self.with_literal_escape_runtime(
+            source,
+            source_path.as_ref(),
+            Some(filename),
+            module,
+            matches!(mode, compiler::Mode::Exec),
+            |runtime| {
+                let escalated = core::cell::Cell::new(None);
+                let mut syntax_warning_handler =
+                    self.codegen_syntax_warning_handler(filename, module, &escalated);
+                let result = compiler::compile_with_name_provider(
+                    source,
+                    mode,
+                    source_path.as_ref(),
+                    opts,
+                    &mut syntax_warning_handler,
+                    Some(runtime),
+                );
+                match escalated.take() {
+                    Some(warning) => Err(VmCompileError::Exception(warning)),
+                    None => result.map_err(VmCompileError::Compile),
+                }
+            },
+        )?;
         #[cfg(not(feature = "parser"))]
-        let code = compiler::compile(source, mode, &source_path, opts);
-        let code = code
-            .map(|code| PyCode::new_ref_from_bytecode(self, code))
-            .map_err(VmCompileError::Compile)?;
+        let code =
+            compiler::compile(source, mode, &source_path, opts).map_err(VmCompileError::Compile)?;
+        let code = PyCode::new_ref_from_bytecode(self, code);
+        // The parser's UTF-8 diagnostic label is not the Python filename.
+        // Preserve the original in all nested runtime code objects.
+        if !filename.is_utf8() {
+            crate::builtins::code::set_source_path_tree(
+                &code,
+                self.ctx.intern_str(filename.as_wtf8()),
+            );
+        }
         Ok(code)
     }
 }
@@ -804,8 +1151,13 @@ impl VirtualMachine {
 mod escape_warnings {
     use super::*;
     use crate::warn;
-    use ruff_python_ast::{self as ast, visitor::Visitor};
-    use ruff_text_size::TextRange;
+    use ruff_python_ast::{
+        self as ast, AnyStringFlags,
+        token::{Token, TokenKind, Tokens},
+        visitor::Visitor,
+    };
+    use ruff_python_parser::{ExpressionKind, LexicalErrorType, ParseError, ParseErrorType};
+    use ruff_text_size::{Ranged as _, TextRange, TextSize};
 
     fn line_offset_at(source: &str, offset: usize) -> (usize, usize) {
         let offset = offset.min(source.len());
@@ -1099,7 +1451,26 @@ mod escape_warnings {
         }
     }
 
+    struct RelativeLazyImportWarning {
+        module: TextRange,
+        statement_end: usize,
+        lookahead: Option<usize>,
+        level: u32,
+    }
+
+    impl RelativeLazyImportWarning {
+        fn message(&self) -> String {
+            let dots = ".".repeat(self.level as usize);
+            format!(
+                "'from {dots} lazy import' is the same as 'from {dots}lazy import'; \
+                 did you mean 'lazy from {dots} import'?"
+            )
+        }
+    }
+
     enum ParserWarning {
+        RelativeLazyImport(RelativeLazyImportWarning),
+        TokenizerRecoveryError(ParseError, compiler::Mode, bool),
         /// The escape, where it is reported from, and for a bytes literal
         /// escape on the literal's first line, the error column that
         /// string_parser.c reports.
@@ -1122,6 +1493,8 @@ mod escape_warnings {
             match self {
                 Self::Escape(escape, ..) => escape.offset(),
                 Self::Numeric { offset, .. } => *offset,
+                Self::RelativeLazyImport(import) => import.module.start().to_usize(),
+                Self::TokenizerRecoveryError(error, ..) => error.location.start().to_usize(),
             }
         }
 
@@ -1131,8 +1504,25 @@ mod escape_warnings {
                 // END token. Expressions and format specs have already been
                 // parsed by then, even if their escapes occur later in source.
                 Self::Escape(_, _, _, Some(diagnostic)) => diagnostic.emission_offset,
+                Self::RelativeLazyImport(import) => {
+                    import.lookahead.unwrap_or(import.statement_end)
+                }
                 _ => self.offset(),
             }
+        }
+
+        fn type_comment_boundary_offset(&self) -> usize {
+            match self {
+                Self::RelativeLazyImport(import) => import.statement_end,
+                _ => self.emission_offset(),
+            }
+        }
+
+        fn is_parser_origin(&self) -> bool {
+            matches!(
+                self,
+                Self::Escape(_, EscapeOrigin::Parser, ..) | Self::RelativeLazyImport(_)
+            )
         }
     }
 
@@ -1385,37 +1775,6 @@ mod escape_warnings {
             vm,
         )
         .map_err(|err| compile_warning_error(err, source, filename, original_filename, offset))
-    }
-
-    pub(super) fn warn_syntax_at_location(
-        filename: &str,
-        module: Option<&PyObject>,
-        location: compiler::core::SourceLocation,
-        message: String,
-        vm: &VirtualMachine,
-    ) -> Result<(), CompileWarningError> {
-        let fname = vm.ctx.new_str(filename);
-        let message = vm.ctx.new_str(message);
-        warn::warn_explicit(
-            Some(vm.ctx.exceptions.syntax_warning.to_owned()),
-            message.into(),
-            fname,
-            location.line.get(),
-            module.map(ToOwned::to_owned),
-            vm.ctx.none(),
-            None,
-            None,
-            vm,
-        )
-        .map_err(|exception| CompileWarningError {
-            exception,
-            filename: filename.to_owned(),
-            original_filename: None,
-            lineno: location.line.get(),
-            offset: location.character_offset.get(),
-            replacement: None,
-            diagnostic_text: None,
-        })
     }
 
     fn is_ascii_identifier_char(byte: u8) -> bool {
@@ -2115,9 +2474,196 @@ mod escape_warnings {
         collect_fragment(fragment_start, end);
     }
 
+    // In CPython a tokenizer exception, unlike a rejected token, can
+    // preempt a parser-action SyntaxError during full-source tokenization.
+    fn tokenizer_recovery_error(error: &ParseError) -> bool {
+        matches!(
+            &error.error,
+            ParseErrorType::Lexical(kind)
+                if kind.is_tokenizer_error()
+                    && !matches!(
+                        kind,
+                        LexicalErrorType::FStringError(_)
+                            | LexicalErrorType::TStringError(_)
+                            | LexicalErrorType::UnclosedBracket { .. }
+                            | LexicalErrorType::Eof
+                    )
+        )
+    }
+
+    fn is_inside_interpolation(tokens: &Tokens, offset: TextSize) -> bool {
+        let mut depth = 0usize;
+        for token in tokens.iter().take_while(|token| token.start() < offset) {
+            match token.kind() {
+                TokenKind::FStringStart | TokenKind::TStringStart => depth += 1,
+                TokenKind::FStringEnd | TokenKind::TStringEnd => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth != 0
+    }
+
+    struct RelativeImportWarnings<'a> {
+        tokens: &'a Tokens,
+        errors: &'a [ParseError],
+        first_error: Option<TextSize>,
+        tokenizer_error: Option<TextSize>,
+    }
+
+    impl RelativeImportWarnings<'_> {
+        fn tokens_from(&self, offset: TextSize) -> impl Iterator<Item = &Token> {
+            let index = self.tokens.partition_point(|token| token.start() < offset);
+            self.tokens[index..]
+                .iter()
+                .filter(|token| !token.kind().is_trivia())
+        }
+
+        // Ruff may point a recovery diagnostic at a token CPython already
+        // accepted. Use exact token/alias ownership only for this action.
+        fn recovered_target_diagnostic(
+            &self,
+            error: &ParseError,
+            import: &ast::StmtImportFrom,
+            first: &Token,
+        ) -> bool {
+            match &error.error {
+                ParseErrorType::OtherError(message)
+                    if first.kind() == TokenKind::Star
+                        && message == "star import must be the only import" =>
+                {
+                    error.location.start() == first.start()
+                        && error.location.end() <= import.range.end()
+                }
+                ParseErrorType::InvalidImportTarget(ExpressionKind::Name) => {
+                    import.names.iter().any(|alias| {
+                        let Some(name) = alias.asname.as_ref() else {
+                            return false;
+                        };
+                        if name.id.is_empty()
+                            || error.location != name.range
+                            || alias.range.end() != name.end()
+                        {
+                            return false;
+                        }
+                        let mut tokens = self.tokens_from(alias.name.end());
+                        tokens
+                            .next()
+                            .is_some_and(|token| token.kind() == TokenKind::As)
+                            && tokens.next().is_some_and(|token| {
+                                token.range() == name.range
+                                    && (token.kind() == TokenKind::Identifier
+                                        || token.kind().is_soft_keyword())
+                            })
+                    })
+                }
+                _ => false,
+            }
+        }
+
+        // The recovered AST supplies the aliases. Check only their terminal
+        // syntax, since Ruff can keep a node with a missing ')' or a trailing
+        // comma that the PEG action would never reach.
+        fn recovered_targets(
+            &self,
+            import: &ast::StmtImportFrom,
+            module_end: TextSize,
+        ) -> Option<(TextSize, Option<TextSize>)> {
+            let mut targets = self.tokens_from(module_end);
+            if targets.next()?.kind() != TokenKind::Import {
+                return None;
+            }
+            let first = targets.next()?;
+            let cutoff = self
+                .first_error
+                .filter(|&error| error > import.range.end())
+                .or_else(|| {
+                    self.errors
+                        .iter()
+                        .filter(|error| !self.recovered_target_diagnostic(error, import, first))
+                        .map(|error| error.location.start())
+                        .min()
+                });
+            if cutoff.is_some_and(|error| error < first.end()) {
+                return None;
+            }
+            if first.kind() == TokenKind::Star {
+                return Some((first.end(), None));
+            }
+            if first.kind() == TokenKind::Lpar {
+                let end = import.range.end();
+                if cutoff.is_some_and(|error| error < end) {
+                    return None;
+                }
+                let index = self.tokens.partition_point(|token| token.start() < end);
+                return self.tokens[..index]
+                    .last()
+                    .filter(|token| token.kind() == TokenKind::Rpar && token.end() == end)
+                    .map(|_| (end, None));
+            }
+            let alias = import.names.iter().rev().find(|alias| {
+                !alias.name.id.is_empty() && cutoff.is_none_or(|error| alias.name.end() <= error)
+            })?;
+            let asname = alias.asname.as_ref().filter(|name| {
+                !name.id.is_empty() && cutoff.is_none_or(|error| name.end() <= error)
+            });
+            let end = asname.unwrap_or(&alias.name).end();
+            let mut lookahead = self.tokens_from(end);
+            let mut next = lookahead.next()?;
+            if asname.is_none() && next.kind() == TokenKind::As {
+                // An optional malformed 'as NAME' leaves the name accepted,
+                // but the attempted NAME can already have been tokenized.
+                next = lookahead.next()?;
+            } else if next.kind() == TokenKind::Comma {
+                return None;
+            }
+            Some((end, Some(next.start())))
+        }
+
+        fn check(&self, import: &ast::StmtImportFrom) -> Option<RelativeLazyImportWarning> {
+            let module = import.module.as_ref()?;
+            if import.is_lazy
+                || import.level == 0
+                || import.names.is_empty()
+                || module.id != "lazy"
+                || self
+                    .first_error
+                    .is_some_and(|error| error < module.range.end())
+            {
+                return None;
+            }
+            let start = module.range.start();
+            let index = self.tokens.partition_point(|token| token.start() < start);
+            let previous = self.tokens.get(index.checked_sub(1)?)?;
+            if !matches!(previous.kind(), TokenKind::Dot | TokenKind::Ellipsis)
+                || previous.end() >= start
+            {
+                return None;
+            }
+            let (end, lookahead) = if self.first_error.is_some() {
+                self.recovered_targets(import, module.range.end())?
+            } else {
+                (import.range.end(), None)
+            };
+            // Finishing an unparenthesized name list needs lookahead. A
+            // tokenizer exception on that token stops the grammar action.
+            if let (Some(error), Some(lookahead)) = (self.tokenizer_error, lookahead)
+                && error <= lookahead
+            {
+                return None;
+            }
+            Some(RelativeLazyImportWarning {
+                module: module.range,
+                statement_end: end.to_usize(),
+                lookahead: lookahead.map(|offset| offset.to_usize()),
+                level: import.level,
+            })
+        }
+    }
+
     struct EscapeWarningVisitor<'a, 'w> {
         source: &'a str,
         warnings: &'w mut Vec<ParserWarning>,
+        relative_imports: Option<RelativeImportWarnings<'a>>,
         ast_only: bool,
         interpolated_body_diagnostics: InterpolatedBodyDiagnostics,
         diagnostic_index: core::cell::OnceCell<SourceDiagnosticIndex>,
@@ -2125,6 +2671,7 @@ mod escape_warnings {
         /// This pass runs before the compile that rejects an over-nested
         /// tree, so it has to stop itself.
         depth: usize,
+        statement_depth: usize,
         depth_limit: usize,
     }
 
@@ -2245,7 +2792,38 @@ mod escape_warnings {
     }
 
     impl<'a> Visitor<'a> for EscapeWarningVisitor<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if let Some(imports) = &self.relative_imports {
+                if imports
+                    .first_error
+                    .is_some_and(|error| error < stmt.start())
+                {
+                    return;
+                }
+                if let ast::Stmt::ImportFrom(import) = stmt
+                    && let Some(warning) = imports.check(import)
+                {
+                    self.warnings
+                        .push(ParserWarning::RelativeLazyImport(warning));
+                }
+            }
+            if self.statement_depth < self.depth_limit {
+                self.statement_depth += 1;
+                ast::visitor::walk_stmt(self, stmt);
+                self.statement_depth -= 1;
+            }
+        }
+
         fn visit_expr(&mut self, expr: &'a ast::Expr) {
+            // On syntax errors, string escapes are recovered by the scanner;
+            // only the accepted import productions come from the partial AST.
+            if self
+                .relative_imports
+                .as_ref()
+                .is_some_and(|imports| imports.first_error.is_some())
+            {
+                return;
+            }
             match expr {
                 ast::Expr::NumberLiteral(number)
                     if matches!(
@@ -2350,6 +2928,14 @@ mod escape_warnings {
         type_comment_error_offset: Option<usize>,
     }
 
+    impl CollectedParserWarnings {
+        fn has_relative_import(&self) -> bool {
+            self.warnings
+                .iter()
+                .any(|warning| matches!(warning, ParserWarning::RelativeLazyImport(_)))
+        }
+    }
+
     fn collect_parser_warnings(
         source: &str,
         filename: &str,
@@ -2377,12 +2963,22 @@ mod escape_warnings {
                 options.clone(),
                 inherited_barry_as_flufl,
             );
-            let parsed = ruff_python_parser::parse_unchecked(barry_source.source(), options);
+            let parsed = compiler::parse_guarded_with_unicode_names(barry_source.source(), options);
+            let first_error = parsed
+                .errors()
+                .iter()
+                .map(|error| error.location.start())
+                .min();
+            let tokenizer_error = parsed
+                .errors()
+                .iter()
+                .filter(|error| tokenizer_recovery_error(error))
+                .min_by_key(|error| error.location.start());
+            if single_mode {
+                single_boundary = compiler::single_mode_statement_boundary(&parsed);
+            }
             if parsed.has_valid_syntax() {
                 has_valid_syntax = true;
-                if single_mode {
-                    single_boundary = compiler::single_mode_statement_boundary(&parsed);
-                }
                 if type_comments {
                     type_comment_error_offset =
                         crate::stdlib::_ast::invalid_type_comment_warning_boundary(
@@ -2399,24 +2995,6 @@ mod escape_warnings {
                     // without mistaking numeric-looking string contents for
                     // tokens. The text scanner remains the invalid-source path.
                     warnings.clear();
-                }
-                let mut visitor = EscapeWarningVisitor {
-                    source,
-                    warnings: &mut warnings,
-                    ast_only: true,
-                    interpolated_body_diagnostics,
-                    diagnostic_index: core::cell::OnceCell::new(),
-                    interpolation_depth: 0,
-                    depth: 0,
-                    depth_limit: compiler::CompileOpts::default().recursion_limit,
-                };
-                match parsed.syntax() {
-                    ast::Mod::Module(module) => {
-                        for stmt in &module.body {
-                            visitor.visit_stmt(stmt);
-                        }
-                    }
-                    ast::Mod::Expression(expr) => visitor.visit_expr(&expr.body),
                 }
             } else {
                 ast_tokenizer_recovery = false;
@@ -2453,6 +3031,49 @@ mod escape_warnings {
                     });
                 collect_string_escape_warnings_in_range(source, 0, end, None, &mut warnings);
             }
+            let mut visitor = EscapeWarningVisitor {
+                source,
+                warnings: &mut warnings,
+                relative_imports: Some(RelativeImportWarnings {
+                    tokens: parsed.tokens(),
+                    errors: parsed.errors(),
+                    first_error,
+                    tokenizer_error: tokenizer_error.map(|error| error.location.start()),
+                }),
+                ast_only: true,
+                interpolated_body_diagnostics,
+                diagnostic_index: core::cell::OnceCell::new(),
+                interpolation_depth: 0,
+                depth: 0,
+                statement_depth: 0,
+                depth_limit: compiler::CompileOpts::default().recursion_limit,
+            };
+            match parsed.syntax() {
+                ast::Mod::Module(module) => {
+                    for stmt in &module.body {
+                        visitor.visit_stmt(stmt);
+                    }
+                }
+                ast::Mod::Expression(expr) => visitor.visit_expr(&expr.body),
+            }
+            if let Some(error) = tokenizer_error
+                && warnings
+                    .iter()
+                    .any(|warning| matches!(warning, ParserWarning::RelativeLazyImport(_)))
+            {
+                let mode = if single_mode {
+                    compiler::Mode::Single
+                } else if mode == ruff_python_parser::Mode::Expression {
+                    compiler::Mode::Eval
+                } else {
+                    compiler::Mode::Exec
+                };
+                warnings.push(ParserWarning::TokenizerRecoveryError(
+                    error.clone(),
+                    mode,
+                    is_inside_interpolation(parsed.tokens(), error.location.start()),
+                ));
+            }
         } else if mode.is_none() && compiler::pre_parse_source_error(&source_file).is_ok() {
             ast_tokenizer_recovery = false;
             // Function-type input has a separate AST parser; its return
@@ -2484,10 +3105,25 @@ mod escape_warnings {
         }
     }
 
-    #[derive(Default)]
     pub(super) struct AstParserWarningOptions {
         pub(super) inherited_barry_as_flufl: bool,
         pub(super) type_comments: bool,
+        pub(super) require_relative_import: bool,
+        /// When false, parser-origin string-escape warnings are recorded for
+        /// AST callback deduplication but not emitted; the parse runtime emits
+        /// them as each literal is decoded.
+        pub(super) emit_parser_escapes: bool,
+    }
+
+    impl Default for AstParserWarningOptions {
+        fn default() -> Self {
+            Self {
+                inherited_barry_as_flufl: false,
+                type_comments: false,
+                require_relative_import: false,
+                emit_parser_escapes: true,
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2500,10 +3136,13 @@ mod escape_warnings {
         Standard {
             emitted_escapes: &'a [usize],
             tokenizer_recovery: bool,
+            original_filename: &'a Py<PyStr>,
+            skip_parser_escapes: bool,
         },
         Ast {
             tokenizer_recovery: bool,
             original_filename: Option<&'a Py<PyStr>>,
+            skip_parser_escapes: bool,
         },
         Interactive(&'a mut super::InteractiveWarnings),
     }
@@ -2512,12 +3151,14 @@ mod escape_warnings {
         pub(super) fn emit_standard_parser_warnings(
             &self,
             source: &str,
-            filename: &str,
+            original_filename: &Py<PyStr>,
             module: Option<&PyObject>,
             mode: compiler::Mode,
             inherited_barry_as_flufl: bool,
             emitted_escapes: &[usize],
         ) -> Result<(), CompileWarningError> {
+            let filename = original_filename.to_string_lossy();
+            let filename = filename.as_ref();
             let implicit_final_newline = matches!(mode, compiler::Mode::Exec);
             let is_single = matches!(mode, compiler::Mode::Single);
             let mode = match mode {
@@ -2537,11 +3178,16 @@ mod escape_warnings {
                 is_single,
                 false,
             );
-            if !collected.has_valid_syntax {
+            if !collected.has_valid_syntax && !collected.has_relative_import() {
                 // Invalid source still needs the legacy recovery contract;
                 // a valid mixed batch already has separate tokenizer events.
-                self.emit_tokenizer_syntax_warnings(source, filename, module)?;
-                return self.emit_string_escape_warnings(source, filename, module, emitted_escapes);
+                self.emit_tokenizer_syntax_warnings(source, original_filename, module)?;
+                return self.emit_string_escape_warnings(
+                    source,
+                    original_filename,
+                    module,
+                    emitted_escapes,
+                );
             }
             self.emit_parser_warning_batch(
                 source,
@@ -2555,6 +3201,8 @@ mod escape_warnings {
                 WarningEmission::Standard {
                     emitted_escapes,
                     tokenizer_recovery: true,
+                    original_filename,
+                    skip_parser_escapes: true,
                 },
             )
             .map(|_| ())
@@ -2564,9 +3212,11 @@ mod escape_warnings {
         pub(super) fn emit_tokenizer_syntax_warnings(
             &self,
             source: &str,
-            filename: &str,
+            original_filename: &Py<PyStr>,
             module: Option<&PyObject>,
         ) -> Result<(), CompileWarningError> {
+            let filename = original_filename.to_string_lossy();
+            let filename = filename.as_ref();
             let mut warnings = Vec::new();
             collect_numeric_literal_warnings(source, &mut warnings);
             self.emit_parser_warning_batch(
@@ -2578,6 +3228,8 @@ mod escape_warnings {
                 WarningEmission::Standard {
                     emitted_escapes: &[],
                     tokenizer_recovery: false,
+                    original_filename,
+                    skip_parser_escapes: false,
                 },
             )
             .map(|_| ())
@@ -2586,26 +3238,32 @@ mod escape_warnings {
         pub(super) fn emit_string_escape_warnings(
             &self,
             source: &str,
-            filename: &str,
+            original_filename: &Py<PyStr>,
             module: Option<&PyObject>,
             emitted_escapes: &[usize],
         ) -> Result<(), CompileWarningError> {
+            let filename = original_filename.to_string_lossy();
+            let filename = filename.as_ref();
             let source_file = compiler::core::SourceFileBuilder::new(filename, source).finish();
             if compiler::pre_parse_source_error(&source_file).is_err() {
                 return Ok(());
             }
             let mut warnings = Vec::new();
-            if let Ok(parsed) =
-                ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
-            {
+            let parsed = compiler::parse_guarded_with_unicode_names(
+                source,
+                ruff_python_parser::Mode::Module.into(),
+            );
+            if parsed.has_valid_syntax() {
                 let mut visitor = EscapeWarningVisitor {
                     source,
                     warnings: &mut warnings,
+                    relative_imports: None,
                     ast_only: false,
                     interpolated_body_diagnostics: InterpolatedBodyDiagnostics::Legacy,
                     diagnostic_index: core::cell::OnceCell::new(),
                     interpolation_depth: 0,
                     depth: 0,
+                    statement_depth: 0,
                     depth_limit: compiler::CompileOpts::default().recursion_limit,
                 };
                 match parsed.syntax() {
@@ -2634,6 +3292,8 @@ mod escape_warnings {
                 WarningEmission::Standard {
                     emitted_escapes,
                     tokenizer_recovery: false,
+                    original_filename,
+                    skip_parser_escapes: true,
                 },
             )
             .map(|_| ())
@@ -2664,20 +3324,19 @@ mod escape_warnings {
                 matches!(start, CompileStart::Single),
                 options.type_comments,
             );
+            let has_relative_import = collected.has_relative_import();
+            if options.require_relative_import && !has_relative_import {
+                return Ok(Vec::new());
+            }
+            let tokenizer_recovery = collected.tokenizer_recovery || has_relative_import;
+            let single = collected.single_boundary.filter(|_| tokenizer_recovery);
             self.emit_parser_warning_batch(
                 source,
                 filename,
                 module.map(AsObject::as_object),
                 collected.warnings,
                 ParserWarningBoundaries {
-                    single: if matches!(start, CompileStart::Single)
-                        && collected.has_valid_syntax
-                        && collected.tokenizer_recovery
-                    {
-                        collected.single_boundary
-                    } else {
-                        None
-                    },
+                    single,
                     type_comment_error_offset: collected.type_comment_error_offset,
                 },
                 WarningEmission::Ast {
@@ -2685,12 +3344,13 @@ mod escape_warnings {
                     // after a parser warning becomes an error. Later numeric
                     // tokenizer warnings raised as errors still take precedence,
                     // including on a following logical line.
-                    tokenizer_recovery: collected.tokenizer_recovery
+                    tokenizer_recovery: tokenizer_recovery
                         && matches!(
                             start,
                             CompileStart::File | CompileStart::Eval | CompileStart::Single
                         ),
                     original_filename,
+                    skip_parser_escapes: !options.emit_parser_escapes,
                 },
             )
         }
@@ -2737,20 +3397,42 @@ mod escape_warnings {
                 single: single_boundary,
                 type_comment_error_offset,
             } = boundaries;
-            let (emitted_escapes, ast_tokenizer_recovery, original_filename, mut interactive) =
-                match emission {
-                    WarningEmission::Standard {
-                        emitted_escapes,
-                        tokenizer_recovery,
-                    } => (emitted_escapes, tokenizer_recovery, None, None),
-                    WarningEmission::Ast {
-                        tokenizer_recovery,
-                        original_filename,
-                    } => (&[][..], tokenizer_recovery, original_filename, None),
-                    WarningEmission::Interactive(emitted) => (&[][..], false, None, Some(emitted)),
-                };
+            let (
+                emitted_escapes,
+                ast_tokenizer_recovery,
+                original_filename,
+                mut interactive,
+                skip_parser_escapes,
+            ) = match emission {
+                WarningEmission::Standard {
+                    emitted_escapes,
+                    tokenizer_recovery,
+                    original_filename,
+                    skip_parser_escapes,
+                } => (
+                    emitted_escapes,
+                    tokenizer_recovery,
+                    Some(original_filename),
+                    None,
+                    skip_parser_escapes,
+                ),
+                WarningEmission::Ast {
+                    tokenizer_recovery,
+                    original_filename,
+                    skip_parser_escapes,
+                } => (
+                    &[][..],
+                    tokenizer_recovery,
+                    original_filename,
+                    None,
+                    skip_parser_escapes,
+                ),
+                WarningEmission::Interactive(emitted) => {
+                    (&[][..], false, None, Some(emitted), true)
+                }
+            };
             let mut considered_escapes = alloc::collections::BTreeSet::new();
-            let mut parser_error = None;
+            let mut parser_error: Option<CompileWarningError> = None;
             for warning in warnings {
                 let pending_error_interpolated_tokenizer = (type_comment_error_offset
                     .is_some_and(|offset| warning.offset() >= offset)
@@ -2776,10 +3458,11 @@ mod escape_warnings {
                 {
                     let end = match (boundary, &warning) {
                         (compiler::SingleModeStatementBoundary::Simple { end, .. }, _) => Some(end),
-                        (
-                            compiler::SingleModeStatementBoundary::Compound { end },
-                            ParserWarning::Escape(_, EscapeOrigin::Parser, ..),
-                        ) => Some(end),
+                        (compiler::SingleModeStatementBoundary::Compound { end }, warning)
+                            if warning.is_parser_origin() =>
+                        {
+                            Some(end)
+                        }
                         // Compound input requests another token and can emit
                         // tokenizer warnings while rejecting the next statement.
                         _ => None,
@@ -2792,24 +3475,100 @@ mod escape_warnings {
                 // Preserve ordinary warning order and never replay prior warnings.
                 if (parser_error.is_some()
                     || type_comment_error_offset
-                        .is_some_and(|offset| warning.emission_offset() >= offset))
-                    && matches!(warning, ParserWarning::Escape(_, EscapeOrigin::Parser, ..))
+                        .is_some_and(|offset| warning.type_comment_boundary_offset() >= offset))
+                    && warning.is_parser_origin()
                 {
                     continue;
                 }
                 if let Some(state) = interactive.as_deref_mut() {
                     let message = match &warning {
+                        ParserWarning::TokenizerRecoveryError(..) => break,
                         ParserWarning::Escape(escape, ..) => escape.warning_message(),
                         ParserWarning::Numeric { message, .. } => message.clone(),
+                        ParserWarning::RelativeLazyImport(import) => import.message(),
                     };
                     if !state.emitted.insert((warning.offset(), message)) {
                         continue;
                     }
                 }
                 match warning {
+                    ParserWarning::TokenizerRecoveryError(error, mode, in_interpolation) => {
+                        if !in_interpolation && let Some(mut pending) = parser_error.take() {
+                            let source_file =
+                                compiler::core::SourceFileBuilder::new(filename, source).finish();
+                            let error =
+                                CompileError::from_ruff_parse_error(error, &source_file, mode);
+                            pending.exception = self.new_syntax_error_with_filename(
+                                &error,
+                                Some(source),
+                                false,
+                                original_filename,
+                            );
+                            return Err(pending);
+                        }
+                        break;
+                    }
+                    ParserWarning::RelativeLazyImport(import) => {
+                        let message = import.message();
+                        let start = import.module.start().to_usize();
+                        if let Err(mut error) = warn_syntax_at_offset(
+                            source,
+                            filename,
+                            original_filename,
+                            module,
+                            start,
+                            message.clone(),
+                            self,
+                        ) {
+                            if !error
+                                .exception
+                                .fast_isinstance(self.ctx.exceptions.syntax_warning)
+                            {
+                                return Err(error);
+                            }
+                            // Grammar actions use UTF-8 byte columns and load the
+                            // diagnostic's line from the named file, if it exists.
+                            let line_start =
+                                source[..start].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+                            let filename = original_filename
+                                .map_or_else(|| self.ctx.new_str(filename), ToOwned::to_owned);
+                            let text = self
+                                .fsencode(&filename)
+                                .ok()
+                                .and_then(|path| {
+                                    self.program_text_with_newlines(path, error.lineno, true)
+                                })
+                                .map_or_else(
+                                    || self.ctx.none(),
+                                    |text| self.ctx.new_str(text).into(),
+                                );
+                            let line = self.ctx.new_int(error.lineno);
+                            let location = self.ctx.new_tuple(vec![
+                                filename.into(),
+                                line.clone().into(),
+                                self.ctx.new_int(start - line_start + 1).into(),
+                                text,
+                                line.into(),
+                                self.ctx
+                                    .new_int(import.module.end().to_usize() - line_start + 1)
+                                    .into(),
+                            ]);
+                            error.exception = self.new_exception(
+                                self.ctx.exceptions.syntax_error.to_owned(),
+                                vec![self.ctx.new_str(message).into(), location.into()],
+                            );
+                            if interactive.is_some() {
+                                return Err(error);
+                            }
+                            parser_error = Some(error);
+                        }
+                    }
                     ParserWarning::Escape(escape, origin, error_column, diagnostic) => {
                         let offset = escape.offset();
                         if !considered_escapes.insert(offset) {
+                            continue;
+                        }
+                        if skip_parser_escapes && origin == EscapeOrigin::Parser {
                             continue;
                         }
                         if emitted_escapes.binary_search(&offset).is_err() {
@@ -2823,9 +3582,7 @@ mod escape_warnings {
                                 self,
                             )
                             .map_err(|mut error| {
-                                if interactive.is_some()
-                                    && let Some(column) = error_column
-                                {
+                                if let Some(column) = error_column {
                                     error.offset = column;
                                     if let Some(replacement) = &mut error.replacement {
                                         replacement.end_offset = column + 2;
@@ -2915,6 +3672,97 @@ mod escape_warnings {
             // which need not be emitted in source order.
             Ok(considered_escapes.into_iter().collect())
         }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn warn_decoded_string_literal(
+            &self,
+            source: &str,
+            flags: AnyStringFlags,
+            range: TextRange,
+            filename: &str,
+            original_filename: Option<&Py<PyStr>>,
+            module: Option<&PyObject>,
+            implicit_final_newline: bool,
+            emitted: &core::cell::RefCell<alloc::collections::BTreeSet<usize>>,
+        ) -> Result<(), VmCompileError> {
+            if flags.is_raw_string() {
+                return Ok(());
+            }
+            let is_bytes = flags.is_byte_string();
+            let interpolated = flags.is_interpolated_string();
+            let mut warnings = Vec::new();
+            if interpolated {
+                collect_interpolated_literal_warnings(
+                    source,
+                    range.start().to_usize(),
+                    range.end().to_usize(),
+                    None,
+                    &core::cell::OnceCell::new(),
+                    implicit_final_newline,
+                    &mut warnings,
+                );
+            } else {
+                collect_quoted_literal_warning(
+                    source,
+                    range.start().to_usize(),
+                    range.end().to_usize(),
+                    is_bytes,
+                    &mut warnings,
+                );
+                if !is_bytes
+                    && let Some(ParserWarning::Escape(escape, _, _, diagnostic)) =
+                        warnings.last_mut()
+                {
+                    let index = SourceDiagnosticIndex::new(source);
+                    if let Some(line) = index.lines.last()
+                        && escape.offset() >= line.start
+                        && !line.terminated
+                    {
+                        let lineno = index.lines.len();
+                        let column = index.character_count(escape.offset())
+                            - index.character_count(line.start)
+                            + 1;
+                        *diagnostic = Some(EscapeDiagnosticLocation {
+                            emission_offset: escape.offset(),
+                            lineno,
+                            offset: column,
+                            end_offset: column + 2,
+                            text_start: line.start,
+                            text_end: line.end,
+                            append_newline: implicit_final_newline,
+                        });
+                    }
+                }
+            }
+            let Some(ParserWarning::Escape(escape, _, error_column, diagnostic)) =
+                warnings.into_iter().find(|warning| {
+                    matches!(warning, ParserWarning::Escape(_, EscapeOrigin::Parser, ..))
+                })
+            else {
+                return Ok(());
+            };
+            if !emitted.borrow_mut().insert(escape.offset()) {
+                return Ok(());
+            }
+            warn_invalid_escape_sequence_at(
+                source,
+                escape,
+                filename,
+                original_filename,
+                module,
+                diagnostic,
+                self,
+            )
+            .map_err(|mut error| {
+                if let Some(column) = error_column {
+                    error.offset = column;
+                    if let Some(replacement) = &mut error.replacement {
+                        replacement.end_offset = column + 2;
+                    }
+                }
+                VmCompileError::Warning(error)
+            })
+        }
     }
 
     #[cfg(test)]
@@ -2955,6 +3803,34 @@ mod escape_warnings {
                     .as_wtf8()
                     .to_string()
             })
+        }
+
+        #[test]
+        fn promoted_codegen_warning_has_syntax_error_location_arguments() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                install_syntax_warning_error_filter(vm);
+                let source = "é; x is (\n    3\n)";
+                let err = vm
+                    .compile(source, compiler::Mode::Exec, "<warning-probe>")
+                    .expect_err("expected compiler SyntaxWarning");
+                let exception = err.into_pyexception(vm, Some(source));
+                assert!(exception.fast_isinstance(vm.ctx.exceptions.syntax_error));
+                let args = exception.args();
+                assert_eq!(args.as_slice().len(), 2);
+                let details = args.as_slice()[1].downcast_ref::<PyTuple>().unwrap();
+                let expected = vm.ctx.new_tuple(vec![
+                    vm.ctx.new_str("<warning-probe>").into(),
+                    vm.ctx.new_int(1).into(),
+                    vm.ctx.new_int(5).into(),
+                    vm.ctx.none(),
+                    vm.ctx.new_int(3).into(),
+                    vm.ctx.new_int(2).into(),
+                ]);
+                assert!(
+                    vm.bool_eq(details.as_object(), expected.as_object())
+                        .unwrap()
+                );
+            });
         }
 
         fn compile_error_message(source: &str) -> String {

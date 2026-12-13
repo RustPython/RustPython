@@ -608,6 +608,65 @@ pub enum SimpleStorageValue {
     Zero,
 }
 
+// An allocation is owned only until published into ctypes storage. Like CPython,
+// committed BSTRs are freed by replacement, not by CData destruction: callers
+// can transfer them to COM or copy their pointers into other ctypes objects.
+#[cfg(windows)]
+pub struct BStr {
+    bytes: [u8; core::mem::size_of::<usize>()],
+    committed: bool,
+}
+
+#[cfg(windows)]
+impl BStr {
+    pub fn new(units: Option<&[u16]>) -> Option<Self> {
+        let address = match units {
+            Some(units) => crate::windows::sys_alloc_string_len(units)? as usize,
+            None => 0,
+        };
+        Some(Self {
+            bytes: address.to_ne_bytes(),
+            committed: false,
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// # Safety
+    /// The old slot must contain NULL or a valid, live COM BSTR.
+    pub unsafe fn replace(&mut self, previous: &[u8]) {
+        let address = read_pointer_from_buffer(previous);
+        crate::windows::sys_free_string(address as *const u16);
+        self.commit();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BStr {
+    fn drop(&mut self) {
+        if !self.committed {
+            crate::windows::sys_free_string(read_pointer_from_buffer(&self.bytes) as *const u16);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn decode_bstr(address: usize) -> DecodedValue {
+    if address == 0 {
+        return DecodedValue::None;
+    }
+    let pointer = address as *const u16;
+    let len = crate::windows::sys_string_len(pointer);
+    let units = unsafe { core::slice::from_raw_parts(pointer, len) };
+    DecodedValue::WideString(Wtf8Buf::from_wide(units))
+}
+
 pub enum DecodedValue {
     Bytes(Vec<u8>),
     Signed(i64),
@@ -616,15 +675,48 @@ pub enum DecodedValue {
     Bool(bool),
     Pointer(usize),
     String(String),
+    #[cfg(windows)]
+    WideString(Wtf8Buf),
     None,
 }
 
-pub enum CallbackResultValue {
-    Signed(i64),
-    Unsigned(u64),
-    Float(f64),
-    Pointer(usize),
-    Bool(bool),
+fn callback_narrow_int_result(type_code: &str, bytes: &[u8]) -> Option<CallbackIntResult> {
+    let size = simple_type_size(type_code)?;
+    if size >= core::mem::size_of::<CallbackIntResult>() {
+        return None;
+    }
+    let signed = match type_code {
+        "b" | "h" | "i" | "l" | "q" | "v" => true,
+        "B" | "c" | "?" | "H" | "I" | "L" | "Q" | "u" => false,
+        _ => return None,
+    };
+    Some(match size {
+        1 => {
+            let value = *bytes.first()?;
+            if signed {
+                value as i8 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        2 => {
+            let value = u16::from_ne_bytes(*bytes.first_chunk()?);
+            if signed {
+                value as i16 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        4 => {
+            let value = u32::from_ne_bytes(*bytes.first_chunk()?);
+            if signed {
+                value as i32 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(all(
@@ -813,8 +905,7 @@ pub fn read_array_element(
         Some("u") => {
             let value = wchar_from_bytes(rest)
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
-                .unwrap_or_default();
+                .map_or_default(|c| c.to_string());
             DecodedValue::String(value)
         }
         Some("z") => {
@@ -843,6 +934,8 @@ pub fn read_array_element(
                 }
             }
         }
+        #[cfg(windows)]
+        Some("X") => unsafe { decode_bstr(read_pointer_from_buffer(rest)) },
         Some("f") => DecodedValue::Float(
             rest.first_chunk::<4>()
                 .copied()
@@ -1149,7 +1242,7 @@ pub fn clone_as_null_terminated(bytes: &[u8]) -> Vec<u8> {
 
 pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
     match type_code {
-        "c" => DecodedValue::Bytes(bytes.to_vec()),
+        "c" => DecodedValue::Bytes(vec![bytes.first().copied().unwrap_or(0)]),
         "b" => DecodedValue::Signed(if !bytes.is_empty() {
             bytes[0] as i8 as i64
         } else {
@@ -1276,6 +1369,8 @@ pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
                 None => DecodedValue::None,
             }
         },
+        #[cfg(windows)]
+        "X" => unsafe { decode_bstr(read_pointer_from_buffer(bytes)) },
         "P" => DecodedValue::Pointer(read_pointer_from_buffer(bytes)),
         "u" => {
             let val = if bytes.len() >= core::mem::size_of::<WChar>() {
@@ -1300,6 +1395,8 @@ pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
 /// `type_code`.
 pub unsafe fn callback_arg_value(type_code: Option<&str>, ptr: *const c_void) -> DecodedValue {
     match type_code {
+        #[cfg(windows)]
+        Some("X") => unsafe { decode_bstr(core::ptr::read_unaligned(ptr.cast::<usize>())) },
         Some("b") => DecodedValue::Signed(unsafe { *(ptr as *const i8) as i64 }),
         Some("B") => DecodedValue::Unsigned(unsafe { *(ptr as *const u8) as u64 }),
         Some("c") => DecodedValue::Bytes(vec![unsafe { *(ptr as *const u8) }]),
@@ -1364,45 +1461,39 @@ pub unsafe fn callback_arg_value_at(
     unsafe { callback_arg_value(type_code, ptr) }
 }
 
+/// Write converted callback result bytes into libffi result storage.
+///
+/// Integral results narrower than `ffi_arg` are written as a full `ffi_arg`,
+/// sign-extended when signed and zero-extended when unsigned (`?` and `c`
+/// included). Float, long double, and pointer results are copied at their
+/// natural size.
+///
 /// # Safety
 ///
 /// `result` must point to valid callback result storage for the given ctypes
 /// `type_code`.
-pub unsafe fn write_callback_result(
+pub unsafe fn write_callback_result_bytes(
     type_code: Option<&str>,
     result: *mut c_void,
-    value: CallbackResultValue,
+    bytes: &[u8],
 ) {
-    match (type_code, value) {
-        (Some("b"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i8) = v as i8 },
-        (Some("B" | "c"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u8) = v as u8
-        },
-        (Some("h"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i16) = v as i16 },
-        (Some("H"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u16) = v as u16
-        },
-        (Some("i"), CallbackResultValue::Signed(v)) => unsafe {
-            *(result as *mut CallbackIntResult) = v as i32 as CallbackIntResult
-        },
-        (Some("I"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u32) = v as u32
-        },
-        (Some("l"), CallbackResultValue::Signed(v)) => unsafe {
-            *(result as *mut c_long) = v as c_long
-        },
-        (Some("L"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut c_ulong) = v as c_ulong
-        },
-        (Some("q"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i64) = v },
-        (Some("Q"), CallbackResultValue::Unsigned(v)) => unsafe { *(result as *mut u64) = v },
-        (Some("f"), CallbackResultValue::Float(v)) => unsafe { *(result as *mut f32) = v as f32 },
-        (Some("d"), CallbackResultValue::Float(v)) => unsafe { *(result as *mut f64) = v },
-        (Some("P" | "z" | "Z"), CallbackResultValue::Pointer(v)) => unsafe {
-            *(result as *mut usize) = v
-        },
-        (Some("?"), CallbackResultValue::Bool(v)) => unsafe { *(result as *mut u8) = u8::from(v) },
-        _ => {}
+    let Some(type_code) = type_code else {
+        return;
+    };
+    if let Some(widened) = callback_narrow_int_result(type_code, bytes) {
+        unsafe {
+            *(result as *mut CallbackIntResult) = widened;
+        }
+        return;
+    }
+    let size = simple_type_size(type_code)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    if size == 0 {
+        return;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), result as *mut u8, size);
     }
 }
 
@@ -1449,7 +1540,7 @@ pub fn ffi_value_from_type_code(type_code: &str, buffer: &[u8]) -> FfiValue {
                 .copied()
                 .map_or(0.0, f64::from_ne_bytes),
         ),
-        "z" | "Z" | "P" | "O" => FfiValue::Pointer(read_pointer_from_buffer(buffer)),
+        "z" | "Z" | "P" | "X" | "O" => FfiValue::Pointer(read_pointer_from_buffer(buffer)),
         "?" => FfiValue::U8(u8::from(buffer.first().is_some_and(|&b| b != 0))),
         "u" => FfiValue::U32(buffer.first_chunk().copied().map_or(0, u32::from_ne_bytes)),
         _ => FfiValue::Pointer(0),
@@ -1768,7 +1859,11 @@ pub const HRESULT_S_OK: i32 = crate::windows::HRESULT_S_OK;
 
 #[cfg(windows)]
 pub fn format_error_message(code: Option<u32>) -> Option<String> {
-    crate::windows::format_error_message(code)
+    let code = code
+        .filter(|&code| code != 0)
+        .unwrap_or_else(crate::windows::get_last_error);
+    crate::windows::format_error_message_with_language(code, 1 << 10)
+        .map(|message| message.trim_end().to_owned())
 }
 
 #[cfg(windows)]
@@ -1858,6 +1953,12 @@ impl<U: 'static> CallbackThunk<U> {
             userdata_ptr,
             code_ptr,
         }
+    }
+
+    /// Borrow the userdata owned by this callback closure.
+    pub fn userdata(&self) -> &U {
+        // SAFETY: new stores Box::into_raw here; Drop owns its only reclamation.
+        unsafe { &*self.userdata_ptr }
     }
 
     pub fn code_ptr(&self) -> CodePtr {
@@ -2523,7 +2624,7 @@ pub unsafe fn read_value_at_address(
         Some("d" | "g") => {
             AddressValue::Float(unsafe { core::ptr::read_unaligned(ptr as *const f64) })
         }
-        Some("P" | "z" | "Z") => {
+        Some("P" | "z" | "Z" | "X") => {
             AddressValue::Pointer(unsafe { core::ptr::read_unaligned(ptr as *const usize) })
         }
         _ => AddressValue::Bytes(unsafe { bytes_at(ptr, size) }),
@@ -2761,7 +2862,6 @@ impl ExternalLibs {
         let new_lib = SharedLibrary::new(library_path)?;
         let key = new_lib.get_pointer();
         if self.libraries.contains_key(&key) {
-            drop(new_lib);
             return Ok(key);
         }
         self.libraries.insert(key, new_lib);
@@ -2777,7 +2877,6 @@ impl ExternalLibs {
         let new_lib = SharedLibrary::new_with_mode(library_path, mode)?;
         let key = new_lib.get_pointer();
         if self.libraries.contains_key(&key) {
-            drop(new_lib);
             return Ok(key);
         }
         self.libraries.insert(key, new_lib);
@@ -3036,6 +3135,59 @@ pub fn dlsym_checked(_handle: usize, symbol_name: &CStr) -> Result<*mut c_void, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ),
+        not(any(target_env = "musl", target_env = "sgx"))
+    ))]
+    #[test]
+    fn bstr_foreign_argument_preserves_pointer() {
+        let address = usize::MAX;
+        assert!(matches!(
+            ffi_value_from_type_code("X", &address.to_ne_bytes()),
+            FfiValue::Pointer(value) if value == address
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bstr_roundtrip_and_replacement() {
+        // Embedded NUL, a surrogate pair, and an unpaired surrogate must survive.
+        let units = [0x61, 0, 0xd83d, 0xde00, 0xd800];
+        let mut slot = 0usize.to_ne_bytes();
+        let mut value = BStr::new(Some(&units)).expect("SysAllocStringLen");
+        unsafe {
+            value.replace(&slot);
+        }
+        slot.copy_from_slice(value.bytes());
+        drop(value);
+        match decode_type_code("X", &slot) {
+            DecodedValue::WideString(value) => {
+                assert_eq!(value.encode_wide().collect::<Vec<_>>(), units)
+            }
+            _ => panic!("expected BSTR string"),
+        }
+        let mut empty = BStr::new(Some(&[])).expect("empty BSTR");
+        unsafe {
+            empty.replace(&slot);
+        }
+        slot.copy_from_slice(empty.bytes());
+        drop(empty);
+        assert!(
+            matches!(decode_type_code("X", &slot), DecodedValue::WideString(value) if value.is_empty())
+        );
+        let mut null = BStr::new(None).unwrap();
+        unsafe {
+            null.replace(&slot);
+        }
+        slot.copy_from_slice(null.bytes());
+        assert!(matches!(decode_type_code("X", &slot), DecodedValue::None));
+    }
 
     #[test]
     fn bstr_storage_preserves_pointer_width() {
@@ -3733,4 +3885,158 @@ mod tests {
             assert_eq!(crate::os::get_errno(), 11);
         }
     }
+}
+
+/// Owned UTF-16 fields returned by COM's error-information interfaces.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct ComErrorDetails {
+    pub description: Option<Vec<u16>>,
+    pub source: Option<Vec<u16>>,
+    pub helpfile: Option<Vec<u16>>,
+    pub help_context: u32,
+    pub progid: Option<Vec<u16>>,
+}
+
+/// Format a COM error like ctypes' FormatError (retain trailing punctuation).
+#[cfg(windows)]
+pub fn format_com_error_message(status: i32) -> Option<String> {
+    crate::windows::format_error_message_with_language(status as u32, 1 << 10)
+        .map(|message| message.trim_end().to_owned())
+}
+
+/// Obtain the error information associated with a failed COM method call.
+///
+/// The caller must detach its interpreter while this runs: COM methods can
+/// call back into Python. No borrowed Python buffers may be held here.
+///
+/// # Safety
+/// `com_ptr` must identify a live IUnknown-compatible COM interface for the
+/// duration of this call. `iid` is the native byte representation of its GUID.
+#[cfg(windows)]
+pub unsafe fn com_error_details(com_ptr: usize, iid: &[u8; 16]) -> ComErrorDetails {
+    use windows_sys::core::GUID;
+
+    type QueryInterface =
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SupportsErrorInfo = unsafe extern "system" fn(*mut c_void, *const GUID) -> i32;
+    type GetGuid = unsafe extern "system" fn(*mut c_void, *mut GUID) -> i32;
+    type GetString = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+    type GetContext = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+    struct ComRef(*mut c_void);
+    impl Drop for ComRef {
+        fn drop(&mut self) {
+            // SAFETY: ComRef owns one reference on an IUnknown-compatible
+            // interface, whose third vtable entry is Release.
+            unsafe {
+                let release: Release = core::mem::transmute(method(self.0, 2));
+                release(self.0);
+            }
+        }
+    }
+
+    unsafe fn method(interface: *mut c_void, index: usize) -> usize {
+        // SAFETY: the caller provides a live interface and a valid slot for
+        // that interface's documented COM ABI.
+        unsafe { *(*(interface as *const *const usize)).add(index) }
+    }
+
+    unsafe fn string_field(interface: *mut c_void, index: usize) -> Option<Vec<u16>> {
+        let mut value = core::ptr::null_mut();
+        // SAFETY: IErrorInfo slots 4–6 all return an owned BSTR through an
+        // initialized output pointer. Free even if the method reports failure.
+        unsafe {
+            let get: GetString = core::mem::transmute(method(interface, index));
+            get(interface, &mut value);
+            if value.is_null() {
+                return None;
+            }
+            let units = core::slice::from_raw_parts(value, sys_string_len(value));
+            // CPython builds these fields from NUL-terminated wide strings.
+            let end = units
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(units.len());
+            let result = units[..end].to_vec();
+            sys_free_string(value);
+            Some(result)
+        }
+    }
+
+    let mut details = ComErrorDetails::default();
+    if com_ptr == 0 {
+        return details;
+    }
+    // IID_ISupportErrorInfo = {DF0B3D60-548F-101B-8E65-08002B2BD119}.
+    let support_iid = GUID {
+        data1: 0xdf0b3d60,
+        data2: 0x548f,
+        data3: 0x101b,
+        data4: [0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19],
+    };
+    // SAFETY: GUID is a 16-byte POD value; the input need not be aligned.
+    let iid = unsafe { core::ptr::read_unaligned(iid.as_ptr().cast::<GUID>()) };
+    let interface = com_ptr as *mut c_void;
+    let mut support = core::ptr::null_mut();
+    // SAFETY: the live input interface implements IUnknown. A successful
+    // QueryInterface returns one owned ISupportErrorInfo reference.
+    let status = unsafe {
+        let query: QueryInterface = core::mem::transmute(method(interface, 0));
+        query(interface, &support_iid, &mut support)
+    };
+    if status < 0 || support.is_null() {
+        return details;
+    }
+    let support = ComRef(support);
+    // SAFETY: ISupportErrorInfo's fourth slot accepts the requested IID.
+    let status = unsafe {
+        let supports: SupportsErrorInfo = core::mem::transmute(method(support.0, 3));
+        supports(support.0, &iid)
+    };
+    drop(support);
+    if status < 0 {
+        return details;
+    }
+    let Some(error_info) = get_error_info() else {
+        return details;
+    };
+    if error_info.is_null() {
+        return details;
+    }
+    let error_info = ComRef(error_info);
+    let mut guid = GUID {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    // SAFETY: GetErrorInfo supplied a live IErrorInfo. Its slots have the
+    // documented signatures, and all output storage is initialized.
+    let guid_status = unsafe {
+        details.description = string_field(error_info.0, 5);
+        let get_guid: GetGuid = core::mem::transmute(method(error_info.0, 3));
+        let status = get_guid(error_info.0, &mut guid);
+        let get_context: GetContext = core::mem::transmute(method(error_info.0, 7));
+        get_context(error_info.0, &mut details.help_context);
+        details.helpfile = string_field(error_info.0, 6);
+        details.source = string_field(error_info.0, 4);
+        status
+    };
+    drop(error_info);
+    if guid_status >= 0 {
+        // SAFETY: GUID is POD; copy the initialized native representation.
+        let guid_bytes =
+            unsafe { core::ptr::read_unaligned((&guid as *const GUID).cast::<[u8; 16]>()) };
+        if let Some(progid) = prog_id_from_clsid(&guid_bytes) {
+            // SAFETY: ProgIDFromCLSID returns a NUL-terminated allocation
+            // owned by this call and released with CoTaskMemFree.
+            unsafe {
+                details.progid = Some(WideCStr::from_ptr_str(progid).as_slice().to_vec());
+                co_task_mem_free(progid.cast());
+            }
+        }
+    }
+    details
 }

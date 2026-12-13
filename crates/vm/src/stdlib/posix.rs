@@ -3,10 +3,14 @@
 pub(crate) use module::module_def;
 
 pub use rustpython_host_env::posix::set_inheritable;
+#[cfg(target_os = "linux")]
+mod xattr;
 
 #[pymodule(name = "posix", with(
     super::os::_os,
     super::posix_unix_like::_posix_unix_like,
+    #[cfg(target_os = "linux")]
+    xattr::_xattr,
     #[cfg(any(
         target_os = "linux",
         target_os = "netbsd",
@@ -17,14 +21,15 @@ pub use rustpython_host_env::posix::set_inheritable;
 ))]
 pub mod module {
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyBytesRef, PyDictRef, PyInt, PyListRef, PyTuple, PyTupleRef, PyUtf8Str},
-        convert::{IntoPyException, ToPyException, ToPyObject, TryFromObject},
-        exceptions::OSErrorBuilder,
-        function::{ArgBytesLike, ArgMapping, Either, OptionalArg, PySsize},
-        ospath::{OsPath, OsPathOrFd},
+        AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
+        builtins::{PyBytesRef, PyDictRef, PyListRef, PyModule, PyStr, PyTuple, PyTupleRef},
+        convert::{IntoPyException, ToPyObject, TryFromObject},
+        exceptions::{OSErrorBuilder, ToOSErrorBuilder},
+        function::{ArgBytesLike, ArgCInt, ArgIntoBool, ArgMapping, Either, OptionalArg, PySsize},
+        ospath::{OsPath, OsPathOrFd, PathConverter},
+        stdlib::_io::Fildes,
         stdlib::os::{
-            _os, DirFd, FollowSymlinks, SupportFunc, SymlinkArgs, fs_metadata, warn_if_bool_fd,
+            _os, AccessArgs, DirFd, SupportFunc, SymlinkArgs, fs_metadata, warn_if_bool_fd,
         },
     };
     #[cfg(any(
@@ -397,35 +402,58 @@ pub mod module {
             .collect())
     }
 
-    #[derive(FromArgs)]
-    pub(super) struct AccessArgs<'a> {
-        #[pyarg(any)]
-        path: OsPath,
-        #[pyarg(any)]
-        mode: u8,
-        #[pyarg(flatten)]
-        dir_fd: DirFd<'a, 0>,
-        #[pyarg(named, default)]
-        effective_ids: bool,
-        #[pyarg(flatten)]
-        follow_symlinks: FollowSymlinks,
-    }
-
+    #[allow(clippy::unnecessary_wraps)]
     #[pyfunction]
-    pub(super) fn access(args: AccessArgs<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        let [] = args.dir_fd.0;
-        if args.effective_ids {
+    pub(super) fn access(
+        args: AccessArgs<'_>,
+        #[allow(unused_variables)] vm: &VirtualMachine,
+    ) -> PyResult<bool> {
+        #[cfg(any(
+            target_os = "android",
+            target_os = "espidf",
+            target_os = "horizon",
+            target_os = "vita",
+        ))]
+        if args.effective_ids.into_bool() {
             return Err(
                 vm.new_not_implemented_error("access: effective_ids unavailable on this platform")
             );
         }
-        if !args.follow_symlinks.0 {
+        #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
+        if !args.follow_symlinks.into_bool() {
             return Err(vm.new_not_implemented_error(
                 "access: follow_symlinks unavailable on this platform",
             ));
         }
-        rustpython_host_env::posix::check_access(args.path.as_ref(), args.mode)
-            .map_err(|err| err.to_pyexception(vm))
+
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "android",
+                target_os = "espidf",
+                target_os = "horizon",
+                target_os = "vita",
+            )),
+        ))]
+        let dir_fd = args.dir_fd.get_opt();
+        #[cfg(not(all(
+            unix,
+            not(any(
+                target_os = "android",
+                target_os = "espidf",
+                target_os = "horizon",
+                target_os = "vita",
+            )),
+        )))]
+        let dir_fd = None;
+
+        Ok(rustpython_host_env::posix::check_access(
+            dir_fd,
+            args.path.0.as_ref(),
+            args.mode.into_primitive(),
+            args.effective_ids.into_bool(),
+            args.follow_symlinks.into_bool(),
+        ))
     }
 
     #[pyfunction]
@@ -488,31 +516,16 @@ pub mod module {
             .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
-    // As of now, redox does not seems to support chown command (cf. https://gitlab.redox-os.org/redox-os/coreutils , last checked on 05/07/2020)
-    #[cfg(not(target_os = "redox"))]
     fn chown_inner(
         path: OsPathOrFd<'_>,
-        uid: isize,
-        gid: isize,
+        uid: RawUid,
+        gid: RawGid,
         dir_fd: DirFd<'_, 1>,
-        follow_symlinks: FollowSymlinks,
+        follow_symlinks: bool,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let uid = if uid >= 0 {
-            Some(uid as u32)
-        } else if uid == -1 {
-            None
-        } else {
-            return Err(vm.new_os_error("Specified uid is not valid."));
-        };
-
-        let gid = if gid >= 0 {
-            Some(gid as u32)
-        } else if gid == -1 {
-            None
-        } else {
-            return Err(vm.new_os_error("Specified gid is not valid."));
-        };
+        let uid = (uid.0 != u32::MAX).then_some(uid.0);
+        let gid = (gid.0 != u32::MAX).then_some(gid.0);
 
         match path {
             OsPathOrFd::Path(ref p) => rustpython_host_env::posix::fchownat(
@@ -520,53 +533,58 @@ pub mod module {
                 p.path.as_os_str(),
                 uid,
                 gid,
-                follow_symlinks.0,
+                follow_symlinks,
             ),
             OsPathOrFd::Fd(fd) => rustpython_host_env::posix::fchown(fd.into(), uid, gid),
         }
         .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct ChownArgs<'a> {
         #[pyarg(any)]
         path: OsPathOrFd<'a>,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
         #[pyarg(flatten)]
         dir_fd: DirFd<'a, 1>,
-        #[pyarg(flatten)]
-        follow_symlinks: FollowSymlinks,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        follow_symlinks: ArgIntoBool,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn chown(args: ChownArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
+        let follow_symlinks = args.follow_symlinks.into_bool();
+        if matches!(args.path, OsPathOrFd::Fd(_)) {
+            if args.dir_fd.get_opt().is_some() {
+                return Err(vm.new_value_error("chown: can't specify both dir_fd and fd"));
+            }
+            if !follow_symlinks {
+                return Err(vm.new_value_error("chown: cannot use fd and follow_symlinks together"));
+            }
+        }
         chown_inner(
             args.path,
             args.uid,
             args.gid,
             args.dir_fd,
-            args.follow_symlinks,
+            follow_symlinks,
             vm,
         )
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct LchownArgs {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn lchown(args: LchownArgs, vm: &VirtualMachine) -> PyResult<()> {
         let LchownArgs { path, uid, gid } = args;
@@ -575,23 +593,21 @@ pub mod module {
             uid,
             gid,
             DirFd::default(),
-            FollowSymlinks(false),
+            false,
             vm,
         )
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[derive(FromArgs)]
     struct FchownArgs<'a> {
         #[pyarg(any)]
         fd: BorrowedFd<'a>,
         #[pyarg(any)]
-        uid: isize,
+        uid: RawUid,
         #[pyarg(any)]
-        gid: isize,
+        gid: RawGid,
     }
 
-    #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn fchown(args: FchownArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         let FchownArgs { fd, uid, gid } = args;
@@ -600,7 +616,7 @@ pub mod module {
             uid,
             gid,
             DirFd::default(),
-            FollowSymlinks(true),
+            true,
             vm,
         )
     }
@@ -755,7 +771,10 @@ pub mod module {
         crate::object::reset_weakref_locks_after_fork();
 
         // Repair any type-cache entries left mid-update at fork time.
-        unsafe { crate::builtins::type_::type_cache_after_fork() };
+        // Fork copies every interpreter, so repair each cache.
+        for state in crate::vm::runtime::live_interpreter_states() {
+            unsafe { state.types.cache.after_fork() };
+        }
 
         // Reset QSBR: dead parent threads' slots would stall reclamation
         // forever, and retired memory can be freed immediately in the
@@ -778,11 +797,6 @@ pub mod module {
         unsafe {
             crate::stdlib::_imp::after_fork_child_imp_lock_release()
         };
-
-        // Initialize signal handlers for the child's main thread.
-        // When forked from a worker thread, the OnceCell is empty.
-        vm.signal_handlers
-            .get_or_init(crate::signal::SignalHandlers::default);
 
         #[cfg(feature = "threading")]
         _stopped.finish_child_repair();
@@ -822,6 +836,7 @@ pub mod module {
             reinit_mutex_after_fork(&vm.state.global_profile_func);
             reinit_mutex_after_fork(&vm.state.type_mutex);
             reinit_mutex_after_fork(&vm.state.monitoring);
+            reinit_mutex_after_fork(&vm.state.signal_handlers);
 
             // PyGlobalState parking_lot::Mutex locks
             reinit_mutex_after_fork(&vm.state.thread_frames);
@@ -872,6 +887,7 @@ pub mod module {
                 reinit_mutex_after_fork(&state.global_profile_func);
                 reinit_mutex_after_fork(&state.type_mutex);
                 reinit_mutex_after_fork(&state.monitoring);
+                reinit_mutex_after_fork(&state.signal_handlers);
                 reinit_mutex_after_fork(&state.thread_frames);
                 reinit_mutex_after_fork(&state.thread_handles);
                 reinit_mutex_after_fork(&state.shutdown_handles);
@@ -1079,8 +1095,8 @@ pub mod module {
         path: MkfifoPath,
         #[pyarg(any, default = MkfifoMode(0o666), py_default = "438")]
         mode: MkfifoMode,
-        #[pyarg(named, optional, py_default = "None")]
-        dir_fd: OptionalArg<PyObjectRef>,
+        #[pyarg(named, default = None)]
+        dir_fd: Option<PyObjectRef>,
     }
 
     #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
@@ -1091,7 +1107,7 @@ pub mod module {
         // Keep a raw C int: even -1 is valid with an absolute path, for which
         // mkfifoat ignores dir_fd. BorrowedFd cannot represent that value.
         let dir_fd = match args.dir_fd {
-            OptionalArg::Present(fd) if !vm.is_none(&fd) => {
+            Some(fd) => {
                 warn_if_bool_fd(&fd, vm)?;
                 let fd = fd.try_index_opt(vm).unwrap_or_else(|| {
                     Err(vm.new_type_error(format!(
@@ -1109,7 +1125,7 @@ pub mod module {
                 })?;
                 (fd != rustpython_host_env::os::AT_FDCWD).then_some(fd)
             }
-            _ => None,
+            None => None,
         };
         if dir_fd.is_some() && !host_posix::has_mkfifoat() {
             return Err(vm.new_not_implemented_error("dir_fd unavailable on this platform"));
@@ -1181,8 +1197,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn nice(increment: i32, vm: &VirtualMachine) -> PyResult<i32> {
-        rustpython_host_env::posix::nice(increment).map_err(|err| err.into_pyexception(vm))
+    fn nice(increment: ArgCInt, vm: &VirtualMachine) -> PyResult<i32> {
+        rustpython_host_env::posix::nice(increment.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1212,23 +1229,29 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn get_inheritable(fd: BorrowedFd<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_inheritable(fd).map_err(|err| err.into_pyexception(vm))
+    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_inheritable_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool, vm: &VirtualMachine) -> PyResult<()> {
-        super::set_inheritable(fd, inheritable).map_err(|err| err.into_pyexception(vm))
+    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::set_inheritable_raw(
+            fd.into_primitive(),
+            inheritable.into_primitive() != 0,
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn get_blocking(fd: BorrowedFd<'_>, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_blocking(fd).map_err(|err| err.into_pyexception(vm))
+    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_blocking_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
-    fn set_blocking(fd: BorrowedFd<'_>, blocking: bool, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::fcntl::set_blocking(fd, blocking)
+    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::fcntl::set_blocking_raw(fd.into_primitive(), blocking.into_bool())
             .map_err(|err| err.into_pyexception(vm))
     }
 
@@ -1389,12 +1412,12 @@ pub mod module {
         #[pyarg(any)]
         path: OsPathOrFd<'fd>,
         #[pyarg(any)]
-        mode: u32,
-        #[pyarg(named, default, py_default = "None")]
+        mode: ArgCInt,
+        #[pyarg(named, default = None)]
         dir_fd: Option<ChmodDirFd>,
         // CPython writes the platform expression; on posix it is always true.
-        #[pyarg(named, default = true, py_default = "(os.name != 'nt')")]
-        follow_symlinks: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1407,15 +1430,22 @@ pub mod module {
             follow_symlinks,
         } = args;
         let dir_fd = dir_fd.map_or(AT_FDCWD, |fd| fd.0);
+        let follow_symlinks = follow_symlinks.into_bool();
         match path {
             OsPathOrFd::Path(path) => {
                 #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
                 if !follow_symlinks && dir_fd == AT_FDCWD {
                     return lchmod(LchmodArgs { path, mode }, vm);
                 }
-                _chmod(path, dir_fd, mode, follow_symlinks, vm)
+                _chmod(
+                    path,
+                    dir_fd,
+                    mode.into_primitive() as u32,
+                    follow_symlinks,
+                    vm,
+                )
             }
-            OsPathOrFd::Fd(fd) => _fchmod(fd.into(), mode, vm),
+            OsPathOrFd::Fd(fd) => _fchmod(fd.into(), mode.into_primitive() as u32, vm),
         }
     }
 
@@ -1425,12 +1455,12 @@ pub mod module {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
         #[pyarg(flatten)]
         dir_fd: DirFd<'static, 0>,
         // CPython writes the platform expression; on posix it is always true.
-        #[pyarg(named, default = true, py_default = "(os.name != 'nt')")]
-        follow_symlinks: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[cfg(target_os = "redox")]
@@ -1443,7 +1473,13 @@ pub mod module {
             follow_symlinks,
         } = args;
         let [] = dir_fd.0;
-        _chmod(path, AT_FDCWD, mode, follow_symlinks, vm)
+        _chmod(
+            path,
+            AT_FDCWD,
+            mode.into_primitive() as u32,
+            follow_symlinks.into_bool(),
+            vm,
+        )
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -1452,13 +1488,13 @@ pub mod module {
         #[pyarg(any)]
         fd: BorrowedFd<'a>,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn fchmod(args: FchmodArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        _fchmod(args.fd, args.mode, vm)
+        _fchmod(args.fd, args.mode.into_primitive() as u32, vm)
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
@@ -1467,7 +1503,7 @@ pub mod module {
         #[pyarg(any)]
         path: OsPath,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd",))]
@@ -1475,7 +1511,7 @@ pub mod module {
     fn lchmod(args: LchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
         let LchmodArgs { path, mode } = args;
         let c_path = path.clone().into_cstring(vm)?;
-        rustpython_host_env::posix::lchmod(&c_path, mode as libc::mode_t)
+        rustpython_host_env::posix::lchmod(&c_path, mode.into_primitive() as libc::mode_t)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
@@ -1517,6 +1553,52 @@ pub mod module {
         env: ArgMapping,
     }
 
+    fn execve_environment(env: &ArgMapping, vm: &VirtualMachine) -> PyResult<Vec<CString>> {
+        fn make_entry(
+            key: PyObjectRef,
+            value: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<CString> {
+            let key_bytes = OsPath::try_from_object(vm, key.clone())?.into_bytes();
+            let value_bytes = OsPath::try_from_object(vm, value.clone())?.into_bytes();
+            if key_bytes.is_empty() || memchr::memchr(b'=', &key_bytes).is_some() {
+                return Err(vm.new_value_error("illegal environment variable name"));
+            }
+            let mut entry = key_bytes;
+            entry.push(b'=');
+            entry.extend_from_slice(&value_bytes);
+            let entry = CString::new(entry).map_err(|err| err.into_pyexception(vm));
+            drop((key, value));
+            entry
+        }
+
+        if let Some(dict) = crate::stdlib::os::envobj_fast_dict(env, vm) {
+            // Snapshot references before any path conversion can mutate the mapping.
+            #[allow(clippy::needless_collect, reason = "the snapshot is intentional")]
+            let pairs: Vec<_> = dict.into_iter().collect();
+            return pairs
+                .into_iter()
+                .map(|(key, value)| make_entry(key, value, vm))
+                .collect();
+        }
+
+        // CPython obtains length, keys and values separately, rather than
+        // looking up each key. Exact lists returned by user code remain live.
+        let len = env.mapping().length(vm)?;
+        let keys = PyListRef::try_from_object(vm, env.mapping().keys(vm)?)?;
+        let values = PyListRef::try_from_object(vm, env.mapping().values(vm)?)?;
+        let mut result = Vec::new();
+        for index in 0..len {
+            // Acquire owned references before __fspath__ can mutate either list.
+            let key = { keys.borrow_vec().get(index).cloned() }
+                .ok_or_else(|| vm.new_index_error("list index out of range"))?;
+            let value = { values.borrow_vec().get(index).cloned() }
+                .ok_or_else(|| vm.new_index_error("list index out of range"))?;
+            result.push(make_entry(key, value, vm)?);
+        }
+        Ok(result)
+    }
+
     #[pyfunction]
     fn execve(args: ExecveArgs, vm: &VirtualMachine) -> PyResult<()> {
         let ExecveArgs { path, argv, env } = args;
@@ -1540,26 +1622,7 @@ pub mod module {
             return Err(vm.new_value_error("execve() arg 2 first element cannot be empty"));
         }
 
-        let env = crate::stdlib::os::envobj_to_dict(env, vm)?;
-        let env = env
-            .into_iter()
-            .map(|(k, v)| -> PyResult<_> {
-                let (key, value) = (
-                    OsPath::try_from_object(vm, k)?.into_bytes(),
-                    OsPath::try_from_object(vm, v)?.into_bytes(),
-                );
-
-                if key.is_empty() || memchr::memchr(b'=', &key).is_some() {
-                    return Err(vm.new_value_error("illegal environment variable name"));
-                }
-
-                let mut entry = key;
-                entry.push(b'=');
-                entry.extend_from_slice(&value);
-
-                CString::new(entry).map_err(|err| err.into_pyexception(vm))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let env = execve_environment(&env, vm)?;
 
         let env: Vec<&CStr> = env.iter().map(|entry| entry.as_c_str()).collect();
 
@@ -1589,12 +1652,12 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPgidArgs {
         #[pyarg(any)]
-        pid: u32,
+        pid: ArgCInt,
     }
 
     #[pyfunction]
     fn getpgid(pid: GetPgidArgs, vm: &VirtualMachine) -> PyResult {
-        let pid = pid.pid;
+        let pid = pid.pid.into_primitive();
         let pgid = rustpython_host_env::posix::getpgid(pid).map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(pgid))
     }
@@ -1606,8 +1669,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn getsid(pid: u32, vm: &VirtualMachine) -> PyResult {
-        let sid = rustpython_host_env::posix::getsid(pid).map_err(|e| e.into_pyexception(vm))?;
+    fn getsid(pid: ArgCInt, vm: &VirtualMachine) -> PyResult {
+        let sid = rustpython_host_env::posix::getsid(pid.into_primitive())
+            .map_err(|e| e.into_pyexception(vm))?;
         Ok(vm.new_pyobj(sid))
     }
 
@@ -1636,8 +1700,9 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn setpgid(pid: u32, pgrp: u32, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::posix::setpgid(pid, pgrp).map_err(|err| err.into_pyexception(vm))
+    fn setpgid(pid: ArgCInt, pgrp: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::setpgid(pid.into_primitive(), pgrp.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -1654,61 +1719,65 @@ pub mod module {
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcgetpgrp(fd: i32, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcgetpgrp(fd).map_err(|err| err.into_pyexception(vm))
+    fn tcgetpgrp(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<libc::pid_t> {
+        rustpython_host_env::posix::tcgetpgrp(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
     #[pyfunction]
-    fn tcsetpgrp(fd: i32, pgid: libc::pid_t, vm: &VirtualMachine) -> PyResult<()> {
-        use std::os::fd::BorrowedFd;
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        rustpython_host_env::posix::tcsetpgrp(fd, pgid).map_err(|err| err.into_pyexception(vm))
+    fn tcsetpgrp(fd: ArgCInt, pgid: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::posix::tcsetpgrp(fd.into_primitive(), pgid.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
     }
 
-    fn try_from_id(vm: &VirtualMachine, obj: &PyObject, typ_name: &str) -> PyResult<u32> {
-        use core::cmp::Ordering;
-        let i = obj
-            .try_to_ref::<PyInt>(vm)
-            .map_err(|_| {
-                vm.new_type_error(format!(
-                    "an integer is required (got type {})",
-                    obj.class().name()
-                ))
-            })?
-            .try_to_primitive::<i64>(vm)?;
-
-        match i.cmp(&-1) {
-            Ordering::Greater => Ok(i.try_into().map_err(|_| {
-                vm.new_overflow_error(format!("{typ_name} is larger than maximum"))
-            })?),
-            Ordering::Less => {
-                Err(vm.new_overflow_error(format!("{typ_name} is less than minimum")))
+    fn try_from_id(vm: &VirtualMachine, obj: PyObjectRef, typ_name: &str) -> PyResult<u32> {
+        let index = crate::function::ArgIndex::try_from_object(vm, obj.clone()).map_err(|_| {
+            let name = obj.class().slot_name().to_string();
+            let name = &name[..name.floor_char_boundary(200.min(name.len()))];
+            vm.new_type_error(format!("{typ_name} should be integer, not {name}"))
+        })?;
+        let index = index.into_int_ref();
+        let value = index.as_bigint();
+        // CPython first converts through C long, including its -1 sentinel.
+        // Truncation in this branch is reported as underflow, even for positives.
+        if let Ok(value) = libc::c_long::try_from(value) {
+            if value == -1 {
+                // -1 means does not change the value
+                // In CPython, this is `(uid_t) -1`, rustc gets mad when we try to declare
+                // a negative unsigned integer :).
+                return Ok(u32::MAX);
             }
-            // -1 means does not change the value
-            // In CPython, this is `(uid_t) -1`, rustc gets mad when we try to declare
-            // a negative unsigned integer :).
-            Ordering::Equal => Ok(-1i32 as u32),
+            return u32::try_from(value)
+                .map_err(|_| vm.new_overflow_error(format!("{typ_name} is less than minimum")));
         }
+        if value < &0.into() {
+            return Err(vm.new_overflow_error(format!("{typ_name} is less than minimum")));
+        }
+        // A positive value outside signed long may still fit unsigned long,
+        // but must not become the sentinel or be truncated to the ID width.
+        libc::c_ulong::try_from(value)
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value != u32::MAX)
+            .ok_or_else(|| vm.new_overflow_error(format!("{typ_name} is greater than maximum")))
     }
 
     #[derive(Clone, Copy)]
-    struct RawUid(u32);
+    pub struct RawUid(pub u32);
 
     #[derive(Clone, Copy)]
-    struct RawGid(u32);
+    pub struct RawGid(pub u32);
 
     impl TryFromObject for RawUid {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            try_from_id(vm, &obj, "uid").map(Self)
+            try_from_id(vm, obj, "uid").map(Self)
         }
     }
 
     impl TryFromObject for RawGid {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            try_from_id(vm, &obj, "gid").map(Self)
+            try_from_id(vm, obj, "gid").map(Self)
         }
     }
 
@@ -1764,8 +1833,8 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn umask(mask: libc::mode_t) -> libc::mode_t {
-        rustpython_host_env::posix::umask(mask)
+    fn umask(mask: ArgCInt) -> libc::mode_t {
+        rustpython_host_env::posix::umask(mask.into_primitive() as libc::mode_t)
     }
 
     #[pyfunction]
@@ -2136,57 +2205,64 @@ pub mod module {
     #[derive(FromArgs)]
     struct StatusArg {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[pyfunction(name = "WCOREDUMP")]
-    fn wcoredump(status: i32) -> bool {
-        rustpython_host_env::posix::wcoredump(status)
+    fn wcoredump(status: ArgCInt) -> bool {
+        rustpython_host_env::posix::wcoredump(status.into_primitive())
     }
 
     #[pyfunction(name = "WIFCONTINUED")]
     fn wifcontinued(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifcontinued(status.status)
+        rustpython_host_env::posix::wifcontinued(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSTOPPED")]
     fn wifstopped(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifstopped(status.status)
+        rustpython_host_env::posix::wifstopped(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFSIGNALED")]
     fn wifsignaled(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifsignaled(status.status)
+        rustpython_host_env::posix::wifsignaled(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WIFEXITED")]
     fn wifexited(status: StatusArg) -> bool {
-        rustpython_host_env::posix::wifexited(status.status)
+        rustpython_host_env::posix::wifexited(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WEXITSTATUS")]
     fn wexitstatus(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wexitstatus(status.status)
+        rustpython_host_env::posix::wexitstatus(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WSTOPSIG")]
     fn wstopsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wstopsig(status.status)
+        rustpython_host_env::posix::wstopsig(status.status.into_primitive())
     }
 
     #[pyfunction(name = "WTERMSIG")]
     fn wtermsig(status: StatusArg) -> i32 {
-        rustpython_host_env::posix::wtermsig(status.status)
+        rustpython_host_env::posix::wtermsig(status.status.into_primitive())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(FromArgs)]
+    struct PidfdOpenArgs {
+        #[pyarg(any)]
+        pid: libc::pid_t,
+        #[pyarg(any, default)]
+        flags: u32,
     }
 
     #[cfg(target_os = "linux")]
     #[pyfunction]
     fn pidfd_open(
-        pid: libc::pid_t,
-        flags: OptionalArg<u32>,
+        PidfdOpenArgs { pid, flags }: PidfdOpenArgs,
         vm: &VirtualMachine,
     ) -> PyResult<OwnedFd> {
-        let flags = flags.unwrap_or(0);
         rustpython_host_env::posix::pidfd_open(pid, flags).map_err(|err| err.into_pyexception(vm))
     }
 
@@ -2305,13 +2381,15 @@ pub mod module {
 
     #[pyfunction]
     fn get_terminal_size(
-        fd: OptionalArg<i32>,
+        fd: OptionalArg<ArgCInt>,
         vm: &VirtualMachine,
     ) -> PyResult<_os::TerminalSizeData> {
-        let (columns, lines) =
-            rustpython_host_env::posix::get_terminal_size(fd.unwrap_or(libc::STDOUT_FILENO))
-                .map(|(columns, lines)| (columns.into(), lines.into()))
-                .map_err(|err| err.into_pyexception(vm))?;
+        let (columns, lines) = rustpython_host_env::posix::get_terminal_size(
+            fd.map(ArgCInt::into_primitive)
+                .unwrap_or(libc::STDOUT_FILENO),
+        )
+        .map(|(columns, lines)| (columns.into(), lines.into()))
+        .map_err(|err| err.into_pyexception(vm))?;
         Ok(_os::TerminalSizeData { columns, lines })
     }
 
@@ -2357,11 +2435,8 @@ pub mod module {
             ),
             #[cfg(not(target_os = "redox"))]
             SupportFunc::new("chroot", Some(false), None, None),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("chown", Some(true), Some(true), Some(true)),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("lchown", None, None, None),
-            #[cfg(not(target_os = "redox"))]
             SupportFunc::new("fchown", Some(true), None, Some(true)),
             #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
             SupportFunc::new(
@@ -2384,7 +2459,7 @@ pub mod module {
     fn getlogin(vm: &VirtualMachine) -> PyResult<crate::builtins::PyStrRef> {
         let login =
             rustpython_host_env::posix::getlogin().map_err(|err| err.into_pyexception(vm))?;
-        Ok(vm.fsdecode(std::ffi::OsString::from_vec(login.into_bytes())))
+        vm.fsdecode(std::ffi::OsString::from_vec(login.into_bytes()))
     }
 
     // cfg from nix
@@ -2410,16 +2485,16 @@ pub mod module {
     #[derive(FromArgs)]
     struct GetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn getpriority(args: GetPriorityArgs, vm: &VirtualMachine) -> PyResult {
         let GetPriorityArgs { which, who } = args;
-        rustpython_host_env::posix::getpriority(which, who)
+        rustpython_host_env::posix::getpriority(which.into_primitive(), who.into_primitive())
             .map(|retval| vm.ctx.new_int(retval).into())
             .map_err(|err| err.into_pyexception(vm))
     }
@@ -2428,11 +2503,11 @@ pub mod module {
     #[derive(FromArgs)]
     struct SetPriorityArgs {
         #[pyarg(any)]
-        which: rustpython_host_env::posix::PriorityWhichType,
+        which: ArgCInt,
         #[pyarg(any)]
-        who: rustpython_host_env::posix::PriorityWhoType,
+        who: ArgCInt,
         #[pyarg(any)]
-        priority: i32,
+        priority: ArgCInt,
     }
 
     #[cfg(not(target_os = "redox"))]
@@ -2443,28 +2518,34 @@ pub mod module {
             who,
             priority,
         } = args;
-        rustpython_host_env::posix::setpriority(which, who, priority)
-            .map_err(|err| err.into_pyexception(vm))
+        rustpython_host_env::posix::setpriority(
+            which.into_primitive(),
+            who.into_primitive(),
+            priority.into_primitive(),
+        )
+        .map_err(|err| err.into_pyexception(vm))
     }
 
-    struct PathconfName(i32);
-
-    impl TryFromObject for PathconfName {
-        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            let i = match obj.downcast::<PyInt>() {
-                Ok(int) => int.try_to_primitive(vm)?,
-                Err(obj) => {
-                    let s = obj.downcast::<PyUtf8Str>().map_err(|_| {
-                        vm.new_type_error("configuration names must be strings or integers")
-                    })?;
-                    s.as_str()
-                        .parse::<PathconfVar>()
-                        .map_err(|_| vm.new_value_error("unrecognized configuration name"))?
-                        as i32
-                }
-            };
-            Ok(Self(i))
-        }
+    // CPython's conv_confname looks up the current module table before
+    // converting its value with PyLong_AsInt.
+    fn confname(
+        module: &Py<PyModule>,
+        name: PyObjectRef,
+        table: &'static str,
+        vm: &VirtualMachine,
+    ) -> PyResult<i32> {
+        let name = if name.downcast_ref::<PyStr>().is_some() {
+            module
+                .get_attr(table, vm)?
+                .get_item(name.as_object(), vm)
+                .map_err(|_| vm.new_value_error("unrecognized configuration name"))?
+        } else {
+            name
+        };
+        let index = name.try_index_opt(vm).ok_or_else(|| {
+            vm.new_type_error("configuration names must be strings or integers")
+        })??;
+        ArgCInt::try_from_object(vm, index.into()).map(ArgCInt::into_primitive)
     }
 
     // Mirror the libc pathconf constants as Python-facing names.
@@ -2633,47 +2714,78 @@ pub mod module {
         PC_TIMESTAMP_RESOLUTION = host_posix::_PC_TIMESTAMP_RESOLUTION,
     }
 
-    #[cfg(unix)]
     #[derive(FromArgs)]
     struct PathconfArgs {
         #[pyarg(any)]
-        path: OsPathOrFd<'static>,
+        path: PyObjectRef,
         #[pyarg(any)]
-        name: PathconfName,
+        name: PyObjectRef,
     }
 
-    #[cfg(unix)]
     #[pyfunction]
     fn pathconf(
-        PathconfArgs {
-            path,
-            name: PathconfName(name),
-        }: PathconfArgs,
+        module: &Py<PyModule>,
+        PathconfArgs { path, name }: PathconfArgs,
         vm: &VirtualMachine,
-    ) -> PyResult<Option<libc::c_long>> {
-        match &path {
-            OsPathOrFd::Path(path) => {
-                let c_path = path.clone().into_cstring(vm)?;
-                rustpython_host_env::posix::pathconf(&c_path, name)
-                    .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))
+    ) -> PyResult<libc::c_long> {
+        let converter = PathConverter::new().function("pathconf");
+        let target = match converter.try_match_str_bytes(path.clone(), vm)? {
+            Ok(path) => Either::A(path),
+            Err(obj) => match obj.try_index_opt(vm) {
+                Some(index) => {
+                    warn_if_bool_fd(&obj, vm)?;
+                    let index = index?;
+                    let fd = i32::try_from(index.as_bigint()).map_err(|_| {
+                        let message = if index.as_bigint().sign() == malachite_bigint::Sign::Minus {
+                            "fd is less than minimum"
+                        } else {
+                            "fd is greater than maximum"
+                        };
+                        vm.new_overflow_error(message)
+                    })?;
+                    // path_t accepts negative file descriptors. fpathconf(2)
+                    // decides whether they are invalid for the selected name.
+                    Either::B(fd)
+                }
+                None => Either::A(converter.try_pathlike(obj, true, vm)?),
+            },
+        };
+        let name = confname(module, name, "pathconf_names", vm)?;
+        let (result, filename) = match target {
+            Either::A(path) => {
+                let result = host_posix::pathconf(&path.clone().into_cstring(vm)?, name);
+                (result, Either::A(path))
             }
-            OsPathOrFd::Fd(fd) => rustpython_host_env::posix::fpathconf(fd.as_raw(), name)
-                .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm)),
-        }
+            Either::B(fd) => (host_posix::fpathconf(fd, name), Either::B(path)),
+        };
+        // libc uses -1 without errno for an indeterminate limit.
+        result.map(|value| value.unwrap_or(-1)).map_err(|err| {
+            // EINVAL can be caused by the name, not only the path.
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                return err.into_pyexception(vm);
+            }
+            match filename {
+                Either::A(path) => OSErrorBuilder::with_filename(&err, path, vm),
+                Either::B(path) => err
+                    .to_os_error_builder(vm)
+                    .filename(path)
+                    .build(vm)
+                    .upcast(),
+            }
+        })
     }
 
     #[pyfunction]
     fn fpathconf(
-        fd: BorrowedFd<'_>,
-        name: PathconfName,
+        module: &Py<PyModule>,
+        Fildes(fd): Fildes,
+        name: PyObjectRef,
         vm: &VirtualMachine,
-    ) -> PyResult<Option<libc::c_long>> {
-        let path = OsPathOrFd::Fd(fd.into());
-        let OsPathOrFd::Fd(fd) = &path else {
-            unreachable!()
-        };
-        rustpython_host_env::posix::fpathconf(fd.as_raw(), name.0)
-            .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
+    ) -> PyResult<libc::c_long> {
+        let name = confname(module, name, "pathconf_names", vm)?;
+        host_posix::fpathconf(fd, name)
+            .map(|value| value.unwrap_or(-1))
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyattr]
@@ -2683,7 +2795,7 @@ pub mod module {
             // get the name of variant as a string to use as the dictionary key
             let key = vm.ctx.new_str(format!("{variant:?}"));
             // get the enum from the string and convert it to an integer for the dictionary value
-            let value = vm.ctx.new_int(variant as u8);
+            let value = vm.ctx.new_int(variant as i32);
             pathname
                 .set_item(&*key, value.into(), vm)
                 .expect("dict set_item unexpectedly failed");
@@ -2841,35 +2953,14 @@ pub mod module {
         pub const SC_PAGESIZE: Self = Self::SC_PAGE_SIZE;
     }
 
-    struct SysconfName(i32);
-
-    impl TryFromObject for SysconfName {
-        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            let i = match obj.downcast::<PyInt>() {
-                Ok(int) => int.try_to_primitive(vm)?,
-                Err(obj) => {
-                    let s = obj.downcast::<PyUtf8Str>().map_err(|_| {
-                        vm.new_type_error("configuration names must be strings or integers")
-                    })?;
-                    {
-                        let name = s.as_str();
-                        name.parse::<SysconfVar>().or_else(|_| {
-                            if name == "SC_PAGESIZE" {
-                                Ok(SysconfVar::SC_PAGESIZE)
-                            } else {
-                                Err(vm.new_value_error("unrecognized configuration name"))
-                            }
-                        })? as i32
-                    }
-                }
-            };
-            Ok(Self(i))
-        }
-    }
-
     #[pyfunction]
-    fn sysconf(name: SysconfName, vm: &VirtualMachine) -> PyResult<libc::c_long> {
-        rustpython_host_env::posix::sysconf(name.0).map_err(|err| err.into_pyexception(vm))
+    fn sysconf(
+        module: &Py<PyModule>,
+        name: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<libc::c_long> {
+        let name = confname(module, name, "sysconf_names", vm)?;
+        host_posix::sysconf(name).map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyattr]
@@ -2879,11 +2970,18 @@ pub mod module {
             // get the name of variant as a string to use as the dictionary key
             let key = vm.ctx.new_str(format!("{variant:?}"));
             // get the enum from the string and convert it to an integer for the dictionary value
-            let value = vm.ctx.new_int(variant as u8);
+            let value = vm.ctx.new_int(variant as i32);
             names
                 .set_item(&*key, value.into(), vm)
                 .expect("dict set_item unexpectedly failed");
         }
+        names
+            .set_item(
+                "SC_PAGESIZE",
+                vm.ctx.new_int(SysconfVar::SC_PAGESIZE as i32).into(),
+                vm,
+            )
+            .expect("dict set_item unexpectedly failed");
         names
     }
 
@@ -3044,8 +3142,20 @@ pub mod module {
     }
 
     #[cfg(target_os = "linux")]
+    #[derive(FromArgs)]
+    struct GetRandomArgs {
+        #[pyarg(any)]
+        size: isize,
+        #[pyarg(any, default)]
+        flags: core::ffi::c_int,
+    }
+
+    #[cfg(target_os = "linux")]
     #[pyfunction]
-    fn getrandom(size: isize, flags: OptionalArg<u32>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    fn getrandom(
+        GetRandomArgs { size, flags }: GetRandomArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
         let size = usize::try_from(size)
             .map_err(|_| vm.new_os_error(format!("Invalid argument for size: {size}")))?;
         let mut buf = Vec::with_capacity(size);
@@ -3053,7 +3163,7 @@ pub mod module {
             let len = rustpython_host_env::posix::getrandom(
                 buf.as_mut_ptr() as *mut libc::c_void,
                 size,
-                flags.unwrap_or(0),
+                flags as u32,
             )
             .map_err(|_| vm.new_last_os_error())?;
             buf.set_len(len);
@@ -3087,12 +3197,10 @@ pub mod module {
 #[pymodule(sub, name = "posix")]
 mod posix_sched {
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyResult, VirtualMachine,
+        AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine,
         builtins::PyTupleRef,
-        class::PyClassDef,
         convert::{IntoPyException, ToPyObject},
-        function::FuncArgs,
-        types::PyStructSequence,
+        types::{Constructor, PyStructSequence},
     };
 
     #[derive(FromArgs)]
@@ -3110,42 +3218,28 @@ mod posix_sched {
     #[pystruct_sequence(name = "sched_param", module = "posix", data = "SchedParamData")]
     struct PySchedParam;
 
-    #[pyclass(with(PyStructSequence))]
-    impl PySchedParam {
-        #[pyslot]
-        fn slot_new(
-            cls: crate::builtins::PyTypeRef,
-            args: FuncArgs,
-            vm: &VirtualMachine,
-        ) -> PyResult {
-            use crate::PyPayload;
-            let SchedParamArgs { sched_priority } = args.bind_for(vm, Self::NAME)?;
-            let items = vec![sched_priority];
-            crate::builtins::PyTuple::new_unchecked(items.into_boxed_slice())
-                .into_ref_with_type(vm, cls)
-                .map(Into::into)
-        }
+    impl Constructor for PySchedParam {
+        type Args = SchedParamArgs;
 
-        #[extend_class]
-        fn extend_pyclass(ctx: &crate::vm::Context, class: &'static Py<crate::builtins::PyType>) {
-            // Override __reduce__ to return (type, (sched_priority,))
-            // instead of the generic structseq (type, ((sched_priority,),)).
-            // The trait's extend_class checks contains_key before setting default.
-            const SCHED_PARAM_REDUCE: crate::function::PyMethodDef =
-                crate::function::PyMethodDef::new_const(
-                    "__reduce__",
-                    |zelf: crate::PyRef<crate::builtins::PyTuple>,
-                     vm: &VirtualMachine|
-                     -> PyTupleRef {
-                        vm.new_tuple((zelf.class().to_owned(), (zelf.as_slice()[0].clone(),)))
-                    },
-                    crate::function::PyMethodFlags::METHOD,
-                    crate::function::ItemDoc::NONE,
-                );
-            class.set_attr(
-                ctx.intern_str("__reduce__"),
-                SCHED_PARAM_REDUCE.to_proper_method(class, ctx),
-            );
+        fn py_new(
+            _cls: &crate::Py<crate::builtins::PyType>,
+            SchedParamArgs { sched_priority }: Self::Args,
+            _vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            Ok(Self(crate::builtins::PyTuple::new_unchecked(
+                vec![sched_priority].into_boxed_slice(),
+            )))
+        }
+    }
+
+    #[pyclass(with(PyStructSequence, Constructor))]
+    impl PySchedParam {
+        #[pymethod]
+        fn __reduce__(
+            zelf: crate::PyRef<crate::builtins::PyTuple>,
+            vm: &VirtualMachine,
+        ) -> PyTupleRef {
+            vm.new_tuple((zelf.class().to_owned(), (zelf.as_slice()[0].clone(),)))
         }
     }
 
@@ -3184,13 +3278,13 @@ mod posix_sched {
         #[pyarg(positional)]
         policy: i32,
         #[pyarg(positional)]
-        sched_param: PyObjectRef,
+        param: PyObjectRef,
     }
 
     #[cfg(not(target_env = "musl"))]
     #[pyfunction]
     fn sched_setscheduler(args: SchedSetschedulerArgs, vm: &VirtualMachine) -> PyResult<i32> {
-        let libc_sched_param = convert_sched_param(&args.sched_param, vm)?;
+        let libc_sched_param = convert_sched_param(&args.param, vm)?;
         rustpython_host_env::posix::sched_setscheduler(args.pid, args.policy, &libc_sched_param)
             .map_err(|err| err.into_pyexception(vm))
     }
@@ -3213,13 +3307,13 @@ mod posix_sched {
         #[pyarg(positional)]
         pid: i32,
         #[pyarg(positional)]
-        sched_param: PyObjectRef,
+        param: PyObjectRef,
     }
 
     #[cfg(not(target_env = "musl"))]
     #[pyfunction]
     fn sched_setparam(args: SchedSetParamArgs, vm: &VirtualMachine) -> PyResult<i32> {
-        let libc_sched_param = convert_sched_param(&args.sched_param, vm)?;
+        let libc_sched_param = convert_sched_param(&args.param, vm)?;
         rustpython_host_env::posix::sched_setparam(args.pid, &libc_sched_param)
             .map_err(|err| err.into_pyexception(vm))
     }

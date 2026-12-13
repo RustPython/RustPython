@@ -2,7 +2,7 @@
 //!
 //! Interpreters do not share `PyObject` graphs. Shareable values are converted
 //! to an interpreter-neutral payload and rebuilt in the destination.
-// cspell:ignore unpickler
+// cspell:ignore unpickler unmarshalled
 
 #[cfg(not(feature = "threading"))]
 use crate::protocol::BufferDescriptor;
@@ -119,6 +119,38 @@ impl Drop for SharedQueueId {
     }
 }
 
+/// An owned reference to a channel while its ID is in transit.
+#[derive(Clone)]
+pub struct SharedChannel {
+    cid: i64,
+    end: i32,
+    resolve: bool,
+    endpoint: bool,
+    _lease: Option<alloc::sync::Arc<ChannelLease>>,
+}
+
+struct ChannelLease(i64);
+
+impl Drop for ChannelLease {
+    fn drop(&mut self) {
+        crate::stdlib::_interpchannels::channel_xid_decref(self.0);
+    }
+}
+
+impl SharedChannel {
+    fn new(cid: i64, end: i32, resolve: bool, endpoint: bool) -> Self {
+        let lease = crate::stdlib::_interpchannels::channel_xid_incref(cid)
+            .then(|| alloc::sync::Arc::new(ChannelLease(cid)));
+        Self {
+            cid,
+            end,
+            resolve,
+            endpoint,
+            _lease: lease,
+        }
+    }
+}
+
 /// Interpreter-neutral payload that can be materialized in any interpreter
 /// sharing the process-wide [`crate::Context`].
 #[derive(Clone)]
@@ -130,10 +162,7 @@ pub enum SharedValue {
     Bytes(Vec<u8>),
     Str(Wtf8Buf),
     Tuple(Vec<Self>),
-    Channel {
-        cid: i64,
-        end: i32,
-    },
+    Channel(SharedChannel),
     Queue(SharedQueueId),
     #[cfg(feature = "threading")]
     Buffer(PyBuffer),
@@ -243,11 +272,9 @@ impl SharedValue {
         if cls.is(vm.ctx.types.memoryview_type) && memoryview_registered() {
             return Some(Self::from_buffer_object(obj, vm));
         }
-        // Registered by the `_interpchannels` module for ChannelID.
-        if let Some(ch) = crate::stdlib::_interpchannels::channel_id_parts(obj) {
-            return Some(Ok(Self::Channel {
-                cid: ch.0,
-                end: ch.1,
+        if let Some(source) = crate::stdlib::_interpchannels::channel_xid_parts(obj, vm) {
+            return Some(source.map(|(cid, end, resolve, endpoint)| {
+                Self::Channel(SharedChannel::new(cid, end, resolve, endpoint))
             }));
         }
         if let Some(qid) = crate::stdlib::_interpqueues::queue_id_from_object(obj, vm) {
@@ -321,9 +348,13 @@ impl SharedValue {
                 }
                 Ok(vm.ctx.new_tuple(els).into())
             }
-            Self::Channel { cid, end } => {
-                crate::stdlib::_interpchannels::channel_id_from_parts(cid, end, false, false, vm)
-            }
+            Self::Channel(channel) => crate::stdlib::_interpchannels::channel_from_xid(
+                channel.cid,
+                channel.end,
+                channel.resolve,
+                channel.endpoint,
+                vm,
+            ),
             Self::Queue(queue) => crate::stdlib::_interpqueues::queue_from_xid(queue.qid, vm),
             #[cfg(feature = "threading")]
             Self::Buffer(buffer) => memoryview_from_buffer(buffer, vm),
@@ -351,17 +382,23 @@ impl SharedValue {
 }
 
 fn marshal_dumps(obj: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-    let dumps = vm.import("marshal", 0)?.get_attr("dumps", vm)?;
-    let bytes = dumps.call((obj.to_owned(),), vm)?;
-    let bytes = bytes
-        .downcast::<PyBytes>()
-        .map_err(|_| vm.new_type_error("marshal.dumps() did not return bytes"))?;
-    Ok(bytes.as_bytes().to_vec())
+    let dump = || -> PyResult<Vec<u8>> {
+        let dumps = vm.import("marshal", 0)?.get_attr("dumps", vm)?;
+        let bytes = dumps.call((obj.to_owned(),), vm)?;
+        let bytes = bytes
+            .downcast::<PyBytes>()
+            .map_err(|_| vm.new_type_error("marshal.dumps() did not return bytes"))?;
+        Ok(bytes.as_bytes().to_vec())
+    };
+    dump().map_err(|cause| not_shareable_error_from(vm, "object could not be marshalled", cause))
 }
 
 fn marshal_loads(data: &[u8], vm: &VirtualMachine) -> PyResult {
-    let loads = vm.import("marshal", 0)?.get_attr("loads", vm)?;
-    loads.call((vm.ctx.new_bytes(data.to_vec()),), vm)
+    let load = || -> PyResult {
+        let loads = vm.import("marshal", 0)?.get_attr("loads", vm)?;
+        loads.call((vm.ctx.new_bytes(data.to_vec()),), vm)
+    };
+    load().map_err(|cause| not_shareable_error_from(vm, "object could not be unmarshalled", cause))
 }
 
 /// `_memoryview_from_xid`.
@@ -423,7 +460,7 @@ fn pickle_loads(data: &PickledData, vm: &VirtualMachine) -> PyResult {
             let original = unpickler.get_attr("find_class", vm)?;
             let state = vm.ctx.new_tuple(vec![isolated, original]);
             const FIND_CLASS: crate::function::PyMethodDef =
-                crate::function::PyMethodDef::new_const(
+                crate::function::PyMethodDef::new_method_const(
                     "find_class",
                     find_main_class,
                     crate::function::PyMethodFlags::empty(),
@@ -508,7 +545,7 @@ fn isolated_main(mainfile: &str, vm: &VirtualMachine) -> PyResult {
     let namespace = run_path.call((mainfile, vm.ctx.none(), "<fake __main__>"), vm)?;
     loaded.dict().merge_object(namespace, vm)?;
     // The native module owns this cache so normal module teardown releases it.
-    state.setdefault(vm.ctx.new_str("_cached_main").into(), loaded.into(), vm)
+    state.setdefault_value(vm.ctx.new_str("_cached_main").into(), loaded.into(), vm)
 }
 
 fn not_shareable_error(vm: &VirtualMachine, msg: impl Into<String>) -> PyBaseExceptionRef {
@@ -563,7 +600,7 @@ pub fn is_shareable(obj: &PyObject, vm: &VirtualMachine) -> bool {
         || cls.is(vm.ctx.types.str_type)
         || cls.is(vm.ctx.types.tuple_type)
         || (cls.is(vm.ctx.types.memoryview_type) && memoryview_registered())
-        || crate::stdlib::_interpchannels::channel_id_parts(obj).is_some()
+        || crate::stdlib::_interpchannels::is_shareable_channel(obj, vm)
         || crate::stdlib::_interpqueues::is_external_queue(obj, vm)
 }
 
@@ -736,7 +773,7 @@ fn verify_stateless(
 /// The `co_names` entries `identify_unbound_names` reaches through `LOAD_GLOBAL`.
 pub(crate) fn global_names(code: &Py<PyCode>) -> impl Iterator<Item = &'static PyStrInterned> + '_ {
     walk_instructions(code).filter_map(|(_, instr, arg)| match instr {
-        Instruction::LoadGlobal { namei } => Some(code.names[(namei.get(arg) >> 1) as usize]),
+        Instruction::LoadGlobal { namei } => Some(code.names[namei.get(arg).name_idx()]),
         _ => None,
     })
 }
@@ -778,13 +815,10 @@ fn verify_stateless_function(func: &Py<PyFunction>, vm: &VirtualMachine) -> PyRe
             render_repr(&func.builtins, vm)
         ))
     })?;
-    if func
-        .__defaults__()
-        .is_some_and(|d| !d.as_slice().is_empty())
-    {
+    if func.defaults().is_some_and(|d| !d.as_slice().is_empty()) {
         return Err(vm.new_value_error("defaults not supported"));
     }
-    if func.__kwdefaults__().is_some_and(|d| !d.is_empty()) {
+    if func.kwdefaults().is_some_and(|d| !d.is_empty()) {
         return Err(vm.new_value_error("keyword defaults not supported"));
     }
     if func
@@ -858,6 +892,14 @@ pub(crate) fn code_returns_only_none(code: &Py<PyCode>) -> bool {
 
 /// Extract a script code object from source text / function / code object.
 pub fn script_code(obj: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyCode>> {
+    script_code_with_purity(obj, false, vm)
+}
+
+fn script_code_with_purity(
+    obj: &PyObject,
+    pure: bool,
+    vm: &VirtualMachine,
+) -> PyResult<PyRef<PyCode>> {
     let code = if let Ok(code) = obj.to_owned().downcast::<PyCode>() {
         code
     } else if let Some(func) = obj.downcast_ref::<PyFunction>() {
@@ -876,6 +918,22 @@ pub fn script_code(obj: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyCode
             "can't compile a script to bytecode when the `codegen` feature of rustpython is disabled",
         ));
     };
+    if pure {
+        if let Some(func) = obj.downcast_ref::<PyFunction>() {
+            verify_stateless_function(func, vm)?;
+        } else {
+            let builtins =
+                crate::frame::current_builtins().unwrap_or_else(|| vm.builtins.dict().into());
+            let builtins = builtins.downcast_ref::<PyDict>().ok_or_else(|| {
+                vm.new_type_error(format!(
+                    "unsupported builtins {}",
+                    render_repr(&builtins, vm)
+                ))
+            })?;
+            let globals = vm.ctx.new_dict();
+            verify_stateless(&code, Some((&globals, builtins)), vm)?;
+        }
+    }
     verify_script(&code, vm)?;
     Ok(code)
 }
@@ -946,7 +1004,7 @@ where
     }
     let _guard = RunningGuard(&state);
 
-    let tvm = crate::vm::runtime::owned_new_thread(id)
+    let tvm = crate::vm::runtime::new_interpreter_thread(id)
         .ok_or_else(|| crate::stdlib::_interpreters::interpreter_not_found(caller, id))?;
     tvm.run(f)
 }
@@ -955,3 +1013,6 @@ where
 pub fn is_running(id: i64) -> bool {
     crate::vm::runtime::lookup_interpreter(id).is_some_and(|s| s.is_running_main())
 }
+
+// Bridges for canonical _testinternalcapi cross-interpreter tests.
+pub(crate) mod test_support;

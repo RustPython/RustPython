@@ -8,10 +8,8 @@ use crate::{
     class::PyClassImpl,
     frame::{FrameObject, FrameOwner},
     function::PySetterValue,
-    types::Representable,
 };
 use core::sync::atomic::Ordering::Relaxed;
-use num_traits::Zero;
 #[allow(unused_imports)]
 use rustpython_common::atomic::Radium;
 use rustpython_compiler_core::bytecode::{self, Constant, Instruction, StackEffect};
@@ -445,7 +443,7 @@ pub(crate) fn init(context: &'static Context) {
     FrameObject::extend_class(context, context.types.frame_type);
 }
 
-impl Representable for FrameObject {
+impl FrameObject {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let code = zelf.iframe().code();
         let file_repr = code.source_path().to_owned().as_object().repr(vm)?;
@@ -504,9 +502,21 @@ impl FrameObject {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION),
-    with(Py, Representable)
+    with(Py )
 )]
-impl FrameObject {}
+impl FrameObject {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<FrameObject> {
@@ -967,17 +977,22 @@ impl Py<FrameObject> {
         let was_unset = canonical.cold().trace.lock().is_none();
 
         // Set on the materialized FrameObject.
-        (*self.iframe().cold().trace.lock()).clone_from(&trace);
+        // Keep replaced traces alive until both copies are updated and no
+        // trace lock is held: their finalizers can access this frame again.
+        let previous = core::mem::replace(&mut *self.iframe().cold().trace.lock(), trace.clone());
         // Also propagate to the live source iframe if this is a
         // materialized copy of a stack-allocated frame, so pdb's
         // f_trace assignment takes effect on the executing frame.
-        if !live.is_null() {
-            *unsafe { &*live }.cold().trace.lock() = trace;
-        }
+        let previous_live = if !live.is_null() {
+            core::mem::replace(&mut *unsafe { &*live }.cold().trace.lock(), trace)
+        } else {
+            None
+        };
 
         if was_unset && trace_is_some {
             canonical.sync_prev_line_from_lasti();
         }
+        drop((previous, previous_live));
     }
 
     #[pygetset]
@@ -990,11 +1005,10 @@ impl Py<FrameObject> {
     fn set_f_trace_opcodes(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
         match value {
             PySetterValue::Assign(value) => {
-                let value: PyIntRef = value
-                    .downcast()
-                    .map_err(|_| vm.new_type_error("attribute value type must be bool"))?;
-
-                let val = !value.as_bigint().is_zero();
+                if !value.class().is(vm.ctx.types.bool_type) {
+                    return Err(vm.new_type_error("attribute value type must be bool"));
+                }
+                let val = value.is(&vm.ctx.true_value);
                 *self.iframe().cold().trace_opcodes.lock() = val;
                 // Propagate to live source iframe.
                 let live = self.find_live_source_iframe();
@@ -1006,7 +1020,9 @@ impl Py<FrameObject> {
 
                 Ok(())
             }
-            PySetterValue::Delete => Err(vm.new_type_error("can't delete numeric/char attribute")),
+            PySetterValue::Delete => Err(vm.new_attribute_error(
+                "attribute 'f_trace_opcodes' of 'frame' objects cannot be deleted",
+            )),
         }
     }
 }

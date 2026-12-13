@@ -14,6 +14,22 @@ pub struct CodegenError {
     pub source_path: String,
 }
 
+impl CodegenError {
+    /// _PyCompile_Error constructs SyntaxError with a location tuple. The
+    /// symbol table and future-feature scanner add location attributes later.
+    #[must_use]
+    pub const fn uses_location_argument(&self) -> bool {
+        self.location.is_some()
+            && self.end_location.is_some()
+            && !matches!(
+                self.error,
+                CodegenErrorType::SymbolTable(_)
+                    | CodegenErrorType::InvalidFutureFeature(_)
+                    | CodegenErrorType::InvalidFutureBraces
+            )
+    }
+}
+
 impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // TODO:
@@ -61,6 +77,7 @@ pub enum CodegenErrorType {
     /// Invalid delete
     Delete(&'static str),
     SyntaxError(String),
+    SymbolTable(String),
     /// Multiple `*` detected
     MultipleStarArgs,
     MultipleStarredExpressionsInSequencePattern,
@@ -84,6 +101,7 @@ pub enum CodegenErrorType {
     InvalidFutureFeature(String),
     InvalidFutureBraces,
     RecursionError,
+    DocstringContainsSurrogate(rustpython_wtf8::Wtf8Buf),
     AstLocation(rustpython_compiler_core::AstLocationError),
     /// A partial internal AST location map reached a span operation.
     MixedAstLocationProvenance,
@@ -122,7 +140,7 @@ impl fmt::Display for CodegenErrorType {
             },
             Self::Assign(target) => write!(f, "cannot assign to {target}"),
             Self::Delete(target) => write!(f, "cannot delete {target}"),
-            Self::SyntaxError(err) => write!(f, "{}", err.as_str()),
+            Self::SyntaxError(err) | Self::SymbolTable(err) => write!(f, "{}", err.as_str()),
             Self::MultipleStarArgs => {
                 write!(f, "multiple starred expressions in assignment")
             }
@@ -154,9 +172,14 @@ impl fmt::Display for CodegenErrorType {
                 "from __future__ imports must occur at the beginning of the file"
             ),
             Self::InvalidFutureFeature(feat) => {
+                // Match future.c's %.100s without splitting a UTF-8 code point.
+                let feat = &feat[..feat.floor_char_boundary(100)];
                 write!(f, "future feature {feat} is not defined")
             }
             Self::InvalidFutureBraces => write!(f, "not a chance"),
+            Self::DocstringContainsSurrogate(_) => {
+                write!(f, "docstring contains surrogate code points")
+            }
             Self::RecursionError => {
                 write!(f, "maximum recursion depth exceeded during compilation")
             }

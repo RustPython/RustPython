@@ -116,6 +116,33 @@ value = [
 
         self.assertEqual(exercise(), (1, 2, 1))
 
+    def test_proxy_dict_subclass_preserves_comparison_result(self):
+        class ReflectedDict(dict):
+            def __eq__(self, other):
+                return ("eq", other)
+
+            def __ne__(self, other):
+                return ("ne", other)
+
+            def __gt__(self, other):
+                return ("gt", other)
+
+        def make_proxy():
+            x = 1
+            return sys._getframe().f_locals
+
+        proxy = make_proxy()
+        other = ReflectedDict()
+        self.assertEqual(proxy == other, ("eq", {"x": 1}))
+        self.assertEqual(proxy != other, ("ne", {"x": 1}))
+        self.assertEqual(proxy < other, ("gt", {"x": 1}))
+        self.assertEqual(proxy, {"x": 1})
+        self.assertNotEqual(proxy, make_proxy())
+        # The comparison method is free to mutate its snapshot, not the frame.
+        result = proxy == other
+        result[1]["x"] = 42
+        self.assertEqual(proxy["x"], 1)
+
     def test_proxy_hash_comparison_and_union_dispatch(self):
         class Reflected:
             def __ror__(self, other):
@@ -195,6 +222,54 @@ value = [
             )
 
         self.assertEqual(exercise(), (42, False, 2, 3))
+
+    def test_update_collects_keys_before_writing_frame_locals(self):
+        class Source(dict):
+            def keys(self):
+                for name in ("x", "y"):
+                    events.append(("key", name))
+                    yield name
+
+            def __getitem__(self, name):
+                events.append(("value", name))
+                return {"x": 5, "y": 6}[name]
+
+        def apply(source, inplace):
+            x = y = 1
+            proxy = sys._getframe().f_locals
+            if inplace:
+                proxy |= source
+            else:
+                proxy.update(source)
+            return x, y, "late" in proxy
+
+        for inplace in (False, True):
+            events = []
+            self.assertEqual(apply(Source(), inplace), (5, 6, False))
+            self.assertEqual(
+                events,
+                [
+                    ("key", "x"),
+                    ("key", "y"),
+                    ("value", "x"),
+                    ("value", "y"),
+                ],
+            )
+
+            class MutatingKey:
+                armed = False
+
+                def __hash__(self):
+                    if self.armed:
+                        self.armed = False
+                        mapping["late"] = 99
+                    return 842
+
+            key = MutatingKey()
+            mapping = {key: 1, "x": 5, "y": 6}
+            key.armed = True
+            self.assertEqual(apply(mapping, inplace), (5, 6, False))
+            self.assertIn("late", mapping)
 
     def test_clear_releases_values_without_finalizer_reentrancy_deadlock(self):
         events = []

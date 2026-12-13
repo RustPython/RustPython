@@ -20,7 +20,7 @@ A Python-3 (CPython >= 3.15.0) Interpreter written in Rust :snake: :scream:
 
 **Check out our [online demo](https://rustpython.github.io/demo/) running on WebAssembly.**
 
-RustPython requires Rust latest stable version (e.g 1.67.1 at February 7th 2023). If you don't
+RustPython requires Rust latest stable version (e.g 1.92.0 as of Jan 7 2026). If you don't
 currently have Rust installed on your system you can do so by following the instructions at [rustup.rs](https://rustup.rs/).
 
 To check the version of Rust you're currently running, use `rustc --version`. If you wish to update,
@@ -145,7 +145,7 @@ cargo build --release --target wasm32-wasip1 --features="freeze-stdlib"
 
 ### JIT (Just in time) compiler
 
-RustPython has a **very** experimental JIT compiler that compile python functions into native code.
+RustPython has a **very** experimental JIT compiler that compiles python functions into native code.
 
 #### Building
 

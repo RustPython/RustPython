@@ -969,6 +969,57 @@ for _code in ("h", "q", "f"):
     MutableInt._type_ = _code
     _array[0] = -2
     assert bytes(_array) == bytes(ctypes.c_int(-2)) + bytes(ctypes.c_int(0x1234))
+    assert _array[0].value == -2
+    assert MutableInt(-3).value == -3
+
+# Native calls must use the same initialized converter for arguments and results.
+MutableInt._type_ = "h"
+_identity = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda value: value)
+_identity.argtypes = [MutableInt]
+assert _identity(MutableInt(-65537)) == -65537
+_identity.argtypes = [ctypes.c_int]
+_identity.restype = MutableInt
+_result = _identity(-65537)
+assert getattr(_result, "value", _result) == -65537
+
+
+class MutablePointer(ctypes.c_void_p):
+    pass
+
+
+MutablePointer._type_ = "i"
+assert ctypes.cast(ctypes.c_void_p(123), MutablePointer).value == 123
+MutableInt._type_ = "P"
+try:
+    ctypes.cast(ctypes.c_void_p(123), MutableInt)
+except TypeError:
+    pass
+else:
+    raise AssertionError("cast accepted a scalar integer type")
+
+
+class SubclassBits(ctypes.Structure):
+    _fields_ = [("field", MutableInt, 3)]
+
+
+_bits = SubclassBits(3)
+assert isinstance(_bits.field, MutableInt)
+_bits.field.value = 2
+assert _bits.field.value == 2
+
+for _scalar, _text_value in ((ctypes.c_char, b"ab"), (ctypes.c_wchar, "ab")):
+
+    class MutableChar(_scalar):
+        pass
+
+    class TextField(ctypes.Structure):
+        _fields_ = [("text", MutableChar * 4)]
+
+    _text = TextField(_text_value)
+    MutableChar._type_ = "i"
+    assert _text.text == _text_value
+    _text.text = _text_value
+    assert _text.text == _text_value
 
 if _sys.platform == "win32":
 
@@ -978,3 +1029,955 @@ if _sys.platform == "win32":
     _bstr = (BSTR * 1)()
     _bstr[0] = None
     assert bytes(_bstr) == bytes(ctypes.sizeof(ctypes.c_void_p))
+
+
+# The py_object payload, not only the instance dictionary, closes this cycle.
+class ObjectOwner:
+    pass
+
+
+_owner = ObjectOwner()
+_owner.value = ctypes.py_object(_owner)
+_ref = weakref.ref(_owner)
+del _owner
+gc.collect()
+assert _ref() is None
+
+
+# Values written through a pointer remain visible through sibling views.
+for _borrowed in (False, True):
+    _storage = bytearray(ctypes.sizeof(ctypes.py_object))
+    _value = ctypes.py_object.from_buffer(_storage) if _borrowed else ctypes.py_object()
+    _value.value = None
+    _pointer = ctypes.cast(ctypes.byref(_value), ctypes.POINTER(ctypes.py_object))
+    _sibling = ctypes.pointer(_value)
+    _object = object()
+    _pointer[0] = _object
+    assert _value.value is _object and _sibling[0] is _object
+    _pointer.contents.value = object()
+    assert _value.value is _pointer[0] is _sibling[0]
+
+if _sys.implementation.name == "rustpython":
+    _cast_value = ctypes.py_object(None)
+    _cast_ref = weakref.ref(_cast_value)
+    _cast_pointer = ctypes.cast(
+        ctypes.byref(_cast_value), ctypes.POINTER(ctypes.py_object)
+    )
+    del _cast_value
+    gc.collect()
+    assert _cast_ref() is not None
+    del _cast_pointer
+    gc.collect()
+    assert _cast_ref() is None
+
+
+# A temporary pointer field writes ownership into its containing structure.
+class ObjectPointerHolder(ctypes.Structure):
+    _fields_ = [("pointer", ctypes.POINTER(ctypes.py_object))]
+
+
+_temporary_array = (ctypes.py_object * 1)(None)
+_temporary_holder = ObjectPointerHolder(
+    ctypes.cast(_temporary_array, ctypes.POINTER(ctypes.py_object))
+)
+_temporary_value = ObjectOwner()
+_temporary_ref = weakref.ref(_temporary_value)
+_temporary_holder.pointer[0] = _temporary_value
+assert _temporary_array[0] is _temporary_value
+# A weak writer registration must not extend the holder or value's lifetime.
+del _temporary_value, _temporary_holder
+gc.collect()
+assert _temporary_ref() is None
+
+# Pointer writes through a borrowed view must remain visible to its exporter.
+_exporter_array = (ctypes.py_object * 1)(None)
+_exporter_pointer = ctypes.pointer(ctypes.py_object.from_buffer(_exporter_array))
+for _exporter_value in (object(), object()):
+    _exporter_pointer[0] = _exporter_value
+    assert _exporter_array[0] is _exporter_value
+del _exporter_pointer, _exporter_array, _exporter_value
+
+# A warmed writer must follow contents changes without retaining old storage.
+_value = ctypes.py_object(None)
+_pointer = ctypes.pointer(_value)
+_pointer[0] = object()
+_ref = weakref.ref(_value)
+_value = ctypes.py_object(None)
+_pointer.contents = _value
+assert _ref() is None
+_pointer[0] = _object
+assert _value.value is _object
+
+# Different owners can describe the same address.
+_value = ctypes.py_object.from_buffer(_storage)
+_pointer = ctypes.pointer(_value)
+_pointer[0] = _object
+_other = ctypes.py_object.from_buffer(_storage)
+_pointer.contents = _other
+_pointer[0] = object()
+assert _other.value is _pointer[0]
+
+_pointer = ctypes.cast(ctypes.byref(_value), ctypes.POINTER(ctypes.py_object))
+_pointer.contents = _other
+_pointer[0] = object()
+assert _other.value is _pointer[0]
+assert _value.value is _pointer[0]
+
+# A cast array view also registers its enclosing allocation, not just contents.
+_nested = ((ctypes.py_object * 1) * 1)()
+_nested[0][0] = None
+_pointer = ctypes.cast(_nested[0], ctypes.POINTER(ctypes.py_object))
+_other = ctypes.py_object.from_buffer(_nested)
+_pointer.contents = _other
+_pointer[0] = object()
+assert _nested[0][0] is _other.value is _pointer[0]
+
+# Changing the index can bring a smaller cast source back into range.
+_pair_type = ctypes.py_object * 2
+_buffer = bytearray(ctypes.sizeof(_pair_type))
+_small = (ctypes.py_object * 1).from_buffer(_buffer)
+_large = _pair_type.from_buffer(_buffer)
+_inner = ctypes.cast(ctypes.byref(_small), ctypes.POINTER(_pair_type))
+_inner.contents = _large
+_pointer = ctypes.cast(_inner.contents, ctypes.POINTER(ctypes.py_object))
+_pointer[1] = object()
+_pointer[0] = object()
+assert _small[0] is _large[0] is _pointer[0]
+
+_backing = bytearray(ctypes.sizeof(ctypes.py_object))
+_value = ctypes.py_object.from_buffer(_backing)
+_value.value = None
+try:
+    _backing.extend(b"x")
+except BufferError:
+    pass
+else:
+    raise AssertionError("assigning None released the buffer export")
+
+
+# An aggregate assignment can overlap a reader smaller than the written value.
+_small = (ctypes.py_object * 1).from_buffer(bytearray(ctypes.sizeof(_pair_type)))
+_pointer = ctypes.cast(ctypes.byref(_small), ctypes.POINTER(_pair_type))
+for _value in (object(), object()):
+    _pointer[0] = _pair_type(_value, None)
+    assert _small[0] is _value
+
+
+# Independent exports share provenance without retaining the writer or value.
+_storage = bytearray(ctypes.sizeof(ctypes.py_object))
+_writer = ctypes.py_object.from_buffer(_storage)
+_reader = ctypes.py_object.from_buffer(memoryview(_storage))
+_pointer = ctypes.pointer(_writer)
+for _direct in (False, True):
+    _value = ObjectOwner()
+    if _direct:
+        _writer.value = _value
+    else:
+        _pointer[0] = _value
+    assert _reader.value is _value
+_ref = weakref.ref(_value)
+del _value, _writer, _pointer
+gc.collect()
+assert _ref() is None
+
+# Field caches on a cast pointer follow later assignments to the source array.
+_roots = [ctypes.py_object(None), ctypes.py_object(None)]
+_holders = (ObjectPointerHolder * 2)(
+    *(ObjectPointerHolder(ctypes.pointer(_root)) for _root in _roots)
+)
+_pointer = ctypes.cast(_holders, ctypes.POINTER(ObjectPointerHolder))
+for _index in range(2):
+    _pointer[_index].pointer[0] = object()
+_replacement = ctypes.py_object(None)
+_holders[1].pointer = ctypes.pointer(_replacement)
+_pointer[1].pointer[0] = _object
+assert _replacement.value is _object
+
+# A native exporter must see direct writes as well as pointer writes.
+_native = (ctypes.py_object * 1)(None)
+_view = ctypes.py_object.from_buffer(_native)
+_view.value = _object
+assert _native[0] is _object
+
+
+# Pointer-backed exporters need the contents provenance fallback.
+_source = ctypes.py_object(None)
+_exporter = ctypes.pointer(_source)
+_view = ctypes.py_object.from_buffer(_exporter.contents)
+_view.value = _object
+assert _source.value is _object
+
+# A cast can retain a value beyond its source view's declared extent.
+_storage = bytearray(2 * ctypes.sizeof(ctypes.py_object))
+_writer = (ctypes.py_object * 1).from_buffer(_storage)
+_reader = ctypes.py_object.from_buffer(_storage, ctypes.sizeof(ctypes.py_object))
+_pointer = ctypes.cast(_writer, ctypes.POINTER(ctypes.py_object))
+_pointer[1] = _object
+assert _reader.value is _object
+
+# byref keeps separate metadata; later aliases must still find its writes.
+_pointer = ctypes.cast(ctypes.byref(_writer), ctypes.POINTER(ctypes.py_object))
+_pointer[1] = object()
+del _reader
+_reader = ctypes.py_object.from_buffer(_storage, ctypes.sizeof(ctypes.py_object))
+assert _reader.value is _pointer[1]
+
+
+# A copied pointer outlives its original buffer view. Reentrant conversion
+# must publish the outer write's range even when it redirects the pointer.
+class ReentrantObjectCell(ctypes.Structure):
+    _fields_ = [("number", ctypes.c_int), ("value", ctypes.py_object)]
+
+
+class ReentrantObjectHolder(ctypes.Structure):
+    _fields_ = [("pointer", ctypes.POINTER(ReentrantObjectCell))]
+
+
+_pointer_size = ctypes.sizeof(ctypes.c_void_p)
+_cell_size = ctypes.sizeof(ReentrantObjectCell)
+_storage = bytearray(_pointer_size + 2 * _cell_size)
+_source = ctypes.POINTER(ReentrantObjectCell).from_buffer(_storage)
+_address = ctypes.addressof(_source) + _pointer_size
+ctypes.memmove(
+    ctypes.addressof(_source), ctypes.byref(ctypes.c_void_p(_address)), _pointer_size
+)
+_holder = ReentrantObjectHolder(_source)
+del _source
+_redirected = ReentrantObjectCell.from_address(_address + _cell_size)
+_outer_value, _inner_value = object(), object()
+
+
+class RedirectObjectWrite:
+    def __index__(self):
+        _holder.pointer.contents = _redirected
+        _holder.pointer[0] = ReentrantObjectCell(3, _inner_value)
+        return 7
+
+
+_holder.pointer[0] = (RedirectObjectWrite(), _outer_value)
+assert ReentrantObjectCell.from_buffer(_storage, _pointer_size).value is _outer_value
+assert ReentrantObjectCell.from_buffer(_storage, _pointer_size).number == 7
+
+
+# Retargeting must not hide old addresses while the writer still owns the value.
+_object = object()
+_original = ctypes.py_object()
+_redirected = ctypes.py_object()
+_pointer = ctypes.cast(
+    ctypes.c_void_p(ctypes.addressof(_original)), ctypes.POINTER(ctypes.py_object)
+)
+_pointer[0] = _object
+_pointer.contents = ctypes.py_object.from_address(ctypes.addressof(_redirected))
+for _value in (
+    None,
+    _object,
+    ctypes.py_object.from_address(ctypes.addressof(_original)),
+):
+    _pointer[0] = _value
+    assert _original.value is _object
+    assert _redirected.value is (None if _value is None else _object)
+
+
+# These identity and checker-cache cases extend the canonical ctypes tests.
+import sys as _sys
+import unittest as _unittest
+
+
+class _CtypesTypeIdentityTests(_unittest.TestCase):
+    def test_callback_requires_class_local_argtypes_metadata(self):
+        class Base(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _argtypes_ = ()
+            _restype_ = c_int
+
+        class Child(Base):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _restype_ = c_int
+
+        for _ in range(2):
+            with self.assertRaisesRegex(TypeError, "no argtypes"):
+                Child(lambda: 37)
+            Child._argtypes_ = ()
+
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: 37)
+        ordinary = Child(ctypes.cast(callback, ctypes.c_void_p).value)
+        self.assertIsNone(ordinary.argtypes)
+        self.assertEqual(ordinary(), 37)
+
+    def test_function_uses_cached_argtypes_metadata(self):
+        class Prototype(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _argtypes_ = ()
+            _restype_ = c_int
+
+        Prototype._argtypes_ = (c_int,)
+        function = Prototype(lambda: 37)
+        self.assertEqual(function.argtypes, ())
+        self.assertEqual(function(), 37)
+        ordinary = Prototype(ctypes.cast(function, ctypes.c_void_p).value)
+        self.assertEqual(ordinary.argtypes, ())
+        self.assertEqual(ordinary(), 37)
+        ordinary.argtypes = (c_int,)
+        self.assertEqual(ordinary.argtypes, (c_int,))
+        ordinary.argtypes = None
+        self.assertEqual(ordinary.argtypes, ())
+        self.assertEqual(ordinary(), 37)
+
+    @_unittest.skipUnless(
+        _sys.implementation.name == "rustpython",
+        "CPython 3.15 crashes on missing callback restype",
+    )
+    def test_callback_missing_restype_is_rejected_safely(self):
+        class Prototype(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _argtypes_ = ()
+
+        with self.assertRaisesRegex(
+            TypeError, "invalid result type for callback function"
+        ):
+            Prototype(lambda: 37)
+
+    def test_restype_deletion_restores_class_checker(self):
+        class Checked(c_int):
+            _check_retval_ = staticmethod(lambda value: ("class", value.value))
+
+        class Prototype(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _argtypes_ = ()
+            _restype_ = Checked
+
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: 23)
+        function = Prototype(ctypes.cast(callback, ctypes.c_void_p).value)
+        function.restype = None
+        del function.restype
+        self.assertIs(function.restype, Checked)
+        self.assertEqual(function(), ("class", 23))
+        del function.restype
+        self.assertEqual(function(), ("class", 23))
+
+    def test_restype_deletion_reenters_before_clearing_checker(self):
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 17)
+        events = []
+
+        class Nested(c_int):
+            _check_retval_ = staticmethod(lambda value: ("nested", value.value))
+
+        class Restype:
+            def __call__(self, value):
+                return value
+
+            def __del__(self):
+                events.append(function.restype)
+                function.restype = Nested
+
+        function.restype = Restype()
+        del function.restype
+        self.assertEqual(events, [c_int])
+        self.assertIs(function.restype, Nested)
+        result = function()
+        self.assertIs(type(result), Nested)
+        self.assertEqual(result.value, 17)
+
+    def test_redundant_simple_base_uses_primary_base(self):
+        class Redundant(c_int, ctypes._SimpleCData):
+            pass
+
+        value = Redundant(42)
+        self.assertIs(Redundant.__base__, c_int)
+        self.assertTrue(repr(value).startswith("<Redundant object at "))
+        self.assertIs(value.__ctypes_from_outparam__(), value)
+
+    def test_function_subclass_does_not_inherit_restype_metadata(self):
+        class Checked(c_int):
+            _check_retval_ = staticmethod(lambda value: ("checked", value.value))
+
+        class Base(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+            _argtypes_ = ()
+            _restype_ = Checked
+
+        class Child(Base):
+            _flags_ = ctypes._FUNCFLAG_CDECL
+
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: -7)
+        function = Child(ctypes.cast(callback, ctypes.c_void_p).value)
+        self.assertIs(Child._restype_, Checked)
+        self.assertIsNone(function.restype)
+        self.assertEqual(function(), -7)
+
+    def test_checker_finalizer_observes_old_restype(self):
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 17)
+        events = []
+
+        class Checker:
+            def __call__(self, value):
+                return value
+
+            def __del__(self):
+                events.append(function.restype)
+
+        class Checked(c_int):
+            pass
+
+        checker = Checker()
+        Checked._check_retval_ = checker
+        function.restype = Checked
+        del Checked._check_retval_
+        del checker
+        function.restype = c_int
+        self.assertEqual(events, [Checked])
+
+    def test_checker_finalizer_reenters_restype_setter(self):
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 17)
+
+        class Nested(c_int):
+            _check_retval_ = staticmethod(lambda value: ("nested", value))
+
+        class Checker:
+            def __call__(self, value):
+                return value
+
+            def __del__(self):
+                function.restype = Nested
+
+        class Checked(c_int):
+            pass
+
+        checker = Checker()
+        Checked._check_retval_ = checker
+        function.restype = Checked
+        del Checked._check_retval_
+        del checker
+        function.restype = c_int
+        self.assertIs(function.restype, c_int)
+        self.assertEqual(function(), ("nested", 17))
+
+    def test_simple_base_name_spoof(self):
+        class Base(c_int):
+            pass
+
+        Base.__name__ = "_SimpleCData"
+
+        class Child(Base):
+            pass
+
+        value = Child(42)
+        self.assertTrue(repr(value).startswith("<Child object at "))
+        self.assertIs(value.__ctypes_from_outparam__(), value)
+
+    def test_renamed_checked_restype(self):
+        class Checked(c_int):
+            @staticmethod
+            def _check_retval_(value):
+                self.assertIs(type(value), Checked)
+                return ("checked", value.value)
+
+        Checked.__name__ = "RenamedCheckedResult"
+        function = ctypes.CFUNCTYPE(c_int)(lambda: -7)
+        function.restype = Checked
+        self.assertEqual(function(), ("checked", -7))
+
+    def test_hresult_name_spoof(self):
+        class Unchecked(c_int):
+            pass
+
+        Unchecked.__name__ = "HRESULT"
+        function = ctypes.CFUNCTYPE(c_int)(lambda: -7)
+        function.restype = Unchecked
+        result = function()
+        self.assertIs(type(result), Unchecked)
+        self.assertEqual(result.value, -7)
+
+    def test_checker_cached_at_assignment(self):
+        class Checked(c_int):
+            _check_retval_ = staticmethod(lambda value: ("old", value.value))
+
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 31)
+        function.restype = Checked
+        Checked._check_retval_ = staticmethod(lambda value: "new")
+        self.assertEqual(function(), ("old", 31))
+
+        class Unchecked(c_int):
+            pass
+
+        function.restype = Unchecked
+        Unchecked._check_retval_ = staticmethod(lambda value: "added")
+        result = function()
+        self.assertIs(type(result), Unchecked)
+        self.assertEqual(result.value, 31)
+
+    def test_callback_replaces_checker(self):
+        class Checked(c_int):
+            _check_retval_ = staticmethod(lambda value: ("old", value.value))
+
+        def callback():
+            Checked._check_retval_ = staticmethod(lambda value: "replacement")
+            return 23
+
+        function = ctypes.CFUNCTYPE(c_int)(callback)
+        function.restype = Checked
+        self.assertEqual(function(), ("old", 23))
+
+    def test_direct_simple_checker_receives_scalar(self):
+        class Checked(ctypes._SimpleCData):
+            _type_ = "i"
+
+            @staticmethod
+            def _check_retval_(value):
+                self.assertIs(type(value), int)
+                return ("direct", value)
+
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 31)
+        function.restype = Checked
+        self.assertEqual(function(), ("direct", 31))
+
+    def test_function_type_caches_checker(self):
+        class Checked(c_int):
+            _check_retval_ = staticmethod(lambda value: ("old", value.value))
+
+        prototype = ctypes.CFUNCTYPE(Checked)
+        Checked._check_retval_ = staticmethod(lambda value: "new")
+        prototype._restype_ = ctypes.c_long
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: 19)
+        function = prototype(ctypes.cast(callback, ctypes.c_void_p).value)
+        self.assertIs(function.restype, Checked)
+        self.assertEqual(function(), ("old", 19))
+
+    def test_callable_restype_ignores_checker(self):
+        def restype(value):
+            return ("callable", value)
+
+        restype._check_retval_ = lambda value: "ignored"
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 31)
+        function.restype = restype
+        self.assertEqual(function(), ("callable", 31))
+
+    def test_subclass_result_bypasses_constructors(self):
+        class Result(c_int):
+            def __new__(cls, *args):
+                raise AssertionError("native result called __new__")
+
+            def __init__(self, *args):
+                raise AssertionError("native result called __init__")
+
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 31)
+        function.restype = Result
+        result = function()
+        self.assertIs(type(result), Result)
+        self.assertEqual(result.value, 31)
+
+    def test_instance_restype_falls_back_to_class_checker(self):
+        class Checked(ctypes._SimpleCData):
+            _type_ = "i"
+            _check_retval_ = staticmethod(lambda value: ("fallback", value))
+
+        prototype = ctypes.CFUNCTYPE(Checked)
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: 19)
+        function = prototype(ctypes.cast(callback, ctypes.c_void_p).value)
+        function.restype = c_int
+        self.assertEqual(function(), ("fallback", 19))
+
+    def test_callable_checker_lookup_error(self):
+        class Restype:
+            def __call__(self, value):
+                return value
+
+            @property
+            def _check_retval_(self):
+                raise RuntimeError("checker lookup failed")
+
+        function = ctypes.CFUNCTYPE(c_int)(lambda: 31)
+        with self.assertRaisesRegex(RuntimeError, "checker lookup failed"):
+            function.restype = Restype()
+        self.assertIs(function.restype, c_int)
+
+    @_unittest.skipUnless(hasattr(ctypes, "HRESULT"), "Windows-only")
+    def test_renamed_hresult_and_rebound_alias(self):
+        hresult = ctypes.HRESULT
+        original_name = hresult.__name__
+        function = ctypes.CFUNCTYPE(c_int)(lambda: -2147467259)
+        function.restype = hresult
+        try:
+            hresult.__name__ = "RenamedHRESULT"
+            ctypes.HRESULT = c_int
+            with self.assertRaises(OSError):
+                function()
+        finally:
+            hresult.__name__ = original_name
+            ctypes.HRESULT = hresult
+
+    @_unittest.skipUnless(hasattr(ctypes, "HRESULT"), "Windows-only")
+    def test_format_error_signed_code_and_zero(self):
+        import _ctypes
+
+        self.assertIsInstance(_ctypes.FormatError(-2147467259), str)
+        with self.assertRaises(OverflowError):
+            _ctypes.FormatError(0x80004005)
+        expected = _ctypes.FormatError(87)
+        ctypes.windll.kernel32.SetLastError(87)
+        self.assertEqual(_ctypes.FormatError(0), expected)
+        ctypes.windll.kernel32.SetLastError(87)
+        self.assertEqual(_ctypes.FormatError(), expected)
+
+    @_unittest.skipUnless(hasattr(ctypes, "COMError"), "Windows-only")
+    def test_com_error_args_and_constructor_arity(self):
+        details = (None, None, None, 0, None)
+        error = ctypes.COMError(-2147467259, "failure", details)
+        self.assertEqual(error.args, (-2147467259, "failure", details))
+        events = []
+
+        class Observed(ctypes.COMError):
+            def __setattr__(self, name, value):
+                events.append((name, value))
+                super().__setattr__(name, value)
+
+        observed = Observed(-1, "text", details)
+        self.assertEqual(
+            events,
+            [
+                ("args", ("text", details)),
+                ("hresult", -1),
+                ("text", "text"),
+                ("details", details),
+            ],
+        )
+        self.assertEqual(observed.args, (-1, "text", details))
+        for args in ((), (1,), (1, "text"), (1, "text", details, 4)):
+            with self.assertRaises(TypeError):
+                ctypes.COMError(*args)
+
+    @_unittest.skipUnless(hasattr(ctypes, "COMError"), "Windows-only")
+    def test_com_error_without_error_info(self):
+        import _ctypes
+        import gc
+
+        query_type = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        method_type = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+        seen = []
+
+        def query_interface(this, iid, output):
+            seen.append(this)
+            output[0] = None
+            return -2147467262  # E_NOINTERFACE: no ISupportErrorInfo
+
+        query = query_type(query_interface)
+        fail = method_type(lambda this: -2147467259)
+        table = (ctypes.c_void_p * 4)(
+            ctypes.cast(query, ctypes.c_void_p).value,
+            None,
+            None,
+            ctypes.cast(fail, ctypes.c_void_p).value,
+        )
+        instance = ctypes.c_void_p(ctypes.addressof(table))
+        pointer = ctypes.c_void_p(ctypes.addressof(instance))
+        prototype = ctypes.WINFUNCTYPE(ctypes.HRESULT)
+        iid = bytes(range(16))
+        function = prototype(3, "Failure", None, iid)
+        del iid
+        gc.collect()
+        with self.assertRaises(ctypes.COMError) as raised:
+            function(pointer)
+        error = raised.exception
+        self.assertEqual(seen, [pointer.value])
+        self.assertEqual(error.hresult, -2147467259)
+        self.assertEqual(error.text, _ctypes.FormatError(-2147467259))
+        self.assertEqual(error.details, (None, None, None, 0, None))
+        self.assertEqual(error.args, (error.hresult, error.text, error.details))
+
+    @_unittest.skipUnless(hasattr(ctypes, "COMError"), "Windows-only")
+    def test_com_error_reads_current_iid_and_releases_support(self):
+        query_type = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        supports_type = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p
+        )
+        release_type = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        method_type = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+        seen = []
+        released = []
+
+        def supports_error_info(this, iid):
+            seen.append(ctypes.string_at(iid, 16))
+            return -2147467259
+
+        supports = supports_type(supports_error_info)
+        release = release_type(lambda this: released.append(this) or 1)
+        support_table = (ctypes.c_void_p * 4)(
+            None,
+            None,
+            ctypes.cast(release, ctypes.c_void_p).value,
+            ctypes.cast(supports, ctypes.c_void_p).value,
+        )
+        support = ctypes.c_void_p(ctypes.addressof(support_table))
+
+        def query_interface(this, iid, output):
+            output[0] = ctypes.addressof(support)
+            return 0
+
+        query = query_type(query_interface)
+        fail = method_type(lambda this: -2147467259)
+        table = (ctypes.c_void_p * 4)(
+            ctypes.cast(query, ctypes.c_void_p).value,
+            None,
+            None,
+            ctypes.cast(fail, ctypes.c_void_p).value,
+        )
+        instance = ctypes.c_void_p(ctypes.addressof(table))
+        prototype = ctypes.WINFUNCTYPE(ctypes.HRESULT)
+        iid = (ctypes.c_ubyte * 16)()
+        function = prototype(3, "Failure", None, iid)
+        iid[0] = 42
+        with self.assertRaises(ctypes.COMError):
+            function(ctypes.c_void_p(ctypes.addressof(instance)))
+        self.assertEqual(seen, [bytes(iid)])
+        self.assertEqual(released, [ctypes.addressof(support)])
+
+    @_unittest.skipUnless(hasattr(ctypes, "HRESULT"), "Windows-only")
+    def test_hresult_convention_error_details(self):
+        import _ctypes
+
+        class Prototype(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL | 0x2  # FUNCFLAG_HRESULT
+            _argtypes_ = ()
+            _restype_ = c_int
+
+        for status in (-2147024891, -2147467259, -2147220991):
+            callback = ctypes.CFUNCTYPE(c_int)(lambda: status)
+            function = Prototype(ctypes.cast(callback, ctypes.c_void_p).value)
+            with self.assertRaises(OSError) as expected:
+                _ctypes._check_HRESULT(status)
+            with self.assertRaises(OSError) as actual:
+                function()
+            self.assertIs(type(actual.exception), type(expected.exception))
+            for name in (
+                "args",
+                "errno",
+                "winerror",
+                "strerror",
+                "filename",
+                "filename2",
+            ):
+                self.assertEqual(
+                    getattr(actual.exception, name), getattr(expected.exception, name)
+                )
+
+    @_unittest.skipUnless(hasattr(ctypes, "HRESULT"), "Windows-only")
+    def test_hresult_convention_bypasses_checker(self):
+        class Checked(ctypes._SimpleCData):
+            _type_ = "i"
+            _check_retval_ = staticmethod(lambda value: ("checked", value))
+
+        class Prototype(ctypes._CFuncPtr):
+            _flags_ = ctypes._FUNCFLAG_CDECL | 0x2  # FUNCFLAG_HRESULT
+            _argtypes_ = ()
+            _restype_ = Checked
+
+        callback = ctypes.CFUNCTYPE(c_int)(lambda: 19)
+        function = Prototype(ctypes.cast(callback, ctypes.c_void_p).value)
+        self.assertEqual(function(), 19)
+
+    @_unittest.skipUnless(
+        _sys.implementation.name == "rustpython",
+        "RustPython prevents slice::from_raw_parts NULL pointer panic",
+    )
+    def test_from_address_null_raises_value_error(self):
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_int.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_char.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.c_void_p.from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            ctypes.POINTER(ctypes.c_int).from_address(0)
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            (ctypes.c_int * 3).from_address(0)
+
+        class S(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_int)]
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            S.from_address(0)
+
+        class U(ctypes.Union):
+            _fields_ = [("x", ctypes.c_int)]
+
+        with self.assertRaisesRegex(ValueError, "NULL pointer access"):
+            U.from_address(0)
+
+        with self.assertRaisesRegex(TypeError, "abstract class"):
+            ctypes.Structure.from_address(0)
+
+        with self.assertRaisesRegex(TypeError, "abstract class"):
+            ctypes.Union.from_address(0)
+
+    @_unittest.skipUnless(
+        _sys.implementation.name == "rustpython",
+        "RustPython rejects array length exceeding isize::MAX",
+    )
+    def test_array_length_exceeding_slice_limit_rejected(self):
+        with self.assertRaises(OverflowError):
+            type(
+                "BigArray",
+                (ctypes.Array,),
+                {"_type_": ctypes.c_char, "_length_": _sys.maxsize + 1},
+            )
+
+    def test_callback_return_conversion_unraisable(self):
+        import warnings
+
+        saved_hook = _sys.unraisablehook
+        unraisable_calls = []
+
+        def check_unraisable(func, exc_type, count):
+            self.assertEqual(len(unraisable_calls), count)
+            hook = unraisable_calls[-1]
+            self.assertIs(hook.exc_type, exc_type)
+            self.assertEqual(
+                hook.err_msg,
+                f"Exception ignored while converting result of ctypes callback function {func!r}",
+            )
+            self.assertIsNone(hook.object)
+
+        try:
+            _sys.unraisablehook = unraisable_calls.append
+
+            def bad_float():
+                return "not a float"
+
+            ctypes.CFUNCTYPE(ctypes.c_float)(bad_float)()
+            check_unraisable(bad_float, TypeError, 1)
+
+            class BadBool:
+                def __bool__(self):
+                    raise ValueError("bad bool")
+
+            def bad_bool_fn():
+                return BadBool()
+
+            ctypes.CFUNCTYPE(ctypes.c_bool)(bad_bool_fn)()
+            check_unraisable(bad_bool_fn, ValueError, 2)
+
+            def ret_none():
+                return None
+
+            res = ctypes.CFUNCTYPE(ctypes.c_void_p)(ret_none)()
+            self.assertEqual(len(unraisable_calls), 2)
+            self.assertIsNone(res)
+
+            def ret_float():
+                return 3.7
+
+            ctypes.CFUNCTYPE(ctypes.c_int)(ret_float)()
+            check_unraisable(ret_float, TypeError, 3)
+
+            def ret_str():
+                return "12"
+
+            ctypes.CFUNCTYPE(ctypes.c_int)(ret_str)()
+            check_unraisable(ret_str, TypeError, 4)
+
+            def ret_char():
+                return b"a"
+
+            char_result = ctypes.CFUNCTYPE(ctypes.c_char)(ret_char)()
+            self.assertEqual(char_result, b"a")
+            self.assertEqual(len(unraisable_calls), 4)
+
+            class IndexOnly:
+                def __index__(self):
+                    return 42
+
+            def ret_index():
+                return IndexOnly()
+
+            ctypes.CFUNCTYPE(ctypes.c_void_p)(ret_index)()
+            check_unraisable(ret_index, TypeError, 5)
+
+            payload = b"abc"
+
+            def ret_bytes():
+                return payload
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                bytes_result = ctypes.CFUNCTYPE(ctypes.c_char_p)(ret_bytes)()
+            self.assertEqual(bytes_result, payload)
+            self.assertEqual(len(unraisable_calls), 5)
+            self.assertEqual(len(caught), 1)
+            self.assertIs(caught[0].category, RuntimeWarning)
+            self.assertEqual(
+                str(caught[0].message), "memory leak in callback function."
+            )
+
+            def ret_bytes_warn_error():
+                return b"abc"
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                ctypes.CFUNCTYPE(ctypes.c_char_p)(ret_bytes_warn_error)()
+            check_unraisable(ret_bytes_warn_error, RuntimeWarning, 6)
+        finally:
+            _sys.unraisablehook = saved_hook
+
+
+for _identity_test_name in _CtypesTypeIdentityTests.__dict__:
+    if _identity_test_name.startswith("test_"):
+        _identity_test = _CtypesTypeIdentityTests(_identity_test_name)
+        _identity_method = getattr(_identity_test, _identity_test_name)
+        if not getattr(_identity_method, "__unittest_skip__", False):
+            _identity_method()
+
+
+if _sys.platform == "win32":
+    # The C int Python interface is signed even though the underlying
+    # Windows error value is held as a DWORD.
+    from testutils import assert_raises
+
+    original = ctypes.get_last_error()
+    events = []
+
+    def record_last_error(event, args):
+        if event in ("ctypes.get_last_error", "ctypes.set_last_error"):
+            events.append((event, args))
+
+    _sys.addaudithook(record_last_error)
+    try:
+        ctypes.set_last_error(0)
+        events.clear()
+        assert ctypes.set_last_error(-1) == 0
+        assert ctypes.get_last_error() == -1
+        assert ctypes.set_last_error(-(1 << 31)) == -1
+        assert ctypes.get_last_error() == -(1 << 31)
+        assert events == [
+            ("ctypes.set_last_error", (-1,)),
+            ("ctypes.get_last_error", ()),
+            ("ctypes.set_last_error", (-(1 << 31),)),
+            ("ctypes.get_last_error", ()),
+        ]
+        events.clear()
+        assert_raises(OverflowError, ctypes.set_last_error, 1 << 31)
+        assert_raises(TypeError, ctypes.set_last_error, "invalid")
+        assert_raises(TypeError, ctypes.set_last_error, 1, 2)
+        assert_raises(TypeError, ctypes.set_last_error, value=1)
+        assert_raises(TypeError, ctypes.get_last_error, 1)
+        assert events == [
+            ("ctypes.set_last_error", (1 << 31,)),
+            ("ctypes.set_last_error", ("invalid",)),
+            ("ctypes.set_last_error", (1, 2)),
+        ]
+        assert ctypes.get_last_error() == -(1 << 31)
+    finally:
+        ctypes.set_last_error(original)

@@ -15,12 +15,12 @@ mod decl {
             PySet, PyStopIteration, PyStr, PyTuple,
         },
         convert::ToPyObject,
-        function::ArgBytesLike,
+        function::{ArgBytesLike, ArgIntoBool},
         object::{AsObject, PyPayload},
     };
     use core::cell::RefCell;
     use malachite_bigint::BigInt;
-    use num_traits::Zero;
+    use num_traits::{ToPrimitive, Zero};
     use rustpython_compiler_core::marshal::{self, DumpableValue};
 
     #[pyattr(name = "version")]
@@ -100,10 +100,10 @@ mod decl {
     struct DumpsArgs {
         #[pyarg(positional)]
         value: PyObjectRef,
-        #[pyarg(positional, default = 6)]
+        #[pyarg(positional, default = 6, py_default = "version")]
         version: i32,
-        #[pyarg(named, default = true)]
-        allow_code: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        allow_code: ArgIntoBool,
     }
 
     #[pyfunction]
@@ -113,10 +113,10 @@ mod decl {
             allow_code,
             version,
         } = args;
+        let allow_code = allow_code.into();
 
         vm.audit("marshal.dumps", || (value.clone(), version))?;
 
-        check_exact_type(&value, vm)?;
         let mut buf = Vec::new();
         let mut refs = if version >= 3 {
             Some(WriterRefTable::new())
@@ -239,6 +239,7 @@ mod decl {
         if depth == 0 {
             return Err(vm.new_value_error("object too deeply nested to marshal"));
         }
+        check_exact_type(obj, vm)?;
 
         // Singletons: no FLAG_REF needed
         let is_singleton = vm.is_none(obj)
@@ -410,10 +411,26 @@ mod decl {
             buf.write_u8(b'0'); // TYPE_NULL terminator
         } else if let Some(s) = obj.downcast_ref::<PySet>() {
             buf.write_u8(b'<');
-            write_set_elements(buf, &s.elements(), refs, version, allow_code, vm, depth)?;
+            let size = s.marshal_len();
+            let mut position = 0;
+            let elements = core::iter::from_fn(|| {
+                let (next, value) = s.next_entry(position)?;
+                position = next;
+                Some(value)
+            });
+            write_set_elements(buf, (size, elements), refs, version, allow_code, vm, depth)?;
         } else if let Some(s) = obj.downcast_ref::<PyFrozenSet>() {
             buf.write_u8(b'>');
-            write_set_elements(buf, &s.elements(), refs, version, allow_code, vm, depth)?;
+            let elements = s.elements();
+            write_set_elements(
+                buf,
+                (elements.len(), elements.into_iter()),
+                refs,
+                version,
+                allow_code,
+                vm,
+                depth,
+            )?;
         } else if let Some(co) = obj.downcast_ref::<PyCode>() {
             if !allow_code {
                 return Err(vm.new_value_error("marshalling code objects is disallowed"));
@@ -495,7 +512,7 @@ mod decl {
     /// Serialize set elements in `sorted(v, key=marshal.dumps)` order.
     fn write_set_elements(
         buf: &mut Vec<u8>,
-        elems: &[PyObjectRef],
+        (size, elems): (usize, impl Iterator<Item = PyObjectRef>),
         refs: &mut Option<WriterRefTable>,
         version: i32,
         allow_code: bool,
@@ -503,13 +520,21 @@ mod decl {
         depth: usize,
     ) -> PyResult<()> {
         use marshal::Write;
-        buf.write_u32(elems.len() as u32);
-        let mut pairs = Vec::with_capacity(elems.len());
+        buf.write_u32(size as u32);
+        let mut pairs = Vec::with_capacity(size);
+        // Take one owned entry at a time. Serializing it can invoke Python
+        // callbacks that mutate the set; no collection lock crosses that call.
         for elem in elems {
+            if pairs.len() == size {
+                return Err(vm.new_runtime_error("set changed size during iteration"));
+            }
             let mut dumped = Vec::new();
             let mut inner_refs = (version >= 3).then(WriterRefTable::new);
-            write_object(&mut dumped, elem, &mut inner_refs, version, allow_code, vm)?;
-            pairs.push((dumped, elem.clone()));
+            write_object(&mut dumped, &elem, &mut inner_refs, version, allow_code, vm)?;
+            pairs.push((dumped, elem));
+        }
+        if pairs.len() != size {
+            return Err(vm.new_runtime_error("set changed size during iteration"));
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, elem) in &pairs {
@@ -524,14 +549,14 @@ mod decl {
         value: PyObjectRef,
         #[pyarg(positional)]
         file: PyObjectRef,
-        #[pyarg(positional, default = 6)]
+        #[pyarg(positional, default = 6, py_default = "version")]
         version: i32,
-        #[pyarg(named, default = true)]
-        allow_code: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        allow_code: ArgIntoBool,
     }
 
     #[pyfunction]
-    fn dump(args: DumpArgs, vm: &VirtualMachine) -> PyResult<()> {
+    fn dump(args: DumpArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let dumped = dumps(
             DumpsArgs {
                 value: args.value,
@@ -540,8 +565,7 @@ mod decl {
             },
             vm,
         )?;
-        vm.call_method(&args.file, "write", (dumped,))?;
-        Ok(())
+        vm.call_method(&args.file, "write", (dumped,))
     }
 
     #[derive(Copy, Clone)]
@@ -641,7 +665,12 @@ mod decl {
                 .ok_or(marshal::MarshalError::BadType)?;
             // SAFETY: compiler-core calls this only on a fresh placeholder,
             // once per index, before returning it to Python code.
-            unsafe { tuple.payload.set_marshal_item(index, value) };
+            unsafe {
+                // An allocation while decoding earlier elements can collect
+                // and untrack an atomic, partially initialized tuple.
+                PyTuple::ensure_tracked_for_mutation(tuple);
+                tuple.payload.set_marshal_item(index, value);
+            }
             Ok(())
         }
         fn make_code(
@@ -800,27 +829,35 @@ mod decl {
 
     fn deserialize_value(
         rdr: &mut impl marshal::Read,
+        pending_error: &RefCell<Option<PyBaseExceptionRef>>,
         allow_code: bool,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let pending_error = RefCell::new(None);
-        match marshal::deserialize_value(rdr, PyMarshalBag::new(vm, &pending_error, allow_code)) {
-            Ok(value) => Ok(value),
-            Err(error) => Err(pending_error.into_inner().unwrap_or_else(|| match error {
-                marshal::MarshalError::Eof => vm.new_eof_error("EOF read where not expected"),
-                marshal::MarshalError::EofObject => {
-                    vm.new_eof_error("EOF read where object expected")
-                }
-                marshal::MarshalError::DataTooShort => vm.new_eof_error("marshal data too short"),
-                error @ marshal::MarshalError::NullObject => vm.new_type_error(error.to_string()),
-                error @ (marshal::MarshalError::BadSize(_)
-                | marshal::MarshalError::UnknownType
-                | marshal::MarshalError::InvalidRef) => {
-                    vm.new_value_error(format!("bad marshal data ({error})"))
-                }
-                _ => vm.new_value_error("bad marshal data"),
-            })),
+        let result =
+            marshal::deserialize_value(rdr, PyMarshalBag::new(vm, pending_error, allow_code));
+        let pending = pending_error.borrow_mut().take();
+        if let Some(error) = pending {
+            // r_object replaces an EOFError while reading a type marker,
+            // but preserves other exceptions from the stream or __index__.
+            if matches!(result, Err(marshal::MarshalError::EofObject))
+                && error.fast_isinstance(vm.ctx.exceptions.eof_error)
+            {
+                return Err(vm.new_eof_error("EOF read where object expected"));
+            }
+            return Err(error);
         }
+        result.map_err(|error| match error {
+            marshal::MarshalError::Eof => vm.new_eof_error("EOF read where not expected"),
+            marshal::MarshalError::EofObject => vm.new_eof_error("EOF read where object expected"),
+            marshal::MarshalError::DataTooShort => vm.new_eof_error("marshal data too short"),
+            error @ marshal::MarshalError::NullObject => vm.new_type_error(error.to_string()),
+            error @ (marshal::MarshalError::BadSize(_)
+            | marshal::MarshalError::UnknownType
+            | marshal::MarshalError::InvalidRef) => {
+                vm.new_value_error(format!("bad marshal data ({error})"))
+            }
+            _ => vm.new_value_error("bad marshal data"),
+        })
     }
 
     #[derive(FromArgs)]
@@ -828,59 +865,49 @@ mod decl {
         #[pyarg(positional)]
         // marshal_loads_impl takes `bytes: Py_buffer`, a y* argument.
         bytes: ArgBytesLike,
-        #[pyarg(named, default = true)]
-        allow_code: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        allow_code: ArgIntoBool,
     }
 
     #[pyfunction]
     fn loads(args: LoadsArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let LoadsArgs { bytes, allow_code } = args;
+        let allow_code = allow_code.into();
+        vm.audit("marshal.loads", || {
+            (vm.ctx.new_bytes(bytes.borrow_buf().to_vec()),)
+        })?;
         let buf = bytes.borrow_buf();
 
-        deserialize_value(&mut &buf[..], allow_code, vm)
+        deserialize_value(&mut &buf[..], &RefCell::new(None), allow_code, vm)
     }
 
     #[derive(FromArgs)]
     struct LoadArgs {
         #[pyarg(positional)]
         file: PyObjectRef,
-        #[pyarg(named, default = true)]
-        allow_code: bool,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        allow_code: ArgIntoBool,
     }
 
     #[pyfunction]
     fn load(args: LoadArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        let data = vm.call_method(&args.file, "read", (0,))?;
+        if data.downcast_ref::<PyBytes>().is_none() {
+            let name = data.class().slot_name();
+            return Err(vm.new_type_error(format!(
+                "file.read() returned not bytes but {}",
+                &name[..name.floor_char_boundary(100.min(name.len()))]
+            )));
+        }
+        vm.audit("marshal.load", || ())?;
+        let pending_error = RefCell::new(None);
         let mut rdr = ReadableFile {
             file: args.file,
             vm,
             buf: Vec::new(),
-            error: None,
+            pending_error: &pending_error,
         };
-        let pending_error = RefCell::new(None);
-        let result = marshal::deserialize_value(
-            &mut rdr,
-            PyMarshalBag::new(vm, &pending_error, args.allow_code),
-        );
-        if let Some(err) = rdr.error.take() {
-            return Err(err);
-        }
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(pending_error.into_inner().unwrap_or_else(|| match error {
-                marshal::MarshalError::Eof => vm.new_eof_error("EOF read where not expected"),
-                marshal::MarshalError::EofObject => {
-                    vm.new_eof_error("EOF read where object expected")
-                }
-                marshal::MarshalError::DataTooShort => vm.new_eof_error("marshal data too short"),
-                error @ marshal::MarshalError::NullObject => vm.new_type_error(error.to_string()),
-                error @ (marshal::MarshalError::BadSize(_)
-                | marshal::MarshalError::UnknownType
-                | marshal::MarshalError::InvalidRef) => {
-                    vm.new_value_error(format!("bad marshal data ({error})"))
-                }
-                _ => vm.new_value_error("bad marshal data"),
-            })),
-        }
+        deserialize_value(&mut rdr, &pending_error, args.allow_code.into(), vm)
     }
 
     /// File-backed marshal reader. `r_string` fills a scratch buffer via
@@ -889,23 +916,46 @@ mod decl {
         file: PyObjectRef,
         vm: &'a VirtualMachine,
         buf: Vec<u8>,
-        error: Option<PyBaseExceptionRef>,
+        pending_error: &'a RefCell<Option<PyBaseExceptionRef>>,
     }
 
     impl ReadableFile<'_> {
         fn r_string(&mut self, n: usize) -> PyResult<()> {
             self.buf.clear();
-            let bytearray = PyByteArray::from(vec![0u8; n]).into_ref(&self.vm.ctx);
+            // Both allocations depend on the stream's length, so allocation
+            // failure must become MemoryError rather than aborting the process.
+            self.buf
+                .try_reserve_exact(n)
+                .map_err(|_| self.vm.no_memory_error())?;
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(n)
+                .map_err(|_| self.vm.no_memory_error())?;
+            scratch.resize(n, 0);
+            let bytearray = PyByteArray::from(scratch).into_ref(&self.vm.ctx);
             let memoryview = PyMemoryView::from_object_with_flags(
                 bytearray.as_object(),
                 crate::protocol::BufferFlags::CONTIG,
                 self.vm,
             )?
             .into_ref(&self.vm.ctx);
+            // Keep our own export even if readinto releases its memoryview.
+            // The returned object's __index__ can run Python too; neither
+            // callback may resize the scratch buffer before it is copied.
+            let _export = memoryview.clone_buffer();
             let nread_obj = self.vm.call_method(&self.file, "readinto", (memoryview,))?;
-            let nread = nread_obj
-                .try_index(self.vm)?
-                .try_to_primitive::<isize>(self.vm)?;
+            let index = nread_obj.try_index(self.vm)?;
+            let nread = index.as_bigint().to_isize().ok_or_else(|| {
+                let name = nread_obj.class().slot_name();
+                self.vm.new_value_error(format!(
+                    "cannot fit '{}' into an index-sized integer",
+                    &name[..name.floor_char_boundary(200.min(name.len()))]
+                ))
+            })?;
+            // r_string decrefs the result before inspecting the count or
+            // copying bytes; its finalizer may still write through the view.
+            drop(index);
+            drop(nread_obj);
             let n_isize = isize::try_from(n).unwrap_or(isize::MAX);
             if nread != n_isize {
                 if nread > n_isize {
@@ -922,11 +972,11 @@ mod decl {
 
     impl marshal::Read for ReadableFile<'_> {
         fn read_slice(&mut self, n: u32) -> Result<&[u8], marshal::MarshalError> {
-            if self.error.is_some() {
+            if self.pending_error.borrow().is_some() {
                 return Err(marshal::MarshalError::Eof);
             }
             if let Err(e) = self.r_string(n as usize) {
-                self.error = Some(e);
+                *self.pending_error.borrow_mut() = Some(e);
                 return Err(marshal::MarshalError::Eof);
             }
             Ok(&self.buf)

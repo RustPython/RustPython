@@ -2,6 +2,7 @@
 use ruff_python_parser::{LexicalErrorType, ParseErrorType};
 
 use rustpython_common::wtf8::Wtf8Buf;
+#[cfg(any(feature = "parser", feature = "compiler"))]
 use rustpython_compiler_core::SourceLocation;
 
 use core::ops::RangeInclusive;
@@ -9,12 +10,14 @@ use core::ops::RangeInclusive;
 #[cfg(feature = "parser")]
 use rustpython_compiler::is_blank_python_source;
 
+#[cfg(any(feature = "parser", feature = "compiler"))]
+use crate::builtins::PySyntaxError;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         PyAttributeError, PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef,
         PyImportError, PyMemoryError, PyModule, PyNameError, PyOSError, PyStopIteration, PyStrRef,
-        PySyntaxError, PySystemExit, PyType, PyTypeRef,
+        PySystemExit, PyType, PyTypeRef,
         builtin_func::PyNativeFunction,
         code::{IntoCodeObject, PyCode},
         descriptor::PyMethodDescriptor,
@@ -63,19 +66,36 @@ impl VirtualMachine {
         value.into_pytuple(self)
     }
 
+    /// Create a native module from a dictionary that cannot invoke failing callbacks.
+    /// Use `try_new_module` for dictionaries exposed to Python code.
     pub fn new_module(
         &self,
         name: &str,
         dict: PyDictRef,
         doc: Option<PyStrRef>,
     ) -> PyRef<PyModule> {
+        self.try_new_module(name, dict, doc)
+            .expect("Failed to initialize a native module dictionary")
+    }
+
+    /// Create a module, propagating errors from its initial dictionary writes.
+    pub fn try_new_module(
+        &self,
+        name: &str,
+        dict: PyDictRef,
+        doc: Option<PyStrRef>,
+    ) -> PyResult<PyRef<PyModule>> {
         let module = PyRef::new_ref(
             PyModule::new(),
             self.ctx.types.module_type.to_owned(),
             Some(dict),
         );
-        module.init_dict(self.ctx.intern_str(name), doc, self);
-        module
+        module.init_dict(
+            self.ctx.intern_str(name),
+            doc.as_ref().map(|doc| doc.as_object()),
+            self,
+        )?;
+        Ok(module)
     }
 
     pub fn new_scope_with_builtins(&self) -> Scope {
@@ -87,11 +107,8 @@ impl VirtualMachine {
         let scope = Scope::with_builtins(None, globals.clone(), self);
         let main_module = self.new_module("__main__", globals.clone(), None);
 
-        self.sys_module.get_attr("modules", self)?.set_item(
-            "__main__",
-            main_module.into(),
-            self,
-        )?;
+        self.sys_modules()
+            .set_item("__main__", main_module.into(), self)?;
         self.set_main_builtin_importer(&globals)?;
 
         Ok(scope)
@@ -99,7 +116,7 @@ impl VirtualMachine {
 
     /// Create `__main__` if it is missing and return it.
     pub fn ensure_main_module(&self) -> PyResult<PyRef<PyModule>> {
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let module = if let Ok(existing) = sys_modules.get_item("__main__", self)
             && let Ok(module) = existing.downcast::<PyModule>()
         {
@@ -116,7 +133,7 @@ impl VirtualMachine {
 
     /// PyImport_AddModuleRef("__main__")
     pub fn add_main_module(&self) -> PyResult<PyRef<PyModule>> {
-        let modules = self.sys_module.get_attr(identifier!(self, modules), self)?;
+        let modules = self.sys_modules();
         if let Ok(module) = modules.get_item(identifier!(self, __main__), self)
             && let Ok(module) = module.downcast::<PyModule>()
         {
@@ -137,7 +154,7 @@ impl VirtualMachine {
         {
             return Ok(());
         }
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let Ok(importlib) = sys_modules.get_item("_frozen_importlib", self) else {
             return Ok(());
         };
@@ -172,11 +189,11 @@ impl VirtualMachine {
         f: F,
     ) -> PyRef<PyMethodDescriptor>
     where
-        F: IntoPyNativeFn<FKind>,
+        crate::function::ReceiverFunction<F>: IntoPyNativeFn<FKind>,
     {
         let def = self.ctx.new_method_def(
             name,
-            f,
+            crate::function::ReceiverFunction(f),
             PyMethodFlags::METHOD,
             crate::function::ItemDoc::NONE,
         );
@@ -472,6 +489,17 @@ impl VirtualMachine {
         source: Option<&str>,
         allow_incomplete: bool,
     ) -> PyBaseExceptionRef {
+        self.new_syntax_error_with_filename(error, source, allow_incomplete, None)
+    }
+
+    #[cfg(any(feature = "parser", feature = "compiler"))]
+    pub(super) fn new_syntax_error_with_filename(
+        &self,
+        error: &crate::compiler::CompileError,
+        source: Option<&str>,
+        allow_incomplete: bool,
+        filename: Option<&Py<crate::builtins::PyStr>>,
+    ) -> PyBaseExceptionRef {
         if matches!(
             error,
             crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
@@ -481,6 +509,32 @@ impl VirtualMachine {
         ) {
             return self.new_recursion_error(error.to_string());
         }
+
+        if let crate::compiler::CompileError::Codegen(
+            crate::compiler::codegen::error::CodegenError {
+                error:
+                    crate::compiler::codegen::error::CodegenErrorType::DocstringContainsSurrogate(text),
+                ..
+            },
+        ) = error
+        {
+            let expanded = rustpython_common::str::expandtabs(text, 8);
+            let mut points = expanded.code_points();
+            let start = points
+                .position(|point| point.to_char().is_none())
+                .expect("the compiler reported a surrogate");
+            let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+            return self.new_unicode_encode_error(
+                identifier!(self, utf_8).to_owned(),
+                self.ctx.new_str(expanded),
+                start,
+                end,
+                self.ctx.new_str("surrogates not allowed"),
+            );
+        }
+
+        let source = source.map(crate::compiler::core::normalize_newlines);
+        let source = source.as_deref();
 
         let incomplete_or_syntax = |allow| -> &'static Py<crate::builtins::PyType> {
             if allow {
@@ -517,7 +571,7 @@ impl VirtualMachine {
                     ),
                 ..
             }) => incomplete_or_syntax(allow_incomplete),
-            // Unclosed bracket errors (converted from Eof by from_ruff_parse_error)
+            // The parser distinguishes incomplete brackets from invalid earlier tokens.
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
                 is_unclosed_bracket: true,
@@ -624,12 +678,19 @@ impl VirtualMachine {
         let mut statement = if let Some(eof_token) = eof_token {
             Some(eof_token.line.clone())
         } else if matches!(error, crate::compiler::CompileError::Codegen(_)) {
-            self.program_text(error.source_path(), error.python_location().0)
+            match filename {
+                Some(filename) => self
+                    .fsencode(filename)
+                    .ok()
+                    .and_then(|path| self.program_text(path, error.python_location().0)),
+                None => self.program_text(error.source_path(), error.python_location().0),
+            }
         } else {
             source.and_then(|src| get_statement(src, error.location()))
         };
 
-        let msg = if syntax_error_type.is(self.ctx.exceptions.incomplete_input_error) {
+        let incomplete = syntax_error_type.is(self.ctx.exceptions.incomplete_input_error);
+        let msg = if incomplete {
             String::from("incomplete input")
         } else {
             error.to_string()
@@ -710,33 +771,57 @@ impl VirtualMachine {
             _ => false,
         };
 
-        let syntax_error: PyBaseExceptionRef = self
-            .new_payload_exception::<PySyntaxError>(
-                syntax_error_type,
-                vec![self.ctx.new_str(msg).into()].into(),
-            )
-            .expect("SyntaxError construction from internal args is infallible")
-            .upcast();
-
-        let (lineno_raw, offset_raw) = error.python_location();
-        let lineno = self.ctx.new_int(lineno_raw);
-        let offset = self.ctx.new_int(offset_raw);
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "lineno" => lineno,
-            "offset" => offset,
+        // _PyCompile_Error passes NO_LOCATION as (-1, 0, -1, 0)
+        // when f-block unwinding has cleared the except* statement location.
+        let except_star_no_location = matches!(
+            error,
+            crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
+                error: crate::compiler::codegen::error::CodegenErrorType::BreakContinueReturnInExceptStar,
+                location: None,
+                end_location: None,
+                ..
+            })
         );
+        let incomplete_eof = eof_token.filter(|_| incomplete);
+        let (lineno_raw, offset_raw) = incomplete_eof.map_or_else(
+            || error.python_location(),
+            |eof| (eof.lineno, eof.line.chars().count()),
+        );
+        let lineno = if except_star_no_location {
+            self.ctx.new_int(-1)
+        } else {
+            self.ctx.new_int(lineno_raw)
+        };
+        let offset = self.ctx.new_int(offset_raw);
 
         // Set end_lineno and end_offset if available
-        if let Some((end_lineno, end_offset)) = error.python_end_location() {
+        let end = error.python_end_location().map(|(end_lineno, end_offset)| {
             // EOF errors have no source span in CPython.
+            let standalone_case_suite = cfg_select! {
+                feature = "parser" => {
+                    matches!(
+                        error,
+                        crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                            error: ruff_python_parser::ParseErrorType::ExpectedIndentedBlock {
+                                clause: ruff_python_parser::BlockClause::StandaloneCase,
+                                ..
+                            },
+                            ..
+                        })
+                    )
+                }
+                _ => false,
+            };
             let no_end_offset = unexpected_eof_error
+                || standalone_case_suite
                 || (check_version_suite_error
                     && statement
                         .as_deref()
                         .and_then(|line| line.chars().next())
                         .is_some_and(|ch| ch.is_ascii_whitespace()));
-            let (end_lineno, end_offset) = if let Some(eof_token) = eof_token {
+            let (end_lineno, end_offset) = if let Some(eof) = incomplete_eof {
+                (eof.lineno, -1)
+            } else if let Some(eof_token) = eof_token {
                 (eof_token.lineno, eof_token.end_offset())
             } else if no_end_offset {
                 (end_lineno, -1)
@@ -751,20 +836,66 @@ impl VirtualMachine {
             } else {
                 (end_lineno, end_offset as isize)
             };
-            let end_lineno = self.ctx.new_int(end_lineno);
-            let end_offset = self.ctx.new_int(end_offset);
-            set_attrs!(
-                syntax_error.as_object(), self, unwrap,
-                "end_lineno" => end_lineno,
-                "end_offset" => end_offset,
+            (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
+        });
+        let end = if except_star_no_location {
+            Some((self.ctx.new_int(-1), self.ctx.new_int(0)))
+        } else {
+            end
+        };
+        let text = statement.to_pyobject(self);
+        let filename =
+            filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
+
+        // Parser/pegen_errors.c and _PyCompile_Error pass a six-item location
+        // tuple. The symbol table and future-feature scanner only set attrs.
+        let location_argument = match error {
+            crate::compiler::CompileError::Parse(_) => true,
+            crate::compiler::CompileError::Codegen(error) => {
+                except_star_no_location || error.uses_location_argument()
+            }
+        };
+        let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
+        if location_argument {
+            let (end_lineno, end_offset) = end.clone().map_or_else(
+                || (self.ctx.none(), self.ctx.none()),
+                |(line, col)| (line.into(), col.into()),
+            );
+            args.push(
+                self.ctx
+                    .new_tuple(vec![
+                        filename.clone().into(),
+                        lineno.clone().into(),
+                        offset.clone().into(),
+                        text.clone(),
+                        end_lineno,
+                        end_offset,
+                    ])
+                    .into(),
             );
         }
 
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "text" => statement.to_pyobject(self),
-            "filename" => self.ctx.new_str(error.source_path())
-        );
+        let syntax_error: PyBaseExceptionRef = self
+            .new_payload_exception::<PySyntaxError>(syntax_error_type, args.into())
+            .expect("SyntaxError construction from internal args is infallible")
+            .upcast();
+
+        if !location_argument {
+            set_attrs!(
+                syntax_error.as_object(), self, unwrap,
+                "lineno" => lineno,
+                "offset" => offset,
+                "text" => text,
+                "filename" => filename,
+            );
+            if let Some((end_lineno, end_offset)) = end {
+                set_attrs!(
+                    syntax_error.as_object(), self, unwrap,
+                    "end_lineno" => end_lineno,
+                    "end_offset" => end_offset,
+                );
+            }
+        }
 
         // Set _metadata for keyword typo suggestions in traceback module.
         // Format: (start_line, col_offset, source_code)

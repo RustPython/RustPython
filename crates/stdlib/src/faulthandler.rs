@@ -4,17 +4,23 @@ pub(crate) use decl::module_def;
 #[pymodule(name = "faulthandler")]
 mod decl {
     use crate::vm::{
-        PyObjectRef, PyResult, VirtualMachine,
-        function::{ArgIntoFloat, OptionalArg},
+        AsObject, PyObjectRef, PyResult, VirtualMachine,
+        builtins::PyInt,
+        function::{ArgIntoBool, OptionalArg},
+        stdlib::time::pytime,
+        vm::thread::allow_threads,
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use core::time::Duration;
+    use num_traits::ToPrimitive;
     use parking_lot::{Condvar, Mutex};
     #[cfg(any(unix, windows))]
     use rustpython_host_env::faulthandler as host_faulthandler;
     #[cfg(any(unix, windows))]
     use rustpython_host_env::os::{get_errno, set_errno};
+    #[cfg(unix)]
+    use rustpython_host_env::posix::getpid;
     use std::thread;
 
     /// fatal_error state
@@ -36,8 +42,10 @@ mod decl {
     // Watchdog thread state for dump_traceback_later
     struct WatchdogState {
         cancel: bool,
+        finished: bool,
         fd: i32,
         timeout_us: u64,
+        max_threads: isize,
         repeat: bool,
         exit: bool,
         header: String,
@@ -45,8 +53,50 @@ mod decl {
         thread_frame_slots: Vec<(u64, ThreadFrameSlot)>,
     }
 
-    type WatchdogHandle = Arc<(Mutex<WatchdogState>, Condvar)>;
-    static WATCHDOG: Mutex<Option<WatchdogHandle>> = Mutex::new(None);
+    struct Watchdog {
+        state: Mutex<WatchdogState>,
+        changed: Condvar,
+        #[cfg(unix)]
+        pid: libc::pid_t,
+    }
+
+    impl Watchdog {
+        fn new(state: WatchdogState) -> Self {
+            Self {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                #[cfg(unix)]
+                pid: getpid(),
+            }
+        }
+
+        fn finish(&self) {
+            self.state.lock().finished = true;
+            self.changed.notify_all();
+        }
+
+        fn cancel_and_wait(&self) {
+            // A child must not wait for a worker that only exists in the parent,
+            // or lock its state (the lock could be held at the time of fork).
+            #[cfg(unix)]
+            if self.pid != getpid() {
+                return;
+            }
+            let mut state = self.state.lock();
+            state.cancel = true;
+            self.changed.notify_all();
+            self.changed.wait_while(&mut state, |state| !state.finished);
+        }
+    }
+
+    static WATCHDOG: Mutex<Option<Arc<Watchdog>>> = Mutex::new(None);
+
+    fn clear_watchdog(watchdog: &Arc<Watchdog>) {
+        let mut current = WATCHDOG.lock();
+        if current.as_ref().is_some_and(|w| Arc::ptr_eq(w, watchdog)) {
+            *current = None;
+        }
+    }
 
     // Signal-safe output functions
 
@@ -64,17 +114,19 @@ mod decl {
     // _Py_DumpHexadecimal (traceback.c)
     #[cfg(any(unix, windows))]
     fn dump_hexadecimal(fd: i32, value: u64, width: usize) {
+        puts(fd, "0x");
+        dump_hex_digits(fd, value, width);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn dump_hex_digits(fd: i32, value: u64, width: usize) {
         const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-        let mut buf = [0u8; 18]; // "0x" + 16 hex digits
-        buf[0] = b'0';
-        buf[1] = b'x';
-
-        for i in 0..width {
+        let mut buf = [0u8; 16];
+        for (i, byte) in buf.iter_mut().take(width).enumerate() {
             let digit = ((value >> (4 * (width - 1 - i))) & 0xf) as usize;
-            buf[2 + i] = HEX_CHARS[digit];
+            *byte = HEX_CHARS[digit];
         }
-
-        puts_bytes(fd, &buf[..2 + width]);
+        puts_bytes(fd, &buf[..width]);
     }
 
     // _Py_DumpDecimal (traceback.c)
@@ -145,8 +197,8 @@ mod decl {
     #[cfg(any(unix, windows))]
     fn dump_iframe(fd: i32, iframe: &rustpython_vm::frame::InterpreterFrame) {
         let code = iframe.code();
-        let filename = code.source_path().as_str();
-        let funcname = code.obj_name.as_str();
+        let filename = code.source_path().as_wtf8();
+        let funcname = code.obj_name.as_wtf8();
         let lasti = iframe.get_lasti();
         let lineno = if lasti == 0 {
             code.first_line_number.map_or(1, |n| n.get()) as u32
@@ -193,47 +245,58 @@ mod decl {
     #[cfg(any(unix, windows))]
     const MAX_STRING_LENGTH: usize = 500;
 
-    /// Truncate a UTF-8 string to at most `max_bytes` without splitting a
-    /// multi-byte codepoint. Signal-safe (no allocation, no panic).
+    /// `_Py_DumpASCII`: escape non-printable code points and truncate by
+    /// character count, without allocation or Python calls in a signal handler.
     #[cfg(any(unix, windows))]
-    fn safe_truncate(s: &str, max_bytes: usize) -> (&str, bool) {
-        if s.len() <= max_bytes {
-            return (s, false);
+    fn dump_ascii(fd: i32, s: &rustpython_common::wtf8::Wtf8) {
+        let prefix = &s.as_bytes()[..s.len().min(MAX_STRING_LENGTH)];
+        if prefix.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+            puts_bytes(fd, prefix);
+            if s.len() > MAX_STRING_LENGTH {
+                puts(fd, "...");
+            }
+            return;
         }
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
+        let mut points = s.code_points();
+        for point in points.by_ref().take(MAX_STRING_LENGTH) {
+            let value = point.to_u32();
+            if (0x20..=0x7e).contains(&value) {
+                puts_bytes(fd, &[value as u8]);
+            } else {
+                let (prefix, width) = if value <= 0xff {
+                    ("\\x", 2)
+                } else if value <= 0xffff {
+                    ("\\u", 4)
+                } else {
+                    ("\\U", 8)
+                };
+                puts(fd, prefix);
+                dump_hex_digits(fd, u64::from(value), width);
+            }
         }
-        (&s[..end], true)
-    }
-
-    /// Write a string to fd, truncating with "..." if it exceeds MAX_STRING_LENGTH.
-    /// Mirrors `_Py_DumpASCII` truncation behavior.
-    #[cfg(any(unix, windows))]
-    fn dump_ascii(fd: i32, s: &str) {
-        let (truncated_s, was_truncated) = safe_truncate(s, MAX_STRING_LENGTH);
-        puts(fd, truncated_s);
-        if was_truncated {
+        if points.next().is_some() {
             puts(fd, "...");
         }
     }
 
     #[derive(FromArgs)]
     struct DumpTracebackArgs {
-        #[pyarg(any, default)]
+        #[pyarg(any, default, py_default = "sys.stderr")]
         file: OptionalArg<PyObjectRef>,
-        #[pyarg(any, default = true)]
-        all_threads: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        all_threads: ArgIntoBool,
+        #[pyarg(named, default = 100)]
+        max_threads: isize,
     }
 
     #[pyfunction]
     fn dump_traceback(args: DumpTracebackArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let fd = get_fd_from_file_opt(args.file, vm)?;
+        let (fd, _file) = get_fd_from_file_opt(args.file, vm)?;
 
         #[cfg(any(unix, windows))]
         {
-            if args.all_threads {
-                dump_all_threads(fd, vm);
+            if args.all_threads.into_bool() {
+                dump_all_threads(fd, args.max_threads, vm);
             } else {
                 puts(fd, "Stack (most recent call first):\n");
                 dump_live_frames(fd);
@@ -242,15 +305,47 @@ mod decl {
 
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (fd, args.all_threads);
+            let _ = (fd, args.all_threads, args.max_threads);
         }
 
         Ok(())
     }
 
+    #[cfg(any(unix, windows))]
+    #[derive(FromArgs)]
+    struct DumpCStackArgs {
+        #[pyarg(any, default, py_default = "sys.stderr")]
+        file: OptionalArg<PyObjectRef>,
+    }
+
+    /// Dump the C stack of the current thread.
+    #[cfg(any(unix, windows))]
+    #[pyfunction]
+    fn dump_c_stack(args: DumpCStackArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let (fd, file) = get_fd_from_file_opt(args.file, vm)?;
+        // Native unwinding and loader lookup run in ordinary execution only,
+        // never in one of this module's asynchronous signal callbacks.
+        host_faulthandler::dump_c_stack(fd);
+        drop(file);
+        vm.check_signals()
+    }
+
     /// Dump tracebacks of all threads.
     #[cfg(any(unix, windows))]
-    fn dump_all_threads(fd: i32, vm: &VirtualMachine) {
+    fn dump_all_threads(fd: i32, max_threads: isize, vm: &VirtualMachine) {
+        let max_threads = if max_threads == 0 { 100 } else { max_threads };
+        let mut nthreads = 0;
+        let mut begin_thread_dump = || {
+            if nthreads != 0 {
+                puts(fd, "\n");
+            }
+            if nthreads >= max_threads {
+                puts(fd, "...\n");
+                return false;
+            }
+            nthreads += 1;
+            true
+        };
         // Get all threads' frame stacks from the shared registry
         // Stop the world so every other thread is parked at a safepoint
         // and its frame chain is quiescent and alive while we walk it (matches
@@ -270,6 +365,9 @@ mod decl {
                 for (&tid, slot) in registry.iter() {
                     if tid == current_tid {
                         continue;
+                    }
+                    if !begin_thread_dump() {
+                        return;
                     }
                     // Under STW, all other threads are suspended so their
                     // stack-allocated iframes are stable. Walk via top_iframe
@@ -292,12 +390,14 @@ mod decl {
                             puts(fd, "  ...\n");
                         }
                     }
-                    puts(fd, "\n");
                 }
             }
 
             // Now dump current thread from its live frame chain
             // (includes stack-allocated iframes without FrameObject).
+            if !begin_thread_dump() {
+                return;
+            }
             write_thread_id(fd, current_tid, true);
             dump_live_frames(fd);
         }
@@ -305,6 +405,9 @@ mod decl {
         #[cfg(not(feature = "threading"))]
         {
             let _ = vm;
+            if !begin_thread_dump() {
+                return;
+            }
             write_thread_id(fd, current_thread_id(), true);
             dump_live_frames(fd);
         }
@@ -313,23 +416,23 @@ mod decl {
     #[derive(FromArgs)]
     #[allow(unused)]
     struct EnableArgs {
-        #[pyarg(any, default)]
+        #[pyarg(any, default, py_default = "sys.stderr")]
         file: OptionalArg<PyObjectRef>,
-        #[pyarg(any, default = true)]
-        all_threads: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        all_threads: ArgIntoBool,
     }
 
     // faulthandler_py_enable
     #[pyfunction]
     fn enable(args: EnableArgs, vm: &VirtualMachine) -> PyResult<()> {
         // Get file descriptor
-        let fd = get_fd_from_file_opt(args.file, vm)?;
+        let (fd, _file) = get_fd_from_file_opt(args.file, vm)?;
 
         // Store fd and all_threads in global state
         FATAL_ERROR.fd.store(fd, Ordering::Relaxed);
         FATAL_ERROR
             .all_threads
-            .store(args.all_threads, Ordering::Relaxed);
+            .store(args.all_threads.into_bool(), Ordering::Relaxed);
 
         // Install signal handlers
         if !faulthandler_enable_internal() {
@@ -356,12 +459,11 @@ mod decl {
             host_faulthandler::disable_fatal_signal(signum);
             puts(fd, "Fatal Python error: ");
             puts(fd, name);
-            puts(fd, "\n\n");
         } else {
             puts(fd, "Fatal Python error from unexpected signum: ");
             dump_decimal(fd, signum as usize);
-            puts(fd, "\n\n");
         }
+        puts(fd, "\n\n");
 
         let all_threads = FATAL_ERROR.all_threads.load(Ordering::Relaxed);
         faulthandler_dump_traceback(fd, all_threads);
@@ -393,12 +495,11 @@ mod decl {
             host_faulthandler::disable_fatal_signal(signum);
             puts(fd, "Fatal Python error: ");
             puts(fd, name);
-            puts(fd, "\n\n");
         } else {
             puts(fd, "Fatal Python error from unexpected signum: ");
             dump_decimal(fd, signum as usize);
-            puts(fd, "\n\n");
         }
+        puts(fd, "\n\n");
 
         let all_threads = FATAL_ERROR.all_threads.load(Ordering::Relaxed);
         faulthandler_dump_traceback(fd, all_threads);
@@ -554,25 +655,31 @@ mod decl {
         }
     }
 
-    fn get_fd_from_file_opt(file: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<i32> {
-        match file {
-            OptionalArg::Present(f) if !vm.is_none(&f) => {
+    fn get_fd_from_file_opt(
+        file: OptionalArg<PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<(i32, PyObjectRef)> {
+        let file = match file {
+            OptionalArg::Present(file) if !vm.is_none(&file) => {
                 // Check if it's an integer (file descriptor)
-                if let Ok(fd) = f.try_to_value::<i32>(vm) {
+                if let Some(int) = file.downcast_ref::<PyInt>() {
+                    if file.class().is(vm.ctx.types.bool_type) {
+                        rustpython_vm::stdlib::_warnings::warn(
+                            vm.ctx.exceptions.runtime_warning,
+                            "bool is used as a file descriptor".to_owned(),
+                            1,
+                            vm,
+                        )?;
+                    }
+                    let fd = int.try_to_primitive(vm).map_err(|_| {
+                        vm.new_overflow_error("Python int too large to convert to C int")
+                    })?;
                     if fd < 0 {
                         return Err(vm.new_value_error("file is not a valid file descriptor"));
                     }
-                    return Ok(fd);
+                    return Ok((fd, file));
                 }
-                // Try to get fileno() from file object
-                let fileno = vm.call_method(&f, "fileno", ())?;
-                let fd: i32 = fileno.try_to_value(vm)?;
-                if fd < 0 {
-                    return Err(vm.new_value_error("file is not a valid file descriptor"));
-                }
-                // Try to flush the file
-                let _ = vm.call_method(&f, "flush", ());
-                Ok(fd)
+                file
             }
             _ => {
                 // file=None or file not passed: fall back to sys.stderr
@@ -580,16 +687,31 @@ mod decl {
                 if vm.is_none(&stderr) {
                     return Err(vm.new_runtime_error("sys.stderr is None"));
                 }
-                let fileno = vm.call_method(&stderr, "fileno", ())?;
-                let fd: i32 = fileno.try_to_value(vm)?;
-                let _ = vm.call_method(&stderr, "flush", ());
-                Ok(fd)
+                stderr
             }
-        }
+        };
+
+        // fileno() must return an actual int, not an object with __index__.
+        // Unlike an integer passed directly, its upper bound excludes INT_MAX.
+        // Try to get fileno() from file object
+        let fileno = vm.call_method(&file, "fileno", ())?;
+        let fd = fileno
+            .downcast_ref::<PyInt>()
+            .and_then(|value| value.as_bigint().to_i32())
+            .filter(|&fd| (0..i32::MAX).contains(&fd));
+        drop(fileno);
+        let fd =
+            fd.ok_or_else(|| vm.new_runtime_error("file.fileno() is not a valid file descriptor"))?;
+        // Try to flush the file
+        let _ = vm.call_method(&file, "flush", ());
+        // Keep the selected file alive until the caller has used its descriptor.
+        Ok((fd, file))
     }
 
-    fn watchdog_thread(state: WatchdogHandle) {
-        let (lock, cvar) = &*state;
+    fn watchdog_thread(watchdog: Arc<Watchdog>) {
+        let lock = &watchdog.state;
+        let cvar = &watchdog.changed;
+        scopeguard::defer! { watchdog.finish(); }
 
         loop {
             // Hold lock across wait_timeout to avoid race condition
@@ -598,7 +720,8 @@ mod decl {
                 return;
             }
             let timeout = Duration::from_micros(guard.timeout_us);
-            cvar.wait_for(&mut guard, timeout);
+            // A notification or spurious wake does not mean the deadline passed.
+            cvar.wait_while_for(&mut guard, |state| !state.cancel, timeout);
 
             // Check if cancelled after wait
             if guard.cancel {
@@ -609,6 +732,7 @@ mod decl {
             let repeat = guard.repeat;
             let exit = guard.exit;
             let fd = guard.fd;
+            let max_threads = guard.max_threads;
             let header = guard.header.clone();
             #[cfg(feature = "threading")]
             let thread_frame_slots = guard.thread_frame_slots.clone();
@@ -617,10 +741,22 @@ mod decl {
             // Timeout occurred, dump traceback
             cfg_select! {
                 target_arch = "wasm32" => {
-                    let _ = (exit, fd, &header);
+                    let _ = (exit, fd, max_threads, &header);
                 }
                 _ => {
                     puts_bytes(fd, header.as_bytes());
+                    let mut nthreads = 0;
+                    let mut begin_thread_dump = || {
+                        if nthreads != 0 {
+                            puts(fd, "\n");
+                        }
+                        if nthreads >= max_threads {
+                            puts(fd, "...\n");
+                            return false;
+                        }
+                        nthreads += 1;
+                        true
+                    };
 
                     // Use thread frame slots when threading is enabled (includes all threads).
                     // Fall back to live frame walking for non-threaded builds.
@@ -636,6 +772,9 @@ mod decl {
                             // frames are still alive because the target thread
                             // is executing (inside a blocking call).
                             for (tid, slot) in &thread_frame_slots {
+                                if !begin_thread_dump() {
+                                    break;
+                                }
                                 let iframe_ptr =
                                     slot.top_iframe.load(core::sync::atomic::Ordering::Relaxed)
                                         as *const rustpython_vm::frame::InterpreterFrame;
@@ -659,6 +798,9 @@ mod decl {
                         }
                         all(not(unix), feature = "threading") => {
                             for (tid, slot) in &thread_frame_slots {
+                                if !begin_thread_dump() {
+                                    break;
+                                }
                                 let iframe_ptr =
                                     slot.top_iframe.load(core::sync::atomic::Ordering::Relaxed)
                                         as *const rustpython_vm::frame::InterpreterFrame;
@@ -681,8 +823,10 @@ mod decl {
                             }
                         }
                         _ => {
-                            write_thread_id(fd, current_thread_id(), false);
-                            dump_live_frames(fd);
+                            if begin_thread_dump() {
+                                write_thread_id(fd, current_thread_id(), false);
+                                dump_live_frames(fd);
+                            }
                         }
                     }
 
@@ -701,32 +845,36 @@ mod decl {
     #[derive(FromArgs)]
     #[allow(unused)]
     struct DumpTracebackLaterArgs {
-        #[pyarg(positional, error_msg = "timeout must be a number (int or float)")]
-        timeout: ArgIntoFloat,
-        #[pyarg(any, default)]
-        repeat: bool,
-        #[pyarg(any, default)]
+        // Clinic converts repeat/exit before interpreting the timeout object.
+        #[pyarg(any)]
+        timeout: PyObjectRef,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        repeat: ArgIntoBool,
+        #[pyarg(any, default, py_default = "sys.stderr")]
         file: OptionalArg<PyObjectRef>,
-        #[pyarg(any, default)]
-        exit: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        exit: ArgIntoBool,
+        #[pyarg(named, default = 100)]
+        max_threads: isize,
     }
 
     #[pyfunction]
     fn dump_traceback_later(args: DumpTracebackLaterArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let timeout: f64 = args.timeout.into_float();
-
-        if timeout <= 0.0 {
+        let timeout = pytime::from_seconds_object(&args.timeout, pytime::Round::Up, vm)?;
+        let timeout_us = pytime::Round::Up.divide(timeout, 1_000);
+        if timeout_us <= 0 {
             return Err(vm.new_value_error("timeout must be greater than 0"));
         }
-
-        let fd = get_fd_from_file_opt(args.file, vm)?;
-
-        // Convert timeout to microseconds
-        let timeout_us = (timeout * 1_000_000.0) as u64;
-        if timeout_us == 0 {
-            return Err(vm.new_value_error("timeout must be greater than 0"));
+        pytime::check_thread_timeout(timeout, vm)?;
+        // CPython also bounds the seconds passed to format_timeout by LONG_MAX.
+        #[allow(clippy::unnecessary_cast)] // c_long is i32 or i64.
+        let max_seconds = core::ffi::c_long::MAX as i64;
+        if timeout_us / 1_000_000 > max_seconds {
+            return Err(vm.new_overflow_error("timeout value is too large"));
         }
+        let timeout_us = timeout_us as u64;
 
+        let (fd, _file) = get_fd_from_file_opt(args.file, vm)?;
         let header = format_timeout(timeout_us);
 
         // Snapshot thread frame slots so watchdog can dump tracebacks
@@ -739,52 +887,51 @@ mod decl {
                 .collect()
         };
 
-        // Cancel any previous watchdog
-        cancel_dump_traceback_later();
+        let watchdog = Arc::new(Watchdog::new(WatchdogState {
+            cancel: false,
+            finished: false,
+            fd,
+            timeout_us,
+            max_threads: if args.max_threads == 0 {
+                100
+            } else {
+                args.max_threads
+            },
+            repeat: args.repeat.into_bool(),
+            exit: args.exit.into_bool(),
+            header,
+            #[cfg(feature = "threading")]
+            thread_frame_slots,
+        }));
 
-        // Create new watchdog state
-        let state = Arc::new((
-            Mutex::new(WatchdogState {
-                cancel: false,
-                fd,
-                timeout_us,
-                repeat: args.repeat,
-                exit: args.exit,
-                header,
-                #[cfg(feature = "threading")]
-                thread_frame_slots,
-            }),
-            Condvar::new(),
-        ));
-
-        // Store the state
-        {
-            let mut watchdog = WATCHDOG.lock();
-            *watchdog = Some(Arc::clone(&state));
+        // Publish the request before waiting to give concurrent arm/cancel
+        // callers a single order. A matching cancellation can wait even before
+        // our worker starts. Never hold the registry lock while waiting on I/O.
+        let previous = WATCHDOG.lock().replace(Arc::clone(&watchdog));
+        if let Some(previous) = previous {
+            allow_threads(vm, || previous.cancel_and_wait());
         }
 
-        // Start watchdog thread
-        thread::spawn(move || {
-            watchdog_thread(state);
-        });
-
+        let worker = Arc::clone(&watchdog);
+        if thread::Builder::new()
+            .spawn(move || watchdog_thread(worker))
+            .is_err()
+        {
+            watchdog.finish();
+            clear_watchdog(&watchdog);
+            return Err(vm.new_runtime_error("unable to start watchdog thread"));
+        }
         Ok(())
     }
 
     #[pyfunction]
-    fn cancel_dump_traceback_later() {
-        let state = {
-            let mut watchdog = WATCHDOG.lock();
-            watchdog.take()
-        };
-
-        if let Some(state) = state {
-            let (lock, cvar) = &*state;
-            {
-                let mut guard = lock.lock();
-                guard.cancel = true;
-            }
-            cvar.notify_all();
+    fn cancel_dump_traceback_later(vm: &VirtualMachine) {
+        let watchdog = WATCHDOG.lock().clone();
+        if let Some(watchdog) = watchdog {
+            // Keep it published during the wait so a concurrent arm also
+            // waits for the old worker before starting a new writer.
+            allow_threads(vm, || watchdog.cancel_and_wait());
+            clear_watchdog(&watchdog);
         }
     }
 
@@ -794,7 +941,10 @@ mod decl {
 
         let user = match host_faulthandler::get_user_signal(signum as usize) {
             Some(u) => u,
-            _ => return,
+            _ => {
+                set_errno(save_errno);
+                return;
+            }
         };
 
         faulthandler_dump_traceback(user.fd, user.all_threads);
@@ -803,6 +953,7 @@ mod decl {
             set_errno(save_errno);
             let _ = host_faulthandler::reraise_user_signal(signum, faulthandler_user_signal);
         }
+        set_errno(save_errno);
     }
 
     #[cfg(unix)]
@@ -826,14 +977,14 @@ mod decl {
     #[derive(FromArgs)]
     #[allow(unused)]
     struct RegisterArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         signum: i32,
-        #[pyarg(any, default)]
+        #[pyarg(any, default, py_default = "sys.stderr")]
         file: OptionalArg<PyObjectRef>,
-        #[pyarg(any, default = true)]
-        all_threads: bool,
-        #[pyarg(any, default)]
-        chain: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        all_threads: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        chain: ArgIntoBool,
     }
 
     #[cfg(unix)]
@@ -841,13 +992,13 @@ mod decl {
     fn register(args: RegisterArgs, vm: &VirtualMachine) -> PyResult<()> {
         check_signum(args.signum, vm)?;
 
-        let fd = get_fd_from_file_opt(args.file, vm)?;
+        let (fd, _file) = get_fd_from_file_opt(args.file, vm)?;
 
         host_faulthandler::register_user_signal(
             args.signum,
             fd,
-            args.all_threads,
-            args.chain,
+            args.all_threads.into_bool(),
+            args.chain.into_bool(),
             faulthandler_user_signal,
         )
         .map_err(|_| {
@@ -885,8 +1036,8 @@ mod decl {
     #[derive(FromArgs)]
     #[allow(dead_code)]
     struct SigsegvArgs {
-        #[pyarg(positional, default)]
-        release_gil: bool,
+        #[pyarg(positional, default = ArgIntoBool::FALSE)]
+        release_gil: ArgIntoBool,
     }
 
     #[pyfunction]
@@ -991,5 +1142,100 @@ mod decl {
     fn _raise_exception(args: RaiseExceptionArgs, _vm: &VirtualMachine) {
         suppress_crash_report();
         host_faulthandler::raise_exception(args.code, args.flags);
+    }
+
+    #[cfg(test)]
+    #[cfg(any(unix, windows))]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        fn test_watchdog() -> Arc<Watchdog> {
+            Arc::new(Watchdog::new(WatchdogState {
+                cancel: false,
+                finished: false,
+                fd: 2,
+                timeout_us: 60_000_000,
+                max_threads: 100,
+                repeat: false,
+                exit: false,
+                header: String::new(),
+                #[cfg(feature = "threading")]
+                thread_frame_slots: Vec::new(),
+            }))
+        }
+
+        #[test]
+        fn cancellation_waits_for_watchdog_output_to_finish() {
+            let state = test_watchdog();
+            let writer_state = Arc::clone(&state);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let writer = thread::spawn(move || {
+                scopeguard::defer! { writer_state.finish(); }
+                started_tx.send(()).unwrap();
+                // Stand in for output after the worker released its state lock.
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let cancelling_state = Arc::clone(&state);
+            let (done_tx, done_rx) = mpsc::channel();
+            let canceller = thread::spawn(move || {
+                cancelling_state.cancel_and_wait();
+                done_tx.send(()).unwrap();
+            });
+            let cancelled = {
+                let mut guard = state.state.lock();
+                state.changed.wait_while_for(
+                    &mut guard,
+                    |state| !state.cancel,
+                    Duration::from_secs(5),
+                );
+                guard.cancel
+            };
+            let early_result = done_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            writer.join().unwrap();
+            canceller.join().unwrap();
+            assert!(cancelled, "canceller did not notify the worker");
+            assert!(
+                matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+                "cancellation returned before output completed"
+            );
+            done_rx.try_recv().unwrap();
+        }
+
+        #[test]
+        fn watchdog_notification_does_not_expire_timeout() {
+            let state = test_watchdog();
+            let worker_state = Arc::clone(&state);
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                watchdog_thread(worker_state);
+                done_tx.send(()).unwrap();
+            });
+
+            // Wait for a real waiter so the notification cannot be lost before
+            // the watchdog starts. No Python frames are exposed to this worker.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let notified = loop {
+                if state.changed.notify_one() {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            let completed = done_rx.recv_timeout(Duration::from_millis(100));
+
+            // Always stop and join before asserting, including failure paths.
+            state.cancel_and_wait();
+            worker.join().unwrap();
+            assert!(notified, "watchdog did not start waiting");
+            assert!(matches!(completed, Err(mpsc::RecvTimeoutError::Timeout)));
+        }
     }
 }

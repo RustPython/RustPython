@@ -1,5 +1,5 @@
-use super::StgInfo;
 use super::base::{CDATA_BUFFER_METHODS, PyCData};
+use super::{StgInfo, StgInfoFlags};
 use crate::common::lock::LazyLock;
 use crate::sliceable::SaturatedSliceIter;
 use crate::{
@@ -276,7 +276,7 @@ impl Initializer for PyCArrayType {
             };
 
         // 6. Check overflow (item_size != 0 && length > MAX / item_size)
-        if item_size != 0 && length > usize::MAX / item_size {
+        if item_size != 0 && length > isize::MAX as usize / item_size {
             return Err(vm.new_overflow_error("array too large"));
         }
 
@@ -327,46 +327,23 @@ impl Initializer for PyCArrayType {
 
 #[pyclass(flags(IMMUTABLETYPE), with(Initializer, AsSequence))]
 impl PyCArrayType {
-    #[pygetset(name = "__pointer_type__")]
-    fn pointer_type(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
+    #[pygetset]
+    fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
     }
 
-    #[pygetset(name = "__pointer_type__", setter)]
-    fn set_pointer_type(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    #[pygetset(setter)]
+    fn set___pointer_type__(
+        zelf: PyTypeRef,
+        value: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         super::base::pointer_type_set(&zelf, value, vm)
     }
 
     #[pymethod]
-    fn from_param(zelf: PyObjectRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // zelf is the array type class that from_param was called on
-        let cls = zelf
-            .downcast::<PyType>()
-            .map_err(|_| vm.new_type_error("from_param: expected a type"))?;
-
-        // 1. If already an instance of the requested type, return it
-        if value.is_instance(cls.as_object(), vm)? {
-            return Ok(value);
-        }
-
-        // 2. Check for CArgObject (PyCArg_CheckExact)
-        if let Some(carg) = value.downcast_ref::<super::_ctypes::CArgObject>() {
-            // Check if the wrapped object is an instance of the requested type
-            if carg.obj.is_instance(cls.as_object(), vm)? {
-                return Ok(value); // Return the CArgObject as-is
-            }
-        }
-
-        // 3. Check for _as_parameter_ attribute
-        if let Ok(as_parameter) = value.get_attr("_as_parameter_", vm) {
-            return Self::from_param(cls.as_object().to_owned(), as_parameter, vm);
-        }
-
-        Err(vm.new_type_error(format!(
-            "expected {} instance instead of {}",
-            cls.name(),
-            value.class().name()
-        )))
+    fn from_param(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        PyCData::from_param(zelf, value, vm)
     }
 }
 
@@ -381,11 +358,22 @@ impl AsSequence for PyCArrayType {
     name = "Array",
     base = PyCData,
     metaclass = "PyCArrayType",
-    module = "_ctypes"
+    module = "_ctypes",
+    traverse = "manual"
 )]
 #[derive(Debug)]
 #[repr(transparent)]
 pub(crate) struct PyCArray(pub PyCData);
+
+// SAFETY: this transparent wrapper owns exactly the references in its base.
+unsafe impl crate::object::Traverse for PyCArray {
+    fn traverse(&self, tracer: &mut crate::object::TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        self.0.clear(out);
+    }
+}
 
 impl PyCArray {
     /// Get the type code of array element type (e.g., "c" for c_char, "u" for c_wchar)
@@ -549,8 +537,9 @@ impl PyCArray {
             let address = rustpython_host_env::ctypes::read_pointer_from_buffer(
                 &buffer[offset..offset + element_size],
             );
+            let slot = buffer.as_ptr().wrapping_add(offset) as usize;
             drop(buffer);
-            return zelf.0.object_at(address, Some(index), vm);
+            return zelf.0.object_at(address, slot, Some(index), vm);
         }
         if let Some(element_type) = stg.as_ref().and_then(|info| info.element_type.as_ref())
             && super::simple::is_swapped(element_type)
@@ -582,6 +571,8 @@ impl PyCArray {
             DecodedValue::Float(value) => vm.ctx.new_float(value).into(),
             DecodedValue::Signed(value) => vm.ctx.new_int(value).into(),
             DecodedValue::Unsigned(value) => vm.ctx.new_int(value).into(),
+            #[cfg(windows)]
+            DecodedValue::WideString(value) => vm.ctx.new_str(value).into(),
             DecodedValue::None => vm.ctx.none(),
             DecodedValue::Pointer(value) => vm.ctx.new_int(value).into(),
             DecodedValue::Bool(value) => vm.ctx.new_bool(value).into(),
@@ -609,17 +600,28 @@ impl PyCArray {
             return Err(vm.new_index_error("invalid index"));
         }
         let index = index as usize;
-        let prepared = super::base::CDataValue::new(
+        // A view's buffer already points to its element. Its base can be a
+        // pointer object, whose own buffer stores an address rather than data.
+        let write = if element_type
+            .stg_info(vm)?
+            .flags
+            .intersects(StgInfoFlags::TYPEFLAG_ISPOINTER | StgInfoFlags::TYPEFLAG_HASPOINTER)
+        {
+            zelf.0
+                .register_pyobject_view(index, index * element_size, element_size, vm)?
+        } else {
+            super::base::CDataWrite::default()
+        };
+        let mut prepared = super::base::CDataValue::new(
             &element_type,
             value,
             element_size,
             super::simple::is_swapped(&element_type),
             vm,
         )?;
-        // A view's buffer already points to its element. Its base can be a
-        // pointer object, whose own buffer stores an address rather than data.
+        write.publish(vm)?;
         zelf.0
-            .write_bytes_at_offset(index * element_size, &prepared.bytes);
+            .write_value_at_offset(index * element_size, &mut prepared.bytes);
         prepared.keep(&zelf.0, index, vm)
     }
 
