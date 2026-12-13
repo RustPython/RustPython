@@ -14,7 +14,7 @@ mod source_location;
 pub mod varint;
 
 pub use mode::Mode;
-pub use source::normalize_newlines;
+pub use source::{normalize_newlines, strip_docstring_indent};
 pub use source_location::{AstLocationError, AstLocations, SourceLocationRange};
 
 pub use ruff_source_file::{
