@@ -336,6 +336,30 @@ for source, line, column in (
 
 assert eval(compile("(\n  1\n)", "<test>", "eval")) == 1
 
+# Single input ends a one-line compound statement with its NEWLINE, so an
+# indented line after it is unexpected indentation, as the tokenizer reports.
+for source, column in (
+    ("if x: a\n    ", 4),
+    ("if x: a\n    b", 4),
+    ("if x: a\n    b\n", 4),
+    ("if x: a\n\t", 1),
+    ("for i in y: a\n  ", 2),
+):
+    try:
+        compile(source, "<test>", "single")
+    except IndentationError as exc:
+        assert exc.msg == "unexpected indent", (source, exc.msg)
+        assert (exc.lineno, exc.offset, exc.end_lineno, exc.end_offset) == (
+            2,
+            column,
+            2,
+            -1,
+        ), (source, exc.lineno, exc.offset, exc.end_lineno, exc.end_offset)
+    else:
+        raise AssertionError(f"{source!r} was accepted")
+compile("if x: a\n    #c", "<test>", "single")
+compile("if x: a\n    \n", "<test>", "single")
+
 # Physical CR and CRLF are translated before lexing, even inside literals.
 # Keep explicit backslash-r escapes distinct from physical line endings.
 for ending in ("\r", "\r\n", "\n\r", "\r\r\n"):
