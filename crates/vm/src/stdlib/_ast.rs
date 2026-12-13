@@ -2889,7 +2889,7 @@ pub(crate) fn compile(
     object: PyObjectRef,
     filename: &str,
     mode: crate::compiler::Mode,
-    mut opts: codegen::CompileOpts,
+    opts: codegen::CompileOpts,
     module: Option<&Py<PyStr>>,
 ) -> PyResult {
     #[cfg(not(feature = "parser"))]
@@ -2912,6 +2912,7 @@ pub(crate) fn compile(
             return Err(vm.new_runtime_error("this compiler does not handle FunctionTypes"));
         }
     };
+    let mut opts = vm.prepare_code_compile_opts(opts);
     opts.future_features |= codegen::preprocess::future_features(&ast);
     let source = text.clone();
     let source_file = SourceFileBuilder::new(filename, text).finish();
