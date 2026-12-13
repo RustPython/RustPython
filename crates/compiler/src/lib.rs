@@ -229,6 +229,7 @@ impl CompileError {
         source_file: &SourceFile,
         mode: Mode,
     ) -> Self {
+        let error = interactive_indent_error(error, source_file.source_text());
         let raw_location = error.location;
         let at_eof_token = fails_at_eof_token(&error, source_file.source_text(), mode);
         let diagnostic = match cpython_parse_diagnostic_override(&error, source_file, mode) {
@@ -531,6 +532,30 @@ fn cpython_parse_diagnostic_override(
 }
 
 /// Whether the parser fails on a token made up at the end of the input.
+/// The single-input rule fails on the token after the NEWLINE that ends a
+/// compound statement. When that token is an INDENT, as in `if x: a` followed
+/// by an indented line, CPython's tokenizer has already raised "unexpected
+/// indent", so report the indentation instead of invalid input.
+fn interactive_indent_error(mut error: parser::ParseError, source: &str) -> parser::ParseError {
+    if !matches!(error.error, parser::ParseErrorType::InvalidInteractiveInput) {
+        return error;
+    }
+    let (start, end) = (
+        error.location.start().to_usize(),
+        error.location.end().to_usize(),
+    );
+    let at_line_start = start > 0 && source[..start].ends_with(['\n', '\r']);
+    let is_indent = source.get(start..end).is_some_and(|text| {
+        !text.is_empty() && text.chars().all(|c| matches!(c, ' ' | '\t' | '\x0c'))
+    });
+    if at_line_start && is_indent {
+        // The tokenizer points at the last indentation character.
+        error.error = parser::ParseErrorType::UnexpectedIndentation;
+        error.location = ruff_text_size::TextRange::empty(error.location.end() - TextSize::new(1));
+    }
+    error
+}
+
 fn fails_at_eof_token(error: &parser::ParseError, source: &str, mode: Mode) -> bool {
     let start = error.location.start().to_usize();
     match &error.error {
