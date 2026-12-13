@@ -399,10 +399,10 @@ impl StrData {
 
     #[inline]
     pub fn char_len(&self) -> usize {
-        self.metadata
-            .cached_extra_bytes()
-            .map(|extra_bytes| self.len() - extra_bytes)
-            .unwrap_or_else(|| self._compute_char_len())
+        self.metadata.cached_extra_bytes().map_or_else(
+            || self._compute_char_len(),
+            |extra_bytes| self.len() - extra_bytes,
+        )
     }
 
     #[cold]
