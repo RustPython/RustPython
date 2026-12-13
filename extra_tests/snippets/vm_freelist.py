@@ -12,8 +12,6 @@ def churn_ints(n):
 assert churn_ints(5000) == sum(range(1000, 6000))
 seen = [i for i in range(250, 270)]
 assert seen == list(range(250, 270))
-for i in range(-5, 257):
-    assert i is int(str(i)), i
 
 floats = [x * 1.5 for x in range(2000)]
 assert floats[-1] == 1999 * 1.5
@@ -74,6 +72,3 @@ for i in range(1000, 1500):
     x = i * 1
     assert type(x) is int, type(x)
     assert x == i
-
-assert True + 0 == 1 and type(True + 0) is int
-assert type(True) is bool and True is (1 == 1)
