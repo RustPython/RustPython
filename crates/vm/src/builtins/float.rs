@@ -16,7 +16,7 @@ use crate::{
     types::{AsNumber, Callable, Comparable, Constructor, PyComparisonOp},
 };
 
-use core::cell::UnsafeCell;
+use core::cell::RefCell;
 use core::ptr::NonNull;
 use malachite_bigint::{BigInt, ToBigInt};
 use num_complex::Complex64;
@@ -45,7 +45,7 @@ impl Py<PyFloat> {
 }
 
 thread_local! {
-    static FLOAT_FREELIST: UnsafeCell<crate::object::FreeList<PyFloat>> = const { UnsafeCell::new(crate::object::FreeList::new()) };
+    static FLOAT_FREELIST: RefCell<crate::object::FreeList<PyFloat>> = const { RefCell::new(crate::object::FreeList::new()) };
 }
 
 impl PyPayload for PyFloat {

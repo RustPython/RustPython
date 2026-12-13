@@ -19,7 +19,7 @@ use crate::{
     types::{AsNumber, Comparable, Constructor, PyComparisonOp},
 };
 use alloc::fmt;
-use core::cell::UnsafeCell;
+use core::cell::RefCell;
 use core::ops::{Neg, Not};
 use core::ptr::NonNull;
 use malachite_bigint::{BigInt, BigUint, Sign};
@@ -52,7 +52,7 @@ where
 
 // spell-checker:ignore MAXFREELIST
 thread_local! {
-    static INT_FREELIST: UnsafeCell<crate::object::FreeList<PyInt>> = const { UnsafeCell::new(crate::object::FreeList::new()) };
+    static INT_FREELIST: RefCell<crate::object::FreeList<PyInt>> = const { RefCell::new(crate::object::FreeList::new()) };
 }
 
 impl PyPayload for PyInt {

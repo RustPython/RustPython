@@ -1,12 +1,6 @@
 import gc
 import weakref
 
-# Objects of exactly int/float/complex/range are recycled through per-type
-# freelists; everything else about deallocation must behave as before.
-
-
-## Recycled objects carry the right value and type
-
 
 def churn_ints(n):
     total = 0
@@ -29,9 +23,6 @@ assert complexes[123] == complex(123, -123)
 ranges = [range(i, i + 3) for i in range(2000)]
 assert ranges[77] == range(77, 80) and list(ranges[5]) == [5, 6, 7]
 del floats, complexes, ranges
-
-
-## Subclass instances take the full path: __del__ and weakrefs still work
 
 
 class DelInt(int):
@@ -73,9 +64,6 @@ gc.collect()
 assert DelFloat.deleted == 50, DelFloat.deleted
 
 
-## Subclass husks never come back as plain ints
-
-
 class Plain(int):
     pass
 
@@ -87,6 +75,5 @@ for i in range(1000, 1500):
     assert type(x) is int, type(x)
     assert x == i
 
-# bool shares int's payload; its singletons are untouched by the churn.
 assert True + 0 == 1 and type(True + 0) is int
 assert type(True) is bool and True is (1 == 1)
