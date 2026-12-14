@@ -3764,6 +3764,7 @@ dependencies = [
  "rustpython-stdlib",
  "rustpython-vm",
  "rustyline",
+ "toml",
  "winresource",
 ]
 
