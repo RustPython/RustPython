@@ -738,24 +738,24 @@ impl Transformer for AstPreprocessor<'_> {
                     self.visit_comprehension(generator);
                 }
             }
-            Expr::FString(node) if node.runtime_joined_str.is_some() => {
-                for value in node.runtime_joined_str.iter_mut().flatten() {
-                    self.visit_expr(value);
-                }
-            }
-            Expr::FString(node) if node.runtime_values.is_some() => {
-                for value in node.runtime_values.iter_mut().flatten().flatten() {
-                    self.visit_expr(value);
-                }
-            }
-            Expr::TString(node) if node.runtime_template_str.is_some() => {
-                for value in node.runtime_template_str.iter_mut().flatten() {
-                    self.visit_expr(value);
-                }
-            }
-            Expr::TString(node) if node.runtime_values.is_some() => {
-                for value in node.runtime_values.iter_mut().flatten().flatten() {
-                    self.visit_expr(value);
+            Expr::FString(_) | Expr::TString(_) => {
+                let (runtime, values) = match expr {
+                    Expr::FString(node) => (&mut node.runtime_joined_str, &mut node.runtime_values),
+                    Expr::TString(node) => {
+                        (&mut node.runtime_template_str, &mut node.runtime_values)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(runtime) = runtime {
+                    for value in runtime {
+                        self.visit_expr(value);
+                    }
+                } else if let Some(values) = values {
+                    for value in values.iter_mut().flatten() {
+                        self.visit_expr(value);
+                    }
+                } else {
+                    transformer::walk_expr(self, expr);
                 }
             }
             Expr::Named(node) => self.visit_expr(&mut node.value),
