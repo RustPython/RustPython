@@ -127,7 +127,7 @@ impl SymbolTable {
         is_nested: bool,
         block_index: usize,
     ) -> Self {
-        Self {
+        let mut table = Self {
             name,
             typ,
             line_number,
@@ -157,21 +157,20 @@ impl SymbolTable {
             has_conditional_annotations: false,
             future_annotations: false,
             mangled_names: None,
+        };
+        // Like CPython's symtable_enter_block(), install the hidden argument
+        // before scanning these evaluator scopes, but never in TypeParams.
+        if matches!(
+            typ,
+            CompilerScope::Annotation | CompilerScope::TypeVariable | CompilerScope::TypeAlias
+        ) {
+            let name = Name::new_static(".format");
+            let mut symbol = Symbol::new(name.clone());
+            symbol.flags = SymbolFlags::DEF_PARAM | SymbolFlags::USE;
+            table.symbols.insert(name.clone(), symbol);
+            table.varnames.push(name);
         }
-    }
-
-    fn add_format_parameter(&mut self) {
-        let name = Name::new_static(".format");
-        let symbol = self
-            .symbols
-            .entry(name.clone())
-            .or_insert_with(|| Symbol::new(name.clone()));
-        symbol
-            .flags
-            .insert(SymbolFlags::DEF_PARAM | SymbolFlags::USE);
-        if !self.varnames.contains(&name) {
-            self.varnames.push(name);
-        }
+        table
     }
 
     pub fn scan_program(
@@ -1351,7 +1350,6 @@ impl SymbolTableBuilder {
             // Annotation scope in class can see class scope
             annotation_table.can_see_class_scope = can_see_class_scope;
             annotation_table.future_annotations = self.future_annotations;
-            annotation_table.add_format_parameter();
             self.tables.last_mut().unwrap().annotation_block = Some(Box::new(annotation_table));
         }
 
@@ -1396,10 +1394,6 @@ impl SymbolTableBuilder {
             .or_insert_with(|| Symbol::new(name));
         symbol.scope = SymbolScope::Free;
         symbol.flags.insert(SymbolFlags::USE);
-    }
-
-    fn add_format_parameter(&mut self) {
-        self.tables.last_mut().unwrap().add_format_parameter();
     }
 
     /// Walk up the scope chain to determine if we're inside an async function.
@@ -1480,7 +1474,6 @@ impl SymbolTableBuilder {
             line_number,
         );
         self.tables.last_mut().unwrap().can_see_class_scope = can_see_class_scope;
-        self.add_format_parameter();
         if can_see_class_scope {
             self.register_name(
                 &"__classdict__".into(),
@@ -2135,9 +2128,6 @@ impl SymbolTableBuilder {
                         CompilerScope::TypeAlias,
                         self.line_index_start(*range),
                     );
-                    // Evaluator takes a format parameter
-                    self.register_name(&".format".into(), SymbolUsage::Parameter, *range)?;
-                    self.register_name(&".format".into(), SymbolUsage::Used, *range)?;
                     if in_class {
                         if let Some(table) = self.tables.last_mut() {
                             table.can_see_class_scope = true;
@@ -2726,10 +2716,6 @@ impl SymbolTableBuilder {
         let in_class = self.tables.last().is_some_and(|t| t.can_see_class_scope);
         let line_number = self.line_index_start(expr.range());
         self.enter_scope(scope_name, CompilerScope::TypeVariable, line_number);
-        // Evaluator takes a format parameter
-        self.register_name(&".format".into(), SymbolUsage::Parameter, expr.range())?;
-        self.register_name(&".format".into(), SymbolUsage::Used, expr.range())?;
-
         if in_class {
             if let Some(table) = self.tables.last_mut() {
                 table.can_see_class_scope = true;
@@ -3811,6 +3797,7 @@ mod tests {
         let format = alias
             .lookup(&".format".into())
             .expect("missing type alias .format parameter");
+        assert_eq!(alias.varnames, [".format"]);
         assert!(
             format
                 .flags
@@ -3832,6 +3819,8 @@ mod tests {
         let format = type_variable
             .lookup(&".format".into())
             .expect("missing type variable .format parameter");
+        assert_eq!(type_variable.varnames, [".format"]);
+        assert!(type_params.lookup(&".format".into()).is_none());
         assert!(
             format
                 .flags
