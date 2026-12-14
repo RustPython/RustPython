@@ -603,3 +603,22 @@ result = compile(tree, "<kind>", "eval", ast.PyCF_ONLY_AST)
 assert result.body.elts[0].kind is kind_bytes
 assert result.body.elts[1].kind is kind_text
 assert ast.parse("u'value'", mode="eval").body.kind == "u"
+
+# Mapping-pattern singleton keys must be genuine constants, not placeholders
+# for objects that could not be represented as AST constants.
+for key in (None, True, False, [], frozendict(), ([],)):
+    tree = ast.parse(
+        "match value:\n    case {0: captured}:\n        result = captured\n"
+    )
+    tree.body[0].cases[0].pattern.keys[0].value = key
+    if key is None or isinstance(key, bool):
+        ns = {"value": {key: "matched"}}
+        exec(compile(tree, "<mapping pattern>", "exec"), ns)
+        assert ns["result"] == "matched"
+    else:
+        try:
+            compile(tree, "<mapping pattern>", "exec")
+        except TypeError as error:
+            assert "invalid type in Constant" in str(error), error
+        else:
+            raise AssertionError(f"accepted invalid mapping key {key!r}")
