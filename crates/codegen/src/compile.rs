@@ -21,7 +21,7 @@ use crate::{
     unparse::UnparseExpr,
 };
 use alloc::borrow::Cow;
-use core::{mem, slice};
+use core::{mem, slice, str::FromStr};
 use malachite_bigint::BigInt;
 use num_complex::Complex;
 use num_traits::{Num, ToPrimitive, Zero};
@@ -256,10 +256,10 @@ pub enum FutureFeature {
     WithStatement,
 }
 
-impl TryFrom<&str> for FutureFeature {
-    type Error = String;
+impl FromStr for FutureFeature {
+    type Err = String;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Ok(match name {
             "absolute_import" => Self::AbsoluteImport,
             "annotations" => Self::Annotations,

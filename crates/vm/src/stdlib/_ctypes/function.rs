@@ -315,10 +315,11 @@ impl ArgumentType for PyTypeRef {
         {
             if let Some(cdata) = converted.downcast_ref::<PyCData>() {
                 let bytes = cdata.buffer.read().to_vec();
-                let layout = self.stg_info_opt().map_or_else(
-                    || CTypeLayout::Opaque { size: bytes.len() },
-                    |stg| super::base::type_layout(&stg),
-                );
+                let layout = self
+                    .stg_info_opt()
+                    .map_or(CTypeLayout::Opaque { size: bytes.len() }, |stg| {
+                        super::base::type_layout(&stg)
+                    });
                 // Keep the converted instance alive through the call: the
                 // snapshot may embed pointers into buffers its keep-alive set
                 // owns, which must outlive the foreign call.

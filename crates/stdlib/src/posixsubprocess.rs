@@ -263,7 +263,7 @@ fn prepare_argv(args: &PyObjectRef, vm: &VirtualMachine) -> PyResult<Vec<CString
         items = ReverseReferences(vm.extract_elements_sized(iter.as_object(), &|| 0, Ok)?);
         &items.0
     };
-    let count = list.map_or_else(|| slice.len(), |list| list.borrow_vec().len());
+    let count = list.map_or(slice.len(), |list| list.borrow_vec().len());
     let mut converted = ReverseReferences(Vec::new());
     converted
         .0
