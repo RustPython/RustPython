@@ -775,6 +775,10 @@ impl PyCode {
         {
             self.code.linetable = linetable;
             self.co_linetable = vm.ctx.new_bytes(self.code.linetable.to_vec());
+            for (start, end) in &mut self.code.locations {
+                start.character_offset = OneIndexed::MIN;
+                *end = *start;
+            }
         }
     }
 

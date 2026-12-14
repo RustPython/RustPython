@@ -1097,6 +1097,7 @@ impl VirtualMachine {
         opts: CompileOpts,
         module: Option<&PyObject>,
     ) -> Result<PyRef<PyCode>, VmCompileError> {
+        let opts = self.prepare_code_compile_opts(opts);
         let source_path = filename.to_string_lossy();
         #[cfg(not(feature = "parser"))]
         let _ = module;

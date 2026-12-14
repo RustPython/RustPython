@@ -3383,6 +3383,17 @@ impl VirtualMachine {
         }
     }
 
+    // _PyCode_New drops columns after assembly and constant-cache merging.
+    // A VM that will do that compaction needs the complete assembler table.
+    #[cfg(feature = "rustpython-codegen")]
+    pub(crate) fn prepare_code_compile_opts(
+        &self,
+        mut opts: crate::compiler::CompileOpts,
+    ) -> crate::compiler::CompileOpts {
+        opts.debug_ranges |= !self.state.config.settings.code_debug_ranges;
+        opts
+    }
+
     /// `PySys_Audit`: raise audit `event` to the registered hooks. `args` is only built when a hook
     /// is registered.
     pub fn audit<A: crate::function::IntoFuncArgs>(
