@@ -148,7 +148,8 @@ pub(super) fn into_pycode(code: bytecode::CodeObject, vm: &VirtualMachine) -> Py
     bag.new_code(code.map_bag(bag))
 }
 
-#[cfg(all(test, feature = "rustpython-compiler"))]
+#[cfg(test)]
+#[cfg(feature = "rustpython-compiler")]
 mod tests {
     use super::*;
     use crate::{Interpreter, compiler::Mode, vm::Settings};
