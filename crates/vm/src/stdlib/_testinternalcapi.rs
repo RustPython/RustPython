@@ -47,6 +47,7 @@ mod _testinternalcapi {
             PyTypeFlags, SelfIter,
         },
     };
+    use alloc::borrow::Cow;
     use std::collections::HashMap;
 
     // ADAPTIVE_WARMUP_VALUE + 1
@@ -458,8 +459,8 @@ mod _testinternalcapi {
             }
         };
         match rustpython_compiler_core::strip_docstring_indent(text) {
-            std::borrow::Cow::Borrowed(_) => Ok(expanded),
-            std::borrow::Cow::Owned(text) => Ok(vm.ctx.new_str(text)),
+            Cow::Borrowed(_) => Ok(expanded),
+            Cow::Owned(text) => Ok(vm.ctx.new_str(text)),
         }
     }
 
