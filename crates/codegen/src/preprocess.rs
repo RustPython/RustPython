@@ -983,7 +983,7 @@ fn parse_format_arg(
     Some(InterpolatedElement {
         range,
         node_index: arg.node_index().clone(),
-        expression: Box::new(std::mem::replace(
+        expression: Box::new(core::mem::replace(
             arg,
             Expr::NoneLiteral(ast::ExprNoneLiteral {
                 range,
