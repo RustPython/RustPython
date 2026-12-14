@@ -289,6 +289,29 @@ pub(super) unsafe fn default_dealloc<T: PyPayload>(obj: *mut PyObject) {
         unsafe { trashcan::end() };
     }
 }
+
+pub(super) unsafe fn freelist_dealloc<T: PyPayload>(obj: *mut PyObject) {
+    let obj_ref = unsafe { &*(obj as *const PyObject) };
+    let typ = obj_ref.class();
+    let plain = core::ptr::eq(typ, T::class(crate::vm::Context::genesis()))
+        && typ.slots.del.load().is_none()
+        && !typ
+            .slots
+            .flags
+            .has_feature(crate::types::PyTypeFlags::HAS_DICT)
+        && !typ
+            .slots
+            .flags
+            .has_feature(crate::types::PyTypeFlags::HAS_WEAKREF)
+        && typ.slots.member_count == 0
+        && !obj_ref.is_gc_tracked()
+        && !obj_ref.0.ref_count.is_published();
+    if plain && unsafe { T::freelist_push(obj) } {
+        return;
+    }
+    unsafe { default_dealloc::<T>(obj) }
+}
+
 pub(super) unsafe fn debug_obj<T: PyPayload + core::fmt::Debug>(
     x: &PyObject,
     f: &mut fmt::Formatter<'_>,
@@ -1595,6 +1618,35 @@ impl<T: PyPayload> Drop for FreeList<T> {
                 alloc::alloc::dealloc(ptr as *mut u8, core::alloc::Layout::new::<Py<T>>());
             }
         }
+    }
+}
+
+impl<T: PyPayload> FreeList<T> {
+    #[inline]
+    pub(crate) unsafe fn push_local(
+        key: &'static std::thread::LocalKey<core::cell::RefCell<Self>>,
+        obj: *mut PyObject,
+    ) -> bool {
+        key.try_with(|cell| {
+            if let Ok(mut list) = cell.try_borrow_mut()
+                && list.items.len() < T::MAX_FREELIST
+            {
+                list.items.push(obj);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn pop_local(
+        key: &'static std::thread::LocalKey<core::cell::RefCell<Self>>,
+    ) -> Option<NonNull<PyObject>> {
+        key.try_with(|cell| NonNull::new(cell.try_borrow_mut().ok()?.items.pop()?))
+            .ok()
+            .flatten()
     }
 }
 
@@ -3118,6 +3170,42 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
             }
         }
 
+        Self {
+            ptr: ptr.cast(),
+            marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn new_exact_ref(payload: T, ctx: &crate::vm::Context) -> Self {
+        let class = T::class(ctx);
+        debug_assert!(class.heaptype_ext.is_none());
+        debug_assert!(
+            !class
+                .slots
+                .flags
+                .has_feature(crate::types::PyTypeFlags::HAS_DICT)
+        );
+        let track = !T::NEW_REF_UNTRACKED && T::HAS_TRAVERSE && payload.needs_gc(class);
+        let ptr = if let Some(cached) = unsafe { T::freelist_pop(&payload) } {
+            let inner = cached.cast::<Py<T>>().as_ptr();
+            unsafe {
+                debug_assert!(core::ptr::eq(&*(*inner).typ, class));
+                core::ptr::write(&mut (*inner).ref_count, RefCount::new());
+                (*inner).gc_bits.store(0, Ordering::Relaxed);
+                core::ptr::drop_in_place(&mut (*inner).payload);
+                core::ptr::write(&mut (*inner).payload, payload);
+            }
+            cached
+        } else {
+            let inner = Py::new(payload, class.to_owned(), None);
+            unsafe { NonNull::new_unchecked(inner.cast::<PyObject>()) }
+        };
+        if track {
+            unsafe {
+                crate::gc_state::track_new_object(ptr.cast());
+            }
+        }
         Self {
             ptr: ptr.cast(),
             marker: PhantomData,
