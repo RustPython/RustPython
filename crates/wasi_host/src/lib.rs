@@ -867,8 +867,10 @@ fn guest_path(bytes: &[u8]) -> Result<&Path, u16> {
 
 fn wasi_from_io(err: io::Error) -> u16 {
     #[cfg(unix)]
-    if err.raw_os_error() == Some(libc::ENAMETOOLONG) {
-        return NAMETOOLONG;
+    match err.raw_os_error() {
+        Some(libc::EMFILE) => return MFILE,
+        Some(libc::ENAMETOOLONG) => return NAMETOOLONG,
+        _ => {}
     }
     match err.kind() {
         io::ErrorKind::NotFound => NOENT,
@@ -1000,6 +1002,15 @@ mod tests {
         assert!(table.pin_key(new).is_ok());
         assert_eq!(pin.fd_write(&[b"pinned"]).unwrap(), 6);
         assert_eq!(std::fs::read(path).unwrap(), b"pinned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_limit_preserves_symbolic_errno() {
+        assert_eq!(
+            wasi_from_io(io::Error::from_raw_os_error(libc::EMFILE)),
+            MFILE
+        );
     }
 
     #[cfg(unix)]
