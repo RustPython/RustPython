@@ -25,6 +25,7 @@ use rustpython_compiler_core::{
 };
 
 use rustpython_literal::float::bigint_to_finite_float;
+use rustpython_wtf8::Wtf8Buf;
 
 const MAXDIGITS: usize = 3;
 const F_LJUST: u8 = 1;
@@ -763,11 +764,35 @@ impl Transformer for AstPreprocessor<'_> {
         }
         widen_implicit_call_generator_range(expr);
         if self.constant_folding {
-            if let Some(mut optimized) = optimize_format(expr, self.source_file, self.locations) {
+            if let Some((mut optimized, literals)) =
+                optimize_format(expr, self.source_file, self.locations)
+            {
                 if let Expr::FString(fstring) = &mut optimized {
                     for part in &mut fstring.value {
                         if let ast::FStringPartMut::FString(part) = part {
+                            let artificial = SourceLocationRange {
+                                line: -1,
+                                end_line: -1,
+                                col: -1,
+                                end_col: -1,
+                            };
+                            for (offset, value) in literals {
+                                let InterpolatedStringElement::Literal(literal) =
+                                    &mut part.elements[offset]
+                                else {
+                                    unreachable!("surrogate data must belong to a literal");
+                                };
+                                let index = self.fresh_location(artificial);
+                                if let Some(id) = index.load().as_u32() {
+                                    self.locations.unwrap().borrow_mut().set_wtf8_constant(
+                                        id,
+                                        bytecode::ConstantData::Str { value },
+                                    );
+                                }
+                                literal.node_index = index;
+                            }
                             self.artificial_elements(&mut part.elements);
+                            break;
                         }
                     }
                 }
@@ -812,11 +837,13 @@ fn fold_debug_constant(expr: &Expr, optimize: u8) -> Option<Expr> {
     }))
 }
 
+type SurrogateLiterals = Vec<(usize, Wtf8Buf)>;
+
 fn optimize_format(
     expr: &mut Expr,
     source_file: &SourceFile,
     locations: Option<&RefCell<AstLocations>>,
-) -> Option<Expr> {
+) -> Option<(Expr, SurrogateLiterals)> {
     let Expr::BinOp(binop) = expr else {
         return None;
     };
@@ -824,14 +851,6 @@ fn optimize_format(
         return None;
     }
     let (format, _) = string_literal_expr_value(&binop.left)?;
-    // Keep the original modulo operation instead of folding lossy AST text.
-    if matches!(binop.left.as_ref(), Expr::Constant(_))
-        && binop.left.node_index().load().as_u32().is_some_and(|id| {
-            locations.is_some_and(|locations| locations.borrow().wtf8_constant(id).is_some())
-        })
-    {
-        return None;
-    }
     let Expr::Tuple(tuple) = binop.right.as_mut() else {
         return None;
     };
@@ -843,45 +862,109 @@ fn optimize_format(
         return None;
     }
 
-    // Ruff uses U+FFFD for a lone surrogate. Resolve that ambiguity before
-    // creating literals with no source span. If the decoded value cannot fit
-    // in Ruff's UTF-8 string fields, preserve the original modulo expression.
-    let decoded;
-    let format = if format.contains(char::REPLACEMENT_CHARACTER)
-        && let Expr::StringLiteral(literal) = binop.left.as_ref()
-    {
-        decoded = string_literal_value(source_file, &literal.value);
-        decoded.as_str().ok()?
+    // Ruff uses U+FFFD for a lone surrogate. Recover the exact value from
+    // source tokens or the Python AST constant table before splitting it.
+    let source_value;
+    let ast_locations = if matches!(binop.left.as_ref(), Expr::Constant(_)) {
+        locations.map(RefCell::borrow)
     } else {
-        format
+        None
+    };
+    let original = match binop.left.as_ref() {
+        Expr::StringLiteral(literal) if format.contains(char::REPLACEMENT_CHARACTER) => {
+            source_value = string_literal_value(source_file, &literal.value);
+            Some(&*source_value)
+        }
+        Expr::Constant(node) => match ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(node.node_index.load().as_u32()?))
+        {
+            Some(bytecode::ConstantData::Str { value }) => Some(&**value),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (bytes, utf8) = match original {
+        Some(value) => {
+            let utf8 = value.as_str().ok();
+            if utf8.is_none() && locations.is_none() {
+                return None;
+            }
+            (value.as_bytes(), utf8)
+        }
+        None => (format.as_bytes(), Some(format)),
     };
 
-    let elements = parse_format(format, &mut tuple.elts)?;
-    Some(Expr::FString(ExprFString {
-        node_index: binop.node_index.clone(),
-        range: binop.range,
-        value: FStringValue::single(FString {
-            range: binop.range,
+    let mut literals = SurrogateLiterals::new();
+    let elements = parse_format(bytes, utf8, &mut tuple.elts, &mut literals)?;
+    Some((
+        Expr::FString(ExprFString {
             node_index: binop.node_index.clone(),
-            elements: InterpolatedStringElements::from(elements),
-            flags: FStringFlags::empty(),
+            range: binop.range,
+            value: FStringValue::single(FString {
+                range: binop.range,
+                node_index: binop.node_index.clone(),
+                elements: InterpolatedStringElements::from(elements),
+                flags: FStringFlags::empty(),
+            }),
+            runtime_joined_str: None,
+            runtime_values: None,
         }),
-        runtime_joined_str: None,
-        runtime_values: None,
-    }))
+        literals,
+    ))
 }
 
-fn parse_format(format: &str, args: &mut [Expr]) -> Option<Vec<InterpolatedStringElement>> {
-    let chars: Vec<char> = format.chars().collect();
+fn parse_format(
+    bytes: &[u8],
+    utf8: Option<&str>,
+    args: &mut [Expr],
+    literals: &mut SurrogateLiterals,
+) -> Option<Vec<InterpolatedStringElement>> {
     let mut elements = Vec::with_capacity(args.len().saturating_mul(2).saturating_add(1));
     let mut pos = 0;
     let mut arg_idx = 0;
 
     loop {
-        if let Some(literal) = parse_literal(&chars, &mut pos) {
-            elements.push(literal.into());
+        let start = pos;
+        let escaped = scan_literal(bytes, &mut pos);
+        if pos != start {
+            // ASCII percent boundaries are also Unicode code-point boundaries.
+            let value = if let Some(text) = utf8 {
+                let text = &text[start..pos];
+                if escaped {
+                    text.replace("%%", "%")
+                } else {
+                    text.to_owned()
+                }
+            } else {
+                let mut bytes = bytes[start..pos].to_vec();
+                if escaped {
+                    let mut read = 0;
+                    let mut write = 0;
+                    while read < bytes.len() {
+                        let byte = bytes[read];
+                        bytes[write] = byte;
+                        read += if byte == b'%' { 2 } else { 1 };
+                        write += 1;
+                    }
+                    bytes.truncate(write);
+                }
+                match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        // Collapsing %% preserves every WTF-8 code point,
+                        // including adjacent surrogates.
+                        let value = Wtf8Buf::from_bytes(error.into_bytes())
+                            .expect("splitting a valid WTF-8 format preserves its encoding");
+                        let text = value.to_string_lossy().into_owned();
+                        literals.push((elements.len(), value));
+                        text
+                    }
+                }
+            };
+            elements.push(generated_literal(value).into());
         }
-        if pos >= chars.len() {
+        if pos >= bytes.len() {
             if arg_idx == args.len() {
                 return Some(elements);
             }
@@ -890,9 +973,9 @@ fn parse_format(format: &str, args: &mut [Expr]) -> Option<Vec<InterpolatedStrin
         let Some(arg) = args.get_mut(arg_idx) else {
             break;
         };
-        debug_assert_eq!(chars[pos], '%');
+        debug_assert_eq!(bytes[pos], b'%');
         pos += 1;
-        let Some(formatted) = parse_format_arg(&chars, &mut pos, arg) else {
+        let Some(formatted) = parse_format_arg(bytes, &mut pos, arg) else {
             break;
         };
         elements.push(formatted.into());
@@ -911,48 +994,27 @@ fn parse_format(format: &str, args: &mut [Expr]) -> Option<Vec<InterpolatedStrin
     None
 }
 
-fn parse_literal(chars: &[char], pos: &mut usize) -> Option<InterpolatedStringLiteralElement> {
-    let start = *pos;
-    let mut has_percents = false;
-    while *pos < chars.len() {
-        if chars[*pos] != '%' {
+fn scan_literal(bytes: &[u8], pos: &mut usize) -> bool {
+    let mut escaped = false;
+    while *pos < bytes.len() {
+        if bytes[*pos] != b'%' {
             *pos += 1;
-        } else if *pos + 1 < chars.len() && chars[*pos + 1] == '%' {
-            has_percents = true;
+        } else if bytes.get(*pos + 1) == Some(&b'%') {
+            escaped = true;
             *pos += 2;
         } else {
             break;
         }
     }
-    if *pos == start {
-        return None;
-    }
-
-    let mut value = String::new();
-    let mut i = start;
-    while i < *pos {
-        if has_percents && chars[i] == '%' && i + 1 < *pos && chars[i + 1] == '%' {
-            value.push('%');
-            i += 2;
-        } else {
-            value.push(chars[i]);
-            i += 1;
-        }
-    }
-
-    Some(generated_literal(value))
+    escaped
 }
 
-fn parse_format_arg(
-    chars: &[char],
-    pos: &mut usize,
-    arg: &mut Expr,
-) -> Option<InterpolatedElement> {
-    let (spec, flags, width, precision) = simple_format_arg_parse(chars, pos)?;
+fn parse_format_arg(bytes: &[u8], pos: &mut usize, arg: &mut Expr) -> Option<InterpolatedElement> {
+    let (spec, flags, width, precision) = simple_format_arg_parse(bytes, pos)?;
     let conversion = match spec {
-        's' => ConversionFlag::Str,
-        'r' => ConversionFlag::Repr,
-        'a' => ConversionFlag::Ascii,
+        b's' => ConversionFlag::Str,
+        b'r' => ConversionFlag::Repr,
+        b'a' => ConversionFlag::Ascii,
         _ => return None,
     };
 
@@ -1000,24 +1062,24 @@ fn parse_format_arg(
 }
 
 fn simple_format_arg_parse(
-    chars: &[char],
+    bytes: &[u8],
     pos: &mut usize,
-) -> Option<(char, u8, Option<u16>, Option<u16>)> {
+) -> Option<(u8, u8, Option<u16>, Option<u16>)> {
     let mut flags = 0;
-    let mut ch = next_char(chars, pos)?;
+    let mut ch = next_char(bytes, pos)?;
     loop {
         match ch {
-            '-' => flags |= F_LJUST,
-            '+' | ' ' | '#' | '0' => {}
+            b'-' => flags |= F_LJUST,
+            b'+' | b' ' | b'#' | b'0' => {}
             _ => break,
         }
-        ch = next_char(chars, pos)?;
+        ch = next_char(bytes, pos)?;
     }
 
-    let width = parse_digits(chars, pos, &mut ch)?;
-    let precision = if ch == '.' {
-        ch = next_char(chars, pos)?;
-        Some(parse_digits(chars, pos, &mut ch)?.unwrap_or(0))
+    let width = parse_digits(bytes, pos, &mut ch)?;
+    let precision = if ch == b'.' {
+        ch = next_char(bytes, pos)?;
+        Some(parse_digits(bytes, pos, &mut ch)?.unwrap_or(0))
     } else {
         None
     };
@@ -1025,7 +1087,7 @@ fn simple_format_arg_parse(
     Some((ch, flags, width, precision))
 }
 
-fn parse_digits(chars: &[char], pos: &mut usize, ch: &mut char) -> Option<Option<u16>> {
+fn parse_digits(bytes: &[u8], pos: &mut usize, ch: &mut u8) -> Option<Option<u16>> {
     if !ch.is_ascii_digit() {
         return Some(None);
     }
@@ -1034,7 +1096,7 @@ fn parse_digits(chars: &[char], pos: &mut usize, ch: &mut char) -> Option<Option
     let mut digits = 0usize;
     while ch.is_ascii_digit() {
         value = value * 10 + (*ch as u16 - b'0' as u16);
-        *ch = next_char(chars, pos)?;
+        *ch = next_char(bytes, pos)?;
         digits += 1;
         if digits >= MAXDIGITS {
             return None;
@@ -1043,8 +1105,8 @@ fn parse_digits(chars: &[char], pos: &mut usize, ch: &mut char) -> Option<Option
     Some(Some(value))
 }
 
-fn next_char(chars: &[char], pos: &mut usize) -> Option<char> {
-    let ch = chars.get(*pos).copied()?;
+fn next_char(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+    let ch = bytes.get(*pos).copied()?;
     *pos += 1;
     Some(ch)
 }
@@ -1405,9 +1467,10 @@ mod tests {
                 continue;
             }
 
-            let Some(Expr::FString(fstring)) = folded else {
+            let Some((Expr::FString(fstring), literals)) = folded else {
                 panic!("expected formatted string");
             };
+            assert!(literals.is_empty());
             let part = fstring.value.f_strings().next().unwrap();
             let after: Vec<_> = part
                 .elements
