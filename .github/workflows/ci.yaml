@@ -1147,6 +1147,9 @@ jobs:
         test_symtable
         test_dis
         test_fstring
+        test_tstring
+        test_type_aliases
+        test_type_params
         test_array
         test_bool
         test_bytes
