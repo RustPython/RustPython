@@ -813,7 +813,7 @@ fn fold_debug_constant(expr: &Expr, optimize: u8) -> Option<Expr> {
 }
 
 fn optimize_format(
-    expr: &Expr,
+    expr: &mut Expr,
     source_file: &SourceFile,
     locations: Option<&RefCell<AstLocations>>,
 ) -> Option<Expr> {
@@ -832,7 +832,7 @@ fn optimize_format(
     {
         return None;
     }
-    let Expr::Tuple(tuple) = binop.right.as_ref() else {
+    let Expr::Tuple(tuple) = binop.right.as_mut() else {
         return None;
     };
     if tuple
@@ -856,7 +856,7 @@ fn optimize_format(
         format
     };
 
-    let elements = parse_format(format, &tuple.elts)?;
+    let elements = parse_format(format, &mut tuple.elts)?;
     Some(Expr::FString(ExprFString {
         node_index: binop.node_index.clone(),
         range: binop.range,
@@ -871,7 +871,7 @@ fn optimize_format(
     }))
 }
 
-fn parse_format(format: &str, args: &[Expr]) -> Option<Vec<InterpolatedStringElement>> {
+fn parse_format(format: &str, args: &mut [Expr]) -> Option<Vec<InterpolatedStringElement>> {
     let chars: Vec<char> = format.chars().collect();
     let mut elements = Vec::with_capacity(args.len().saturating_mul(2).saturating_add(1));
     let mut pos = 0;
@@ -882,19 +882,33 @@ fn parse_format(format: &str, args: &[Expr]) -> Option<Vec<InterpolatedStringEle
             elements.push(literal.into());
         }
         if pos >= chars.len() {
+            if arg_idx == args.len() {
+                return Some(elements);
+            }
             break;
         }
-        if arg_idx >= args.len() {
-            return None;
-        }
+        let Some(arg) = args.get_mut(arg_idx) else {
+            break;
+        };
         debug_assert_eq!(chars[pos], '%');
         pos += 1;
-        let formatted = parse_format_arg(&chars, &mut pos, args[arg_idx].clone())?;
+        let Some(formatted) = parse_format_arg(&chars, &mut pos, arg) else {
+            break;
+        };
         elements.push(formatted.into());
         arg_idx += 1;
     }
 
-    (arg_idx == args.len()).then_some(elements)
+    // A rejected fold leaves the original modulo expression in place.
+    // Restore only the arguments already moved into formatted elements.
+    let moved = elements.into_iter().filter_map(|element| match element {
+        InterpolatedStringElement::Interpolation(formatted) => Some(*formatted.expression),
+        InterpolatedStringElement::Literal(_) => None,
+    });
+    for (slot, original) in args[..arg_idx].iter_mut().zip(moved) {
+        *slot = original;
+    }
+    None
 }
 
 fn parse_literal(chars: &[char], pos: &mut usize) -> Option<InterpolatedStringLiteralElement> {
@@ -929,7 +943,11 @@ fn parse_literal(chars: &[char], pos: &mut usize) -> Option<InterpolatedStringLi
     Some(generated_literal(value))
 }
 
-fn parse_format_arg(chars: &[char], pos: &mut usize, arg: Expr) -> Option<InterpolatedElement> {
+fn parse_format_arg(
+    chars: &[char],
+    pos: &mut usize,
+    arg: &mut Expr,
+) -> Option<InterpolatedElement> {
     let (spec, flags, width, precision) = simple_format_arg_parse(chars, pos)?;
     let conversion = match spec {
         's' => ConversionFlag::Str,
@@ -965,7 +983,13 @@ fn parse_format_arg(chars: &[char], pos: &mut usize, arg: Expr) -> Option<Interp
     Some(InterpolatedElement {
         range,
         node_index: arg.node_index().clone(),
-        expression: Box::new(arg),
+        expression: Box::new(core::mem::replace(
+            arg,
+            Expr::NoneLiteral(ast::ExprNoneLiteral {
+                range,
+                node_index: AtomicNodeIndex::NONE,
+            }),
+        )),
         debug_text: None,
         conversion,
         format_spec,
@@ -1332,6 +1356,74 @@ mod tests {
             id(&second.value),
         ];
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
+
+    #[test]
+    fn percent_format_fold_reuses_arguments_only_on_success() {
+        fn argument_allocations(expr: &Expr) -> Vec<*const Expr> {
+            let Expr::BinOp(binop) = expr else {
+                panic!("expected modulo expression");
+            };
+            let Expr::Tuple(tuple) = binop.right.as_ref() else {
+                panic!("expected tuple");
+            };
+            tuple
+                .elts
+                .iter()
+                .map(|expr| {
+                    let Expr::Call(call) = expr else {
+                        panic!("expected call");
+                    };
+                    call.arguments.args.as_ptr()
+                })
+                .collect()
+        }
+
+        for (source, should_fold) in [
+            ("'%s %r' % (f(x), g(y))", true),
+            ("'%s %d' % (f(x), g(y))", false),
+            ("'%s' % (f(x), g(y))", false),
+            ("'%s %r %s' % (f(x), g(y))", false),
+            ("'%s %r %' % (f(x), g(y))", false),
+        ] {
+            let ast::Mod::Expression(mut parsed) =
+                ruff_python_parser::parse(source, ruff_python_parser::Mode::Expression.into())
+                    .unwrap()
+                    .into_syntax()
+            else {
+                panic!("expected expression");
+            };
+            let before = argument_allocations(&parsed.body);
+            let folded = optimize_format(
+                &mut parsed.body,
+                &SourceFileBuilder::new("<test>", source).finish(),
+                None,
+            );
+            if !should_fold {
+                assert!(folded.is_none());
+                assert_eq!(argument_allocations(&parsed.body), before);
+                continue;
+            }
+
+            let Some(Expr::FString(fstring)) = folded else {
+                panic!("expected formatted string");
+            };
+            let part = fstring.value.f_strings().next().unwrap();
+            let after: Vec<_> = part
+                .elements
+                .iter()
+                .filter_map(|element| {
+                    let InterpolatedStringElement::Interpolation(element) = element else {
+                        return None;
+                    };
+                    let Expr::Call(call) = element.expression.as_ref() else {
+                        panic!("expected call");
+                    };
+                    Some(call.arguments.args.as_ptr())
+                })
+                .collect();
+            assert_eq!(after, before);
+        }
     }
 
     #[test]
