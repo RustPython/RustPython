@@ -469,19 +469,9 @@ fn lower_ast<'a>(
             handler(warning_location(&source_file, span), message)
         })?;
     }
-    let location_error = if locations.is_none() && opts.optimize >= 2 {
-        preprocess::preprocess_parser_input_with_generated_locations(
-            &mut ast,
-            &source_file,
-            opts.optimize,
-            future_annotations,
-            matches!(mode, Mode::Single),
-            locations.insert(AstLocations::default()),
-        )
-    } else if matches!(mode, Mode::Single)
-        && let ruff_python_ast::Mod::Module(module) = &mut ast
-    {
-        if let Some(locations) = &mut locations {
+    let single = matches!(mode, Mode::Single);
+    let location_error = if let Some(locations) = &mut locations {
+        if single && let ast::Mod::Module(module) = &mut ast {
             preprocess::preprocess_statements_with_locations(
                 &mut module.body,
                 &source_file,
@@ -491,33 +481,24 @@ fn lower_ast<'a>(
                 locations,
             )
         } else {
-            preprocess::preprocess_statements(
-                &mut module.body,
+            preprocess::preprocess_mod_with_locations(
+                &mut ast,
                 &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
-            );
-            Ok(())
+                locations,
+            )
         }
-    } else if let Some(locations) = &mut locations {
-        preprocess::preprocess_mod_with_locations(
-            &mut ast,
-            &source_file,
-            opts.optimize,
-            future_annotations,
-            false,
-            locations,
-        )
     } else {
-        preprocess::preprocess_mod(
+        preprocess::preprocess_parser_input_with_generated_locations(
             &mut ast,
             &source_file,
             opts.optimize,
             future_annotations,
-            false,
-        );
-        Ok(())
+            single,
+            locations.insert(AstLocations::default()),
+        )
     };
     location_error.map_err(|error| CodegenError {
         error: CodegenErrorType::AstLocation(error),
@@ -12771,8 +12752,24 @@ impl<'warnings> Compiler<'warnings> {
         for element in fstring_elements {
             match element {
                 ast::InterpolatedStringElement::Literal(string) => {
-                    let value =
-                        interpolated_string_literal_value(&self.source_file, string, flags.into());
+                    let value = self
+                        .ast_locations
+                        .as_ref()
+                        .filter(|_| string.range.is_empty())
+                        .and_then(|locations| {
+                            locations.wtf8_constant(string.node_index.load().as_u32()?)
+                        })
+                        .and_then(|constant| match constant {
+                            ConstantData::Str { value } => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            interpolated_string_literal_value(
+                                &self.source_file,
+                                string,
+                                flags.into(),
+                            )
+                        });
                     // CPython drops decoded empty token parts before folding literals.
                     if value.is_empty() {
                         continue;
@@ -20531,15 +20528,20 @@ def f(self, pid):
     }
 
     #[test]
-    fn percent_format_leaves_surrogates_to_the_runtime_formatter() {
-        let code = compile_exec("def f(value):\n    return '\\ud800%%:%s' % (value,)\n");
+    fn percent_format_preserves_surrogates_in_generated_literal() {
+        let source = "def f(value):\n    return '\\ud800%%:%s' % (value,)\n";
+        let parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let code = compile_top(parsed, source_file, Mode::Exec, CompileOpts::default()).unwrap();
         let f = find_code(&code, "f").expect("missing function code");
         assert!(f.constants.iter().any(|constant| {
             matches!(constant, ConstantData::Str { value }
-                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 37, 58, 37, 115]))
+                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 58]))
         }));
         assert!(
-            f.instructions
+            !f.instructions
                 .iter()
                 .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
         );
