@@ -1138,6 +1138,14 @@ jobs:
         test_class
         test_genericpath
         test_grammar
+        test_syntax
+        test_patma
+        test_ast
+        test_compile
+        test_unparse
+        test_type_comments
+        test_symtable
+        test_dis
         test_fstring
         test_array
         test_bool
