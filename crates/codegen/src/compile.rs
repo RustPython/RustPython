@@ -30704,6 +30704,24 @@ def f():
     }
 
     #[test]
+    fn complex_power_nan_results_fold_like_cpython() {
+        for expression in ["(1e309 - 1e309) ** 1j", "(1e309 - 1e309) ** (2 + 3j)"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold to a complex NaN"
+            );
+            assert!(code.constants.iter().any(|constant| matches!(
+                constant,
+                ConstantData::Complex { value } if value.re.is_nan() && value.im.is_nan()
+            )));
+        }
+    }
+
+    #[test]
     fn complex_power_exception_constants_do_not_fold() {
         for expression in ["0j ** (3 - 2j)", "0j ** -101", "(1e200 + 1j) ** 5"] {
             let code = compile_exec(&format!("value = {expression}\n"));
