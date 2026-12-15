@@ -1212,6 +1212,12 @@ jobs:
         test_genexps
         test_types
         test_typechecks
+        test_collections
+        test_dataclasses
+        test_descr
+        test_enum
+        test_inspect
+        test_typing
         test_richcmp
         test_int_literal
         test_unpack
