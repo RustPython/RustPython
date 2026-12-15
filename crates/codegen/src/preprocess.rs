@@ -249,7 +249,7 @@ pub(crate) fn future_alias_flags(
     name: &str,
 ) -> Result<bytecode::CodeFlags, FutureFeatureErrorKind> {
     let feature = name
-        .try_into()
+        .parse()
         .map_err(FutureFeatureErrorKind::InvalidFeature)?;
     Ok(match feature {
         FutureFeature::Braces => return Err(FutureFeatureErrorKind::InvalidBraces),

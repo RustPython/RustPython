@@ -451,10 +451,7 @@ mod _io {
             let pos = self.cursor.position().to_usize()?;
             let avail_slice = self.cursor.get_ref().get(pos..)?;
             // if we don't specify the number of bytes, or it's too big, give the whole rest of the slice
-            let n = bytes.map_or_else(
-                || avail_slice.len(),
-                |n| core::cmp::min(n, avail_slice.len()),
-            );
+            let n = bytes.map_or(avail_slice.len(), |n| core::cmp::min(n, avail_slice.len()));
             let b = avail_slice[..n].to_vec();
             self.cursor.set_position((pos + n) as u64);
             Some(b)

@@ -846,16 +846,13 @@ mod mmap {
             end: Option<isize>,
         ) -> (usize, usize) {
             let size = self.__len__();
-            let start = start.map_or_else(
-                || initial_pos,
-                |start| {
-                    if start < 0 {
-                        start.saturated_at(size)
-                    } else {
-                        start as usize
-                    }
-                },
-            );
+            let start = start.map_or(initial_pos, |start| {
+                if start < 0 {
+                    start.saturated_at(size)
+                } else {
+                    start as usize
+                }
+            });
             let end = end.map_or_else(|| initial_size.min(size), |end| end.saturated_at(size));
             (start, end)
         }

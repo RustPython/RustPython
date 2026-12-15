@@ -1986,8 +1986,8 @@ mod _pyexpat {
                             let declarations: Vec<_> = namespace
                                 .iter()
                                 .filter(|(prefix, uri)| {
-                                    previous.map_or_else(
-                                        || {
+                                    previous.map_or(
+                                        {
                                             !matches!(
                                                 (*prefix, *uri),
                                                 ("", "")
