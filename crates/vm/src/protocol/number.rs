@@ -769,12 +769,6 @@ pub fn handle_bytes_to_int_err(
         BytesToIntError::InvalidBase => {
             vm.new_value_error("int() base must be >= 2 and <= 36, or 0")
         }
-        BytesToIntError::DigitLimit { got, limit } => {
-            let msg = format!(
-                "Exceeds the limit ({limit} digits) for integer string conversion: \
-value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
-            );
-            vm.new_value_error(msg)
-        }
+        BytesToIntError::DigitLimit { got, limit } => int::str_digit_limit_error(got, limit, vm),
     }
 }

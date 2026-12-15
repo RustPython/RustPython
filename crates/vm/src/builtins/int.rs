@@ -2,7 +2,7 @@ use super::{PyByteArray, PyBytes, PyStr, PyType, PyTypeRef, float};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
     TryFromBorrowedObject, VirtualMachine,
-    builtins::PyUtf8StrRef,
+    builtins::{PyBaseExceptionRef, PyUtf8StrRef},
     byte::bytes_from_object,
     class::{PyClassDef, PyClassImpl},
     common::{
@@ -876,7 +876,30 @@ pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> Py
     Ok(())
 }
 
+pub(crate) fn str_digit_limit_error(
+    got: usize,
+    limit: usize,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    let msg = format!(
+        "Exceeds the limit ({limit} digits) for integer string conversion: \
+         value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    vm.new_value_error(msg)
+}
+
 impl PyInt {
+    /// Check the decimal digit count of a literal already validated by a scanner.
+    /// The count excludes a sign and any separators.
+    #[inline]
+    pub fn check_str_digit_limit(digits: usize, vm: &VirtualMachine) -> PyResult<()> {
+        let limit = vm.state.int_max_str_digits.load();
+        if limit != 0 && digits > limit {
+            return Err(str_digit_limit_error(digits, limit, vm));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         check_int_to_str_digits(zelf.as_bigint(), vm)?;
