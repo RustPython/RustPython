@@ -4924,9 +4924,8 @@ fn eval_const_complex_binop(
         BinOp::Power => {
             let (re, im) =
                 rustpython_literal::complex::power((left.re, left.im), (right.re, right.im))?;
-            // Keep nonfinite powers at runtime, where floating-point errors
-            // are handled; successful finite results may be folded.
-            if !re.is_finite() || !im.is_finite() {
+            // Like complex_pow, reject overflow but keep valid NaN results.
+            if re.is_infinite() || im.is_infinite() {
                 return None;
             }
             Complex::new(re, im)
