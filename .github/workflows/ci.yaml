@@ -1177,6 +1177,7 @@ jobs:
         test_fractions
         test_html
         test_ipaddress
+        test_json
         test_keyword
         test_numeric_tower
         test_pprint
@@ -1184,7 +1185,10 @@ jobs:
         test_textwrap
         test_urlparse
         test_hmac
+        test_re
         test_random
+        test_shlex
+        test_string
         test_stringprep
         test_weakref
         test_reprlib
@@ -1193,6 +1197,7 @@ jobs:
         test_augassign
         test_keywordonlyarg
         test_positional_only_arg
+        test_named_expressions
         test_scope
         test_super
         test_property
