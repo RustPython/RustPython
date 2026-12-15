@@ -120,7 +120,7 @@ pub(crate) fn is_borrowed_ctypes_buffer(_obj: &crate::PyObject) -> bool {
 /// 1. Create module from def and add to sys.modules
 /// 2. Call exec slot (can safely import other modules without circular import issues)
 pub fn builtin_module_defs(ctx: &Context) -> Vec<&'static PyModuleDef> {
-    vec![
+    let before_interpreters = [
         _abc::module_def(ctx),
         _types::module_def(ctx),
         #[cfg(feature = "ast")]
@@ -175,20 +175,44 @@ pub fn builtin_module_defs(ctx: &Context) -> Vec<&'static PyModuleDef> {
         _sysconfig::_missing_stdlib_info::module_def(ctx),
         #[cfg(feature = "threading")]
         _thread::module_def(ctx),
-        _interpchannels::module_def(ctx),
-        _interpqueues::module_def(ctx),
-        _interpreters::module_def(ctx),
-        time::module_def(ctx),
-        _typing::module_def(ctx),
-        _warnings::module_def(ctx),
-        _weakref::module_def(ctx),
+    ];
+    // CPython does not register these modules on WASI. In particular,
+    // concurrent.futures uses importability to expose InterpreterPoolExecutor.
+    // The VM still shares their internal types and helpers on this target.
+    type ModuleDefFn = fn(&Context) -> &'static PyModuleDef;
+    let interpreter_modules: &[ModuleDefFn] = if cfg!(target_os = "wasi") {
+        &[]
+    } else {
+        &[
+            _interpchannels::module_def,
+            _interpqueues::module_def,
+            _interpreters::module_def,
+        ]
+    };
+    let after_interpreters: &[ModuleDefFn] = &[
+        time::module_def,
+        _typing::module_def,
+        _warnings::module_def,
+        _weakref::module_def,
         #[cfg(all(feature = "host_env", windows))]
-        winapi::module_def(ctx),
+        winapi::module_def,
         #[cfg(all(feature = "host_env", windows))]
-        winreg::module_def(ctx),
+        winreg::module_def,
         #[cfg(all(feature = "host_env", windows))]
-        winsound::module_def(ctx),
+        winsound::module_def,
         #[cfg(all(feature = "host_env", windows))]
-        _wmi::module_def(ctx),
-    ]
+        _wmi::module_def,
+    ];
+    let mut defs = Vec::with_capacity(
+        before_interpreters.len() + interpreter_modules.len() + after_interpreters.len(),
+    );
+    defs.extend(before_interpreters);
+    defs.extend(
+        interpreter_modules
+            .iter()
+            .chain(after_interpreters)
+            .copied()
+            .map(|def| def(ctx)),
+    );
+    defs
 }
