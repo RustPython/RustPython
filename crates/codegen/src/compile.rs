@@ -265,6 +265,14 @@ impl FromStr for FutureFeature {
     }
 }
 
+impl TryFrom<&str> for FutureFeature {
+    type Error = String;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        name.parse()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ComprehensionSymbolSource {
     Child,
@@ -13350,6 +13358,21 @@ mod tests {
         SourceFileBuilder,
         bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
+
+    #[test]
+    fn future_feature_try_from_retains_public_contract() {
+        fn convert<'a, T: TryFrom<&'a str, Error = String>>(name: &'a str) -> Result<T, String> {
+            T::try_from(name)
+        }
+
+        assert_eq!(convert("barry_as_FLUFL"), Ok(FutureFeature::BarryAsFLUFL));
+        assert_eq!(convert("braces"), Ok(FutureFeature::Braces));
+        assert_eq!(
+            convert::<FutureFeature>("not_a_feature"),
+            Err("not_a_feature".to_owned())
+        );
+        assert_eq!("annotations".parse(), Ok(FutureFeature::Annotations));
+    }
 
     #[test]
     fn future_import_placement_uses_explicit_ast_coordinates() {
