@@ -827,9 +827,13 @@ impl VirtualMachine {
         // A program that never imported threading has no such threads, and
         // importing it here would run Python code the program did not ask for.
         #[cfg(feature = "threading")]
+        let shutdown_called = core::cell::Cell::new(false);
+        #[cfg(feature = "threading")]
         let threading_shutdown = || {
-            if let Ok(modules) = vm.sys_module.get_attr("modules", vm)
-                && let Ok(threading) = modules.get_item("threading", vm)
+            // A second call would rerun the threading atexit callbacks in a
+            // subinterpreter.
+            if !shutdown_called.get()
+                && let Ok(threading) = vm.sys_modules().get_item("threading", vm)
                 // Another thread may still be running the module's first import,
                 // and `_shutdown` is defined only once that finishes.
                 && crate::import::import_ensure_initialized(
@@ -839,13 +843,15 @@ impl VirtualMachine {
                 )
                 .is_ok()
                 && let Ok(shutdown) = threading.get_attr("_shutdown", vm)
-                && let Err(e) = shutdown.call((), vm)
             {
-                vm.run_unraisable(
-                    e,
-                    Some("Exception ignored in threading shutdown".to_owned()),
-                    threading,
-                );
+                shutdown_called.set(true);
+                if let Err(e) = shutdown.call((), vm) {
+                    vm.run_unraisable(
+                        e,
+                        Some("Exception ignored in threading shutdown".to_owned()),
+                        threading,
+                    );
+                }
             }
         };
         #[cfg(feature = "threading")]

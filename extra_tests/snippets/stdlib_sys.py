@@ -775,6 +775,47 @@ atexit.register(callback)
 )
 assert proc.stdout == "joined\n", proc.stdout
 
+# Shutdown finds threading in the interpreter's own module registry, so an idle
+# executor's worker is still woken after sys.modules is rebound.
+proc = subprocess.run(
+    [
+        sys.executable,
+        "-S",
+        "-c",
+        """
+import concurrent.futures, sys
+
+executor = concurrent.futures.ThreadPoolExecutor(1)
+executor.submit(print, "ran").result()
+sys.modules = {}
+""",
+    ],
+    stdout=subprocess.PIPE,
+    universal_newlines=True,
+    timeout=60,
+)
+assert proc.stdout == "ran\n", proc.stdout
+
+# A subinterpreter's threading atexit callbacks run once.
+proc = subprocess.run(
+    [
+        sys.executable,
+        "-S",
+        "-c",
+        """
+from concurrent import interpreters
+
+interp = interpreters.create()
+interp.exec("import threading; threading._register_atexit(print, 'callback')")
+interp.close()
+""",
+    ],
+    stdout=subprocess.PIPE,
+    universal_newlines=True,
+    timeout=60,
+)
+assert proc.stdout == "callback\n", proc.stdout
+
 
 # Legacy profiling excludes constructors and callable instances, and binds a
 # method descriptor independently for each event (legacy_tracing.c).
