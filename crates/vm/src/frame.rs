@@ -4390,7 +4390,9 @@ impl ExecutingFrame<'_> {
         let exception = {
             let mon_events = vm.state.monitoring_events.load();
             let exception = if mon_events & MonitoringEvent::PyThrow.mask() != 0 {
-                let offset = idx as u32 * 2;
+                // CPython reports the continuation instruction, not the
+                // preceding YIELD_VALUE used for the traceback and RAISE.
+                let offset = self.lasti() * 2;
                 let exc_obj: PyObjectRef = exception.clone().into();
                 match monitoring::fire_py_throw(vm, self.code, offset, &exc_obj) {
                     Ok(()) => exception,
