@@ -945,6 +945,9 @@ impl Py<PyDict> {
         default: OptionalArg<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
+        if self.is_empty() {
+            return default.ok_or_else(|| vm.new_key_error(key));
+        }
         let hash = PyDict::hash_or_unhashable(&*key, vm)?;
         match self.entries.pop(vm, &*key, hash)? {
             Some(value) => Ok(value),
