@@ -504,7 +504,12 @@ impl VirtualMachine {
             return;
         }
         let source = self.ctx.new_str(source);
-        let lines = source.splitlines(crate::anystr::SplitLinesArgs { keepends: true }, self);
+        let lines = source.splitlines(
+            crate::anystr::SplitLinesArgs {
+                keepends: crate::function::ArgIntoBool::TRUE,
+            },
+            self,
+        );
         let Ok(lineno) = exc
             .as_object()
             .get_attr("lineno", self)

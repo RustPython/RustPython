@@ -6,6 +6,7 @@ use crate::{
         PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
     },
     convert::TryFromObject,
+    function::ArgIntoBool,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rustpython_common::lock::OnceCell;
@@ -255,7 +256,12 @@ pub(crate) fn get_source_line(
     let Some(source_str) = source.downcast_ref::<PyStr>() else {
         return Err(vm.new_type_error(format!("expected str, not {}", source.class().name())));
     };
-    let lines = source_str.splitlines(SplitLinesArgs { keepends: false }, vm);
+    let lines = source_str.splitlines(
+        SplitLinesArgs {
+            keepends: ArgIntoBool::FALSE,
+        },
+        vm,
+    );
     Ok(lineno
         .checked_sub(1)
         .and_then(|index| lines.get(index))

@@ -742,6 +742,9 @@ assert bytearray(b"ab c\n\nde fg\rkl\r\n").splitlines(keepends=True) == [
 ]
 assert bytearray(b"").splitlines() == []
 assert bytearray(b"One line\n").splitlines() == [b"One line"]
+assert bytearray(b"a\nb").splitlines(None) == [b"a", b"b"]
+assert bytearray(b"a\nb").splitlines("x") == [b"a\n", b"b"]
+assert bytearray(b"a\nb").splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 
