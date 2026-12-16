@@ -10,7 +10,7 @@ use crate::{
     class::{PyClassDef, PyClassImpl},
     function::{FuncArgs, PySetterValue},
     object::PyAtomicRef,
-    types::{Callable, Constructor, GetDescriptor, Initializer},
+    types::{Callable, Constructor, GetDescriptor},
 };
 
 #[pyclass(module = false, name = "staticmethod", traverse)]
@@ -86,19 +86,13 @@ impl PyStaticMethod {
     }
 }
 
-impl Initializer for PyStaticMethod {
-    type Args = StaticMethodArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(with(Callable, GetDescriptor, Constructor), flags(BASETYPE, HAS_DICT))]
+impl Py<PyStaticMethod> {
+    #[pymethod]
+    fn __init__(zelf: &Self, args: StaticMethodArgs, vm: &VirtualMachine) -> PyResult<()> {
         descriptor_set_callable(zelf.as_object(), &zelf.callable, args.function, vm)
     }
-}
 
-#[pyclass(
-    with(Callable, GetDescriptor, Constructor, Initializer),
-    flags(BASETYPE, HAS_DICT)
-)]
-impl Py<PyStaticMethod> {
     #[pymethod]
     #[inline]
     fn __repr__(
