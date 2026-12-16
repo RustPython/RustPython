@@ -1375,12 +1375,15 @@ pub(super) mod sys_monitoring {
     #[pyattr]
     const OPTIMIZER_ID: u8 = 5;
 
-    #[pyattr(once, name = "DISABLE")]
+    // These accessors already cache in the current interpreter. A static
+    // pyattr cache would publish the first interpreter's objects in every
+    // sys.monitoring module, while event dispatch uses the current VM's.
+    #[pyattr(name = "DISABLE")]
     fn disable(vm: &VirtualMachine) -> PyObjectRef {
         super::get_disable(vm)
     }
 
-    #[pyattr(once, name = "MISSING")]
+    #[pyattr(name = "MISSING")]
     fn missing(vm: &VirtualMachine) -> PyObjectRef {
         super::get_missing(vm)
     }
