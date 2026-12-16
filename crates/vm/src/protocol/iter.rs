@@ -76,8 +76,8 @@ impl PyIter<PyObjectRef> {
     }
 
     /// [`Self::into_iter`] for a caller that fills a sized container from the
-    /// iterator, the way `PySequence_Fast()` does. It asks how much room that
-    /// takes and answers with whatever asking raised.
+    /// iterator. It asks how much room that takes and answers with whatever
+    /// asking raised.
     pub fn into_iter_sized<U>(
         self,
         vm: &VirtualMachine,

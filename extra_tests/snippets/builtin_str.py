@@ -320,6 +320,19 @@ def join_broken_iterable():
 with assert_raises(RuntimeError):
     "-".join(join_broken_iterable())
 
+
+class JoinListIterator(list):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinIterable:
+    def __iter__(self):
+        return JoinListIterator(["a", "b"])
+
+
+assert "-".join(JoinIterable()) == "a-b"
+
 assert "HALLO".isupper()
 assert not "123".isupper()
 assert not "123".islower()
