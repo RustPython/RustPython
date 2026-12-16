@@ -113,9 +113,13 @@ assert d[8:1:-2] == b"igec"
 
 assert bytes(b"1a23").isalnum()
 assert not bytes(b"1%a23").isalnum()
+assert not bytes(b"\xea").isalnum()
+assert not bytes(b"a\xb2").isalnum()
 
 assert bytes(b"abc").isalpha()
 assert not bytes(b"abc1").isalpha()
+assert not bytes(b"\xb5").isalpha()
+assert not bytes(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytes(b'xyz').isascii()

@@ -637,15 +637,11 @@ impl PyBytesInner {
     }
 
     pub fn isalnum(&self) -> bool {
-        !self.elements.is_empty()
-            && self
-                .elements
-                .iter()
-                .all(|x| char::from(*x).is_alphanumeric())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphanumeric())
     }
 
     pub fn isalpha(&self) -> bool {
-        !self.elements.is_empty() && self.elements.iter().all(|x| char::from(*x).is_alphabetic())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphabetic())
     }
 
     pub fn isascii(&self) -> bool {

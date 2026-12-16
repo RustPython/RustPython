@@ -146,9 +146,13 @@ assert d[8:1:-2] == bytearray(b"igec")
 
 assert bytearray(b"1a23").isalnum()
 assert not bytearray(b"1%a23").isalnum()
+assert not bytearray(b"\xea").isalnum()
+assert not bytearray(b"a\xb2").isalnum()
 
 assert bytearray(b"abc").isalpha()
 assert not bytearray(b"abc1").isalpha()
+assert not bytearray(b"\xb5").isalpha()
+assert not bytearray(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytearray(b'xyz').isascii()
