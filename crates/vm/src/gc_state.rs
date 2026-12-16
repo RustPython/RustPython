@@ -23,6 +23,15 @@ fn elapsed_secs(
     }
 }
 
+fn write_gc_debug(args: core::fmt::Arguments<'_>) {
+    if crate::vm::thread::current_vm_is_set() {
+        crate::vm::thread::with_current_vm(|vm| vm.write_stderr_fmt(format_args!("{args}\n")));
+    } else {
+        #[cfg(not(native_host_io))]
+        eprintln!("{args}");
+    }
+}
+
 bitflags::bitflags! {
     /// GC debug flags (see Include/internal/pycore_gc.h)
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -394,12 +403,12 @@ impl GcState {
                 // Object claims to be in this generation but wasn't found in the list.
                 // This indicates a bug: the object was already removed from the list
                 // without updating gc_generation, or was never inserted.
-                eprintln!(
+                write_gc_debug(format_args!(
                     "GC WARNING: untrack_object failed to remove obj={obj:p} from gen={obj_gen}, \
                      tracked={}, gc_gen={}",
                     obj_ref.is_gc_tracked(),
                     obj_ref.gc_generation()
-                );
+                ));
             }
             return;
         }
@@ -672,7 +681,9 @@ impl GcState {
         let candidates = candidate_ptrs.len();
 
         if debug.contains(GcDebugFlags::STATS) {
-            eprintln!("gc: collecting {candidates} objects from generations 0..={generation}");
+            write_gc_debug(format_args!(
+                "gc: collecting {candidates} objects from generations 0..={generation}"
+            ));
         }
 
         // Step 3: Subtract internal references
@@ -786,11 +797,11 @@ impl GcState {
         }
 
         if debug.contains(GcDebugFlags::STATS) {
-            eprintln!(
+            write_gc_debug(format_args!(
                 "gc: {} reachable, {} unreachable",
                 reachable.len(),
                 unreachable.len()
-            );
+            ));
         }
 
         // Create strong references while read locks are still held.
@@ -939,11 +950,11 @@ impl GcState {
             });
 
         if debug.contains(GcDebugFlags::STATS) {
-            eprintln!(
+            write_gc_debug(format_args!(
                 "gc: {} resurrected, {} truly dead",
                 resurrected.len(),
                 truly_dead.len()
-            );
+            ));
         }
 
         // Compute collected count (exclude instance dicts in truly_dead)
@@ -978,11 +989,11 @@ impl GcState {
 
         if debug.contains(GcDebugFlags::COLLECTABLE) {
             for obj in &truly_dead {
-                eprintln!(
+                write_gc_debug(format_args!(
                     "gc: collectable <{} {:p}>",
                     obj.class().name(),
                     obj.as_ref()
-                );
+                ));
             }
         }
 

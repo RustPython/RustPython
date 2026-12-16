@@ -27,9 +27,16 @@ impl HostIo {
     }
 
     fn close(&self, key: DescriptorKey) -> io::Result<()> {
-        let detached = self.0.lock().take_key(key).map_err(native_error)?;
-        drop(detached);
-        Ok(())
+        let mut table = self.0.lock();
+        match table.pin_key(key) {
+            Ok(handle) if handle.prestat().is_ok() => Ok(()),
+            Ok(_) => {
+                let detached = table.take_key(key).map_err(native_error)?;
+                drop(detached);
+                Ok(())
+            }
+            Err(code) => Err(native_error(code)),
+        }
     }
 
     pub(crate) fn write_stderr(&self, vm: &VirtualMachine, args: core::fmt::Arguments<'_>) {

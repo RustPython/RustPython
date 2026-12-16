@@ -524,4 +524,182 @@ else: raise AssertionError('interpreter inherited grants')
         write.join().unwrap();
         assert!(completed.unwrap());
     }
+
+    const GC_DEBUG_SOURCE: &str = r#"
+import gc
+gc.disable()
+gc.set_debug(gc.DEBUG_STATS | gc.DEBUG_COLLECTABLE)
+class GcHostIoProbe:
+    pass
+left = GcHostIoProbe()
+right = GcHostIoProbe()
+left.peer = right
+right.peer = left
+del left, right
+assert gc.collect() >= 2
+gc.set_debug(0)
+"#;
+
+    #[test]
+    fn gc_debug_writes_to_granted_stderr() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            rustpython_host_env::os::temp_dir().join(format!("native-host-io-gc-stderr-{unique}"));
+        rustpython_host_env::fs::create_dir_all(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let diagnostics = path.join("diagnostics");
+        let mut table = rustpython_wasi_host::Table::default();
+        table
+            .lend_stdio(
+                rustpython_wasi_host::Stdio::Err,
+                rustpython_host_env::fs::create(&diagnostics).unwrap(),
+            )
+            .unwrap();
+        let interp = Interpreter::builder(Default::default())
+            .host_io(table)
+            .build();
+        run(&interp, GC_DEBUG_SOURCE);
+        let diagnostic_output = rustpython_host_env::fs::read_to_string(diagnostics).unwrap();
+        assert!(
+            diagnostic_output.contains("gc: collecting"),
+            "{diagnostic_output}"
+        );
+        assert!(
+            diagnostic_output.contains("gc: collectable <GcHostIoProbe"),
+            "{diagnostic_output}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gc_debug_without_stderr_grant_skips_process_stderr() {
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [-1; 2];
+        // SAFETY: pipe writes two descriptors to the supplied array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: STDERR_FILENO is a live descriptor in this process.
+        let old = unsafe { libc::dup(libc::STDERR_FILENO) };
+        assert!(old >= 0);
+        assert_eq!(
+            // SAFETY: fds[1] is the pipe write end; STDERR_FILENO is replaced for this test.
+            unsafe { libc::dup2(fds[1], libc::STDERR_FILENO) },
+            libc::STDERR_FILENO
+        );
+        unsafe { libc::close(fds[1]) };
+        struct Restore(i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: self.0 is the descriptor dup'd from stderr at install.
+                unsafe {
+                    libc::dup2(self.0, libc::STDERR_FILENO);
+                    libc::close(self.0);
+                }
+            }
+        }
+        // SAFETY: a successful pipe call transfers ownership of the read end.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let restore = Restore(old);
+        run(
+            &Interpreter::without_stdlib(Default::default()),
+            GC_DEBUG_SOURCE,
+        );
+        let _ = std::io::stderr().flush();
+        drop(restore);
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).unwrap();
+        let captured = String::from_utf8_lossy(&captured);
+        assert!(
+            !captured.contains("gc:"),
+            "gc debug reached process stderr: {captured}"
+        );
+        assert!(
+            !captured.contains("GcHostIoProbe"),
+            "gc debug reached process stderr: {captured}"
+        );
+    }
+
+    #[test]
+    fn fileio_cannot_drop_preopen_directory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let host =
+            rustpython_host_env::os::temp_dir().join(format!("native-host-io-preopen-{unique}"));
+        let safe = host.join("safe");
+        rustpython_host_env::fs::create_dir_all(&safe).unwrap();
+        let protected = safe.join("file");
+        {
+            use std::io::Write;
+            rustpython_host_env::fs::create(&protected)
+                .unwrap()
+                .write_all(b"keep")
+                .unwrap();
+        }
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(host.clone());
+        let table = rustpython_wasi_host::Table::with_preopens([
+            rustpython_wasi_host::Preopen {
+                host,
+                guest: b"/".to_vec(),
+                write: true,
+            },
+            rustpython_wasi_host::Preopen {
+                host: safe,
+                guest: b"/safe".to_vec(),
+                write: false,
+            },
+        ])
+        .unwrap();
+        let interp = Interpreter::builder(Default::default())
+            .host_io(table)
+            .build();
+        run(
+            &interp,
+            r#"
+import _io
+f = _io.FileIO.__new__(_io.FileIO)
+try:
+    f.__init__('ignored', 'rb', opener=lambda *_: 4)
+except IsADirectoryError:
+    pass
+else:
+    raise AssertionError('opener preopen directory accepted')
+f.close()
+direct = _io.FileIO.__new__(_io.FileIO)
+try:
+    direct.__init__(4, 'rb')
+except IsADirectoryError:
+    pass
+else:
+    raise AssertionError('FileIO preopen directory accepted')
+direct.close()
+try:
+    _io.FileIO('/safe/file', 'wb')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('read-only preopen lost')
+with _io.FileIO('/safe/file', 'rb') as reader:
+    assert reader.read() == b'keep'
+"#,
+        );
+        assert_eq!(rustpython_host_env::fs::read(protected).unwrap(), b"keep");
+    }
 }
