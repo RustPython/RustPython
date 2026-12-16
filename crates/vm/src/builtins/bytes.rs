@@ -1,8 +1,5 @@
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
-use super::{
-    PyDictRef, PyGenericAlias, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
-    iter::builtins_iter,
-};
+use super::{PyGenericAlias, PyStrRef, PyTupleRef, PyType, PyTypeRef, iter::builtins_iter};
 use crate::common::lock::LazyLock;
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
@@ -299,25 +296,6 @@ impl Py<PyBytes> {
     fn __mod__(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytes> {
         let formatted = self.payload.inner.cformat(values, vm)?;
         Ok(formatted.into())
-    }
-
-    #[pymethod]
-    fn __reduce_ex__(
-        &self,
-        _protocol: usize,
-        vm: &VirtualMachine,
-    ) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        self.__reduce__(vm)
-    }
-
-    #[pymethod]
-    fn __reduce__(&self, vm: &VirtualMachine) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        let bytes = PyBytes::from(self.as_bytes().to_vec()).to_pyobject(vm);
-        (
-            self.class().to_owned(),
-            PyTuple::new_ref(vec![bytes], &vm.ctx),
-            self.as_object().dict(),
-        )
     }
 
     #[pymethod]
