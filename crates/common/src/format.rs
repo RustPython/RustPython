@@ -1523,24 +1523,20 @@ pub struct FieldName {
     pub parts: Vec<FieldNamePart>,
 }
 
-fn parse_usize(s: &Wtf8) -> Option<usize> {
-    s.as_str().ok().and_then(|s| s.parse().ok())
-}
-
 fn parse_field_index(text: &Wtf8) -> Result<Option<usize>, FormatParseError> {
-    if let Some(index) = parse_usize(text) {
-        if index > isize::MAX as usize {
-            return Err(FormatParseError::TooManyDecimalDigits);
-        }
-        Ok(Some(index))
-    } else if text
-        .as_str()
-        .is_ok_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
-    {
-        Err(FormatParseError::TooManyDecimalDigits)
-    } else {
-        Ok(None)
+    // CPython reads the index with Py_UNICODE_TODECIMAL(): any Unicode decimal
+    // digit counts, but a sign or space makes the whole index a string key.
+    let mut index = 0isize;
+    for ch in text.code_points() {
+        let Some(digit) = ch.to_char().and_then(char_to_decimal) else {
+            return Ok(None);
+        };
+        index = index
+            .checked_mul(10)
+            .and_then(|index| index.checked_add(isize::from(digit)))
+            .ok_or(FormatParseError::TooManyDecimalDigits)?;
     }
+    Ok(Some(index as usize))
 }
 
 impl FieldName {
@@ -2598,6 +2594,34 @@ mod tests {
         assert_eq!(
             parse("key[0]after"),
             Err(FormatParseError::InvalidCharacterAfterRightBracket)
+        );
+    }
+
+    #[test]
+    fn field_index_uses_decimal_digits_only() {
+        let first = |s: &str| FieldName::split(s.into()).unwrap().1.next().unwrap();
+        // A sign or space is not a digit, so CPython treats the index as a
+        // string key instead of a number.
+        for key in ["+1", " 1", "1 ", "-1"] {
+            let name = format!("0[{key}]");
+            assert_eq!(
+                first(&name),
+                Ok(FieldNamePart::StringIndex(key.into())),
+                "{name}"
+            );
+        }
+        // Py_UNICODE_TODECIMAL() accepts any Unicode decimal digit.
+        assert_eq!(first("0[01]"), Ok(FieldNamePart::Index(1)));
+        assert_eq!(first("0[\u{0661}]"), Ok(FieldNamePart::Index(1)));
+        assert_eq!(first("0[\u{0967}\u{0968}]"), Ok(FieldNamePart::Index(12)));
+        // Overflowing Py_ssize_t is an error, not a string key.
+        assert_eq!(
+            first(&format!("0[{}]", isize::MAX)),
+            Ok(FieldNamePart::Index(isize::MAX as usize))
+        );
+        assert_eq!(
+            first(&format!("0[{}]", isize::MAX as usize + 1)),
+            Err(FormatParseError::TooManyDecimalDigits)
         );
     }
 }
