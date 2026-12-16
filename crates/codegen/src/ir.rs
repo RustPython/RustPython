@@ -4996,7 +4996,10 @@ fn slice_bound(value: &ConstantData) -> Option<Option<i64>> {
 }
 
 /// flowgraph.c eval_const_binop subscript slice index adjustment
-fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<usize>> {
+fn adjusted_slice_indices(
+    len: usize,
+    slice: &[ConstantData; 3],
+) -> Option<impl ExactSizeIterator<Item = usize> + Clone> {
     let len = i64::try_from(len).ok()?;
     let start = slice_bound(&slice[0])?;
     let stop = slice_bound(&slice[1])?;
@@ -5027,34 +5030,17 @@ fn adjusted_slice_indices(len: usize, slice: &[ConstantData; 3]) -> Option<Vec<u
     let start = adjust(start, if step_is_negative { upper } else { lower });
     let stop = adjust(stop, if step_is_negative { lower } else { upper });
 
-    let mut index = i128::from(start);
-    let stop = i128::from(stop);
-    let step = i128::from(step);
-    let slice_len = if step > 0 {
-        if index < stop {
-            usize::try_from((stop - index - 1) / step + 1).ok()?
-        } else {
-            0
-        }
-    } else if index > stop {
-        usize::try_from((index - stop - 1) / -step + 1).ok()?
+    let slice_len = if step_is_negative && stop < start {
+        (start - stop - 1) / -step + 1
+    } else if !step_is_negative && start < stop {
+        (stop - start - 1) / step + 1
     } else {
         0
     };
-    let mut indices = Vec::new();
-    indices.try_reserve_exact(slice_len).ok()?;
-    if step > 0 {
-        while index < stop {
-            indices.push(usize::try_from(index).ok()?);
-            index += step;
-        }
-    } else {
-        while index > stop {
-            indices.push(usize::try_from(index).ok()?);
-            index += step;
-        }
-    }
-    Some(indices)
+    let slice_len = usize::try_from(slice_len).ok()?;
+    // Every ordinal is before the adjusted stop. Its distance from start
+    // and its final index therefore fit in i64 even for the largest step.
+    Some((0..slice_len).map(move |ordinal| (start + ordinal as i64 * step) as usize))
 }
 
 /// flowgraph.c eval_const_binop subscript index adjustment
@@ -5098,7 +5084,7 @@ fn eval_const_subscript(container: &ConstantData, index: &ConstantData) -> Optio
             points.try_reserve_exact(value.code_points().count()).ok()?;
             points.extend(value.code_points());
             let indices = adjusted_slice_indices(points.len(), elements)?;
-            let capacity = indices.iter().try_fold(0usize, |capacity, &index| {
+            let capacity = indices.clone().try_fold(0usize, |capacity, index| {
                 capacity.checked_add(points[index].len_wtf8())
             })?;
             let mut result = Wtf8Buf::new();
@@ -7290,9 +7276,15 @@ mod tests {
             value: BigInt::from(-1),
         };
         let mut slice = [ConstantData::None, ConstantData::None, minus_one.clone()];
-        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![2, 1, 0]));
+        assert_eq!(
+            adjusted_slice_indices(3, &slice).map(Iterator::collect::<Vec<_>>),
+            Some(vec![2, 1, 0])
+        );
         slice[1] = minus_one;
-        assert_eq!(adjusted_slice_indices(3, &slice), Some(vec![]));
+        assert_eq!(
+            adjusted_slice_indices(3, &slice).map(Iterator::collect::<Vec<_>>),
+            Some(vec![])
+        );
     }
 
     #[test]
@@ -7303,8 +7295,34 @@ mod tests {
                 ConstantData::None,
                 ConstantData::Integer { value: step },
             ];
-            assert_eq!(adjusted_slice_indices(2, &slice), Some(vec![1]));
-            assert_eq!(adjusted_slice_indices(0, &slice), Some(vec![]));
+            assert_eq!(
+                adjusted_slice_indices(2, &slice).map(Iterator::collect::<Vec<_>>),
+                Some(vec![1])
+            );
+            assert_eq!(
+                adjusted_slice_indices(0, &slice).map(Iterator::collect::<Vec<_>>),
+                Some(vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn constant_slice_streams_only_bounded_indices() {
+        let Some(len) = usize::try_from(i64::MAX).ok() else {
+            return;
+        };
+        for (step, expected) in [(i64::MAX, 0), (i64::MIN, len - 1)] {
+            let slice = [
+                ConstantData::None,
+                ConstantData::None,
+                ConstantData::Integer {
+                    value: BigInt::from(step),
+                },
+            ];
+            let mut indices = adjusted_slice_indices(len, &slice).unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices.next(), Some(expected));
+            assert_eq!(indices.next(), None);
         }
     }
 
