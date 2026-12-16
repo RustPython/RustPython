@@ -109,9 +109,10 @@ filesystem behavior: non-UTF-8 paths are rejected, `isatty()` is false, and lent
 stdin/stdout/stderr grant read/write rights rather than unrestricted descriptor
 rights. WASI errors are translated to native symbolic errors, with capability
 denial represented by `EACCES`. Python I/O fallback diagnostics use the explicitly
-lent stderr, and are discarded if none was lent. This is an I/O authority boundary,
-not whole-process isolation from CPU/memory exhaustion, trusted native extensions,
-host Rust APIs, or host panic/logging hooks.
+lent stderr, and are discarded if none was lent; GC debug diagnostics follow the
+same lent-stderr rule. This is an I/O authority boundary, not whole-process
+isolation from CPU/memory exhaustion, trusted native extensions, host Rust APIs,
+or host panic/logging hooks.
 
 On `wasm32-unknown-unknown`,
 `host_io` makes the guest import a subset of WASI preview1

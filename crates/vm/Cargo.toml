@@ -104,3 +104,7 @@ jiff = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "host_io_runner"
+required-features = ["compiler", "host_io", "stdio"]

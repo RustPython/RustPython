@@ -329,6 +329,12 @@ jobs:
           cargo check --locked -p rustpython-vm --no-default-features --features compiler,host_io &&
           cargo test --locked -p rustpython-vm --no-default-features --features compiler,host_io,stdio,threading --test host_io
 
+      - name: Check native WASI FileIO contract
+        if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
+        run: |
+          cargo build --locked -p rustpython-vm --no-default-features --features compiler,host_io,stdio --example host_io_runner
+          python3 example_projects/wasm32_without_js/test_wasi_fs.py -v --native target/debug/examples/host_io_runner
+
       - name: sandbox smoke test
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
