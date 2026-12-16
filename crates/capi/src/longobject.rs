@@ -1,4 +1,3 @@
-use crate::object::define_py_check;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use bitflags::bitflags;
@@ -8,9 +7,6 @@ use rustpython_vm::builtins::{PyInt, try_bigint_to_f64, try_f64_to_bigint};
 use rustpython_vm::common::int::bytes_to_int;
 use rustpython_vm::protocol::handle_bytes_to_int_err;
 use rustpython_vm::{AsObject, PyResult, VirtualMachine};
-
-define_py_check!(fn PyLong_Check, types.int_type);
-define_py_check!(exact fn PyLong_CheckExact, types.int_type);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyLong_FromLong(value: c_long) -> *mut PyObject {

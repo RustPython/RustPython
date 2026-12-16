@@ -85,3 +85,8 @@ pub unsafe extern "C" fn PyObject_Realloc(ptr: *mut c_void, new_size: usize) -> 
 pub unsafe extern "C" fn PyObject_Free(ptr: *mut c_void) {
     unsafe { PyMem_Free(ptr) }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_GC_Del(ptr: *mut c_void) {
+    unsafe { PyObject_Free(ptr) }
+}

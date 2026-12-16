@@ -1,6 +1,5 @@
 use crate::PyObject;
 use crate::object::PyTypeObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::{CStrExt, FfiPtrExt};
 use core::ffi::{c_char, c_int};
@@ -8,9 +7,6 @@ use core::fmt::Debug;
 use rustpython_vm::function::{Callee, FuncArgs, HeapMethodDef, ItemDoc, PosArgs, PyMethodFlags};
 use rustpython_vm::types::c_slots::{kwargs_ptr, split_args};
 use rustpython_vm::{AsObject, PyObjectRef, PyRef, PyResult, VirtualMachine};
-
-define_py_check!(fn PyCFunction_Check, types.builtin_function_or_method_type);
-define_py_check!(exact fn PyCFunction_CheckExact, types.builtin_function_or_method_type);
 
 #[repr(C)]
 #[derive(Debug)]

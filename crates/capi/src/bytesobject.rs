@@ -1,11 +1,7 @@
-use crate::object::define_py_check;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use core::ffi::{CStr, VaList, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use rustpython_vm::builtins::PyBytes;
-
-define_py_check!(fn PyBytes_Check, types.bytes_type);
-define_py_check!(exact fn PyBytes_CheckExact, types.bytes_type);
 
 #[unsafe(no_mangle)]
 #[allow(clippy::uninit_vec)]

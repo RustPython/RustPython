@@ -1,12 +1,8 @@
 use crate::PyObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::{CStrExt, FfiPtrExt};
 use rustpython_vm::AsObject;
 use rustpython_vm::builtins::{PyModule, PyStr};
-
-define_py_check!(fn PyModule_Check, types.module_type);
-define_py_check!(exact fn PyModule_CheckExact, types.module_type);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModule_GetNameObject(module: *mut PyObject) -> *mut PyObject {

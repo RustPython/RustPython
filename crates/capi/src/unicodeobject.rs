@@ -1,4 +1,3 @@
-use crate::object::define_py_check;
 use crate::util::{CStrExt, FfiPtrExt};
 use crate::{PyObject, pystate::with_vm};
 use core::ffi::{CStr, c_char, c_int};
@@ -11,9 +10,6 @@ use rustpython_vm::{AsObject, PyObjectRef, PyResult, VirtualMachine};
 pub use writer::*;
 
 mod writer;
-
-define_py_check!(fn PyUnicode_Check, types.str_type);
-define_py_check!(exact fn PyUnicode_CheckExact, types.str_type);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_FromStringAndSize(

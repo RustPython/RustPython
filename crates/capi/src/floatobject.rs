@@ -1,12 +1,8 @@
-use crate::object::define_py_check;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use core::ffi::c_double;
 use rustpython_vm::AsObject;
 use rustpython_vm::builtins::PyFloat;
-
-define_py_check!(fn PyFloat_Check, types.float_type);
-define_py_check!(exact fn PyFloat_CheckExact, types.float_type);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyFloat_FromDouble(value: c_double) -> *mut PyObject {

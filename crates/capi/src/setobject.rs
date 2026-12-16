@@ -1,5 +1,4 @@
 use crate::PyObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::FfiPtrExt;
 use core::ffi::c_int;
@@ -9,9 +8,6 @@ use rustpython_vm::PyPayload;
 use rustpython_vm::TryFromObject;
 use rustpython_vm::builtins::{PyFrozenSet, PySet};
 use rustpython_vm::function::ArgIterable;
-
-define_py_check!(fn PySet_Check, types.set_type);
-define_py_check!(fn PyFrozenSet_Check, types.frozenset_type);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySet_New(iterable: *mut PyObject) -> *mut PyObject {

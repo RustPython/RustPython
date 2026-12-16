@@ -1,5 +1,4 @@
 use crate::PyObject;
-use crate::object::define_py_check;
 use crate::pystate::with_vm;
 use crate::util::FfiPtrExt;
 use core::ffi::c_int;
@@ -8,9 +7,6 @@ use core::slice;
 use rustpython_vm::AsObject;
 use rustpython_vm::builtins::PyTuple;
 use rustpython_vm::sliceable::SliceableSequenceOp;
-
-define_py_check!(fn PyTuple_Check, types.tuple_type);
-define_py_check!(exact fn PyTuple_CheckExact, types.tuple_type);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyTuple_New(len: isize) -> *mut PyObject {

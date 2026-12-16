@@ -349,6 +349,7 @@ PyObject_DelItemString
 PyObject_Dir
 PyObject_Format
 PyObject_Free
+PyObject_GC_Del
 PyObject_GC_IsFinalized
 PyObject_GC_IsTracked
 PyObject_GC_Track
@@ -438,6 +439,7 @@ PyType_FromModuleAndSpec
 PyType_FromSlots
 PyType_FromSpec
 PyType_FromSpecWithBases
+PyType_GenericAlloc
 PyType_GetFlags
 PyType_GetFullyQualifiedName
 PyType_GetModuleName
