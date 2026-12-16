@@ -10,12 +10,16 @@ Inspirational file: https://github.com/python/cpython/blob/main/Python/symtable.
 use crate::{
     IndexMap, IndexSet,
     error::{CodegenError, CodegenErrorType},
+    preprocess::{future_import, leading_future_imports},
+    source_location::{CompilerSourceSpan, node_location, signed_location},
 };
 use alloc::{borrow::Cow, fmt};
 use bitflags::bitflags;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange};
-use rustpython_compiler_core::{PositionEncoding, SourceFile, SourceLocation};
+use rustpython_compiler_core::{
+    AstLocations, OneIndexed, PositionEncoding, SourceFile, SourceLocation, SourceLocationRange,
+};
 
 const DEFAULT_RECURSION_LIMIT: usize = 1000;
 const RECURSION_ERROR: &str = "maximum recursion depth exceeded during compilation";
@@ -187,11 +191,40 @@ impl SymbolTable {
         future_annotations: bool,
         recursion_limit: usize,
     ) -> SymbolTableResult<Self> {
+        let future_end = leading_future_location(&program.body, &source_file, None);
+        let future_annotations = future_annotations
+            || leading_future_imports(&program.body).any(|import| {
+                import
+                    .names
+                    .iter()
+                    .any(|name| name.name.as_str() == "annotations")
+            });
+        Self::scan_program_with_locations(
+            program,
+            source_file,
+            allow_top_level_await,
+            future_annotations,
+            recursion_limit,
+            future_end,
+            None,
+        )
+    }
+
+    pub(crate) fn scan_program_with_locations(
+        program: &ast::ModModule,
+        source_file: SourceFile,
+        allow_top_level_await: bool,
+        future_annotations: bool,
+        recursion_limit: usize,
+        future_location: SourceLocationRange,
+        ast_locations: Option<&AstLocations>,
+    ) -> SymbolTableResult<Self> {
         let mut builder = SymbolTableBuilder::new(source_file);
         builder.allow_top_level_await = allow_top_level_await;
         builder.recursion_limit = recursion_limit;
-        builder.future_annotations = future_annotations
-            || SymbolTableBuilder::future_annotations_from_module_body(program.body.as_ref());
+        builder.future_location = future_location;
+        builder.ast_locations = ast_locations;
+        builder.future_annotations = future_annotations;
         builder.scan_statements(program.body.as_ref())?;
         builder.finish()
     }
@@ -1099,7 +1132,32 @@ struct ActiveScanRegion {
     flags: ScanRegion,
 }
 
-struct SymbolTableBuilder {
+const NO_FUTURE_LOCATION: SourceLocationRange = SourceLocationRange {
+    line: -1,
+    end_line: -1,
+    col: -1,
+    end_col: -1,
+};
+
+pub(crate) fn leading_future_location(
+    body: &[ast::Stmt],
+    source: &SourceFile,
+    locations: Option<&AstLocations>,
+) -> SourceLocationRange {
+    leading_future_imports(body)
+        .last()
+        .map_or(NO_FUTURE_LOCATION, |import| {
+            signed_location(
+                source,
+                CompilerSourceSpan {
+                    range: import.range,
+                    location: locations.and_then(|locations| node_location(locations, import)),
+                },
+            )
+        })
+}
+
+struct SymbolTableBuilder<'a> {
     class_name: Option<Name>,
     // Scope stack.
     tables: Vec<SymbolTable>,
@@ -1117,15 +1175,8 @@ struct SymbolTableBuilder {
     recursion_depth: usize,
     recursion_limit: usize,
     next_block_index: usize,
-    done_with_future_stmts: DoneWithFuture,
-}
-
-/// How far past the point where `from __future__ import` is still accepted the
-/// module body has been scanned.
-enum DoneWithFuture {
-    No,
-    DoneWithDoc,
-    Yes,
+    future_location: SourceLocationRange,
+    ast_locations: Option<&'a AstLocations>,
 }
 
 /// Enum to indicate in what mode an expression
@@ -1140,7 +1191,7 @@ enum ExpressionContext {
     Iter,
 }
 
-impl SymbolTableBuilder {
+impl SymbolTableBuilder<'_> {
     fn new(source_file: SourceFile) -> Self {
         let mut this = Self {
             class_name: None,
@@ -1155,7 +1206,8 @@ impl SymbolTableBuilder {
             recursion_depth: 0,
             recursion_limit: DEFAULT_RECURSION_LIMIT,
             next_block_index: 0,
-            done_with_future_stmts: DoneWithFuture::No,
+            future_location: NO_FUTURE_LOCATION,
+            ast_locations: None,
         };
         this.enter_scope(&"top".into(), CompilerScope::Module, 0);
         this
@@ -1173,36 +1225,6 @@ impl SymbolTableBuilder {
                 | CompilerScope::TypeVariable
                 | CompilerScope::TypeParams
         )
-    }
-
-    fn future_annotations_from_module_body(body: &[ast::Stmt]) -> bool {
-        let mut statements = body.iter();
-        if let Some(ast::Stmt::Expr(ast::StmtExpr { value, .. })) = statements.clone().next()
-            && is_docstring_expr(value)
-        {
-            statements.next();
-        }
-        for statement in statements {
-            match statement {
-                ast::Stmt::ImportFrom(ast::StmtImportFrom {
-                    module,
-                    names,
-                    level,
-                    ..
-                }) if *level == 0
-                    && module.as_ref().map(|id| id.as_str()) == Some("__future__") =>
-                {
-                    if names
-                        .iter()
-                        .any(|future| future.name.as_str() == "annotations")
-                    {
-                        return true;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        false
     }
 
     fn finish(mut self) -> Result<SymbolTable, SymbolTableError> {
@@ -1591,31 +1613,41 @@ impl SymbolTableBuilder {
         result
     }
 
-    /// Reject a `from __future__ import` that no longer opens the module.
-    ///
-    /// Only a docstring and other future statements may come first.
-    // = future_parse
-    fn track_future_statement(&mut self, statement: &ast::Stmt) -> SymbolTableResult {
-        match statement {
-            ast::Stmt::ImportFrom(ast::StmtImportFrom { module, level, .. })
-                if *level == 0 && module.as_ref().map(|id| id.as_str()) == Some("__future__") =>
-            {
-                if matches!(self.done_with_future_stmts, DoneWithFuture::Yes) {
-                    return Err(self.error_ranged(
-                        "from __future__ imports must occur at the beginning of the file"
-                            .to_owned(),
-                        statement.range(),
-                    ));
-                }
-                self.done_with_future_stmts = DoneWithFuture::DoneWithDoc;
-            }
-            ast::Stmt::Expr(ast::StmtExpr { value, .. })
-                if is_docstring_expr(value)
-                    && matches!(self.done_with_future_stmts, DoneWithFuture::No) =>
-            {
-                self.done_with_future_stmts = DoneWithFuture::DoneWithDoc;
-            }
-            _ => self.done_with_future_stmts = DoneWithFuture::Yes,
+    // = check_import_from. Only the leading directives determine the boundary;
+    // this pass compares the actual ASDL source coordinates after visiting aliases.
+    fn check_future_import_location(&self, statement: &ast::Stmt) -> SymbolTableResult {
+        let Some(import) = future_import(statement) else {
+            return Ok(());
+        };
+        let actual = signed_location(
+            &self.source_file,
+            CompilerSourceSpan {
+                range: import.range,
+                location: self
+                    .ast_locations
+                    .and_then(|locations| node_location(locations, import)),
+            },
+        );
+        let future = self.future_location;
+        if actual.line > future.line
+            || (actual.line == future.end_line && actual.col > future.end_col)
+        {
+            let location = |line: i32, column: i32| {
+                let line = OneIndexed::new(usize::try_from(line).ok()?)?;
+                let character_offset = usize::try_from(column)
+                    .ok()
+                    .and_then(|column| OneIndexed::new(column + 1))
+                    .unwrap_or(OneIndexed::MIN);
+                Some(SourceLocation {
+                    line,
+                    character_offset,
+                })
+            };
+            return Err(SymbolTableError {
+                error: "from __future__ imports must occur at the beginning of the file".to_owned(),
+                location: location(actual.line, actual.col),
+                end_location: location(actual.end_line, actual.end_col),
+            });
         }
         Ok(())
     }
@@ -1689,9 +1721,6 @@ impl SymbolTableBuilder {
         let result = (|| {
             use ast::*;
             self.validate_lazy_import(statement)?;
-            if !matches!(statement, Stmt::ImportFrom(_)) {
-                self.track_future_statement(statement)?;
-            }
             match &statement {
                 Stmt::Global(StmtGlobal { names, .. }) => {
                     for name in names {
@@ -1930,9 +1959,7 @@ impl SymbolTableBuilder {
                         self.register_name(&imported_name, SymbolUsage::Imported, alias.range)?;
                     }
                     // symtable_visit_stmt checks placement after visiting aliases.
-                    if matches!(statement, Stmt::ImportFrom(_)) {
-                        self.track_future_statement(statement)?;
-                    }
+                    self.check_future_import_location(statement)?;
                 }
                 Stmt::Return(StmtReturn { value, .. }) => {
                     if let Some(expression) = value {
@@ -3303,17 +3330,6 @@ impl SymbolTableBuilder {
 
         Ok(())
     }
-}
-
-fn is_docstring_expr(expr: &ast::Expr) -> bool {
-    matches!(
-        expr,
-        ast::Expr::StringLiteral(_)
-            | ast::Expr::Constant(ast::ExprConstant {
-                value: ast::ConstantValue::Str(_),
-                ..
-            })
-    )
 }
 
 pub(crate) fn mangle_name<'a>(class_name: Option<&Name>, name: &'a Name) -> Cow<'a, Name> {

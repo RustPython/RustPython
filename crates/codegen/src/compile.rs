@@ -141,19 +141,7 @@ pub type SyntaxWarningHandler<'a> =
     dyn FnMut(SourceLocationRange, String) -> Result<(), CodegenError> + 'a;
 
 fn warning_location(source_file: &SourceFile, span: CompilerSourceSpan) -> SourceLocationRange {
-    if let Some(location) = span.location {
-        return location;
-    }
-    let source = source_file.to_source_code();
-    let start = source.source_location(span.range.start(), PositionEncoding::Utf8);
-    let end = source.source_location(span.range.end(), PositionEncoding::Utf8);
-    let signed = |coordinate: OneIndexed| coordinate.get().to_i32().unwrap_or(i32::MAX);
-    SourceLocationRange {
-        line: signed(start.line),
-        end_line: signed(end.line),
-        col: signed(start.character_offset) - 1,
-        end_col: signed(end.character_offset) - 1,
-    }
+    crate::source_location::signed_location(source_file, span)
 }
 
 fn checked_future_features(
@@ -455,6 +443,14 @@ fn lower_ast<'a>(
         mut locations,
     } = input;
     opts.future_features |= checked_future_features(&ast, &source_file)?;
+    let future_location = match &ast {
+        ast::Mod::Module(module) => Some(crate::symboltable::leading_future_location(
+            &module.body,
+            &source_file,
+            locations.as_ref(),
+        )),
+        ast::Mod::Expression(_) => None,
+    };
     let future_annotations = opts
         .future_features
         .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
@@ -516,7 +512,17 @@ fn lower_ast<'a>(
     compiler.save_nested_seqs = save_nested_seqs;
     match ast {
         ast::Mod::Module(module) => {
-            let symbols = scan_module_symbols(&module, &source_file, &compiler.opts)?;
+            let opts = &compiler.opts;
+            let symbols = SymbolTable::scan_program_with_locations(
+                &module,
+                source_file.clone(),
+                opts.allow_top_level_await,
+                future_annotations,
+                opts.recursion_limit,
+                future_location.expect("module gets a future boundary"),
+                compiler.ast_locations.as_ref(),
+            )
+            .map_err(|error| error.into_codegen_error(source_file.name().to_owned()))?;
             match mode {
                 Mode::Exec | Mode::Eval => compiler.compile_program(&module, symbols)?,
                 Mode::Single => compiler.compile_program_single(&module.body, symbols)?,
@@ -635,9 +641,11 @@ fn scan_expr_symbols(
 fn compile_program_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -663,9 +671,11 @@ pub fn compile_program_single(
 fn compile_program_single_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -690,9 +700,11 @@ pub fn compile_block_expression(
 fn compile_block_expression_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -3559,20 +3571,6 @@ impl<'warnings> Compiler<'warnings> {
         trace!("Compiling {statement:?}");
         let prev_source_range = self.current_source_span;
         self.set_source_node(statement.range(), statement.node_index());
-
-        // `from __future__` still executes that `from` statement at runtime, so the
-        // ImportFrom is compiled down below as well.
-        if let ast::Stmt::ImportFrom(ast::StmtImportFrom {
-            module,
-            names,
-            level,
-            ..
-        }) = &statement
-            && *level == 0
-            && module.as_ref().map(|id| id.as_str()) == Some("__future__")
-        {
-            self.compile_future_features(names)?;
-        }
 
         match &statement {
             ast::Stmt::Import(ast::StmtImport { names, is_lazy, .. }) => {
@@ -11099,21 +11097,6 @@ impl<'warnings> Compiler<'warnings> {
         result
     }
 
-    fn compile_future_features(&mut self, features: &[ast::Alias]) -> Result<(), CodegenError> {
-        for feature in features {
-            let flags = preprocess::future_alias_flags(feature.name.as_str())
-                .map_err(|kind| self.error_ranged(kind.into(), feature.range))?;
-            if flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS) {
-                self.future_annotations = true;
-            }
-            if !flags.is_empty() {
-                self.future_features |= flags;
-                self.current_code_info().flags |= flags;
-            }
-        }
-        Ok(())
-    }
-
     // Low level helper functions:
     /// CPython `_PyCfgBuilder_Addop()`: start a new basic block if the current
     /// one is terminated, then append the instruction to the current block.
@@ -13367,6 +13350,62 @@ mod tests {
         SourceFileBuilder,
         bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
+
+    #[test]
+    fn future_import_placement_uses_explicit_ast_coordinates() {
+        for name in ["annotations", "no_such_feature", "braces"] {
+            let text =
+                format!("from __future__ import division\nx = 0\nfrom __future__ import {name}\n");
+            for (line, col, accepted) in
+                [(1, 0, true), (1, 32, false), (2, 0, false), (3, 0, false)]
+            {
+                let ast = ruff_python_parser::parse(&text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let ast::Stmt::ImportFrom(statement) = &module.body[2] else {
+                    unreachable!();
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line,
+                        end_line: line,
+                        col,
+                        end_col: col + i32::try_from(statement.range.len().to_usize()).unwrap(),
+                    }))
+                    .unwrap();
+                statement.node_index.set(ast::NodeIndex::from(id));
+                let result = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text.as_str()).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                );
+                if accepted {
+                    let code = result.unwrap();
+                    // Only leading directives are validated and affect compiler flags;
+                    // a coordinate-permitted late import is an ordinary import.
+                    assert!(!code.flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.error.to_string(),
+                        "from __future__ imports must occur at the beginning of the file"
+                    );
+                    let location = error.location.unwrap();
+                    assert_eq!(location.line.get(), line as usize);
+                    assert_eq!(location.character_offset.get(), col as usize + 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn anonymous_scope_annotation_placeholder_shares_resume_location() {

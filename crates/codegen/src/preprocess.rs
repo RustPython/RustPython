@@ -276,36 +276,46 @@ pub fn checked_future_features(
     checked_future_features_in_body(&module.body)
 }
 
-pub fn checked_future_features_in_body(
+pub(crate) fn future_import(statement: &ast::Stmt) -> Option<&ast::StmtImportFrom> {
+    match statement {
+        ast::Stmt::ImportFrom(import)
+            if import.level == 0
+                && import
+                    .module
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == "__future__") =>
+        {
+            Some(import)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn leading_future_imports(
     body: &[ast::Stmt],
-) -> Result<bytecode::CodeFlags, FutureFeatureError> {
-    let mut future_features = bytecode::CodeFlags::empty();
+) -> impl Iterator<Item = &ast::StmtImportFrom> {
     let mut statements = body.iter();
     if let Some(ast::Stmt::Expr(ast::StmtExpr { value, .. })) = statements.clone().next()
         && string_literal_expr_value(value).is_some()
     {
         statements.next();
     }
-    for statement in statements {
-        match statement {
-            ast::Stmt::ImportFrom(ast::StmtImportFrom {
-                module,
-                names,
-                level,
-                ..
-            }) if *level == 0 && module.as_ref().map(|id| id.as_str()) == Some("__future__") => {
-                for alias in names {
-                    let flags = future_alias_flags(alias.name.as_str()).map_err(|kind| {
-                        FutureFeatureError {
-                            features: future_features,
-                            range: alias.range,
-                            kind,
-                        }
-                    })?;
-                    future_features |= flags;
-                }
-            }
-            _ => return Ok(future_features),
+    statements.map_while(future_import)
+}
+
+pub fn checked_future_features_in_body(
+    body: &[ast::Stmt],
+) -> Result<bytecode::CodeFlags, FutureFeatureError> {
+    let mut future_features = bytecode::CodeFlags::empty();
+    for import in leading_future_imports(body) {
+        for alias in &import.names {
+            let flags =
+                future_alias_flags(alias.name.as_str()).map_err(|kind| FutureFeatureError {
+                    features: future_features,
+                    range: alias.range,
+                    kind,
+                })?;
+            future_features |= flags;
         }
     }
     Ok(future_features)
