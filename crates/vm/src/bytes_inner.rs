@@ -13,7 +13,6 @@ use crate::{
     common::{borrow::BorrowedValue, hash},
     function::{
         ArgBytesLike, ArgBytesOrStr, ArgIndex, ArgIterable, ArgNulFreeStr, Either, OptionalArg,
-        PyComparisonValue,
     },
     literal::escape::Escape,
     protocol::{BufferFlags, PyBuffer},
@@ -601,24 +600,11 @@ impl PyBytesInner {
         self.elements.is_empty()
     }
 
-    pub fn cmp(
-        &self,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyComparisonValue {
-        // TODO: bytes can compare with any object implemented buffer protocol
-        // but not memoryview, and not equal if compare with unicode str(PyStr)
-        PyComparisonValue::from_option(
-            other
-                .try_bytes_like(vm, |other| {
-                    // Equality does not need the ordering, and answers two
-                    // buffers of different length without reading either.
-                    op.eval_eq(|| self.elements.as_slice() == other)
-                        .unwrap_or_else(|| op.eval_ord(self.elements.as_slice().cmp(other)))
-                })
-                .ok(),
-        )
+    pub fn cmp(&self, other: &[u8], op: PyComparisonOp) -> bool {
+        // Equality does not need the ordering, and answers two
+        // buffers of different length without reading either.
+        op.eval_eq(|| self.elements.as_slice() == other)
+            .unwrap_or_else(|| op.eval_ord(self.elements.as_slice().cmp(other)))
     }
 
     pub fn hash(&self, _vm: &VirtualMachine) -> hash::PyHash {
