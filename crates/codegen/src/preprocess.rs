@@ -3,7 +3,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use malachite_bigint::BigInt;
+use rustpython_bigint::BigInt;
 
 use ruff_python_ast::{
     self as ast, AtomicNodeIndex, ConversionFlag, Expr, ExprFString, FString, FStringFlags,

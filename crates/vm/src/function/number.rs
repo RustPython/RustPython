@@ -4,9 +4,9 @@ use crate::{
     builtins::{PyComplex, PyFloat, PyInt, PyIntRef},
 };
 use core::{ffi::c_int, ops::Deref};
-use malachite_bigint::BigInt;
 use num_complex::Complex64;
 use num_traits::{PrimInt, ToPrimitive};
+use rustpython_bigint::BigInt;
 
 /// A Python complex-like object.
 ///

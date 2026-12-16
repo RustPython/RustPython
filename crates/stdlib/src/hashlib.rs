@@ -1083,7 +1083,7 @@ pub(crate) mod _hashlib {
             return Ok(0);
         };
         let value = obj.try_index(vm)?;
-        if value.as_bigint().sign() == malachite_bigint::Sign::Minus {
+        if value.as_bigint().sign() == rustpython_bigint::Sign::Minus {
             return Err(vm.new_value_error("Cannot convert negative int"));
         }
         let overflow = || vm.new_overflow_error(format!("Python int too large for C {c_type}"));

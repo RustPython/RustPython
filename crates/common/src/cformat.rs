@@ -8,8 +8,8 @@ use core::{
     str::FromStr,
 };
 use itertools::Itertools;
-use malachite_bigint::{BigInt, Sign};
 use num_traits::Signed;
+use rustpython_bigint::{BigInt, Sign};
 use rustpython_literal::{float, format::Case};
 
 use crate::wtf8::{CodePoint, Wtf8, Wtf8Buf};

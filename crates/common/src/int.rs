@@ -1,24 +1,8 @@
-use malachite_bigint::{BigInt, BigUint, Sign};
-use malachite_q::Rational;
-use num_traits::{One, Zero};
+use num_traits::Zero;
+use rustpython_bigint::{BigInt, BigUint, Sign};
 
-pub use rustpython_literal::float::{bigint_to_finite_float, true_div};
-
-#[must_use]
-pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
-    let sign = match core::cmp::PartialOrd::partial_cmp(&value, &0.0)? {
-        core::cmp::Ordering::Less => Sign::Minus,
-        core::cmp::Ordering::Equal => return Some((BigInt::zero(), BigInt::one())),
-        core::cmp::Ordering::Greater => Sign::Plus,
-    };
-    Rational::try_from(value).ok().map(|x| {
-        let (numer, denom) = x.into_numerator_and_denominator();
-        (
-            BigInt::from_biguint(sign, numer.into()),
-            BigUint::from(denom).into(),
-        )
-    })
-}
+pub use rustpython_bigint::{float_to_ratio, true_div};
+pub use rustpython_literal::float::bigint_to_finite_float;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BytesToIntError {
@@ -194,6 +178,7 @@ fn word_all_ascii_digits(word: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_traits::One;
 
     #[test]
     fn true_div_signed_zero() {

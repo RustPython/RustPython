@@ -2,10 +2,9 @@ use crate::format::Case;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::{String, ToString};
-use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
-use malachite_bigint::{BigInt, Sign};
-use malachite_q::Rational;
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
+pub use rustpython_bigint::true_div;
 
 /// Convert an integer to a finite float, or return None when it overflows.
 #[inline(always)]
@@ -19,23 +18,6 @@ pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
         .to_f64()
         .unwrap_or_else(|| true_div(int, &BigInt::one()));
     value.is_finite().then_some(value)
-}
-
-/// Round the exact quotient of two integers to a Python float.
-///
-/// The denominator must be nonzero.
-#[must_use]
-pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
-    // Rational has no signed zero. Preserve the division sign before
-    // converting a zero numerator, as CPython's long_true_divide does.
-    if numerator.is_zero() && denominator.sign() == Sign::Minus {
-        return -0.0;
-    }
-    let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
-    // Nearest rounding can return the largest finite value for a quotient
-    // slightly beyond it; overflow starts at the halfway rounding boundary.
-    let (rounded, _) = rational.rounding_into(RoundingMode::Nearest);
-    rounded
 }
 
 #[must_use]

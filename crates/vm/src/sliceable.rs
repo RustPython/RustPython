@@ -4,8 +4,8 @@ use crate::{
     builtins::{int::PyInt, slice::PySlice},
 };
 use core::ops::Range;
-use malachite_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive};
+use rustpython_bigint::BigInt;
 
 pub trait SliceableSequenceMutOp
 where

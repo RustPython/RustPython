@@ -753,6 +753,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --keep-going ${{ env.CARGO_ARGS_MOST_FEATS }} --workspace --all-targets --bins --examples --tests ${{ env.WORKSPACE_EXCLUDES }} -- -Dwarnings
 
+      - name: Check malachite-bigint backend
+        if: runner.os == 'Linux'
+        run: cargo check --locked --no-default-features --features stdlib,threading,malachite-bigint
+
   # macOS/Windows clippy uses the same OS-surface filter as cargo check.
   # Force with the run:cross-check label. Check names stay clippy (<os>).
   clippy_cross:

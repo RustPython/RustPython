@@ -15,8 +15,8 @@ mod math {
         identifier,
     };
     use itertools::Itertools;
-    use malachite_bigint::BigInt;
     use num_traits::{Signed, ToPrimitive};
+    use rustpython_bigint::BigInt;
 
     use super::{float_repr, pymath_exception};
 
@@ -791,8 +791,8 @@ mod integer_functions {
         PyResult, VirtualMachine,
         function::{ArgIndex, NameIntegers, PosArgs},
     };
-    use malachite_bigint::BigInt;
     use num_traits::{Signed, ToPrimitive};
+    use rustpython_bigint::BigInt;
     // Integer functions:
 
     #[pyfunction]

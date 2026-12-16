@@ -108,6 +108,10 @@ Note that to use OpenSSL on Windows, you may need to install OpenSSL, or you can
 which compiles OpenSSL for you but requires a C compiler, perl, and `make`.
 OpenSSL version 3 is expected and tested in CI. Older versions may not work.
 
+### Big integer backends
+
+Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default; enabling both explicitly is an error.
+
 ### WASI
 
 You can compile RustPython to a standalone WebAssembly WASI module so it can run anywhere.

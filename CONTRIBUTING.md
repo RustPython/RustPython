@@ -100,6 +100,8 @@ $ cd crates/capi
 $ cargo test
 ```
 
+Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default; enabling both explicitly is an error.
+
 Python unit tests can be run by compiling RustPython and running the test module:
 
 ```shell
