@@ -251,3 +251,28 @@ class _GAProxy(_GABase):
 _GABase.__getattr__ = lambda self, name: "fallback"
 del _GABase.__getattr__
 assert _GAProxy().x == "hooked"
+
+
+class AbstractMethodsAttribute:
+    __abstractmethods__ = frozenset({"f"})
+
+
+assert type(AbstractMethodsAttribute()) is AbstractMethodsAttribute
+
+
+class SetAbstract:
+    pass
+
+
+SetAbstract.__abstractmethods__ = frozenset({"f"})
+with assert_raises(TypeError):
+    SetAbstract()
+
+
+class SetAbstractChild(SetAbstract):
+    pass
+
+
+assert type(SetAbstractChild()) is SetAbstractChild
+del SetAbstract.__abstractmethods__
+assert type(SetAbstract()) is SetAbstract
