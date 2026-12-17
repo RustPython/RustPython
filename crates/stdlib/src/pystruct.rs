@@ -111,7 +111,14 @@ pub(crate) mod _struct {
             format
         };
         let cache = struct_cache(module, vm)?;
-        if let Some(value) = cache.get_item_opt(&*key, vm)? {
+        // Exact strings can use the dict's string-key path. Keep polymorphic
+        // hashing/equality for every other key, including str subclasses.
+        let hit = if let Some(text) = key.downcast_ref_if_exact::<PyStr>(vm) {
+            cache.get_item_opt(text, vm)?
+        } else {
+            cache.get_item_opt(&*key, vm)?
+        };
+        if let Some(value) = hit {
             return value
                 .downcast::<PyStruct>()
                 .map_err(|_| vm.new_runtime_error("invalid _struct cache entry"));
@@ -343,7 +350,7 @@ pub(crate) mod _struct {
     /// What a `Struct` is once a format has been read into it. Held apart
     /// because `__new__` can still hand out an uninitialized `Struct`, and
     /// `__init__` may be called again on one that already holds a format.
-    #[derive(Clone, Debug)]
+    #[derive(Debug)]
     struct StructSpec {
         spec: PyRc<FormatSpec>,
         format: PyStrRef,
@@ -520,10 +527,19 @@ pub(crate) mod _struct {
             Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
         }
 
-        // Hold an owned snapshot while conversions and warning hooks can reenter.
-        fn ready(&self, vm: &VirtualMachine) -> PyResult<StructSpec> {
-            let inner = self.inner.read().clone();
-            inner.ok_or_else(|| vm.new_runtime_error("Struct object is not initialized"))
+        // Take only the owned part the caller needs; conversions and warning
+        // hooks can reenter after the read guard has been released.
+        fn snapshot<T>(
+            &self,
+            extract: impl FnOnce(&StructSpec) -> T,
+            vm: &VirtualMachine,
+        ) -> PyResult<T> {
+            let item = self.inner.read().as_ref().map(extract);
+            item.ok_or_else(|| vm.new_runtime_error("Struct object is not initialized"))
+        }
+
+        fn format_spec(&self, vm: &VirtualMachine) -> PyResult<PyRc<FormatSpec>> {
+            self.snapshot(|inner| inner.spec.clone(), vm)
         }
 
         #[pygetset]
@@ -550,7 +566,7 @@ pub(crate) mod _struct {
             values: PosArgs<PyObjectRef, NameValues>,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            zelf.ready(vm)?.spec.pack(values.into_vec(), vm)
+            zelf.format_spec(vm)?.pack(values.into_vec(), vm)
         }
 
         #[pymethod]
@@ -561,11 +577,9 @@ pub(crate) mod _struct {
             values: PosArgs<PyObjectRef, NameValues>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let inner = zelf.ready(vm)?;
-            let offset = get_buffer_offset(buffer.len(), offset, inner.spec.size, true, vm)?;
-            inner
-                .spec
-                .pack_into_buffer(&buffer, offset, values.into_vec(), vm)
+            let spec = zelf.format_spec(vm)?;
+            let offset = get_buffer_offset(buffer.len(), offset, spec.size, true, vm)?;
+            spec.pack_into_buffer(&buffer, offset, values.into_vec(), vm)
         }
 
         #[pymethod]
@@ -574,8 +588,8 @@ pub(crate) mod _struct {
             buffer: ArgBytesLike,
             vm: &VirtualMachine,
         ) -> PyResult<PyTupleRef> {
-            let inner = zelf.ready(vm)?;
-            buffer.with_ref(|buf| inner.spec.unpack(buf, vm))
+            let spec = zelf.format_spec(vm)?;
+            buffer.with_ref(|buf| spec.unpack(buf, vm))
         }
 
         #[pymethod]
@@ -584,11 +598,11 @@ pub(crate) mod _struct {
             args: UpdateFromArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyTupleRef> {
-            let inner = zelf.ready(vm)?;
-            let size = inner.spec.size;
+            let spec = zelf.format_spec(vm)?;
+            let size = spec.size;
             let offset = get_buffer_offset(args.buffer.len(), args.offset, size, false, vm)?;
             args.buffer
-                .with_ref(|buf| inner.spec.unpack(&buf[offset..][..size], vm))
+                .with_ref(|buf| spec.unpack(&buf[offset..][..size], vm))
         }
 
         #[pymethod]
@@ -597,25 +611,22 @@ pub(crate) mod _struct {
             buffer: ArgBytesLike,
             vm: &VirtualMachine,
         ) -> PyResult<UnpackIterator> {
-            let spec = zelf.ready(vm)?.spec;
+            let spec = zelf.format_spec(vm)?;
             UnpackIterator::with_buffer(vm, spec, buffer)
         }
 
         #[pymethod]
         fn __sizeof__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<usize> {
-            let inner = zelf.ready(vm)?;
-            Ok(core::mem::size_of::<Self>() + inner.spec.codes_sizeof())
+            let spec = zelf.format_spec(vm)?;
+            Ok(core::mem::size_of::<Self>() + spec.codes_sizeof())
         }
     }
 
     impl PyStruct {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            Ok(wtf8_concat!(
-                "Struct('",
-                zelf.ready(vm)?.format.as_wtf8(),
-                "')"
-            ))
+            let format = zelf.snapshot(|inner| inner.format.clone(), vm)?;
+            Ok(wtf8_concat!("Struct('", format.as_wtf8(), "')"))
         }
     }
 
