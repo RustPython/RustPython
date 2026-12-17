@@ -473,13 +473,10 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 &ast::Number::Float(fp) => self.unparse_float(fp, true)?,
                 &ast::Number::Complex { real, imag } => self.unparse_complex(real, imag, true)?,
             },
-            ast::Expr::Constant(ast::ExprConstant { value, kind, .. }) => {
+            ast::Expr::Constant(ast::ExprConstant { value, .. }) => {
                 if matches!(value, ast::ConstantValue::Ellipsis) {
                     self.p("...")?;
                 } else {
-                    if let Some(kind) = kind {
-                        self.p(kind)?;
-                    }
                     self.unparse_constant_value(value, true)?;
                 }
             }
@@ -820,19 +817,14 @@ mod tests {
         let text = "from __future__ import annotations\nx: placeholder\n";
         let source = SourceFileBuilder::new("annotation.py", text).finish();
         let inf = f64::INFINITY;
-        for (value, kind, expected) in [
-            (Float(inf), None, "1e309"),
-            (Float(-inf), None, "-1e309"),
-            (Float(-0.0), None, "-0.0"),
-            (Float(f64::NAN), None, "nan"),
-            (Ellipsis, Some("u"), "..."),
-            (ast::ConstantValue::Str("x".into()), Some("u"), "u'x'"),
-            (
-                Tuple(vec![Ellipsis, Float(-inf)]),
-                None,
-                "(Ellipsis, -1e309)",
-            ),
-            (Frozenset(vec![Float(-inf)]), None, "frozenset({-inf})"),
+        for (value, expected) in [
+            (Float(inf), "1e309"),
+            (Float(-inf), "-1e309"),
+            (Float(-0.0), "-0.0"),
+            (Float(f64::NAN), "nan"),
+            (Ellipsis, "..."),
+            (Tuple(vec![Ellipsis, Float(-inf)]), "(Ellipsis, -1e309)"),
+            (Frozenset(vec![Float(-inf)]), "frozenset({-inf})"),
             (
                 Tuple(vec![Frozenset(vec![Tuple(vec![
                     Ellipsis,
@@ -841,7 +833,6 @@ mod tests {
                         imag: inf,
                     },
                 ])])]),
-                None,
                 "(frozenset({(Ellipsis, (-inf+infj))}),)",
             ),
         ] {
@@ -849,7 +840,7 @@ mod tests {
                 node_index: ast::AtomicNodeIndex::NONE,
                 range: Default::default(),
                 value,
-                kind: kind.map(Into::into),
+                kind: None,
                 invalid_type: None,
             });
             assert_eq!(UnparseExpr::new(&expr, &source).to_string(), expected);
