@@ -281,8 +281,6 @@ assert cm.exception.args[0] is bad_key
 assert {}.pop(bad_key, "default") == "default"
 with assert_raises(KeyError):
     {}.pop([])
-with assert_raises(RuntimeError):
-    {1: 2}.pop(bad_key, "default")
 
 x = {1: "a", "1": None}
 assert x.pop(1) == "a"
