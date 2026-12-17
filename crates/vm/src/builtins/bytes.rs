@@ -730,22 +730,14 @@ impl Comparable for PyBytes {
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
-        vm: &VirtualMachine,
+        _vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
         Ok(if let Some(res) = op.identical_optimization(zelf, other) {
             res.into()
-        } else if other.fast_isinstance(vm.ctx.types.memoryview_type)
-            && op != PyComparisonOp::Eq
-            && op != PyComparisonOp::Ne
-        {
-            return Err(vm.new_type_error(format!(
-                "'{}' not supported between instances of '{}' and '{}'",
-                op.operator_token(),
-                zelf.class().slot_name(),
-                other.class().slot_name()
-            )));
+        } else if let Some(other) = other.downcast_ref::<Self>() {
+            PyComparisonValue::Implemented(zelf.payload.inner.cmp(other.as_bytes(), op))
         } else {
-            zelf.payload.inner.cmp(other, op, vm)
+            PyComparisonValue::NotImplemented
         })
     }
 }

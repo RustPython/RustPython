@@ -74,6 +74,36 @@ assert b"foobar".__gt__(2) == NotImplemented
 assert b"foobar".__ge__(2) == NotImplemented
 assert b"foobar".__lt__(2) == NotImplemented
 assert b"foobar".__le__(2) == NotImplemented
+assert bytes.__eq__(b"a", bytearray(b"a")) is NotImplemented
+assert bytes.__lt__(b"a", bytearray(b"b")) is NotImplemented
+assert bytes.__ne__(b"a", memoryview(b"b")) is NotImplemented
+assert bytes.__ge__(b"a", memoryview(b"b")) is NotImplemented
+
+
+class CompareByteArray(bytearray):
+    def __eq__(self, other):
+        return "CompareByteArray.__eq__"
+
+
+assert (b"a" == CompareByteArray(b"a")) == "CompareByteArray.__eq__"
+assert b"a" == memoryview(b"a")
+with assert_raises(TypeError):
+    b"a" >= memoryview(b"b")
+
+
+class OtherBufferBytes(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+class BadBufferBytes(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+assert bytes.__eq__(b"a", OtherBufferBytes(b"a")) is True
+assert bytes.__lt__(b"a", OtherBufferBytes(b"a")) is False
+assert bytes.__eq__(b"a", BadBufferBytes(b"a")) is True
 
 # hash
 hash(a) == hash(b"abcd")
