@@ -813,9 +813,12 @@ mod tests {
 
     #[test]
     fn annotation_ast_constants_follow_cpython_repr_boundaries() {
+        use crate::compile::{AstInput, CompileOpts, compile_ast_with_syntax_warning_handler};
         use ast::ConstantValue::{Complex, Ellipsis, Float, Frozenset, Tuple};
+        use rustpython_compiler_core::{Mode, SourceFileBuilder, bytecode::ConstantData};
 
-        let source = rustpython_compiler_core::SourceFileBuilder::new("annotation.py", "").finish();
+        let text = "from __future__ import annotations\nx: placeholder\n";
+        let source = SourceFileBuilder::new("annotation.py", text).finish();
         let inf = f64::INFINITY;
         for (value, kind, expected) in [
             (Float(inf), None, "1e309"),
@@ -850,6 +853,36 @@ mod tests {
                 invalid_type: None,
             });
             assert_eq!(UnparseExpr::new(&expr, &source).to_string(), expected);
+
+            let mut syntax =
+                ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+            let ast::Mod::Module(module) = &mut syntax else {
+                unreachable!();
+            };
+            let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+                unreachable!();
+            };
+            *stmt.annotation = expr;
+            let code = compile_ast_with_syntax_warning_handler(
+                AstInput {
+                    ast: syntax,
+                    source_file: source.clone(),
+                    locations: None,
+                },
+                Mode::Exec,
+                CompileOpts::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation constant {expected:?}"
+            );
         }
     }
 }
