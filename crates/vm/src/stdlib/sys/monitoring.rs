@@ -593,6 +593,19 @@ pub(crate) fn instrument_code(code: &Py<PyCode>, events: u32) {
     }
 }
 
+// Serialize the stale check, rewrite, and publication with event updates.
+// Two threads that observed the same stale code must not both rewrite it:
+// the second would temporarily expose uninstrumented bytecode to the first.
+pub(crate) fn refresh_code_instrumentation(vm: &VirtualMachine, code: &Py<PyCode>) {
+    let state = vm.state.monitoring.lock();
+    let version = vm.state.instrumentation_version.load(Ordering::Acquire);
+    if code.instrumentation_version.load(Ordering::Acquire) != version {
+        instrument_code(code, state.events_for_code(code.get_id()));
+        code.instrumentation_version
+            .store(version, Ordering::Release);
+    }
+}
+
 /// Update the global monitoring_events atomic mask from current state.
 fn update_events_mask(vm: &VirtualMachine, state: &MonitoringState) {
     let events = state.combined_events();
