@@ -17181,6 +17181,46 @@ class C[T]: pass
     }
 
     #[test]
+    fn future_annotation_integer_ast_constant_attribute_keeps_dot_separate() {
+        let text = "from __future__ import annotations\nx: placeholder.real\n";
+        let source_file = SourceFileBuilder::new("annotation.py", text).finish();
+        let mut syntax = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let ast::Mod::Module(module) = &mut syntax else {
+            unreachable!();
+        };
+        let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+            unreachable!();
+        };
+        let ast::Expr::Attribute(attribute) = stmt.annotation.as_mut() else {
+            unreachable!();
+        };
+        *attribute.value = ast::Expr::Constant(ast::ExprConstant {
+            node_index: ast::AtomicNodeIndex::NONE,
+            range: attribute.value.range(),
+            value: ast::ConstantValue::Integer("1".into()),
+            kind: None,
+            invalid_type: None,
+        });
+        let code = compile_ast_with_syntax_warning_handler(
+            AstInput {
+                ast: syntax,
+                source_file,
+                locations: None,
+            },
+            Mode::Exec,
+            CompileOpts::default(),
+            None,
+        )
+        .unwrap();
+        assert!(code.constants.iter().any(|constant| matches!(
+            constant,
+            ConstantData::Str { value } if value.as_bytes() == b"1 .real"
+        )));
+    }
+
+    #[test]
     fn future_tstring_annotation_preserves_interpolation_source_like_cpython() {
         let code = compile_exec(
             "from __future__ import annotations\nx: t'{a    +  b}'\ny: t'{ a + b }'\nz: f'{a    + b =}'\nu: t'{a    + b =}'\nv: t'{a    + b =:>10}'\np: t'{(a)}'\nq: t'{((a))!r}'\nr: t'{ ((a)) = !r:>10}'\ns: t'{(a)=}'\nt: t'{a == b = }'\na1: t'''{a= # x=y\n}'''\na2: t'''{a # x=y\n}'''\na3: t'''{(a # x=y\n)}'''\na4: t'''{a # x=y\n!r}'''\na5: t'''{a # x=y\n:>10}'''\na6: t'''{'#'}'''\na7: t'''{('#', a) # c=d\n}'''\n",

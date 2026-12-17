@@ -349,6 +349,26 @@ for mode in ("eval", "exec", "single"):
     plain = compile(source, "<format>", mode, ast.PyCF_ONLY_AST, optimize=0)
     assert isinstance(plain.body if mode == "eval" else plain.body[0].value, ast.BinOp)
 
+# A Python-created integer receiver must not become a floating-point token
+# when an attribute expression is emitted as a postponed annotation.
+for receiver, expected in (
+    (1, "1 .real"),
+    (-1, "-1 .real"),
+    (0, "0 .real"),
+    (True, "True.real"),
+    (1.0, "1.0.real"),
+    (1j, "1j.real"),
+):
+    tree = ast.parse("from __future__ import annotations\nx: placeholder.real")
+    annotation = tree.body[1].annotation
+    annotation.value = ast.copy_location(ast.Constant(receiver), annotation.value)
+    namespace = {}
+    exec(compile(tree, "<ast attribute>", "exec"), namespace)
+    annotation_text = namespace["__annotations__"]["x"]
+    assert annotation_text == expected
+    assert eval(annotation_text) == receiver.real
+
+
 # CPython retains the original Unicode value of an AST Constant. The Ruff
 # representation must not make a lone surrogate equal to U+FFFD.
 for surrogate_value in (
