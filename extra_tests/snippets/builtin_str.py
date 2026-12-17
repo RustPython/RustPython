@@ -333,6 +333,31 @@ class JoinIterable:
 
 assert "-".join(JoinIterable()) == "a-b"
 
+
+join_chunks = ["a", "b"]
+
+
+class JoinClearingIterator:
+    def __init__(self):
+        self.inner = iter(join_chunks)
+
+    def __iter__(self):
+        return self.inner
+
+    def __next__(self):
+        return next(self.inner)
+
+    def __del__(self):
+        join_chunks.clear()
+
+
+class JoinClearingIterable:
+    def __iter__(self):
+        return JoinClearingIterator()
+
+
+assert "-".join(JoinClearingIterable()) == "a-b"
+
 assert "HALLO".isupper()
 assert not "123".isupper()
 assert not "123".islower()
