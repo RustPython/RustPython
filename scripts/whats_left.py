@@ -647,6 +647,25 @@ def _pure_decimal_baseline(wrapper):
     return result
 
 
+def native_class_exports(module, names):
+    """Choose one public binding per native type, preferring its real name."""
+    selected = {}
+    for name in names:
+        item = getattr(module, name)
+        if not is_native_class(item) or item in BUILTIN_TYPES:
+            continue
+        # Keep the object alive while using its identity as the grouping key.
+        # A type may only be reachable as an alias (e.g. pyexpat.XMLParserType).
+        key = id(item)
+        if item.__name__ == name or (
+            key not in selected
+            and _reference_type(name) is _reference_str
+            and "." not in name
+        ):
+            selected[key] = (name, item)
+    return dict(selected.values())
+
+
 def gen_modules():
     # check name because modules listed have side effects on import,
     # e.g. printing something or opening a webpage
@@ -678,14 +697,10 @@ def gen_modules():
         module = import_module(mod_name)
         seen = reference_direct_names(dir_result, mod_name)
         ensure_reference_class_scope(mod_name)
+        selected = native_class_exports(module, dir_result)
         for item_name in list(dir_result):
-            item = getattr(module, item_name)
-            # an alias such as array.ArrayType is scanned under its real name
-            if (
-                is_native_class(item)
-                and item not in BUILTIN_TYPES
-                and item.__name__ == item_name
-            ):
+            if item_name in selected:
+                item = selected[item_name]
                 record_reference_expanded_class(mod_name, item_name)
                 record_reference_class_selection(mod_name, item_name, "selected")
                 for attr, info in own_attrs(item):

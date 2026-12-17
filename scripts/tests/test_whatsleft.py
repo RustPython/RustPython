@@ -25,6 +25,7 @@ names = {
     "record_reference_discovery",
     "scan_modules",
     "gen_modules",
+    "native_class_exports",
     "record_reference_issue",
     "reference_direct_names",
     "ensure_reference_class_scope",
@@ -178,6 +179,7 @@ names = {
     "reference_direct_names",
     "check_reference_class_member",
     "_expand_class_members",
+    "native_class_exports",
     "gen_methods",
 }
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -430,6 +432,24 @@ class InventoryTests(unittest.TestCase):
             inventory_namespace["reference_class_selection"],
             {"decimal": {"Empty": "selected"}},
         )
+
+    def test_native_class_export_uses_alias_if_real_name_is_absent(self):
+        from pyexpat import XMLParserType
+
+        module = types.SimpleNamespace(XMLParserType=XMLParserType)
+        inventory_namespace.update(BUILTIN_TYPES=[], is_native_class=lambda _: True)
+        self.assertEqual(
+            inventory_namespace["native_class_exports"](module, ["XMLParserType"]),
+            {"XMLParserType": XMLParserType},
+        )
+
+    def test_native_class_export_prefers_real_name_over_alias(self):
+        import array
+
+        inventory_namespace.update(BUILTIN_TYPES=[], is_native_class=lambda _: True)
+        select = inventory_namespace["native_class_exports"]
+        for names in (["ArrayType", "array"], ["array", "ArrayType"]):
+            self.assertEqual(select(array, names), {"array": array.array})
 
     def test_duplicate_builtin_names(self):
         inventory_namespace.update(
