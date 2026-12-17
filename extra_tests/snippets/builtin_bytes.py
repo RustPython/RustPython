@@ -469,6 +469,12 @@ assert b" \n  spacious   ".lstrip() == b"spacious   "
 assert b"www.example.com".lstrip(b"cmowz.") == b"example.com"
 assert b"   spacious \n  ".rstrip() == b"   spacious"
 assert b"mississippi".rstrip(b"ipz") == b"mississ"
+assert b"\xc3a".strip(b"\xfd") == b"\xc3a"
+assert b"\xc3\xa9a".lstrip(b"\xc3") == b"\xa9a"
+assert b"a\xff".rstrip(b"\xfd") == b"a\xff"
+assert b"\xc2\xa0x\xc2\xa0".strip() == b"\xc2\xa0x\xc2\xa0"
+assert b"\x85x".lstrip() == b"\x85x"
+assert b"x\x1c".rstrip() == b"x\x1c"
 
 
 # split

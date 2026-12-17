@@ -946,24 +946,30 @@ impl PyBytesInner {
     pub fn strip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim(),
+            |s, chars| {
+                let strip = |b: u8| chars.contains(&b);
+                trim_end_bytes(trim_start_bytes(s, strip), strip)
+            },
+            |s| {
+                let s = trim_start_bytes(s, is_py_ascii_whitespace);
+                trim_end_bytes(s, is_py_ascii_whitespace)
+            },
         )
     }
 
     pub fn lstrip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_start_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_start(),
+            |s, chars| trim_start_bytes(s, |b| chars.contains(&b)),
+            |s| trim_start_bytes(s, is_py_ascii_whitespace),
         )
     }
 
     pub fn rstrip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_end_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_end(),
+            |s, chars| trim_end_bytes(s, |b| chars.contains(&b)),
+            |s| trim_end_bytes(s, is_py_ascii_whitespace),
         )
     }
 
@@ -1645,6 +1651,16 @@ pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
         .iter()
         .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
         .collect()
+}
+
+fn trim_start_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let start = bytes.iter().position(|&b| !strip(b)).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn trim_end_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let end = bytes.iter().rposition(|&b| !strip(b)).map_or(0, |i| i + 1);
+    &bytes[..end]
 }
 
 #[cfg(test)]

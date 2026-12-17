@@ -467,6 +467,10 @@ assert bytearray(b" \n  spacious   ").lstrip() == bytearray(b"spacious   ")
 assert bytearray(b"www.example.com").lstrip(b"cmowz.") == bytearray(b"example.com")
 assert bytearray(b"   spacious \n  ").rstrip() == bytearray(b"   spacious")
 assert bytearray(b"mississippi").rstrip(b"ipz") == bytearray(b"mississ")
+assert bytearray(b"\xc3a").strip(b"\xfd") == bytearray(b"\xc3a")
+assert bytearray(b"\xc3\xa9a").lstrip(b"\xc3") == bytearray(b"\xa9a")
+assert bytearray(b"a\xff").rstrip(b"\xfd") == bytearray(b"a\xff")
+assert bytearray(b"\xc2\xa0x\xc2\xa0").strip() == bytearray(b"\xc2\xa0x\xc2\xa0")
 
 
 # split
