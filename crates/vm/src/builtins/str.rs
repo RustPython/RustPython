@@ -1389,7 +1389,7 @@ impl Py<PyStr> {
                 | '\u{2029}' => ch.len_wtf8(),
                 _ => continue,
             };
-            let range = if args.keepends {
+            let range = if args.keepends.into_bool() {
                 last_i..i + end_len
             } else {
                 last_i..i

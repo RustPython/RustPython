@@ -7,7 +7,7 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyInt, PyTuple},
     convert::TryFromBorrowedObject,
-    function::{ArgIndex, PySsize},
+    function::{ArgIndex, ArgIntoBool, PySsize},
 };
 
 pub(crate) fn checked_replace_len(
@@ -59,8 +59,8 @@ pub struct SplitArgs<T: TryFromObject> {
 
 #[derive(FromArgs)]
 pub struct SplitLinesArgs {
-    #[pyarg(any, default)]
-    pub keepends: bool,
+    #[pyarg(any, default = ArgIntoBool::FALSE)]
+    pub keepends: ArgIntoBool,
 }
 
 #[derive(FromArgs)]
@@ -413,7 +413,7 @@ pub(crate) trait AnyStr {
     where
         FW: Fn(&Self) -> W,
     {
-        let keep = options.keepends as usize;
+        let keep = options.keepends.into_bool() as usize;
         let mut elements = Vec::new();
         let mut last_i = 0;
         let mut enumerated = self.as_bytes().iter().enumerate().peekable();

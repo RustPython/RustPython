@@ -759,6 +759,9 @@ assert b"ab c\n\nde fg\rkl\r\n".splitlines(keepends=True) == [
 ]
 assert b"".splitlines() == []
 assert b"One line\n".splitlines() == [b"One line"]
+assert b"a\nb".splitlines(None) == [b"a", b"b"]
+assert b"a\nb".splitlines("x") == [b"a\n", b"b"]
+assert b"a\nb".splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 

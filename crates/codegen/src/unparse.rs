@@ -492,11 +492,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             ast::Expr::EllipsisLiteral(ast::ExprEllipsisLiteral { .. }) => self.p("...")?,
             ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
                 self.unparse_expr(value, precedence::ATOM)?;
-                let period = if let ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
-                    value: ast::Number::Int(_),
-                    ..
-                }) = value.as_ref()
-                {
+                let period = if matches!(
+                    value.as_ref(),
+                    ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
+                        value: ast::Number::Int(_),
+                        ..
+                    }) | ast::Expr::Constant(ast::ExprConstant {
+                        value: ast::ConstantValue::Integer(_),
+                        ..
+                    })
+                ) {
                     " ."
                 } else {
                     "."

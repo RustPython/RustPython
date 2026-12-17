@@ -27,16 +27,19 @@ impl HostIo {
     }
 
     fn close(&self, key: DescriptorKey) -> io::Result<()> {
-        let mut table = self.0.lock();
-        match table.pin_key(key) {
-            Ok(handle) if handle.prestat().is_ok() => Ok(()),
-            Ok(_) => {
-                let detached = table.take_key(key).map_err(native_error)?;
-                drop(detached);
-                Ok(())
-            }
-            Err(code) => Err(native_error(code)),
-        }
+        // Keep both references alive until the lock is released. Closing the
+        // underlying host resource can block.
+        let (_pinned, detached) = {
+            let mut table = self.0.lock();
+            let pinned = table.pin_key(key).map_err(native_error)?;
+            let detached = if pinned.prestat().is_ok() {
+                Ok(None)
+            } else {
+                table.take_key(key).map(Some)
+            };
+            (pinned, detached)
+        };
+        detached.map(drop).map_err(native_error)
     }
 
     pub(crate) fn write_stderr(&self, vm: &VirtualMachine, args: core::fmt::Arguments<'_>) {
