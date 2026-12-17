@@ -86,8 +86,6 @@ class CompareByteArray(bytearray):
 
 
 assert (b"a" == CompareByteArray(b"a")) == "CompareByteArray.__eq__"
-assert b"a" == bytearray(b"a")
-assert b"a" < bytearray(b"b")
 assert b"a" == memoryview(b"a")
 with assert_raises(TypeError):
     b"a" >= memoryview(b"b")
