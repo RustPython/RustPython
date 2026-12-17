@@ -1335,22 +1335,37 @@ impl PyBytesInner {
         }
         Ok(())
     }
+}
 
-    pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        let buffer = PyBuffer::from_object(vm, other, BufferFlags::SIMPLE)?;
-        let len = self
-            .elements
-            .len()
-            .checked_add(buffer.desc.len)
+pub(crate) fn concat_buffers(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let concat_error = || {
+        vm.new_type_error(format!(
+            "can't concat {} to {}",
+            b.class().name(),
+            a.class().name()
+        ))
+    };
+    // Protect the left operand before the right buffer callback,
+    // without holding either operand's lock across Python calls.
+    let left = PyBuffer::from_object(vm, a, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let right = PyBuffer::from_object(vm, b, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let result = (|| {
+        let len = left
+            .desc
+            .len
+            .checked_add(right.desc.len)
             .ok_or_else(|| vm.no_memory_error())?;
-        let mut result = Vec::new();
-        result
+        let mut bytes = Vec::new();
+        bytes
             .try_reserve_exact(len)
             .map_err(|_| vm.no_memory_error())?;
-        result.extend_from_slice(&self.elements);
-        buffer.append_to(&mut result);
-        Ok(result)
-    }
+        left.append_to(&mut bytes);
+        right.append_to(&mut bytes);
+        Ok(bytes)
+    })();
+    // Buffer release can run Python too; all slice guards are gone.
+    drop(left);
+    result
 }
 
 pub(crate) fn try_as_bytes<F, R>(obj: PyObjectRef, f: F) -> Option<R>

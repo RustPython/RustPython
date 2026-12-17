@@ -685,11 +685,8 @@ impl AsSequence for PyBytes {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
             length: atomic_func!(|seq, _vm| Ok(PyBytes::sequence_downcast(seq).as_bytes().len())),
             concat: atomic_func!(|seq, other, vm| {
-                PyBytes::sequence_downcast(seq)
-                    .payload
-                    .inner
-                    .concat(other, vm)
-                    .map(|x| vm.ctx.new_bytes(x).into())
+                crate::bytes_inner::concat_buffers(seq.obj, other, vm)
+                    .map(|bytes| vm.ctx.new_bytes(bytes).into())
             }),
             repeat: atomic_func!(|seq, n, vm| {
                 let zelf = seq.obj.to_owned().downcast::<PyBytes>().map_err(|_| {

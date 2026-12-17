@@ -85,6 +85,28 @@ assert list(bytes(3)) == [0, 0, 0]
 # add
 assert a + b == b"abcdab"
 
+
+class AddBadBuffer(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+class AddOtherBuffer(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+with assert_raises(TypeError) as cm:
+    bytes.__add__(AddBadBuffer(b"a"), b"b")
+assert str(cm.exception) == "can't concat bytes to AddBadBuffer"
+with assert_raises(TypeError) as cm:
+    b"a" + AddBadBuffer(b"b")
+assert str(cm.exception) == "can't concat AddBadBuffer to bytes"
+assert bytes.__add__(AddOtherBuffer(b"a"), b"b") == b"zzb"
+with assert_raises(TypeError) as cm:
+    b"a" + 1
+assert str(cm.exception) == "can't concat int to bytes"
+
 # contains
 assert b"ab" in b"abcd"
 assert b"cd" in b"abcd"
