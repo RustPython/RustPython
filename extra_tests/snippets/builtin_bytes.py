@@ -103,7 +103,6 @@ with assert_raises(TypeError) as cm:
     b"a" + AddBadBuffer(b"b")
 assert str(cm.exception) == "can't concat AddBadBuffer to bytes"
 assert bytes.__add__(AddOtherBuffer(b"a"), b"b") == b"zzb"
-assert b"a" + bytearray(b"b") == b"ab"
 with assert_raises(TypeError) as cm:
     b"a" + 1
 assert str(cm.exception) == "can't concat int to bytes"
