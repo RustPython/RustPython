@@ -943,7 +943,15 @@ pub mod array {
                         )));
                     }
                 } else if init.downcastable::<PyBytes>() || init.downcastable::<PyByteArray>() {
-                    init.try_bytes_like(vm, |x| array.frombytes(x))?;
+                    init.try_bytes_like(vm, |x| {
+                        if !x.len().is_multiple_of(array.itemsize()) {
+                            return Err(
+                                vm.new_value_error("bytes length not a multiple of item size")
+                            );
+                        }
+                        array.frombytes(x);
+                        Ok(())
+                    })??;
                 } else {
                     // Everything else is taken item by item, buffer or not.
                     let iter = ArgIterable::try_from_object(vm, init)?;
