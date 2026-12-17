@@ -108,6 +108,68 @@ class TestNewFileAdaptations(unittest.TestCase):
                 )
             self.assertEqual(target.read_bytes(), previous)
 
+    def test_existing_file_adaptation_preserves_local_code(self):
+        with self.files() as (source, target, document):
+            target.parent.mkdir(parents=True)
+            local = (
+                self.canonical.replace("assert api() == 1", "assert api() == 3")
+                + "\n# Local note\n"
+            )
+            target.write_text(local, encoding="utf-8")
+            document["target_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+            metadata = source.with_name("adapters.json")
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            self.assertEqual(main(args), 0)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                local.replace(*document["blocks"][0]),
+            )
+            previous = target.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)  # stale reviewed target
+            self.assertEqual(target.read_bytes(), previous)
+
+    def test_existing_file_adaptation_preserves_conditional_dictionary_structure(self):
+        with self.files() as (source, target, document):
+            target.parent.mkdir(parents=True)
+            local = "config = {}\nif enabled:\n    config |= {'key': 'before'}\n"
+            target.write_text(local, encoding="utf-8")
+            document["target_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+            metadata = source.with_name("adapters.json")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            for block in (
+                ["enabled", "other"],
+                ["'key'", "'other'"],
+                ["'before'", "call()"],
+            ):
+                document["blocks"] = [block]
+                metadata.write_text(json.dumps(document), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(args), 1)
+                self.assertEqual(target.read_text(encoding="utf-8"), local)
+            document["blocks"] = [["'before'", "'after'"]]
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(main(args), 0)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"), local.replace("before", "after")
+            )
+
+    def test_existing_file_adaptation_rejects_missing_target_and_body_edits(self):
+        with self.files() as (source, target, document):
+            metadata = source.with_name("adapters.json")
+            document["target_sha256"] = document["source_sha256"]
+            document["blocks"] = [["assert api() == 1", "assert api() == 2"]]
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)
+                self.assertFalse(target.exists())
+                target.parent.mkdir(parents=True)
+                target.write_bytes(source.read_bytes())
+                self.assertEqual(main(args), 1)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+
     def test_hash_path_schema_and_block_validation_before_write(self):
         for mutation in (
             {"source_sha256": "0" * 64},

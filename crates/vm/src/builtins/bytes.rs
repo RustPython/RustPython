@@ -1,8 +1,5 @@
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
-use super::{
-    PyDictRef, PyGenericAlias, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
-    iter::builtins_iter,
-};
+use super::{PyGenericAlias, PyStrRef, PyTupleRef, PyType, PyTypeRef, iter::builtins_iter};
 use crate::common::lock::LazyLock;
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
@@ -299,25 +296,6 @@ impl Py<PyBytes> {
     fn __mod__(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytes> {
         let formatted = self.payload.inner.cformat(values, vm)?;
         Ok(formatted.into())
-    }
-
-    #[pymethod]
-    fn __reduce_ex__(
-        &self,
-        _protocol: usize,
-        vm: &VirtualMachine,
-    ) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        self.__reduce__(vm)
-    }
-
-    #[pymethod]
-    fn __reduce__(&self, vm: &VirtualMachine) -> (PyTypeRef, PyTupleRef, Option<PyDictRef>) {
-        let bytes = PyBytes::from(self.as_bytes().to_vec()).to_pyobject(vm);
-        (
-            self.class().to_owned(),
-            PyTuple::new_ref(vec![bytes], &vm.ctx),
-            self.as_object().dict(),
-        )
     }
 
     #[pymethod]
@@ -707,11 +685,8 @@ impl AsSequence for PyBytes {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
             length: atomic_func!(|seq, _vm| Ok(PyBytes::sequence_downcast(seq).as_bytes().len())),
             concat: atomic_func!(|seq, other, vm| {
-                PyBytes::sequence_downcast(seq)
-                    .payload
-                    .inner
-                    .concat(other, vm)
-                    .map(|x| vm.ctx.new_bytes(x).into())
+                crate::bytes_inner::concat_buffers(seq.obj, other, vm)
+                    .map(|bytes| vm.ctx.new_bytes(bytes).into())
             }),
             repeat: atomic_func!(|seq, n, vm| {
                 let zelf = seq.obj.to_owned().downcast::<PyBytes>().map_err(|_| {
@@ -755,22 +730,14 @@ impl Comparable for PyBytes {
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
-        vm: &VirtualMachine,
+        _vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
         Ok(if let Some(res) = op.identical_optimization(zelf, other) {
             res.into()
-        } else if other.fast_isinstance(vm.ctx.types.memoryview_type)
-            && op != PyComparisonOp::Eq
-            && op != PyComparisonOp::Ne
-        {
-            return Err(vm.new_type_error(format!(
-                "'{}' not supported between instances of '{}' and '{}'",
-                op.operator_token(),
-                zelf.class().slot_name(),
-                other.class().slot_name()
-            )));
+        } else if let Some(other) = other.downcast_ref::<Self>() {
+            PyComparisonValue::Implemented(zelf.payload.inner.cmp(other.as_bytes(), op))
         } else {
-            zelf.payload.inner.cmp(other, op, vm)
+            PyComparisonValue::NotImplemented
         })
     }
 }

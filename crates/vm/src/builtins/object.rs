@@ -81,7 +81,9 @@ impl Constructor for PyBaseObject {
         }
 
         // Ensure that all abstract methods are implemented before instantiating instance.
-        if let Some(abs_methods) = cls.get_attr(identifier!(vm, __abstractmethods__)) {
+        if cls.slots.flags.has_feature(PyTypeFlags::IS_ABSTRACT)
+            && let Some(abs_methods) = cls.get_direct_attr(identifier!(vm, __abstractmethods__), vm)
+        {
             let methods: Vec<PyUtf8StrRef> = abs_methods.try_to_value(vm)?;
             let unimplemented_abstract_method_count = methods.len();
             if unimplemented_abstract_method_count > 0 {

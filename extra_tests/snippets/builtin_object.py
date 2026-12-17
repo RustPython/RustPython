@@ -297,3 +297,28 @@ obj.x = 1
 with assert_raises(AttributeError):
     delattr(obj, KeyErrorHashName("x"))
 assert obj.__dict__ == {"x": 1}
+
+
+class AbstractMethodsAttribute:
+    __abstractmethods__ = frozenset({"f"})
+
+
+assert type(AbstractMethodsAttribute()) is AbstractMethodsAttribute
+
+
+class SetAbstract:
+    pass
+
+
+SetAbstract.__abstractmethods__ = frozenset({"f"})
+with assert_raises(TypeError):
+    SetAbstract()
+
+
+class SetAbstractChild(SetAbstract):
+    pass
+
+
+assert type(SetAbstractChild()) is SetAbstractChild
+del SetAbstract.__abstractmethods__
+assert type(SetAbstract()) is SetAbstract

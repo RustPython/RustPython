@@ -2411,13 +2411,13 @@ pub mod module {
         fd: BorrowedFd<'fd>,
         #[pyarg(any)]
         fd2: OwnedFd,
-        #[pyarg(any, default = true)]
-        inheritable: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        inheritable: ArgIntoBool,
     }
 
     #[pyfunction]
     fn dup2(args: Dup2Args<'_>, vm: &VirtualMachine) -> PyResult<OwnedFd> {
-        rustpython_host_env::posix::dup2(args.fd, args.fd2, args.inheritable)
+        rustpython_host_env::posix::dup2(args.fd, args.fd2, args.inheritable.into_bool())
             .map_err(|e| e.into_pyexception(vm))
     }
 

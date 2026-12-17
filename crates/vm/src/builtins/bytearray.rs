@@ -1162,6 +1162,16 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
+    fn lstrip(&self, options: ByteInnerStripOptions) -> PyByteArray {
+        self.inner().lstrip(options.bytes).to_vec().into()
+    }
+
+    #[pymethod]
+    fn rstrip(&self, options: ByteInnerStripOptions) -> PyByteArray {
+        self.inner().rstrip(options.bytes).to_vec().into()
+    }
+
+    #[pymethod]
     fn removeprefix(&self, prefix: PyBytesInner) -> PyByteArray {
         self.inner().removeprefix(prefix).to_vec().into()
     }
@@ -1313,32 +1323,6 @@ impl Py<PyByteArray> {
 #[pyclass]
 impl PyRef<PyByteArray> {
     #[pymethod]
-    fn lstrip(self, options: ByteInnerStripOptions, vm: &VirtualMachine) -> Self {
-        let inner = self.inner();
-        let stripped = inner.lstrip(options.bytes);
-        let elements = &inner.elements;
-        if stripped == elements {
-            drop(inner);
-            self
-        } else {
-            vm.ctx.new_pyref(PyByteArray::from(stripped.to_vec()))
-        }
-    }
-
-    #[pymethod]
-    fn rstrip(self, options: ByteInnerStripOptions, vm: &VirtualMachine) -> Self {
-        let inner = self.inner();
-        let stripped = inner.rstrip(options.bytes);
-        let elements = &inner.elements;
-        if stripped == elements {
-            drop(inner);
-            self
-        } else {
-            vm.ctx.new_pyref(PyByteArray::from(stripped.to_vec()))
-        }
-    }
-
-    #[pymethod]
     fn decode(self, args: TextCodecArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         bytes_decode(self.into(), args, vm)
     }
@@ -1486,41 +1470,8 @@ impl AsSequence for PyByteArray {
         static AS_SEQUENCE: PySequenceMethods = PySequenceMethods {
             length: atomic_func!(|seq, _vm| Ok(PyByteArray::sequence_downcast(seq).__len__())),
             concat: atomic_func!(|seq, other, vm| {
-                let concat_error = || {
-                    vm.new_type_error(format!(
-                        "can't concat {} to {}",
-                        other.class().name(),
-                        seq.obj.class().name()
-                    ))
-                };
-                // Protect the left operand before the right buffer callback,
-                // without holding either operand's lock across Python calls.
-                let left = PyBuffer::from_object(vm, seq.obj, BufferFlags::SIMPLE)
-                    .map_err(|_| concat_error())?;
-                let right = match PyBuffer::from_object(vm, other, BufferFlags::SIMPLE) {
-                    Ok(buffer) => buffer,
-                    Err(_) => {
-                        let error = concat_error();
-                        return Err(error);
-                    }
-                };
-                let result = (|| {
-                    let len = left
-                        .desc
-                        .len
-                        .checked_add(right.desc.len)
-                        .ok_or_else(|| vm.no_memory_error())?;
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(len)
-                        .map_err(|_| vm.no_memory_error())?;
-                    left.append_to(&mut bytes);
-                    right.append_to(&mut bytes);
-                    Ok(PyByteArray::from(bytes).into_pyobject(vm))
-                })();
-                // Buffer release can run Python too; all slice guards are gone.
-                drop(left);
-                result
+                crate::bytes_inner::concat_buffers(seq.obj, other, vm)
+                    .map(|bytes| PyByteArray::from(bytes).into_pyobject(vm))
             }),
             repeat: atomic_func!(|seq, n, vm| {
                 PyByteArray::sequence_downcast(seq)

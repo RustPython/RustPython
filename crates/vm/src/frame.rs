@@ -4390,7 +4390,9 @@ impl ExecutingFrame<'_> {
         let exception = {
             let mon_events = vm.state.monitoring_events.load();
             let exception = if mon_events & MonitoringEvent::PyThrow.mask() != 0 {
-                let offset = idx as u32 * 2;
+                // CPython reports the continuation instruction, not the
+                // preceding YIELD_VALUE used for the traceback and RAISE.
+                let offset = self.lasti() * 2;
                 let exc_obj: PyObjectRef = exception.clone().into();
                 match monitoring::fire_py_throw(vm, self.code, offset, &exc_obj) {
                     Ok(()) => exception,
@@ -5810,14 +5812,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute this instruction (it may now be INSTRUMENTED_RESUME)
                     self.update_lasti(|i| *i -= 1);
                 } else {
@@ -8140,14 +8135,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute (may have been de-instrumented to base Resume)
                     self.update_lasti(|i| *i -= 1);
                     return Ok(None);

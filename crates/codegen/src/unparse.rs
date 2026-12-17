@@ -670,22 +670,28 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
     }
 
     fn unparse_fstring_str(&mut self, s: &str) -> fmt::Result {
-        let s = s.replace('{', "{{").replace('}', "}}");
-        self.p(&s)
+        let mut start = 0;
+        for (index, brace) in s.match_indices(['{', '}']) {
+            self.p(&s[start..index])?;
+            self.p(brace)?;
+            self.p(brace)?;
+            start = index + brace.len();
+        }
+        self.p(&s[start..])
     }
 
     fn unparse_fstring(&mut self, value: &ast::FStringValue) -> fmt::Result {
         self.p("f")?;
         let body = fmt::from_fn(|f| {
+            let mut body = Unparser::new(f, self.source);
             value.iter().try_for_each(|part| match part {
-                ast::FStringPartRef::Literal(lit) => f.write_str(lit),
+                ast::FStringPartRef::Literal(lit) => body.unparse_fstring_str(lit),
                 ast::FStringPartRef::FString(ast::FString { elements, .. }) => {
-                    Unparser::new(f, self.source).unparse_fstring_body(elements)
+                    body.unparse_fstring_body(elements)
                 }
             })
         })
         .to_string();
-        // .unparse_fstring_body(elements));
         UnicodeEscape::new_repr(body.as_str().as_ref())
             .str_repr()
             .write(self.f)
