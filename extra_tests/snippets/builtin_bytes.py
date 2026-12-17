@@ -972,3 +972,11 @@ for bytes_type in (bytes, NewArgsBytes):
     newargs = bytes_type(b"a\x00b").__getnewargs__()
     assert newargs == (b"a\x00b",)
     assert type(newargs[0]) is bytes
+
+assert "__reduce__" not in bytes.__dict__
+assert "__reduce_ex__" not in bytes.__dict__
+with assert_raises(TypeError):
+    object.__reduce_ex__(b"x", 0)
+with assert_raises(TypeError):
+    b"x".__reduce_ex__(1)
+assert b"x".__reduce_ex__(2)[1] == (bytes, b"x")
