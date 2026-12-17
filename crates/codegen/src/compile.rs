@@ -17224,6 +17224,37 @@ class C[T]: pass
     }
 
     #[test]
+    fn postponed_annotations_use_cpython_dict_precedence_and_lambda_spacing() {
+        let code = compile_exec(
+            "from __future__ import annotations\n\
+             a: {**(left if choose else right)}\n\
+             b: {**(left or right)}\n\
+             c: {**left | right}\n\
+             d: {'key': 1 if choose else 0}['key']\n\
+             e: lambda *args: args\n\
+             f: lambda **kwargs: kwargs\n\
+             g: lambda *, flag=False: flag\n",
+        );
+        for expected in [
+            "{**(left if choose else right)}",
+            "{**(left or right)}",
+            "{**left | right}",
+            "{'key': 1 if choose else 0}['key']",
+            "lambda*args: args",
+            "lambda**kwargs: kwargs",
+            "lambda*, flag=False: flag",
+        ] {
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation text {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn dict_unpacking_large_regular_run_uses_subdict_chunks_like_cpython() {
         let pairs = (0..17)
             .map(|i| format!("{i}: {i}"))

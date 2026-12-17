@@ -634,3 +634,16 @@ for key in (None, True, False, [], frozendict(), ([],)):
             assert "invalid type in Constant" in str(error), error
         else:
             raise AssertionError(f"accepted invalid mapping key {key!r}")
+
+
+# Dictionary unpack operands require expression precedence, independently of
+# the enclosing expression, so postponed annotations must keep these parens.
+namespace = {"left": {"l": 1}, "right": {"r": 2}, "choose": False}
+exec(
+    "from __future__ import annotations\n"
+    "def f(x: {**(left if choose else right)}, y: {**(left or right)}): pass\n",
+    namespace,
+)
+annotations = namespace["f"].__annotations__
+assert eval(annotations["x"], namespace) == {"r": 2}
+assert eval(annotations["y"], namespace) == {"l": 1}
