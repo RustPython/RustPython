@@ -525,6 +525,9 @@ else: raise AssertionError('interpreter inherited grants')
         assert!(completed.unwrap());
     }
 
+    // GC state and debug flags are process-wide, so GC tests must not overlap.
+    static GC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const GC_DEBUG_SOURCE: &str = r#"
 import gc
 gc.disable()
@@ -542,6 +545,7 @@ gc.set_debug(0)
 
     #[test]
     fn gc_debug_writes_to_granted_stderr() {
+        let _gc = GC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -582,6 +586,7 @@ gc.set_debug(0)
     #[test]
     #[cfg(unix)]
     fn gc_debug_without_stderr_grant_skips_process_stderr() {
+        let _gc = GC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{Read, Write};
         use std::os::fd::FromRawFd;
 
