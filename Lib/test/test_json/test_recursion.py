@@ -1,8 +1,6 @@
 from test import support
 from test.test_json import PyTest, CTest
 
-import unittest  # XXX: RUSTPYTHON; importing to be able to skip tests
-
 
 class JSONTestObject:
     pass
