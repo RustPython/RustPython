@@ -456,6 +456,11 @@ assert bytearray(b"hjhtuyfjtyhuhjuyj").translate(None, delete=b"ht") == bytearra
 
 
 # strip lstrip rstrip
+b = bytearray(b"abc")
+assert b.lstrip() is not b
+assert b.rstrip() is not b
+assert type(B(b"abc").lstrip()) is bytearray
+assert type(B(b"abc").rstrip()) is bytearray
 assert bytearray(b" \n  spacious \n  ").strip() == bytearray(b"spacious")
 assert bytearray(b"www.example.com").strip(b"cmowz.") == bytearray(b"example")
 assert bytearray(b" \n  spacious   ").lstrip() == bytearray(b"spacious   ")

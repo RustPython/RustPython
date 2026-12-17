@@ -1162,6 +1162,16 @@ impl Py<PyByteArray> {
     }
 
     #[pymethod]
+    fn lstrip(&self, options: ByteInnerStripOptions) -> PyByteArray {
+        self.inner().lstrip(options.bytes).to_vec().into()
+    }
+
+    #[pymethod]
+    fn rstrip(&self, options: ByteInnerStripOptions) -> PyByteArray {
+        self.inner().rstrip(options.bytes).to_vec().into()
+    }
+
+    #[pymethod]
     fn removeprefix(&self, prefix: PyBytesInner) -> PyByteArray {
         self.inner().removeprefix(prefix).to_vec().into()
     }
@@ -1312,32 +1322,6 @@ impl Py<PyByteArray> {
 
 #[pyclass]
 impl PyRef<PyByteArray> {
-    #[pymethod]
-    fn lstrip(self, options: ByteInnerStripOptions, vm: &VirtualMachine) -> Self {
-        let inner = self.inner();
-        let stripped = inner.lstrip(options.bytes);
-        let elements = &inner.elements;
-        if stripped == elements {
-            drop(inner);
-            self
-        } else {
-            vm.ctx.new_pyref(PyByteArray::from(stripped.to_vec()))
-        }
-    }
-
-    #[pymethod]
-    fn rstrip(self, options: ByteInnerStripOptions, vm: &VirtualMachine) -> Self {
-        let inner = self.inner();
-        let stripped = inner.rstrip(options.bytes);
-        let elements = &inner.elements;
-        if stripped == elements {
-            drop(inner);
-            self
-        } else {
-            vm.ctx.new_pyref(PyByteArray::from(stripped.to_vec()))
-        }
-    }
-
     #[pymethod]
     fn decode(self, args: TextCodecArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         bytes_decode(self.into(), args, vm)
