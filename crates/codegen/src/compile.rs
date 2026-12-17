@@ -30034,6 +30034,37 @@ def f(cls, proto):
     }
 
     #[test]
+    fn future_annotations_escape_braces_in_concatenated_fstrings() {
+        for (expr, expected) in [
+            (r#"'left{' f"{value}" '}right'"#, "f'left{{{value}}}right'"),
+            (
+                r#"f"{{already escaped}}{value}" '{literal}' f"{other}{{end}}""#,
+                "f'{{already escaped}}{value}{{literal}}{other}{{end}}'",
+            ),
+            (
+                r#"f"{value!r}" "}" "{name}" f"{other:>10}""#,
+                "f'{value!r}}}{{name}}{other:>10}'",
+            ),
+            (r#""{{}}" f"{value}" "λ{}""#, "f'{{{{}}}}{value}λ{{}}'"),
+            (
+                r#"f"{value=:>{width}}" '{literal}'"#,
+                "f'value={value:>{width}}{{literal}}'",
+            ),
+        ] {
+            let code = compile_exec(&format!(
+                "from __future__ import annotations\nresult: {expr}\n"
+            ));
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "annotation {expr} must be emitted as {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn literal_only_fstring_statement_keeps_const_like_cpython() {
         let code = compile_exec(
             "\
