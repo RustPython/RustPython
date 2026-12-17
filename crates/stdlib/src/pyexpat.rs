@@ -1524,7 +1524,7 @@ mod _pyexpat {
             1
         }
 
-        #[pymethod(name = "UseForeignDTD")]
+        #[pymethod(name = "UseForeignDTD", text_signature = "($self, flag=True, /)")]
         fn use_foreign_dtd(
             zelf: &Py<Self>,
             flag: OptionalArg<bool>,
@@ -2657,7 +2657,7 @@ mod _pyexpat {
             self.feed_sync(vm, chunk, isfinal)
         }
 
-        #[pymethod(name = "Parse")]
+        #[pymethod(name = "Parse", text_signature = "($self, data, isfinal=False, /)")]
         fn parse(
             zelf: &Py<Self>,
             data: ArgStrOrBytesLike,

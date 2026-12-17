@@ -1,7 +1,13 @@
 import codecs
+import inspect
 import io
 import sys
 from xml.parsers import expat
+
+# Clinic exposes the actual Boolean defaults of both parser methods.
+parser = expat.ParserCreate()
+assert str(inspect.signature(parser.Parse)) == "(data, isfinal=False, /)"
+assert str(inspect.signature(parser.UseForeignDTD)) == "(flag=True, /)"
 
 # Without namespace expansion, element and attribute names retain prefixes.
 for separator, expected_name, expected_attribute in (
