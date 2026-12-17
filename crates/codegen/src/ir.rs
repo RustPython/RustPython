@@ -1687,42 +1687,27 @@ impl Block {
         }
     }
 
-    /// flowgraph.c get_const_loading_instrs
-    fn get_const_loading_instrs(
-        &self,
-        mut start: usize,
-        size: usize,
-    ) -> crate::InternalResult<Option<Vec<usize>>> {
-        let mut indices = Vec::new();
-        indices
-            .try_reserve_exact(size)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        loop {
-            if start >= self.instruction_used {
-                return Ok(None);
-            }
-
-            let instr = &self.instructions[start];
-            if !matches!(instr.instr.real(), Some(Instruction::Nop)) {
-                if !instr.loads_const() {
-                    return Ok(None);
-                }
-
-                indices.push(start);
-                if indices.len() == size {
-                    break;
-                }
-            }
-
-            let Some(prev) = start.checked_sub(1) else {
-                return Ok(None);
-            };
-
-            start = prev;
+    /// flowgraph.c get_const_loading_instrs. Fill caller-owned storage in
+    /// operand order, scanning backwards from just before the consumer.
+    fn get_const_loading_instrs(&self, before: usize, indices: &mut [usize]) -> bool {
+        if before > self.instruction_used {
+            return false;
         }
-
-        indices.reverse();
-        Ok(Some(indices))
+        let mut remaining = indices.len();
+        for (index, instr) in self.instructions[..before].iter().enumerate().rev() {
+            if remaining == 0 {
+                break;
+            }
+            if matches!(instr.instr.real(), Some(Instruction::Nop)) {
+                continue;
+            }
+            if !instr.loads_const() {
+                return false;
+            }
+            remaining -= 1;
+            indices[remaining] = index;
+        }
+        remaining == 0
     }
 
     /// flowgraph.c next_swappable_instruction
@@ -4567,22 +4552,18 @@ fn fold_const_unaryop(
         }
         _ => return Ok(false),
     };
-    let Some(operand_index) = (if let Some(start) = i.checked_sub(1) {
-        block.get_const_loading_instrs(start, 1)?
-    } else {
-        None
-    })
-    .and_then(|indices| indices.into_iter().next()) else {
+    let mut operand_indices = [0];
+    if !block.get_const_loading_instrs(i, &mut operand_indices) {
         return Ok(false);
-    };
-    let operand = get_const_value(metadata, &block.instructions[operand_index]);
+    }
+    let operand = get_const_value(metadata, &block.instructions[operand_indices[0]]);
     let Some(operand) = operand else {
         return Ok(false);
     };
     let Some(folded_const) = eval_const_unaryop(&operand, op, intrinsic) else {
         return Ok(false);
     };
-    block.nop_out(&[operand_index]);
+    block.nop_out(&operand_indices);
     instr_make_load_const(metadata, &mut block.instructions[i], folded_const)?;
     Ok(true)
 }
@@ -4599,13 +4580,10 @@ fn fold_const_binop(
         return Ok(false);
     };
 
-    let Some(operand_indices) = (if let Some(start) = i.checked_sub(1) {
-        block.get_const_loading_instrs(start, 2)?
-    } else {
-        None
-    }) else {
+    let mut operand_indices = [0; 2];
+    if !block.get_const_loading_instrs(i, &mut operand_indices) {
         return Ok(false);
-    };
+    }
 
     let op_raw = u32::from(block.instructions[i].arg);
     let Ok(op) = BinOp::try_from(op_raw) else {
@@ -5446,28 +5424,24 @@ fn fold_tuple_of_constants(
         return Ok(false);
     }
 
-    let Some(operand_indices) = (if tuple_size == 0 {
-        Some(Vec::new())
-    } else if let Some(start) = i.checked_sub(1) {
-        block.get_const_loading_instrs(start, tuple_size)?
-    } else {
-        None
-    }) else {
+    let mut indices = [0; STACK_USE_GUIDELINE];
+    let operand_indices = &mut indices[..tuple_size];
+    if !block.get_const_loading_instrs(i, operand_indices) {
         return Ok(false);
-    };
+    }
 
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(tuple_size)
         .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-    for &j in &operand_indices {
+    for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
         elements.push(element.into_owned());
     }
 
-    block.nop_out(&operand_indices);
+    block.nop_out(operand_indices);
     instr_make_load_const(
         metadata,
         &mut block.instructions[i],
@@ -5599,26 +5573,22 @@ fn optimize_lists_and_sets(
         return Ok(false);
     }
 
-    let Some(operand_indices) = (if seq_size == 0 {
-        Some(Vec::new())
-    } else if let Some(start) = i.checked_sub(1) {
-        block.get_const_loading_instrs(start, seq_size)?
-    } else {
-        None
-    }) else {
+    let mut indices = [0; STACK_USE_GUIDELINE];
+    let operand_indices = &mut indices[..seq_size];
+    if !block.get_const_loading_instrs(i, operand_indices) {
         if contains_or_iter && is_list {
             let arg = block.instructions[i].arg;
             block.instructions[i].instr_set_op1(Opcode::BuildTuple.into(), arg);
             return Ok(true);
         }
         return Ok(false);
-    };
+    }
 
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(seq_size)
         .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-    for &j in &operand_indices {
+    for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
         };
@@ -5636,7 +5606,7 @@ fn optimize_lists_and_sets(
         debug_assert!(i >= 2);
         let folded_loc = block.instructions[i].instr_location();
 
-        block.nop_out(&operand_indices);
+        block.nop_out(operand_indices);
 
         let build_instr = if is_list {
             Opcode::BuildList
@@ -5659,7 +5629,7 @@ fn optimize_lists_and_sets(
         return Ok(true);
     }
 
-    block.nop_out(&operand_indices);
+    block.nop_out(operand_indices);
 
     block.instructions[i].instr_set_op1(Opcode::LoadConst.into(), OpArg::new(const_idx as u32));
     Ok(true)
@@ -7602,6 +7572,24 @@ mod tests {
             test_block_push(&mut block, instr);
         }
         block
+    }
+
+    #[test]
+    fn constant_load_scan_fills_caller_storage_in_operand_order() {
+        let block = test_sequence_block(&[
+            (Opcode::LoadSmallInt, 3),
+            (Opcode::LoadFast, 0),
+            (Opcode::LoadSmallInt, 2),
+            (Opcode::Nop, 0),
+            (Opcode::LoadSmallInt, 1),
+            (Opcode::Nop, 0),
+        ]);
+        let mut pair = [usize::MAX; 2];
+        assert!(block.get_const_loading_instrs(6, &mut pair));
+        assert_eq!(pair, [2, 4]);
+        assert!(!block.get_const_loading_instrs(3, &mut pair));
+        assert!(!block.get_const_loading_instrs(7, &mut pair));
+        assert!(block.get_const_loading_instrs(0, &mut []));
     }
 
     #[test]
