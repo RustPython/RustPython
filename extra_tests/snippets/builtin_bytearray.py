@@ -31,6 +31,16 @@ assert (
 )
 with assert_raises(TypeError):
     bytearray("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytearray(IndexStr("bla"))
+assert bytearray(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytearray("bla", encoding=b"jilj")
 with assert_raises(ValueError):

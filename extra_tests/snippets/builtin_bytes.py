@@ -11,6 +11,16 @@ assert b"bla"
 assert bytes("bla", "utf8") == bytes("bla", encoding="utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytes(IndexStr("bla"))
+assert bytes(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla", encoding=b"jilj")
 with assert_raises(ValueError):

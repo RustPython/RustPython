@@ -236,7 +236,6 @@ impl ByteInnerNewOptions {
             i @ PyInt => {
                 Self::get_value_from_size(&i, vm)
             }
-            _s @ PyStr => Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned())),
             obj => {
                 Self::get_value_from_source(&obj, from_object, vm)
             }
@@ -259,7 +258,10 @@ impl ByteInnerNewOptions {
         let mut zero_count = false;
         let inner = match (self.source, self.encoding, self.errors) {
             (OptionalArg::Present(obj), OptionalArg::Missing, OptionalArg::Missing) => {
-                // Try __index__ first to handle int-like objects that might raise custom exceptions
+                if obj.fast_isinstance(vm.ctx.types.str_type) {
+                    return Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned()));
+                }
+                // Try __index__ to handle int-like objects that might raise custom exceptions
                 if let Some(index_result) = obj.try_index_opt(vm) {
                     match index_result {
                         Ok(index) => Self::get_value_from_size(&index, vm).inspect(|inner| {
