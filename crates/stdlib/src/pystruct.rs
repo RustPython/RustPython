@@ -10,19 +10,24 @@ pub(crate) use _struct::module_def;
 #[pymodule]
 pub(crate) mod _struct {
     use crate::vm::{
-        AsObject, FromArgs, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject,
-        VirtualMachine,
+        AsObject, FromArgs, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
+        TryFromBorrowedObject, TryFromObject, VirtualMachine,
         buffer::{FormatSpec, new_struct_error, struct_error_type},
-        builtins::{PyBytes, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef},
+        builtins::{
+            PyBytes, PyDict, PyDictRef, PyModule, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef,
+        },
         common::{lock::PyRwLock, rc::PyRc},
-        function::{ArgBytesLike, ArgBytesOrStr, ArgMemoryBuffer, FuncArgs, NameValues, PosArgs},
+        function::{
+            ArgBytesLike, ArgBytesOrStr, ArgMemoryBuffer, FuncArgs, NameValues, OptionalArg,
+            PosArgs,
+        },
         match_class,
         protocol::PyIterReturn,
         stdlib::_warnings,
         types::{Constructor, Initializer, IterNext, Iterable, SelfIter},
     };
     use crossbeam_utils::atomic::AtomicCell;
-    use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
+    use rustpython_common::wtf8::{CodePoint, Wtf8Buf, wtf8_concat};
 
     #[derive(Traverse)]
     struct IntoStructFormatBytes(PyStrRef);
@@ -61,22 +66,68 @@ pub(crate) mod _struct {
         fn format_spec(&self, vm: &VirtualMachine) -> PyResult<FormatSpec> {
             FormatSpec::parse(self.0.as_bytes(), vm)
         }
-
-        fn cached_format_spec(&self, vm: &VirtualMachine) -> PyResult<PyRc<FormatSpec>> {
-            vm.state
-                .struct_format_cache
-                .get_or_parse(self.0.as_bytes(), vm)
-        }
     }
 
-    struct CachedFormatSpec(PyRc<FormatSpec>);
+    const MAX_CACHE: usize = 100;
 
-    impl TryFromObject for CachedFormatSpec {
-        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            IntoStructFormatBytes::try_from_object(vm, obj)?
-                .cached_format_spec(vm)
-                .map(Self)
+    #[expect(clippy::unnecessary_wraps, reason = "module exec slot signature")]
+    pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
+        __module_exec(vm, module);
+        module.set_native_state(vm.ctx.new_dict().into());
+        Ok(())
+    }
+
+    fn struct_cache(module: &Py<PyModule>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+        module
+            .native_state()
+            .and_then(|state| state.downcast::<PyDict>().ok())
+            .ok_or_else(|| vm.new_runtime_error("missing _struct module state"))
+    }
+
+    fn cache_struct_converter(
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<PyStruct>> {
+        // Normalize bytes keys to text (ASCII/surrogateescape), as CPython
+        // does to avoid bytes-vs-str comparison warnings. Keep every other
+        // object as-is so dict lookup observes its hash and equality methods.
+        let key = if let Some(bytes) = format.downcast_ref::<PyBytes>() {
+            let bytes = bytes.as_bytes();
+            if let Ok(ascii) = ascii::AsciiStr::from_ascii(bytes) {
+                vm.ctx.new_str(ascii).into()
+            } else {
+                let mut text = Wtf8Buf::with_capacity(bytes.len());
+                for &byte in bytes {
+                    if byte.is_ascii() {
+                        text.push_char(char::from(byte));
+                    } else {
+                        text.push(CodePoint::from_u32(0xdc00 + u32::from(byte)).unwrap());
+                    }
+                }
+                vm.ctx.new_str(text).into()
+            }
+        } else {
+            format
+        };
+        let cache = struct_cache(module, vm)?;
+        if let Some(value) = cache.get_item_opt(&*key, vm)? {
+            return value
+                .downcast::<PyStruct>()
+                .map_err(|_| vm.new_runtime_error("invalid _struct cache entry"));
         }
+
+        let value = PyStruct::class(&vm.ctx)
+            .as_object()
+            .call((key.clone(),), vm)?
+            .downcast::<PyStruct>()
+            .map_err(|_| vm.new_runtime_error("Struct constructor returned an invalid object"))?;
+        if cache.__len__() >= MAX_CACHE {
+            cache.clear();
+        }
+        // CPython ignores insertion errors after successful construction.
+        let _ = cache.set_item(&*key, value.clone().into(), vm);
+        Ok(value)
     }
 
     fn get_buffer_offset(
@@ -131,36 +182,45 @@ pub(crate) mod _struct {
         }
     }
 
+    // The converter needs the bound module. Bind raw references first,
+    // then do Clinic's conversions in order, keeping acquired buffers
+    // alive while later arguments are converted.
     #[pyfunction]
     fn pack(
-        format: CachedFormatSpec,
+        module: &Py<PyModule>,
+        format: PyObjectRef,
         values: PosArgs<PyObjectRef, NameValues>,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
-        format.0.pack(values.into_vec(), vm)
+        let cached = cache_struct_converter(module, format, vm)?;
+        PyStruct::pack(&cached, values, vm)
     }
 
     #[pyfunction]
     fn pack_into(
-        format: CachedFormatSpec,
-        buffer: ArgMemoryBuffer,
-        offset: isize,
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        buffer: PyObjectRef,
+        offset: PyObjectRef,
         values: PosArgs<PyObjectRef, NameValues>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let format_spec = format.0;
-        let offset = get_buffer_offset(buffer.len(), offset, format_spec.size, true, vm)?;
-        format_spec.pack_into_buffer(&buffer, offset, values.into_vec(), vm)
+        let cached = cache_struct_converter(module, format, vm)?;
+        let buffer = ArgMemoryBuffer::try_from_borrowed_object(vm, &buffer)?;
+        let offset = isize::try_from_object(vm, offset)?;
+        PyStruct::pack_into(&cached, buffer, offset, values, vm)
     }
 
     #[pyfunction]
     fn unpack(
-        format: CachedFormatSpec,
-        buffer: ArgBytesLike,
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        buffer: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyTupleRef> {
-        let format_spec = format.0;
-        buffer.with_ref(|buf| format_spec.unpack(buf, vm))
+        let cached = cache_struct_converter(module, format, vm)?;
+        let buffer = ArgBytesLike::try_from_borrowed_object(vm, &buffer)?;
+        PyStruct::unpack(&cached, buffer, vm)
     }
 
     #[derive(FromArgs)]
@@ -170,17 +230,27 @@ pub(crate) mod _struct {
         offset: isize,
     }
 
+    #[derive(FromArgs)]
+    struct UnpackFromArgs {
+        buffer: PyObjectRef,
+        #[pyarg(any, optional, py_default = "0")]
+        offset: OptionalArg<PyObjectRef>,
+    }
+
     #[pyfunction]
     fn unpack_from(
-        format: CachedFormatSpec,
-        args: UpdateFromArgs,
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        args: UnpackFromArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyTupleRef> {
-        let format_spec = format.0;
-        let offset =
-            get_buffer_offset(args.buffer.len(), args.offset, format_spec.size, false, vm)?;
-        args.buffer
-            .with_ref(|buf| format_spec.unpack(&buf[offset..][..format_spec.size], vm))
+        let cached = cache_struct_converter(module, format, vm)?;
+        let buffer = ArgBytesLike::try_from_borrowed_object(vm, &args.buffer)?;
+        let offset = match args.offset {
+            OptionalArg::Present(offset) => isize::try_from_object(vm, offset)?,
+            OptionalArg::Missing => 0,
+        };
+        PyStruct::unpack_from(&cached, UpdateFromArgs { buffer, offset }, vm)
     }
 
     #[pyattr]
@@ -250,17 +320,24 @@ pub(crate) mod _struct {
 
     #[pyfunction]
     fn iter_unpack(
-        format: CachedFormatSpec,
-        buffer: ArgBytesLike,
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        buffer: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<UnpackIterator> {
-        let format_spec = format.0;
-        UnpackIterator::with_buffer(vm, format_spec, buffer)
+        let cached = cache_struct_converter(module, format, vm)?;
+        let buffer = ArgBytesLike::try_from_borrowed_object(vm, &buffer)?;
+        PyStruct::iter_unpack(&cached, buffer, vm)
     }
 
     #[pyfunction]
-    fn calcsize(format: CachedFormatSpec) -> usize {
-        format.0.size
+    fn calcsize(
+        module: &Py<PyModule>,
+        format: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<isize> {
+        let cached = cache_struct_converter(module, format, vm)?;
+        Ok(PyStruct::size(&cached))
     }
 
     /// What a `Struct` is once a format has been read into it. Held apart
@@ -544,8 +621,9 @@ pub(crate) mod _struct {
 
     // seems weird that this is part of the "public" API, but whatever
     #[pyfunction]
-    fn _clearcache(vm: &VirtualMachine) {
-        vm.state.struct_format_cache.clear();
+    fn _clearcache(module: &Py<PyModule>, vm: &VirtualMachine) -> PyResult<()> {
+        struct_cache(module, vm)?.clear();
+        Ok(())
     }
 
     #[pyattr(name = "error")]
