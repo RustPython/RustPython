@@ -560,6 +560,18 @@ for prefix in ("f", "t"):
                 raise AssertionError("expected an invalid format specifier")
 
 
+# Postponed annotations unparse AST constants, not their source spelling.
+annotation_tree = ast.parse("from __future__ import annotations\nx: placeholder")
+annotation = annotation_tree.body[1]
+annotation.annotation = ast.copy_location(
+    ast.Constant((Ellipsis, -float("inf"), frozenset({-float("inf")}))),
+    annotation.annotation,
+)
+annotation_ns = {}
+exec(compile(annotation_tree, "<annotation>", "exec"), annotation_ns)
+assert annotation_ns["__annotations__"]["x"] == "(Ellipsis, -1e309, frozenset({-inf}))"
+
+
 # Constant.kind is an ASDL string: CPython accepts exact str or bytes, keeps
 # the original object in AST output, and doesn't use it to generate bytecode.
 class ConstantKindText(str):
