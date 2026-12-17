@@ -59,24 +59,39 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
         self.f.write_fmt(f)
     }
 
-    fn unparse_float(&mut self, value: f64) -> fmt::Result {
+    fn unparse_float(&mut self, value: f64, literal_inf: bool) -> fmt::Result {
         #[allow(clippy::correctness, clippy::assertions_on_constants)]
         const {
             assert!(f64::MAX_10_EXP == 308)
         };
 
-        if value.is_infinite() {
-            self.p("1e309")
+        if literal_inf && value.is_infinite() {
+            self.p(if value.is_sign_negative() {
+                "-1e309"
+            } else {
+                "1e309"
+            })
         } else {
             self.p(&rustpython_literal::float::to_string(value))
         }
     }
 
-    fn unparse_complex(&mut self, real: f64, imag: f64) -> fmt::Result {
-        self.p(&rustpython_literal::complex::to_string(real, imag).replace("inf", "1e309"))
+    fn unparse_complex(&mut self, real: f64, imag: f64, literal_inf: bool) -> fmt::Result {
+        let repr = rustpython_literal::complex::to_string(real, imag);
+        if literal_inf && (real.is_infinite() || imag.is_infinite()) {
+            self.p(&repr.replace("inf", "1e309"))
+        } else {
+            self.p(&repr)
+        }
     }
 
-    fn unparse_constant_value(&mut self, value: &ast::ConstantValue) -> fmt::Result {
+    // CPython append_ast_constant descends into tuples. Frozensets fall
+    // through to append_repr and keep inf and Ellipsis in element repr output.
+    fn unparse_constant_value(
+        &mut self,
+        value: &ast::ConstantValue,
+        literal_inf: bool,
+    ) -> fmt::Result {
         match value {
             ast::ConstantValue::None => self.p("None"),
             ast::ConstantValue::Boolean(value) => self.p(if *value { "True" } else { "False" }),
@@ -92,7 +107,7 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 let mut first = true;
                 for element in elements {
                     self.p_delim(&mut first, ", ")?;
-                    self.unparse_constant_value(element)?;
+                    self.unparse_constant_value(element, literal_inf)?;
                 }
                 self.p_if(elements.len() == 1, ",")?;
                 self.p(")")
@@ -105,14 +120,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                     let mut first = true;
                     for element in elements {
                         self.p_delim(&mut first, ", ")?;
-                        self.unparse_constant_value(element)?;
+                        self.unparse_constant_value(element, false)?;
                     }
                     self.p("})")
                 }
             }
-            ast::ConstantValue::Float(value) => self.unparse_float(*value),
-            ast::ConstantValue::Complex { real, imag } => self.unparse_complex(*real, *imag),
-            ast::ConstantValue::Ellipsis => self.p("..."),
+            ast::ConstantValue::Float(value) => self.unparse_float(*value, literal_inf),
+            ast::ConstantValue::Complex { real, imag } => {
+                self.unparse_complex(*real, *imag, literal_inf)
+            }
+            ast::ConstantValue::Ellipsis => self.p("Ellipsis"),
         }
     }
 
@@ -453,11 +470,15 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             }
             ast::Expr::NumberLiteral(ast::ExprNumberLiteral { value, .. }) => match value {
                 ast::Number::Int(int) => int.fmt(self.f)?,
-                &ast::Number::Float(fp) => self.unparse_float(fp)?,
-                &ast::Number::Complex { real, imag } => self.unparse_complex(real, imag)?,
+                &ast::Number::Float(fp) => self.unparse_float(fp, true)?,
+                &ast::Number::Complex { real, imag } => self.unparse_complex(real, imag, true)?,
             },
             ast::Expr::Constant(ast::ExprConstant { value, .. }) => {
-                self.unparse_constant_value(value)?
+                if matches!(value, ast::ConstantValue::Ellipsis) {
+                    self.p("...")?;
+                } else {
+                    self.unparse_constant_value(value, true)?;
+                }
             }
             ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value, .. }) => {
                 self.p(if *value { "True" } else { "False" })?
@@ -786,5 +807,79 @@ impl<'a> UnparseExpr<'a> {
 impl fmt::Display for UnparseExpr<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Unparser::new(f, self.source).unparse_expr(self.expr, precedence::TEST)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_ast_constants_follow_cpython_repr_boundaries() {
+        use crate::compile::{AstInput, CompileOpts, compile_ast_with_syntax_warning_handler};
+        use ast::ConstantValue::{Complex, Ellipsis, Float, Frozenset, Tuple};
+        use rustpython_compiler_core::{Mode, SourceFileBuilder, bytecode::ConstantData};
+
+        let text = "from __future__ import annotations\nx: placeholder\n";
+        let source = SourceFileBuilder::new("annotation.py", text).finish();
+        let inf = f64::INFINITY;
+        for (value, expected) in [
+            (Float(inf), "1e309"),
+            (Float(-inf), "-1e309"),
+            (Float(-0.0), "-0.0"),
+            (Float(f64::NAN), "nan"),
+            (Ellipsis, "..."),
+            (Tuple(vec![Ellipsis, Float(-inf)]), "(Ellipsis, -1e309)"),
+            (Frozenset(vec![Float(-inf)]), "frozenset({-inf})"),
+            (
+                Tuple(vec![Frozenset(vec![Tuple(vec![
+                    Ellipsis,
+                    Complex {
+                        real: -inf,
+                        imag: inf,
+                    },
+                ])])]),
+                "(frozenset({(Ellipsis, (-inf+infj))}),)",
+            ),
+        ] {
+            let expr = ast::Expr::Constant(ast::ExprConstant {
+                node_index: ast::AtomicNodeIndex::NONE,
+                range: Default::default(),
+                value,
+                kind: None,
+                invalid_type: None,
+            });
+            assert_eq!(UnparseExpr::new(&expr, &source).to_string(), expected);
+
+            let mut syntax =
+                ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+            let ast::Mod::Module(module) = &mut syntax else {
+                unreachable!();
+            };
+            let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+                unreachable!();
+            };
+            *stmt.annotation = expr;
+            let code = compile_ast_with_syntax_warning_handler(
+                AstInput {
+                    ast: syntax,
+                    source_file: source.clone(),
+                    locations: None,
+                },
+                Mode::Exec,
+                CompileOpts::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation constant {expected:?}"
+            );
+        }
     }
 }
