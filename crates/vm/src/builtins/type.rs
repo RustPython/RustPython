@@ -335,9 +335,9 @@ struct TypeCacheEntry {
     name: AtomicPtr<PyStrInterned>,
     /// Cached lookup result as raw pointer. null = empty.
     /// The cache holds a **borrowed** pointer (no refcount increment).
-    /// Safety: `TypeCache::clear()` nullifies all entries during GC,
-    /// and `TypeCache::clear_version()` nullifies entries when a type
-    /// is modified — both before the source dict entry is removed.
+    /// Safety: version tags are never reused, readers validate the current
+    /// type version, and published values use QSBR-delayed reclamation.
+    /// `TypeCache::clear()` still nullifies all entries during GC.
     /// Types are always part of reference cycles (via `mro` self-reference)
     /// so they are always collected by the cyclic GC (never refcount-freed).
     value: AtomicPtr<PyObject>,
@@ -450,21 +450,6 @@ fn type_cache_hash(version: u32, name: &'static PyStrInterned) -> usize {
 }
 
 impl TypeCache {
-    /// Invalidate cache entries for a specific version tag.
-    /// Called from modified() when a type is changed.
-    fn clear_version(&self, version: u32) {
-        for entry in &self.entries {
-            if entry.version.load(Ordering::Relaxed) == version {
-                entry.begin_write();
-                if entry.version.load(Ordering::Relaxed) == version {
-                    entry.version.store(0, Ordering::Release);
-                    entry.clear_value();
-                }
-                entry.end_write();
-            }
-        }
-    }
-
     /// Clear all method cache entries (_PyType_ClearCache).
     /// Called during GC collection to nullify borrowed pointers before
     /// the collector breaks cycles.
@@ -1208,8 +1193,7 @@ impl PyType {
 
     /// Invalidate this type's version tag and cascade to all subclasses.
     fn modified_inner(&self) {
-        let old_version = self.tp_version_tag.load(Ordering::Acquire);
-        if old_version == 0 {
+        if self.tp_version_tag.load(Ordering::Acquire) == 0 {
             return;
         }
         let subclasses = self.with_subclass_list(Self::collect_subclass_types);
@@ -1217,18 +1201,27 @@ impl PyType {
             sub.modified_inner();
         }
         self.tp_version_tag.store(0, Ordering::SeqCst);
-        // Nullify borrowed pointers in cache entries for this version
-        // so they don't dangle after the dict is modified.
-        crate::vm::thread::try_with_current_vm(|vm| {
-            vm.state.types.cache.clear_version(old_version);
-        });
+        // Old cache entries are unreachable because version tags are never
+        // reused. Their borrowed values use QSBR-delayed reclamation, so a
+        // reader that observed the old version can still try-incref safely.
         if let Some(ext) = self.heaptype_ext.as_ref() {
             ext.specialization_cache.invalidate_for_type_modified();
         }
     }
 
-    /// Store a specific `tp_version_tag` without going through assignment.
+    /// Reserve a specific tag for _testinternalcapi. Even test code must
+    /// never make a stale borrowed pointer reachable by reusing a tag.
     pub(crate) fn assign_specific_version(&self, version: u32) {
+        if version == 0 {
+            self.modified();
+            return;
+        }
+        let Some(next) = version.checked_add(1) else {
+            return;
+        };
+        if NEXT_TYPE_VERSION.fetch_max(next, Ordering::Relaxed) > version {
+            return;
+        }
         self.tp_version_tag.store(version, Ordering::Release);
     }
 
@@ -1806,9 +1799,7 @@ impl PyType {
     }
 
     pub fn set_attr(&self, attr_name: &'static PyStrInterned, value: PyObjectRef) {
-        // Invalidate caches BEFORE modifying attributes so that borrowed
-        // pointers in cache entries are nullified while the source objects
-        // are still alive.
+        // Invalidate the version before releasing the old attribute.
         self.modified();
         let index = self.static_type_index.load(Ordering::Relaxed);
         if index == 0 {
@@ -4695,5 +4686,114 @@ mod tests {
             ])),
             map_ids(Ok(vec![a, b, object]))
         );
+    }
+
+    #[test]
+    fn version_invalidation_makes_stale_cache_entry_unreachable() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let typ = PyType::new_simple_heap(
+                "TypeCacheInvalidationTest",
+                vm.ctx.types.object_type,
+                &vm.ctx,
+            )
+            .unwrap();
+            let name = vm.ctx.intern_str("cached_value");
+            let initial: PyObjectRef = vm.ctx.new_int(1).into();
+            let replacement: PyObjectRef = vm.ctx.new_int(2).into();
+            typ.set_attr(name, initial.clone());
+
+            let (cached, old_version) = typ.lookup_ref_and_version_interned(name, vm);
+            assert!(cached.is_some_and(|value| value.is(&initial)));
+            assert_ne!(old_version, 0);
+            let old_entry = &vm.state.types.cache.entries[type_cache_hash(old_version, name)];
+            assert_eq!(old_entry.version.load(Ordering::Acquire), old_version);
+
+            typ.set_attr(name, replacement.clone());
+
+            assert_eq!(typ.tp_version_tag.load(Ordering::Acquire), 0);
+            assert_eq!(
+                old_entry.version.load(Ordering::Acquire),
+                old_version,
+                "per-type invalidation should leave the unreachable old cache entry in place"
+            );
+
+            typ.assign_specific_version(old_version);
+            assert_eq!(typ.tp_version_tag.load(Ordering::Acquire), 0);
+
+            let (refreshed, new_version) = typ.lookup_ref_and_version_interned(name, vm);
+            assert!(refreshed.is_some_and(|value| value.is(&replacement)));
+            assert!(new_version > old_version);
+        });
+    }
+
+    #[test]
+    fn miri_test_type_cache_version_invalidation() {
+        let context = Context::genesis();
+        let cached: PyObjectRef = context.new_bytes(b"cached".to_vec()).into();
+        let type_version = AtomicU32::new(1);
+        let entry = TypeCacheEntry::new();
+        cached.mark_cache_published();
+        entry
+            .value
+            .store(cached.as_raw().cast_mut(), Ordering::Relaxed);
+        entry.version.store(1, Ordering::Release);
+        let sequence = entry.begin_read();
+        assert_eq!(entry.matching_version(&type_version), Some(1));
+        let ptr = entry.value.load(Ordering::Acquire);
+
+        type_version.store(0, Ordering::SeqCst);
+        assert_eq!(entry.matching_version(&type_version), None);
+        assert!(entry.end_read(sequence));
+        // The reader observed the old version before invalidation.
+        let owned = unsafe { PyObject::try_to_owned_from_ptr(ptr) }.unwrap();
+        assert!(owned.is(&cached));
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn concurrent_type_cache_reads_survive_version_only_invalidation() {
+        use alloc::sync::Arc;
+        use std::sync::Barrier;
+
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let typ = PyType::new_simple_heap(
+                "ConcurrentTypeCacheInvalidationTest",
+                vm.ctx.types.object_type,
+                &vm.ctx,
+            )
+            .unwrap();
+            let name = vm.ctx.intern_str("cached_value");
+            typ.set_attr(name, vm.ctx.new_int(10_000).into());
+            assert!(typ.lookup_ref_and_version_interned(name, vm).0.is_some());
+
+            let start = Arc::new(Barrier::new(2));
+            let reader_start = start.clone();
+            let reader_type = typ.clone();
+            let reader = vm.start_thread(move |thread_vm| {
+                thread_vm.allow_threads(|| reader_start.wait());
+                for _ in 0..10_000 {
+                    let value = reader_type
+                        .lookup_ref_and_version_interned(name, thread_vm)
+                        .0
+                        .unwrap();
+                    assert!(value.class().is(thread_vm.ctx.types.int_type));
+                    thread_vm.check_signals().unwrap();
+                }
+            });
+
+            vm.allow_threads(|| start.wait());
+            for i in 10_001..=20_000 {
+                // Use fresh objects so racing readers exercise reclamation.
+                let value = vm.ctx.new_int(i).into();
+                let old = PyType::with_type_lock(vm, || {
+                    typ.modified_inner();
+                    typ.attributes.insert(name, value)
+                });
+                drop(old);
+                assert!(typ.lookup_ref_and_version_interned(name, vm).0.is_some());
+                vm.check_signals().unwrap();
+            }
+            vm.allow_threads(|| reader.join()).unwrap();
+        });
     }
 }

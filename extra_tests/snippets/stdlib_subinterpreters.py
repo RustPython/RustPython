@@ -800,3 +800,62 @@ assert weakref.ref(int) is main_int_ref
 assert weakref.ref(int)() is int
 assert weakref.getweakrefcount(int) == main_count
 assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids
+
+
+# The public monitoring sentinels must match the objects used by dispatch
+# in each interpreter, even after another interpreter imports sys.
+from concurrent import interpreters
+
+monitoring_source = """
+import sys
+m = sys.monitoring
+disable, missing = m.DISABLE, m.MISSING
+assert disable is not missing
+assert sys.monitoring.DISABLE is disable
+assert sys.monitoring.MISSING is missing
+events = m.events.PY_START
+calls = []
+
+def target():
+    return 5
+
+def callback(code, offset):
+    assert code is target.__code__
+    assert m.DISABLE is disable and m.MISSING is missing
+    calls.append(offset)
+    return disable
+
+def caller():
+    return target()
+
+seen = []
+
+def on_call(code, offset, callee, arg):
+    if code is caller.__code__ and callee is target:
+        seen.append(arg is missing)
+
+m.use_tool_id(4, "sentinel")
+m.register_callback(4, m.events.CALL, on_call)
+m.set_local_events(4, caller.__code__, m.events.CALL)
+assert caller() == 5
+assert seen == [True], ("MISSING in CALL", seen)
+m.set_local_events(4, caller.__code__, 0)
+m.register_callback(4, events, callback)
+m.set_local_events(4, target.__code__, events)
+try:
+    assert target() == target() == 5
+    assert len(calls) == 1, ("before restart", calls, m.get_local_events(4, target.__code__))
+    m.restart_events()
+    assert target() == target() == 5
+    assert len(calls) == 2, ("after restart", calls, m.get_local_events(4, target.__code__))
+finally:
+    m.free_tool_id(4)
+"""
+exec(monitoring_source, {})
+for _ in range(2):
+    interp = interpreters.create()
+    try:
+        interp.exec(monitoring_source)
+    finally:
+        interp.close()
+exec(monitoring_source, {})

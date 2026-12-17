@@ -6,6 +6,7 @@ from io import (
     BufferedReader,
     BytesIO,
     FileIO,
+    IncrementalNewlineDecoder,
     RawIOBase,
     StringIO,
     TextIOWrapper,
@@ -1104,3 +1105,17 @@ class InvalidRawReadResult(RawIOBase):
 with assert_raises(TypeError) as err:
     InvalidRawReadResult().readall()
 assert str(err.exception) == "read() should return bytes"
+
+fd = os.open("README.md", os.O_RDONLY)
+falsy_closefd = FileIO(fd, "r", None)
+assert not falsy_closefd.closefd
+falsy_closefd.close()
+os.close(fd)
+
+decoder = IncrementalNewlineDecoder(None, "yes")
+assert decoder.decode("a\r\nb") == "a\nb"
+decoder = IncrementalNewlineDecoder(None, None)
+assert decoder.decode("a\r\nb") == "a\r\nb"
+decoder = IncrementalNewlineDecoder(None, True)
+assert decoder.decode("a\r", None) == "a"
+assert decoder.decode("\nb", "yes") == "\nb"

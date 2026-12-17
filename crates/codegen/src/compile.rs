@@ -170,7 +170,6 @@ struct Compiler<'a> {
     future_annotations: bool,
     ctx: CompileContext,
     opts: CompileOpts,
-    in_annotation: bool,
     /// True when compiling in "single" (interactive) mode.
     /// Expression statements at module scope emit CALL_INTRINSIC_1(Print).
     interactive: bool,
@@ -1274,7 +1273,6 @@ impl<'warnings> Compiler<'warnings> {
                 in_async_scope: false,
             },
             opts,
-            in_annotation: false,
             interactive: false,
             disable_warning: 0,
             syntax_warning_handler,
@@ -5285,7 +5283,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(param.name.id()).as_str().into(),
                 });
-                self.compile_annotation(annotation)?;
+                self.compile_arg_annotation(annotation)?;
                 num_annotations += 1;
             }
         }
@@ -5296,7 +5294,7 @@ impl<'warnings> Compiler<'warnings> {
             self.emit_load_const(ConstantData::Str {
                 value: "return".into(),
             });
-            self.compile_annotation(annotation)?;
+            self.compile_arg_annotation(annotation)?;
             num_annotations += 1;
         }
 
@@ -8077,27 +8075,25 @@ impl<'warnings> Compiler<'warnings> {
                     .into(),
             });
         } else {
-            let was_in_annotation = self.in_annotation;
-            self.in_annotation = true;
-
-            // Special handling for starred annotations (*Ts -> Unpack[Ts])
-            let result = match annotation {
-                ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                    // *args: *Ts (where Ts is a TypeVarTuple).
-                    // Do [annotation_value] = [*Ts].
-                    let saved_range = self.current_source_span;
-                    self.compile_expression(value)?;
-                    self.restore_source_span(saved_range);
-                    emit!(self, Instruction::UnpackSequence { count: 1 });
-                    Ok(())
-                }
-                _ => self.compile_expression(annotation),
-            };
-
-            self.in_annotation = was_in_annotation;
-            result?;
+            self.compile_expression(annotation)?;
         }
         Ok(())
+    }
+
+    fn compile_arg_annotation(&mut self, annotation: &ast::Expr) -> CompileResult<()> {
+        if !self.future_annotations
+            && let ast::Expr::Starred(ast::ExprStarred { value, .. }) = annotation
+        {
+            // CPython codegen_argannotation: *args: *Ts unpacks exactly one
+            // value. The general expression visitor still rejects bare stars.
+            let saved_range = self.current_source_span;
+            self.compile_expression(value)?;
+            self.restore_source_span(saved_range);
+            emit!(self, Instruction::UnpackSequence { count: 1 });
+            Ok(())
+        } else {
+            self.compile_annotation(annotation)
+        }
     }
 
     fn compile_check_annotation_expression(&mut self, expression: &ast::Expr) -> CompileResult<()> {
@@ -9123,15 +9119,8 @@ impl<'warnings> Compiler<'warnings> {
             }) => {
                 self.compile_generator_expression(elt, generators, expression_span)?;
             }
-            ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                if self.in_annotation {
-                    // In annotation context, starred expressions are allowed (PEP 646)
-                    // For now, just compile the inner value without wrapping with Unpack
-                    // This is a temporary solution until we figure out how to properly import typing
-                    self.compile_expression(value)?;
-                } else {
-                    return Err(self.error(CodegenErrorType::InvalidStarExpr));
-                }
+            ast::Expr::Starred(_) => {
+                return Err(self.error(CodegenErrorType::InvalidStarExpr));
             }
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
@@ -13358,6 +13347,47 @@ mod tests {
         SourceFileBuilder,
         bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
+
+    #[test]
+    fn star_unpack_is_only_special_at_the_root_of_signature_annotations() {
+        let source = "def f(*args: *Ts, x: int if flag else int): pass";
+        let mut parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let file = SourceFileBuilder::new("<starred annotation>", source).finish();
+        compile_top(
+            parsed.clone(),
+            file.clone(),
+            Mode::Exec,
+            CompileOpts::default(),
+        )
+        .unwrap();
+        let ast::Mod::Module(module) = &mut parsed else {
+            unreachable!();
+        };
+        let ast::Stmt::FunctionDef(function) = &mut module.body[0] else {
+            unreachable!();
+        };
+        let starred = function
+            .parameters
+            .vararg
+            .as_ref()
+            .unwrap()
+            .annotation
+            .clone()
+            .unwrap();
+        let expression = function.parameters.kwonlyargs[0]
+            .parameter
+            .annotation
+            .as_mut()
+            .unwrap();
+        let ast::Expr::If(conditional) = expression.as_mut() else {
+            unreachable!();
+        };
+        conditional.body = starred;
+        let error = compile_top(parsed, file, Mode::Exec, CompileOpts::default()).unwrap_err();
+        assert!(matches!(error.error, CodegenErrorType::InvalidStarExpr));
+    }
 
     #[test]
     fn future_feature_try_from_retains_public_contract() {
