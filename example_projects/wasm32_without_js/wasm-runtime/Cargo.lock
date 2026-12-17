@@ -1751,6 +1751,7 @@ name = "rustpython-wasi-host"
 version = "0.6.1"
 dependencies = [
  "cap-std",
+ "libc",
 ]
 
 [[package]]
