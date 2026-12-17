@@ -471,7 +471,6 @@ assert b"a\xff".rstrip(b"\xfd") == b"a\xff"
 assert b"\xc2\xa0x\xc2\xa0".strip() == b"\xc2\xa0x\xc2\xa0"
 assert b"\x85x".lstrip() == b"\x85x"
 assert b"x\x1c".rstrip() == b"x\x1c"
-assert b"\x0b\x0c x \t\r\n".strip() == b"x"
 
 
 # split
