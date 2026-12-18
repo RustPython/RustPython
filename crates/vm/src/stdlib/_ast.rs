@@ -2018,6 +2018,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             .or_else(|| {
                 rustpython_compiler::normalize_starred_named_assignment_parse_error(&parsed)
             })
+            .or_else(|| {
+                rustpython_compiler::normalize_starred_annotation_parse_error(
+                    &parsed,
+                    target_version,
+                )
+            })
         {
             let compile_mode = match mode {
                 parser::Mode::Expression => rustpython_compiler::Mode::Eval,
