@@ -60,3 +60,28 @@ with assert_raises(SyntaxError):
         "<test>",
         "exec",
     )
+
+
+# The Unicode body must preserve surrogates until its final repr, including
+# decoded literal text inside format specs and adjacent literal fragments.
+for expression, expected in (
+    (r"f'{{\udfff}}{x:>\ud801}'", r"f'{{\udfff}}{x:>\ud801}'"),
+    (r"t'{{\udfff}}{x:>\ud801}'", r"t'{{\udfff}}{x:>\ud801}'"),
+    (r"f'{x=:\udfff{width}}' '\ufffd'", r"f'x={x:\udfff{width}}�'"),
+    (r"f'{x}' '\ud800'", r"f'{x}\ud800'"),
+    (r"t'{x}' t'\ud800'", r"t'{x}\ud800'"),
+    (r"rf'\ud800{x}'", r"f'\\ud800{x}'"),
+    (r"rt'\ud800{x}'", r"t'\\ud800{x}'"),
+):
+    namespace = {}
+    exec(
+        f"from __future__ import annotations\ndef annotated(x: {expression}): pass",
+        namespace,
+    )
+    assert namespace["annotated"].__annotations__["x"] == expected
+
+# Recovering the source token must collapse doubled braces only once.
+braces = f"{{\ud800}}"
+template_braces = t"{{\ud800}}"
+assert braces == "{\ud800}"
+assert template_braces.strings == ("{\ud800}",)
