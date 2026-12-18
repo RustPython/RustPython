@@ -37,6 +37,21 @@ for template, expected in (
     assert expected in annotation_code.co_consts
 
 
+# The source spelling distinguishes a lone surrogate from an actual U+FFFD.
+for expression, expected in (
+    (r"'\ud800'", r"'\ud800'"),
+    (r"'\udc00' '\ufffd'", r"'\udc00�'"),
+    (r"tuple['\ufffd', '\udfff']", r"tuple['�', '\udfff']"),
+    (r"r'\ud800'", r"'\\ud800'"),
+):
+    namespace = {}
+    exec(
+        f"from __future__ import annotations\ndef annotated(x: {expression}): pass",
+        namespace,
+    )
+    assert namespace["annotated"].__annotations__["x"] == expected
+
+
 # Conditional annotations belong to the inner class, not an enclosing scope.
 for future in ("", "from __future__ import annotations\n"):
     namespace = {}

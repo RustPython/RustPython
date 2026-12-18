@@ -464,9 +464,17 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 if value.is_unicode() {
                     self.p("u")?
                 }
-                UnicodeEscape::new_repr(value.to_str().as_ref())
-                    .str_repr()
-                    .fmt(self.f)?
+                let decoded = value.to_str();
+                let original;
+                let decoded = if decoded.contains(char::REPLACEMENT_CHARACTER) {
+                    // CPython append_ast_constant uses the original Unicode
+                    // object. Recover lone surrogates before taking its repr.
+                    original = crate::string_literal_value(self.source, value);
+                    &*original
+                } else {
+                    decoded.as_ref()
+                };
+                UnicodeEscape::new_repr(decoded).str_repr().fmt(self.f)?
             }
             ast::Expr::BytesLiteral(ast::ExprBytesLiteral { value, .. }) => {
                 AsciiEscape::new_repr(&value.bytes().collect::<Vec<_>>())
