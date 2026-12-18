@@ -1251,6 +1251,10 @@ jobs:
         test_tabnanny
         test_string_literals
         test_zipapp
+        test_contextlib
+        test_contextlib_async
+        test_context
+        test_with
     steps:
       - name: Skip wasm-wasi when rust sources did not change
         if: env.RUN_WASM_WASI != 'true'
