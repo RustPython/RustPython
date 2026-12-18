@@ -169,8 +169,8 @@ mod _pyexpat {
         builtins::{PyException, PyInt, PyModule, PyStr, PyStrRef, PyType, PyUtf8StrRef},
         extend_module,
         function::{
-            ArgBytesLike, ArgIndex, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg, OptionalOption,
-            PySetterValue,
+            ArgBytesLike, ArgIndex, ArgIntoBool, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg,
+            OptionalOption, PySetterValue,
         },
         types::Constructor,
     };
@@ -1527,7 +1527,7 @@ mod _pyexpat {
         #[pymethod(name = "UseForeignDTD")]
         fn use_foreign_dtd(
             zelf: &Py<Self>,
-            flag: OptionalArg<bool>,
+            UseForeignDtdArgs { flag }: UseForeignDtdArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             if zelf.started.load(Ordering::Relaxed) && !zelf.finished.load(Ordering::Relaxed) {
@@ -1538,7 +1538,7 @@ mod _pyexpat {
                 )?);
             }
             zelf.use_foreign_dtd
-                .store(flag.unwrap_or(true), Ordering::Relaxed);
+                .store(flag.into_bool(), Ordering::Relaxed);
             Ok(())
         }
 
@@ -2660,15 +2660,16 @@ mod _pyexpat {
         #[pymethod(name = "Parse")]
         fn parse(
             zelf: &Py<Self>,
-            data: ArgStrOrBytesLike,
-            isfinal: OptionalArg<bool>,
+            ParseArgs { data, isfinal }: ParseArgs,
             vm: &VirtualMachine,
         ) -> PyResult<i32> {
+            // Clinic evaluates isfinal before the implementation acquires the buffer.
+            let data = ArgStrOrBytesLike::try_from_object(vm, data)?;
             let bytes = data.borrow_bytes().to_vec();
             zelf.feed(
                 vm,
                 &bytes,
-                isfinal.unwrap_or(false),
+                isfinal.into_bool(),
                 matches!(data, ArgStrOrBytesLike::Str(_)),
             )?;
             Ok(1)
@@ -2688,6 +2689,20 @@ mod _pyexpat {
             zelf.feed(vm, &buf, true, false)?;
             Ok(1)
         }
+    }
+
+    #[derive(FromArgs)]
+    struct UseForeignDtdArgs {
+        #[pyarg(positional, default = ArgIntoBool::TRUE)]
+        flag: ArgIntoBool,
+    }
+
+    #[derive(FromArgs)]
+    struct ParseArgs {
+        #[pyarg(positional)]
+        data: PyObjectRef,
+        #[pyarg(positional, default = ArgIntoBool::FALSE)]
+        isfinal: ArgIntoBool,
     }
 
     #[derive(FromArgs)]
