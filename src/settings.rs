@@ -793,7 +793,8 @@ pub(crate) fn dedent(input: &str) -> String {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::posix_startup_path;
     use std::env;
