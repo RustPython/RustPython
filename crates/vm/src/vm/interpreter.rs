@@ -920,9 +920,18 @@ impl VirtualMachine {
             vm.state.finalizing.store(true, Ordering::Release);
             thread::set_other_threads_shutting_down(&vm.state);
             stopped.restart();
-            crate::signal::set_finalizing_bit();
             break;
         }
+
+        // The bit routes running daemon threads to the eval-breaker slow path,
+        // where they see `finalizing`. The span ends with this function: the
+        // word is shared by every interpreter in the process, and one left set
+        // costs every interpreter that outlives this one the per-instruction
+        // slow path.
+        #[cfg(feature = "threading")]
+        crate::signal::begin_finalize_request();
+        #[cfg(feature = "threading")]
+        scopeguard::defer! { crate::signal::end_finalize_request(); }
 
         #[cfg(not(feature = "threading"))]
         {
