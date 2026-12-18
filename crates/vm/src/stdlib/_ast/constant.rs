@@ -4,7 +4,7 @@ use ast::str_prefix::StringLiteralPrefix;
 use rustpython_bigint::BigInt;
 use rustpython_codegen::compile::ruff_int_to_bigint;
 use rustpython_common::wtf8::Wtf8Buf;
-use rustpython_compiler_core::bytecode::ConstantData;
+use rustpython_compiler_core::{AstConstantKind, bytecode::ConstantData};
 
 #[derive(Debug)]
 pub(super) struct Constant {
@@ -479,10 +479,24 @@ pub(super) fn constant_from_object_with_range(
             Some(first_invalid_constant_type(vm, &value_object)?),
         ),
     };
-    // CPython treats this as an optional ASDL string, but only its AST
-    // output uses the original object. It does not affect bytecode.
+    // Keep the original object for AST-to-AST round trips. CPython's
+    // annotation unparser writes this field before repr(value), except for
+    // Ellipsis. Its Unicode writer uses str() for an exact bytes field.
     let kind = get_ast_string_field_opt(vm, object, "kind")?;
     if invalid_type.is_none() {
+        if let Some(kind) = &kind
+            && !matches!(&value, ConstantLiteral::Ellipsis)
+        {
+            let kind = if let Some(text) = kind.downcast_ref::<crate::builtins::PyStr>() {
+                AstConstantKind::Text(text.as_wtf8().into())
+            } else {
+                let bytes = kind
+                    .downcast_ref::<crate::builtins::PyBytes>()
+                    .expect("AST kind field was validated as str or bytes");
+                AstConstantKind::Bytes(bytes.as_bytes().into())
+            };
+            source_file.record_constant_kind(range, kind);
+        }
         source_file.record_roundtrip_constant(range, &value_object, kind);
     }
 

@@ -1,4 +1,6 @@
 use crate::bytecode::ConstantData;
+use alloc::boxed::Box;
+use rustpython_wtf8::Wtf8;
 
 /// A Python source range with signed line and column coordinates.
 ///
@@ -25,6 +27,15 @@ pub struct AstLocations {
     non_reflexive_constants: alloc::collections::BTreeMap<u32, u32>,
     // Ruff's UTF-8 strings cannot carry Python's lone surrogates.
     wtf8_constants: alloc::collections::BTreeMap<u32, ConstantData>,
+    // Constant.kind can contain arbitrary Python Unicode, not just Ruff prefixes.
+    constant_kinds: alloc::collections::BTreeMap<u32, AstConstantKind>,
+}
+
+/// The validated Constant.kind field from a Python-provided AST.
+#[derive(Debug)]
+pub enum AstConstantKind {
+    Text(Box<Wtf8>),
+    Bytes(Box<[u8]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +84,15 @@ impl AstLocations {
     #[must_use]
     pub fn wtf8_constant(&self, node: u32) -> Option<&ConstantData> {
         self.wtf8_constants.get(&node)
+    }
+
+    pub fn set_constant_kind(&mut self, node: u32, kind: AstConstantKind) {
+        self.constant_kinds.insert(node, kind);
+    }
+
+    #[must_use]
+    pub fn constant_kind(&self, node: u32) -> Option<&AstConstantKind> {
+        self.constant_kinds.get(&node)
     }
 
     /// An inherited identity may be shared only with identical coordinates.

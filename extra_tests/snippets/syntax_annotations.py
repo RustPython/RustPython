@@ -147,3 +147,36 @@ braces = f"{{\ud800}}"
 template_braces = t"{{\ud800}}"
 assert braces == "{\ud800}"
 assert template_braces.strings == ("{\ud800}",)
+
+# A synthetic Constant's kind is written verbatim before its value's repr.
+# Ellipsis returns before the kind is used, and bytes use their string form.
+for value, kind, expected in (
+    ("hello", "TAG", "TAG'hello'"),
+    (3, b"tag", "b'tag'3"),
+    (3, "\ud800", "\ud8003"),
+    (3, "\ufffd", "\ufffd3"),
+    (Ellipsis, "tag", "..."),
+):
+    tree = ast.parse("from __future__ import annotations\ndef annotated(x: marker): pass")
+    tree.body[1].args.args[0].annotation = ast.Constant(value, kind=kind)
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(tree), "<test>", "exec"), namespace)
+    assert namespace["annotated"].__annotations__["x"] == expected
+
+# Nested writers (lambda arguments and formatted values) use the same metadata.
+for form, expected in (
+    ("lambda x=marker: marker", "lambda x=\ud8003: \ud8003"),
+    ("f'{marker}'", r"f'{\ud8003}'"),
+    ("list[marker, marker]", "list[\ud8003, \ud8003]"),
+):
+    class ReplaceAnnotationConstants(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if node.id == "marker":
+                return ast.copy_location(ast.Constant(3, kind="\ud800"), node)
+            return node
+
+    tree = ast.parse(f"from __future__ import annotations\ndef annotated(x: {form}): pass")
+    tree = ReplaceAnnotationConstants().visit(tree)
+    namespace = {}
+    exec(compile(tree, "<test>", "exec"), namespace)
+    assert namespace["annotated"].__annotations__["x"] == expected
