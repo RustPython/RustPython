@@ -459,8 +459,6 @@ fn copy_ast_passthrough_fields(
             || is_node_instance(vm, target, pyast::NodeArg::static_type())?
         {
             &["type_comment"]
-        } else if is_node_instance(vm, target, pyast::NodeComprehension::static_type())? {
-            &["is_async"]
         } else if is_node_instance(vm, target, pyast::NodeStmtImport::static_type())?
             || is_node_instance(vm, target, pyast::NodeStmtImportFrom::static_type())?
         {
