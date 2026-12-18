@@ -1246,6 +1246,11 @@ jobs:
         test_statistics
         test_struct
         test_tokenize
+        test_graphlib
+        test_mimetypes
+        test_tabnanny
+        test_string_literals
+        test_zipapp
     steps:
       - name: Skip wasm-wasi when rust sources did not change
         if: env.RUN_WASM_WASI != 'true'
