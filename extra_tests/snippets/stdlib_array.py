@@ -519,3 +519,11 @@ def test_array_reconstructor_index():
 
 test_array_reconstructor_integer_abi()
 test_array_reconstructor_index()
+
+# bytes passed to the constructor must hold a whole number of items
+for typecode, data in (("h", b"abc"), ("d", b"1234567"), ("w", b"abcde")):
+    for init in (data, bytearray(data)):
+        with assert_raises(ValueError):
+            array(typecode, init)
+assert array("h", b"").tolist() == []
+assert array("b", b"abc").tolist() == [97, 98, 99]
