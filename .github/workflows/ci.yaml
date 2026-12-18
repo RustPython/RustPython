@@ -1239,6 +1239,13 @@ jobs:
         test_math
         test_hashlib
         test_unicodedata
+        test_baseexception
+        test_csv
+        test_itertools
+        test_pickletools
+        test_statistics
+        test_struct
+        test_tokenize
     steps:
       - name: Skip wasm-wasi when rust sources did not change
         if: env.RUN_WASM_WASI != 'true'
