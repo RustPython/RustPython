@@ -248,13 +248,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 ..
             }) => {
                 group_if!(precedence::TEST, {
+                    self.p("lambda")?;
                     if let Some(parameters) = parameters {
-                        self.p("lambda ")?;
+                        self.p_if(
+                            !parameters.posonlyargs.is_empty() || !parameters.args.is_empty(),
+                            " ",
+                        )?;
                         self.unparse_arguments(parameters)?;
-                    } else {
-                        self.p("lambda")?;
                     }
-                    write!(self, ": {}", UnparseExpr::new(body, self.source))?;
+                    self.p(": ")?;
+                    self.unparse_expr(body, precedence::TEST)?;
                 })
             }
             ast::Expr::If(ast::ExprIf {
@@ -283,12 +286,14 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 let mut first = true;
                 for item in items {
                     self.p_delim(&mut first, ", ")?;
-                    if let Some(k) = &item.key {
-                        write!(self, "{}: ", UnparseExpr::new(k, self.source))?;
+                    if let Some(key) = &item.key {
+                        self.unparse_expr(key, precedence::TEST)?;
+                        self.p(": ")?;
+                        self.unparse_expr(&item.value, precedence::TEST)?;
                     } else {
                         self.p("**")?;
+                        self.unparse_expr(&item.value, precedence::EXPR)?;
                     }
-                    self.unparse_expr(&item.value, level)?;
                 }
                 self.p("}")?;
             }
