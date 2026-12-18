@@ -636,6 +636,23 @@ assert result.body.elts[0].kind is kind_bytes
 assert result.body.elts[1].kind is kind_text
 assert ast.parse("u'value'", mode="eval").body.kind == "u"
 
+# Ruff normalizes U and u; CPython only stores the lowercase prefix in kind.
+for expression, expected_kind, expected_annotation in (
+    ('U"a"', None, "'a'"),
+    ('U"a" u"b"', None, "'ab'"),
+    ('u"a" U"b"', "u", "u'ab'"),
+    ('"" u"a"', None, "'a'"),
+):
+    assert ast.parse(expression, mode="eval").body.kind == expected_kind
+    namespace = {}
+    exec(f"from __future__ import annotations\ndef f(x: {expression}): pass", namespace)
+    assert namespace["f"].__annotations__["x"] == expected_annotation
+
+for prefix, expected_kind in (("U", None), ("u", "u")):
+    joined = ast.parse(f'{prefix}"a" f"{{x}}"', mode="eval").body
+    assert joined.values[0].kind == expected_kind
+
+
 # Mapping-pattern singleton keys must be genuine constants, not placeholders
 # for objects that could not be represented as AST constants.
 for key in (None, True, False, [], frozendict(), ([],)):
