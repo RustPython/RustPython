@@ -684,3 +684,32 @@ exec(
 annotations = namespace["f"].__annotations__
 assert eval(annotations["x"], namespace) == {"r": 2}
 assert eval(annotations["y"], namespace) == {"l": 1}
+
+
+# A comprehension round trip uses the ASDL int, not the original Python object.
+class IntFlag(int):
+    pass
+
+
+for expression, expected in (("[x for x in xs]", 0), ("[x async for x in xs]", 1)):
+    node = ast.parse(expression, mode="eval").body.generators[0]
+    assert type(node.is_async) is int
+    assert node.is_async == expected
+
+for flags in (ast.PyCF_ONLY_AST, ast.PyCF_ONLY_AST | ast.PyCF_OPTIMIZED_AST):
+    for value in (
+        False,
+        True,
+        IntFlag(0),
+        IntFlag(1),
+        IntFlag(-2),
+        IntFlag(2),
+        -17,
+        17,
+    ):
+        tree = ast.parse("[x for x in xs]", mode="eval")
+        tree.body.generators[0].is_async = value
+        result = compile(tree, "<test>", "eval", flags, optimize=1)
+        is_async = result.body.generators[0].is_async
+        assert type(is_async) is int, (flags, value, type(is_async))
+        assert is_async == int(value), (flags, value, is_async)
