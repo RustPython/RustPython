@@ -467,7 +467,7 @@ impl<'a, 'b> Unparser<'a, 'b> {
                 }
                 self.p(")")?;
             }
-            ast::Expr::FString(ast::ExprFString { value, .. }) => self.unparse_fstring(value)?,
+            ast::Expr::FString(fstring) => self.unparse_fstring(fstring)?,
             ast::Expr::TString(ast::ExprTString { value, .. }) => self.unparse_tstring(value)?,
             ast::Expr::StringLiteral(ast::ExprStringLiteral { value, .. }) => {
                 if value.iter().next().is_some_and(|part| {
@@ -664,24 +664,10 @@ impl<'a, 'b> Unparser<'a, 'b> {
         Ok(())
     }
 
-    fn unparse_fstring(&mut self, value: &ast::FStringValue) -> fmt::Result {
+    fn unparse_fstring(&mut self, fstring: &ast::ExprFString) -> fmt::Result {
         self.p("f")?;
         let mut body = InterpolationBody::new(self.source, self.locations);
-        for part in value {
-            match part {
-                ast::FStringPartRef::Literal(literal) => {
-                    if literal.value.contains(char::REPLACEMENT_CHARACTER) {
-                        let value = string_literal_part_value(self.source, literal);
-                        body.literal(&value);
-                    } else {
-                        body.literal(literal.value.as_ref().into());
-                    }
-                }
-                ast::FStringPartRef::FString(fstring) => {
-                    body.formatted_elements(&fstring.elements, fstring.flags.into());
-                }
-            }
-        }
+        body.joined_str(fstring);
         body.write_repr(self.out)
     }
 
@@ -740,6 +726,62 @@ impl<'a> InterpolationBody<'a> {
             start = index + 1;
         }
         self.value.push_wtf8(&text[start..]);
+    }
+
+    fn joined_str(&mut self, fstring: &ast::ExprFString) {
+        if let Some(values) = &fstring.runtime_joined_str {
+            for value in values {
+                self.joined_element(value, false);
+            }
+        } else {
+            for part in &fstring.value {
+                match part {
+                    ast::FStringPartRef::Literal(literal) => {
+                        if literal.value.contains(char::REPLACEMENT_CHARACTER) {
+                            let value = string_literal_part_value(self.source, literal);
+                            self.literal(&value);
+                        } else {
+                            self.literal(literal.value.as_ref().into());
+                        }
+                    }
+                    ast::FStringPartRef::FString(fstring) => {
+                        self.formatted_elements(&fstring.elements, fstring.flags.into());
+                    }
+                }
+            }
+        }
+    }
+
+    // The VM represents Python AST JoinedStr values separately from Ruff
+    // source-token parts. A FormattedValue becomes a single raw field instead
+    // of a nested f-string; a JoinedStr format spec supplies only its body.
+    fn joined_element(&mut self, value: &ast::Expr, is_format_spec: bool) {
+        match value {
+            ast::Expr::Constant(ast::ExprConstant {
+                value: ast::ConstantValue::Str(value),
+                node_index,
+                ..
+            }) => {
+                use rustpython_compiler_core::bytecode::ConstantData;
+
+                let text: &Wtf8 = match self
+                    .locations
+                    .and_then(|locations| locations.wtf8_constant(node_index.load().as_u32()?))
+                {
+                    Some(ConstantData::Str { value }) => value,
+                    _ => value.as_ref().into(),
+                };
+                self.literal(text);
+            }
+            ast::Expr::FString(fstring)
+                if fstring.runtime_joined_str.is_none() || is_format_spec =>
+            {
+                self.joined_str(fstring);
+            }
+            _ => Unparser::new(&mut self.value, self.source, self.locations)
+                .unparse_expr(value, precedence::TEST)
+                .expect("writing to a WTF-8 buffer is infallible"),
+        }
     }
 
     fn literal_element(
@@ -823,7 +865,11 @@ impl<'a> InterpolationBody<'a> {
             self.value.push_char('!');
             self.value.push_char(conversion as u8 as char);
         }
-        if let Some(spec) = spec {
+        let runtime_spec = interpolation.runtime_formatted_value_format_spec.as_deref();
+        if let Some(runtime_spec) = runtime_spec {
+            self.value.push_char(':');
+            self.joined_element(runtime_spec, true);
+        } else if let Some(spec) = spec {
             self.value.push_char(':');
             // A format spec uses FormattedValue children even for templates.
             self.formatted_elements(&spec.elements, flags);

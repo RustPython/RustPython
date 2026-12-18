@@ -167,6 +167,7 @@ for value, kind, expected in (
 for form, expected in (
     ("lambda x=marker: marker", "lambda x=\ud8003: \ud8003"),
     ("f'{marker}'", r"f'{\ud8003}'"),
+    ("f'{{{marker!r:>{marker}}}}'", r"f'{{{\ud8003!r:>{\ud8003}}}}'"),
     ("list[marker, marker]", "list[\ud8003, \ud8003]"),
 ):
     class ReplaceAnnotationConstants(ast.NodeTransformer):
