@@ -286,6 +286,10 @@ try:
     _io.FileIO('missing', 'r')
 except FileNotFoundError as e:
     assert e.errno == errno.ENOENT, e
+    if not CAPABLE:
+        import os
+
+        assert e.strerror == os.strerror(e.errno), e
 else:
     assert False
 
