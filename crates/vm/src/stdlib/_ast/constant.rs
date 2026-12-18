@@ -682,7 +682,9 @@ pub(super) fn string_literal_to_object(
     let prefix = value
         .iter()
         .next()
-        .map_or(StringLiteralPrefix::Empty, |part| part.flags.prefix());
+        .map_or(StringLiteralPrefix::Empty, |part| {
+            rustpython_codegen::string_literal_ast_prefix(source_file, part)
+        });
     let value = rustpython_codegen::string_literal_value(source_file, &value);
     let mut c = Constant::new_str(value, prefix, range);
     c.node_index = node_index;

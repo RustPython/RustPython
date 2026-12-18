@@ -461,7 +461,9 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             ast::Expr::FString(ast::ExprFString { value, .. }) => self.unparse_fstring(value)?,
             ast::Expr::TString(ast::ExprTString { value, .. }) => self.unparse_tstring(value)?,
             ast::Expr::StringLiteral(ast::ExprStringLiteral { value, .. }) => {
-                if value.is_unicode() {
+                if value.iter().next().is_some_and(|part| {
+                    crate::string_literal_ast_prefix(self.source, part).is_unicode()
+                }) {
                     self.p("u")?
                 }
                 UnicodeEscape::new_repr(value.to_str().as_ref())

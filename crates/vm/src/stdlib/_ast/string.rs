@@ -983,7 +983,7 @@ pub(super) fn fstring_to_object(
             ast::FStringPart::Literal(literal) => {
                 let mut constant = Constant::new_str(
                     rustpython_codegen::string_literal_part_value(source_file, &literal),
-                    literal.flags.prefix(),
+                    rustpython_codegen::string_literal_ast_prefix(source_file, &literal),
                     literal.range,
                 );
                 constant.node_index = literal.node_index;
