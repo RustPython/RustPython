@@ -296,6 +296,20 @@ class RLock:
     def locked(self):
         return self.locked_count != 0
 
+    # Internal methods used by threading.Condition.
+    def _acquire_restore(self, state, /):
+        self.locked_count, _ = state
+
+    def _release_save(self):
+        if not self.locked_count:
+            raise error("cannot release un-acquired lock")
+        count = self.locked_count
+        self.locked_count = 0
+        return count, get_ident()
+
+    def _is_owned(self):
+        return self.locked()
+
     def __repr__(self):
         return "<%s %s.%s object owner=%s count=%s at %s>" % (
             "locked" if self.locked_count else "unlocked",
