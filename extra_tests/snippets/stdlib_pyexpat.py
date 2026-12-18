@@ -9,6 +9,30 @@ parser = expat.ParserCreate()
 assert str(inspect.signature(parser.Parse)) == "(data, isfinal=False, /)"
 assert str(inspect.signature(parser.UseForeignDTD)) == "(flag=True, /)"
 
+
+# Clinic accepts truthy/falsy objects, not just integers and booleans.
+assert parser.UseForeignDTD([]) is None
+assert parser.Parse(b"<root>", []) == 1
+assert parser.Parse(b"</root>", [1]) == 1
+
+
+class RaisingBool:
+    def __bool__(self):
+        raise ValueError("truth conversion")
+
+
+# Parse converts the flag before validating the input buffer.
+for method, args in (
+    (expat.ParserCreate().Parse, (object(), RaisingBool())),
+    (expat.ParserCreate().UseForeignDTD, (RaisingBool(),)),
+):
+    try:
+        method(*args)
+    except ValueError as exc:
+        assert str(exc) == "truth conversion"
+    else:
+        raise AssertionError("expected the exception from __bool__")
+
 # Without namespace expansion, element and attribute names retain prefixes.
 for separator, expected_name, expected_attribute in (
     (None, "p:x", "p:a"),
