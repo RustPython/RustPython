@@ -1733,10 +1733,10 @@ impl ToOSErrorBuilder for std::io::Error {
             }
             self.to_string()
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         let msg =
             crate::host_env::errno::strerror_string(errno).unwrap_or_else(|| self.to_string());
-        #[cfg(not(any(windows, unix)))]
+        #[cfg(not(any(windows, unix, target_os = "wasi")))]
         let msg = self.to_string();
 
         #[allow(unused_mut)]

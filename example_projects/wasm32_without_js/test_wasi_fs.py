@@ -279,13 +279,15 @@ for mode in ('w', 'a', 'x', 'r+'):
             host_outside = str(root / "source.py")
             self.run_snippet(
                 f"""
-import _io, errno
+import _io, errno, os
 CAPABLE = {SNIPPET_CAPABLE!r}
 DotDot = PermissionError if CAPABLE else FileNotFoundError
 try:
     _io.FileIO('missing', 'r')
 except FileNotFoundError as e:
     assert e.errno == errno.ENOENT, e
+    if not CAPABLE:
+        assert e.strerror == os.strerror(e.errno), e
 else:
     assert False
 
