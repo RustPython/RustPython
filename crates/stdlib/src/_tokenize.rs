@@ -311,73 +311,20 @@ mod _tokenize {
             // errors decoding a string's contents. Extra-token mode deliberately
             // accepts some invalid source so tools can still inspect its tokens.
             if let Some(error) = errors.iter().find(|error| {
-                let ParseErrorType::Lexical(lexical) = &error.error else {
-                    return false;
-                };
-                lexical.is_tokenizer_error()
-                    && !matches!(
-                        lexical,
-                        LexicalErrorType::IndentationError
-                            | LexicalErrorType::TabError
-                            | LexicalErrorType::TooDeepIndentation
-                            | LexicalErrorType::UnclosedBracket { .. }
-                    )
-                    && (!extra_tokens
-                        || !matches!(
-                            lexical,
-                            LexicalErrorType::UnrecognizedToken { .. }
-                                | LexicalErrorType::UnmatchedBracket { .. }
-                                | LexicalErrorType::MismatchedBracket { .. }
-                                | LexicalErrorType::LeadingZerosInDecimalInteger
-                        ) && (!matches!(lexical, LexicalErrorType::InvalidNumberLiteral { .. })
-                            || kind == TokenKind::Unknown))
-                    && if matches!(
-                        lexical,
-                        LexicalErrorType::FStringError(
-                            InterpolatedStringErrorType::UnterminatedString { .. }
-                                | InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. }
-                        ) | LexicalErrorType::TStringError(
-                            InterpolatedStringErrorType::UnterminatedString { .. }
-                                | InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. }
-                        )
-                    ) {
-                        error.location.start() < range.start()
-                            && matches!(
-                                kind,
-                                TokenKind::FStringMiddle
-                                    | TokenKind::TStringMiddle
-                                    | TokenKind::Unknown
-                                    | TokenKind::Newline
-                                    | TokenKind::NonLogicalNewline
-                                    | TokenKind::EndOfFile
-                            )
-                            && (range.end() == source_len
-                                || source[range.end().to_usize()..].starts_with(['\r', '\n']))
-                    } else {
-                        error.location.start() >= range.start()
-                            && (error.location.start() < range.end()
-                                || range.is_empty() && error.location.start() == range.start())
-                            && bracket_error_is_real(lexical, &tokens[..*index - 1], source)
-                    }
+                lexical_error_applies_to_token(
+                    error,
+                    extra_tokens,
+                    kind,
+                    range,
+                    source,
+                    source_len,
+                    &tokens[..*index - 1],
+                )
             }) {
-                if matches!(
-                    error.error,
-                    ParseErrorType::Lexical(
-                        LexicalErrorType::FStringError(InterpolatedStringErrorType::SingleRbrace)
-                            | LexicalErrorType::TStringError(
-                                InterpolatedStringErrorType::SingleRbrace
-                            )
-                    )
-                ) && !state.emitted_error_middle
-                    && tokens.get(index.saturating_sub(2)).is_some_and(|previous| {
-                        matches!(
-                            previous.kind(),
-                            TokenKind::FStringStart | TokenKind::TStringStart
-                        ) || matches!(
-                            previous.kind(),
-                            TokenKind::FStringMiddle | TokenKind::TStringMiddle
-                        ) && (source[previous.range()].ends_with("{{")
-                            || source[previous.range()].ends_with("}}"))
+                if is_single_rbrace_error(&error.error)
+                    && !state.emitted_error_middle
+                    && token_before_current(tokens, *index).is_some_and(|previous| {
+                        should_emit_empty_middle_before_single_rbrace(previous, source)
                     })
                 {
                     state.emitted_error_middle = true;
@@ -395,32 +342,12 @@ mod _tokenize {
                     ));
                 }
                 let mut error = error.clone();
-                // CPython supplies an implicit newline at EOF, including in a
-                // single-quoted interpolation's format specifier.
-                if range.end() == source_len
-                    && matches!(kind, TokenKind::FStringMiddle | TokenKind::TStringMiddle)
-                    && tokens
-                        .get(index.saturating_sub(2))
-                        .is_some_and(|previous| previous.kind() == TokenKind::Colon)
-                {
-                    let format_error = match error.error {
-                        ParseErrorType::Lexical(LexicalErrorType::FStringError(
-                            InterpolatedStringErrorType::UnterminatedString { .. },
-                        )) => Some(LexicalErrorType::FStringError(
-                            InterpolatedStringErrorType::NewlineInFormatSpec,
-                        )),
-                        ParseErrorType::Lexical(LexicalErrorType::TStringError(
-                            InterpolatedStringErrorType::UnterminatedString { .. },
-                        )) => Some(LexicalErrorType::TStringError(
-                            InterpolatedStringErrorType::NewlineInFormatSpec,
-                        )),
-                        _ => None,
-                    };
-                    if let Some(format_error) = format_error {
-                        error.error = ParseErrorType::Lexical(format_error);
-                        error.location = TextRange::empty(source_len);
-                    }
-                }
+                rewrite_unterminated_format_spec_at_eof(
+                    &mut error,
+                    range,
+                    source_len,
+                    token_before_current(tokens, *index),
+                );
                 return Err(TokenError::Lexical {
                     error,
                     data: Arc::clone(data),
@@ -492,24 +419,31 @@ mod _tokenize {
                 break;
             }
 
+            // A trailing or implicit newline after unclosed brackets is not a
+            // logical NEWLINE. Extra-token mode emits NL for a newline already
+            // in the source, and a synthetic empty NL only when the source
+            // does not already end with a newline. Strict mode skips both.
+            let newline_after_unclosed_brackets = kind == TokenKind::Newline
+                && (range.start() >= source_len || range.end() == source_len)
+                && has_unclosed_brackets(tokens, source);
+            let synthetic_nl_after_unclosed_brackets =
+                newline_after_unclosed_brackets && range.start() >= source_len;
+
             if kind == TokenKind::EndOfFile
-                || !extra_tokens
-                    && kind == TokenKind::Newline
-                    && range.start() >= source_len
-                    && has_unclosed_interpolation(tokens)
+                || !extra_tokens && newline_after_unclosed_brackets
+                || extra_tokens && synthetic_nl_after_unclosed_brackets && !*need_implicit_nl
             {
                 continue;
+            }
+            if extra_tokens && synthetic_nl_after_unclosed_brackets {
+                *need_implicit_nl = false;
             }
 
             if !extra_tokens && matches!(kind, TokenKind::Comment | TokenKind::NonLogicalNewline) {
                 continue;
             }
 
-            let raw_type = if extra_tokens
-                && kind == TokenKind::Newline
-                && range.start() >= source_len
-                && has_unclosed_interpolation(tokens)
-            {
+            let raw_type = if extra_tokens && newline_after_unclosed_brackets {
                 TOKEN_NL
             } else {
                 token_kind_value(kind)
@@ -728,6 +662,134 @@ mod _tokenize {
         Ok(result)
     }
 
+    fn token_before_current(tokens: &[Token], index: usize) -> Option<Token> {
+        index.checked_sub(2).and_then(|i| tokens.get(i).copied())
+    }
+
+    fn is_unterminated_interpolated_string(lexical: &LexicalErrorType) -> bool {
+        matches!(
+            lexical,
+            LexicalErrorType::FStringError(
+                InterpolatedStringErrorType::UnterminatedString { .. }
+                    | InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. }
+            ) | LexicalErrorType::TStringError(
+                InterpolatedStringErrorType::UnterminatedString { .. }
+                    | InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. }
+            )
+        )
+    }
+
+    fn is_single_rbrace_error(error: &ParseErrorType) -> bool {
+        matches!(
+            error,
+            ParseErrorType::Lexical(
+                LexicalErrorType::FStringError(InterpolatedStringErrorType::SingleRbrace)
+                    | LexicalErrorType::TStringError(InterpolatedStringErrorType::SingleRbrace)
+            )
+        )
+    }
+
+    // An empty FSTRING_MIDDLE/TSTRING_MIDDLE precedes a stray `}` unless the
+    // previous token is already a middle that consumed that position.
+    fn should_emit_empty_middle_before_single_rbrace(previous: Token, source: &str) -> bool {
+        match previous.kind() {
+            TokenKind::FStringMiddle | TokenKind::TStringMiddle => {
+                let text = &source[previous.range()];
+                text.ends_with("{{") || text.ends_with("}}")
+            }
+            _ => true,
+        }
+    }
+
+    // An implicit newline at EOF inside a single-quoted interpolation format
+    // specifier is reported as a format-spec newline error.
+    fn rewrite_unterminated_format_spec_at_eof(
+        error: &mut ParseError,
+        range: TextRange,
+        source_len: TextSize,
+        previous: Option<Token>,
+    ) {
+        let at_eof = range.end() == source_len || range.start() >= source_len;
+        if !at_eof || !previous.is_some_and(|token| token.kind() == TokenKind::Colon) {
+            return;
+        }
+        let wrap = match &error.error {
+            ParseErrorType::Lexical(LexicalErrorType::FStringError(
+                InterpolatedStringErrorType::UnterminatedString { .. },
+            )) => LexicalErrorType::FStringError,
+            ParseErrorType::Lexical(LexicalErrorType::TStringError(
+                InterpolatedStringErrorType::UnterminatedString { .. },
+            )) => LexicalErrorType::TStringError,
+            _ => return,
+        };
+        error.error =
+            ParseErrorType::Lexical(wrap(InterpolatedStringErrorType::NewlineInFormatSpec));
+        error.location = TextRange::empty(source_len);
+    }
+
+    fn lexical_error_applies_to_token(
+        error: &ParseError,
+        extra_tokens: bool,
+        kind: TokenKind,
+        range: TextRange,
+        source: &str,
+        source_len: TextSize,
+        preceding: &[Token],
+    ) -> bool {
+        let ParseErrorType::Lexical(lexical) = &error.error else {
+            return false;
+        };
+        if !lexical.is_tokenizer_error() {
+            return false;
+        }
+        // Indentation is handled separately; unclosed brackets are reported at ENDMARKER.
+        if matches!(
+            lexical,
+            LexicalErrorType::IndentationError
+                | LexicalErrorType::TabError
+                | LexicalErrorType::TooDeepIndentation
+                | LexicalErrorType::UnclosedBracket { .. }
+        ) {
+            return false;
+        }
+        if extra_tokens {
+            // Extra-token mode still tokenizes these so tools can inspect the source.
+            if matches!(
+                lexical,
+                LexicalErrorType::UnrecognizedToken { .. }
+                    | LexicalErrorType::UnmatchedBracket { .. }
+                    | LexicalErrorType::MismatchedBracket { .. }
+                    | LexicalErrorType::LeadingZerosInDecimalInteger
+            ) {
+                return false;
+            }
+            if matches!(lexical, LexicalErrorType::InvalidNumberLiteral { .. })
+                && kind != TokenKind::Unknown
+            {
+                return false;
+            }
+        }
+        if is_unterminated_interpolated_string(lexical) {
+            // Report on the newline or EOF that follows the opening quote.
+            return error.location.start() < range.start()
+                && matches!(
+                    kind,
+                    TokenKind::FStringMiddle
+                        | TokenKind::TStringMiddle
+                        | TokenKind::Unknown
+                        | TokenKind::Newline
+                        | TokenKind::NonLogicalNewline
+                        | TokenKind::EndOfFile
+                )
+                && (range.end() == source_len
+                    || source[range.end().to_usize()..].starts_with(['\r', '\n']));
+        }
+        let at_token = error.location.start() >= range.start()
+            && (error.location.start() < range.end()
+                || range.is_empty() && error.location.start() == range.start());
+        at_token && bracket_error_is_real(lexical, preceding, source)
+    }
+
     // Extra-token mode skips identifier validation, including non-ASCII
     // characters that the compiler normally rejects.
     fn is_extra_identifier(token: Token, errors: &[ParseError]) -> bool {
@@ -942,6 +1004,22 @@ mod _tokenize {
         exc
     }
 
+    // PyErr_SyntaxLocationObject sets the end line to the current line.
+    fn raise_unexpected_eof_in_multiline(
+        vm: &VirtualMachine,
+        lineno: usize,
+        offset: usize,
+    ) -> rustpython_vm::builtins::PyBaseExceptionRef {
+        let exc = raise_syntax_error(vm, "unexpected EOF in multi-line statement", lineno, offset);
+        if let Err(error) = exc
+            .as_object()
+            .set_attr("end_lineno", vm.ctx.new_int(lineno), vm)
+        {
+            return error;
+        }
+        exc
+    }
+
     fn raise_lexical_error(
         vm: &VirtualMachine,
         error: &ParseError,
@@ -957,19 +1035,7 @@ mod _tokenize {
         {
             let text = source.trim_end_matches('\n');
             let end = line_index.line_column(TextSize::from(text.len() as u32), source);
-            let exc = raise_syntax_error(
-                vm,
-                "unexpected EOF in multi-line statement",
-                end.line.get(),
-                end.column.get(),
-            );
-            if let Err(error) =
-                exc.as_object()
-                    .set_attr("end_lineno", end.line.get().to_pyobject(vm), vm)
-            {
-                return error;
-            }
-            return exc;
+            return raise_unexpected_eof_in_multiline(vm, end.line.get(), end.column.get());
         }
         let newline_in_format = matches!(
             error.error,
@@ -1027,43 +1093,24 @@ mod _tokenize {
         } else {
             error.error.to_string()
         };
-        let end_line = if continuation {
-            vm.ctx.none()
+        let (end_line, end_offset) = if continuation {
+            (vm.ctx.none(), vm.ctx.none())
         } else {
-            end.line.get().to_pyobject(vm)
-        };
-        let end_offset = if continuation {
-            vm.ctx.none()
-        } else {
-            (if nul { 0 } else { end.column.get() }).to_pyobject(vm)
+            let end_col = if nul { 0 } else { end.column.get() };
+            (end.line.get().to_pyobject(vm), end_col.to_pyobject(vm))
         };
         let details = vm.ctx.new_tuple(vec![
             vm.ctx.new_str("<string>").into(),
             start.line.get().to_pyobject(vm),
             offset.to_pyobject(vm),
             vm.ctx.new_str(line).into(),
-            end_line.clone(),
-            end_offset.clone(),
+            end_line,
+            end_offset,
         ]);
-        let exc = vm.new_exception(
+        vm.new_exception(
             vm.ctx.exceptions.syntax_error.to_owned(),
             vec![vm.ctx.new_str(msg.as_str()).into(), details.into()],
-        );
-        let obj = exc.as_object();
-        for (name, value) in [
-            ("msg", vm.ctx.new_str(msg).into()),
-            ("filename", vm.ctx.new_str("<string>").into()),
-            ("lineno", start.line.get().to_pyobject(vm)),
-            ("offset", offset.to_pyobject(vm)),
-            ("text", vm.ctx.new_str(line).into()),
-            ("end_lineno", end_line),
-            ("end_offset", end_offset),
-        ] {
-            if let Err(error) = obj.set_attr(name, value, vm) {
-                return error;
-            }
-        }
-        exc
+        )
     }
 
     /// Raise an IndentationError or TabError from a parse error.
@@ -1230,20 +1277,7 @@ mod _tokenize {
                     raise_indentation_error(vm, &error, &data.source, &data.line_index)
                 }
                 Self::UnclosedBrackets { line, offset } => {
-                    let exc = raise_syntax_error(
-                        vm,
-                        "unexpected EOF in multi-line statement",
-                        line,
-                        offset,
-                    );
-                    // PyErr_SyntaxLocationObject sets the end line to the current line.
-                    if let Err(error) =
-                        exc.as_object()
-                            .set_attr("end_lineno", vm.ctx.new_int(line), vm)
-                    {
-                        return error;
-                    }
-                    exc
+                    raise_unexpected_eof_in_multiline(vm, line, offset)
                 }
             }
         }
