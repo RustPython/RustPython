@@ -5,7 +5,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::{cell::RefCell, ops::Deref};
 use ruff_python_ast::{AtomicNodeIndex, NodeIndex};
 use ruff_text_size::TextRange;
-use rustpython_compiler_core::{AstLocations, SourceFile, SourceLocationRange};
+use rustpython_compiler_core::{AstConstantKind, AstLocations, SourceFile, SourceLocationRange};
 
 pub(super) struct AstSourceContext {
     // Only AST-to-AST compilation needs original input objects on output.
@@ -95,6 +95,15 @@ impl AstSourceContext {
                 .borrow_mut()
                 .get_or_insert_default()
                 .set_wtf8_constant(node, value);
+        }
+    }
+
+    pub(super) fn record_constant_kind(&self, range: AstNodeRange, kind: AstConstantKind) {
+        if let Some(node) = range.index.as_u32() {
+            self.locations
+                .borrow_mut()
+                .get_or_insert_default()
+                .set_constant_kind(node, kind);
         }
     }
 
