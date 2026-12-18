@@ -1466,6 +1466,7 @@ fn first_parse_error(
     .or_else(|| normalize_raise_parse_error(&parsed))
     .or_else(|| normalize_starred_slice_parse_error(&parsed))
     .or_else(|| normalize_starred_named_assignment_parse_error(&parsed))
+    .or_else(|| normalize_starred_annotation_parse_error(&parsed, ast::PythonVersion::PY315))
     .unwrap_or_else(|| first.clone());
     let mut error = CompileError::from_ruff_parse_error(normalized, source_file, mode);
     if after_syntax_error && let CompileError::Parse(error) = &mut error {
@@ -1622,8 +1623,6 @@ pub fn normalize_starred_slice_parse_error(
 pub fn normalize_raise_parse_error(
     parsed: &parser::Parsed<ast::Mod>,
 ) -> Option<parser::ParseError> {
-    use ast::visitor::Visitor;
-
     let [error] = parsed.errors() else {
         return None;
     };
@@ -1632,7 +1631,41 @@ pub fn normalize_raise_parse_error(
     {
         return None;
     }
-    let ast::Mod::Module(module) = parsed.syntax() else {
+    let first_end = find_recovered_statement(parsed.syntax(), error.location, |stmt| {
+        let ast::Stmt::Raise(raise) = stmt else {
+            return None;
+        };
+        [raise.exc.as_deref(), raise.cause.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|expr| match expr {
+                ast::Expr::Tuple(tuple)
+                    if !tuple.parenthesized && tuple.range() == error.location =>
+                {
+                    tuple.elts.first().map(Ranged::end)
+                }
+                _ => None,
+            })
+    })?;
+    let comma = parsed
+        .tokens()
+        .iter()
+        .take_while(|token| token.start() < error.location.end())
+        .find(|token| token.start() >= first_end && token.kind() == TokenKind::Comma)?;
+    Some(parser::ParseError {
+        error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+        location: comma.range(),
+    })
+}
+
+fn find_recovered_statement<'a, T>(
+    syntax: &'a ast::Mod,
+    range: ruff_text_size::TextRange,
+    mut find: impl FnMut(&'a ast::Stmt) -> Option<T>,
+) -> Option<T> {
+    use ast::visitor::Visitor;
+
+    let ast::Mod::Module(module) = syntax else {
         return None;
     };
 
@@ -1656,36 +1689,141 @@ pub fn normalize_raise_parse_error(
     // The recovered tree has not reached AST depth validation, so only collect
     // immediate child statements per iteration and never recurse into operands.
     let mut statements = Statements {
-        range: error.location,
+        range,
         pending: Vec::new(),
     };
     statements.visit_body(&module.body);
     while let Some(stmt) = statements.pending.pop() {
-        let ast::Stmt::Raise(raise) = stmt else {
-            ast::visitor::walk_stmt(&mut statements, stmt);
-            continue;
-        };
-        let first_end = [raise.exc.as_deref(), raise.cause.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|expr| match expr {
-                ast::Expr::Tuple(tuple)
-                    if !tuple.parenthesized && tuple.range() == error.location =>
-                {
-                    tuple.elts.first().map(Ranged::end)
-                }
-                _ => None,
-            });
-        if let Some(first_end) = first_end {
-            let comma = parsed
-                .tokens()
-                .iter()
-                .take_while(|token| token.start() < error.location.end())
-                .find(|token| token.start() >= first_end && token.kind() == TokenKind::Comma)?;
-            return Some(parser::ParseError {
-                error: ParseErrorType::OtherError("invalid syntax".to_owned()),
-                location: comma.range(),
-            });
+        if let Some(result) = find(stmt) {
+            return Some(result);
+        }
+        ast::visitor::walk_stmt(&mut statements, stmt);
+    }
+    None
+}
+
+/// Report the first token excluded by CPython's grammar for starred annotations.
+pub fn normalize_starred_annotation_parse_error(
+    parsed: &parser::Parsed<ast::Mod>,
+    target_version: ast::PythonVersion,
+) -> Option<parser::ParseError> {
+    let (error, following) = parsed.errors().split_first()?;
+    let includes_star = match &error.error {
+        ParseErrorType::InvalidConditionalUnpacking {
+            double_starred: false,
+        } => true,
+        ParseErrorType::OtherError(message)
+            if matches!(
+                message.as_str(),
+                "boolean expression cannot be used here"
+                    | "comparison expression cannot be used here"
+                    | "lambda expression cannot be used here"
+            ) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    // The compiler's default Ruff dialect may record hints about features
+    // supported in 3.15. Respect those for an explicitly requested older AST
+    // dialect, but do not let advisory hints hide a real syntax error.
+    if parsed
+        .unsupported_syntax_errors()
+        .iter()
+        .any(|unsupported| unsupported.target_version == target_version)
+    {
+        return None;
+    }
+
+    let (annotation, is_vararg) =
+        find_recovered_statement(parsed.syntax(), error.location, |stmt| {
+            let ast::Stmt::FunctionDef(function) = stmt else {
+                return None;
+            };
+            function.parameters.iter().find_map(|param| {
+                let ast::Expr::Starred(annotation) = param.annotation()? else {
+                    return None;
+                };
+                let range = if includes_star {
+                    annotation.range()
+                } else {
+                    annotation.value.range()
+                };
+                let is_vararg = function
+                    .parameters
+                    .vararg
+                    .as_deref()
+                    .is_some_and(|vararg| ::core::ptr::eq(vararg, param.as_parameter()));
+                (range == error.location).then_some((annotation.range(), is_vararg))
+            })
+        })?;
+
+    let tokens = parsed.tokens();
+    let start = tokens.partition_point(|token| token.start() < annotation.start());
+    let star = tokens.get(start)?;
+    if star.kind() != TokenKind::Star || star.start() != annotation.start() {
+        return None;
+    }
+    if !is_vararg {
+        // The recovered ordinary parameter may also have the expected error
+        // on its leading star. Ignore just that secondary error.
+        match following {
+            [] => {}
+            [error]
+                if matches!(error.error, ParseErrorType::InvalidStarredExpressionUsage)
+                    && error.location == star.range() => {}
+            _ => return None,
+        }
+        // Ordinary parameter annotations use expression, not star_expression.
+        return Some(parser::ParseError {
+            error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+            location: star.range(),
+        });
+    }
+
+    if !following.is_empty() {
+        return None;
+    }
+    // Grammar/python.gram's param_star_annotation consumes "*" bitwise_or.
+    // Ruff consumes the full operand for recovery. Keep nested expressions
+    // intact, and point at the first token that is outside that grammar rule.
+    let mut nesting = 0usize;
+    for token in &tokens[start + 1..] {
+        if token.start() >= annotation.end() {
+            break;
+        }
+        match token.kind() {
+            TokenKind::Lpar
+            | TokenKind::Lsqb
+            | TokenKind::Lbrace
+            | TokenKind::FStringStart
+            | TokenKind::TStringStart => nesting += 1,
+            TokenKind::Rpar
+            | TokenKind::Rsqb
+            | TokenKind::Rbrace
+            | TokenKind::FStringEnd
+            | TokenKind::TStringEnd => nesting = nesting.checked_sub(1)?,
+            TokenKind::If
+            | TokenKind::Or
+            | TokenKind::And
+            | TokenKind::Not
+            | TokenKind::Is
+            | TokenKind::In
+            | TokenKind::Lambda
+            | TokenKind::EqEqual
+            | TokenKind::NotEqual
+            | TokenKind::Less
+            | TokenKind::LessEqual
+            | TokenKind::Greater
+            | TokenKind::GreaterEqual
+                if nesting == 0 =>
+            {
+                return Some(parser::ParseError {
+                    error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+                    location: token.range(),
+                });
+            }
+            _ => {}
         }
     }
     None
@@ -3898,6 +4036,56 @@ a = 0xFFFFFFFFFFFFFFFFFFFFFFFF
                 err.raw_location,
                 ruff_text_size::TextRange::at(start, TextSize::from(2)),
                 "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn starred_parameter_annotation_points_at_first_disallowed_token() {
+        for (operand, token) in [
+            ("Ts if flag else Other", "if"),
+            ("Ts and Other if flag else Third", "and"),
+            ("not Ts", "not"),
+            ("lambda: Ts", "lambda"),
+            ("(Ts if flag else Other) == Third", "=="),
+            ("F[*Ts] < Other", "<"),
+            ("f'{{{Ts if flag else Other}}}' is Third", "is"),
+        ] {
+            let source = format!("def f(*args: *{operand}): pass");
+            let error = compile(&source, Mode::Exec, "<test>", CompileOpts::default())
+                .expect_err("invalid starred annotation");
+            let CompileError::Parse(error) = error else {
+                panic!("expected a parser error: {error:?}");
+            };
+            let start = TextSize::from(u32::try_from(source.rfind(token).unwrap()).unwrap());
+            let len = TextSize::from(u32::try_from(token.len()).unwrap());
+            assert_eq!(error.error.to_string(), "invalid syntax", "{source}");
+            assert_eq!(
+                error.raw_location,
+                ruff_text_size::TextRange::at(start, len)
+            );
+        }
+    }
+
+    #[test]
+    fn starred_annotation_diagnostics_respect_the_enclosing_parameter() {
+        for (source, token) in [
+            ("def f[T](*args: *A if flag else B): pass", "if"),
+            ("def f(*args: *t'{A if flag else B}' or C): pass", "or"),
+            ("def f(x: *A if flag else B): pass", "*"),
+            ("def f(**kwargs: *A if flag else B): pass", "*"),
+        ] {
+            let error = compile(source, Mode::Exec, "<test>", CompileOpts::default())
+                .expect_err("invalid starred annotation");
+            let CompileError::Parse(error) = error else {
+                panic!("expected a parser error: {error:?}");
+            };
+            let start = TextSize::from(u32::try_from(source.rfind(token).unwrap()).unwrap());
+            let len = TextSize::from(u32::try_from(token.len()).unwrap());
+            assert_eq!(error.error.to_string(), "invalid syntax", "{source}");
+            assert_eq!(
+                error.raw_location,
+                ruff_text_size::TextRange::at(start, len)
             );
         }
     }
