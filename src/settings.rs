@@ -229,7 +229,15 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
 
     if !ignore_environment && settings.under_pth.is_none() {
         settings.path_list.extend(get_paths("RUSTPYTHONPATH"));
-        settings.path_list.extend(get_paths("PYTHONPATH"));
+        let pythonpath = get_paths("PYTHONPATH");
+        #[cfg(unix)]
+        for path in pythonpath {
+            let path = posix_startup_path(path.as_ref())
+                .map_err(|err| format!("Failed to make PYTHONPATH entry absolute: {err}"))?;
+            settings.path_list.push(path.into_os_string());
+        }
+        #[cfg(not(unix))]
+        settings.path_list.extend(pythonpath);
     }
 
     // Now process command line flags:
@@ -664,6 +672,46 @@ fn get_paths(env_variable_name: &str) -> impl Iterator<Item = OsString> + '_ {
         })
 }
 
+#[cfg(unix)]
+fn posix_startup_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, PathBuf};
+
+    // CPython normalizes the input before adding the startup working directory.
+    let raw = path.as_os_str().as_bytes();
+    let root = if raw.starts_with(b"//") && !raw.starts_with(b"///") {
+        "//"
+    } else if raw.starts_with(b"/") {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts = Vec::<&OsStr>::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir if parts.last().is_some_and(|part| *part != "..") => {
+                parts.pop();
+            }
+            Component::ParentDir if root.is_empty() => parts.push(OsStr::new("..")),
+            _ => {}
+        }
+    }
+    let mut result = if root.is_empty() {
+        let cwd = std::env::current_dir()?;
+        if cwd.as_os_str() == "/" && !parts.is_empty() {
+            PathBuf::from("//")
+        } else {
+            cwd
+        }
+    } else {
+        PathBuf::from(root)
+    };
+    result.extend(parts);
+    Ok(result)
+}
+
 #[cfg(not(target_os = "wasi"))]
 pub(crate) use env::split_paths;
 #[cfg(target_os = "wasi")]
@@ -742,5 +790,51 @@ pub(crate) fn dedent(input: &str) -> String {
     } else {
         // No prefix found: all lines blank.
         deblanked.join("\n")
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::posix_startup_path;
+    use std::env;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[test]
+    fn pythonpath_normalizes_before_making_absolute() {
+        for (source, expected) in [
+            (&b"//not-a-directory/../x"[..], &b"//x"[..]),
+            (b"////not-a-directory/./x", b"/not-a-directory/x"),
+            (b"/../../x", b"/x"),
+            (b"/a/../\xff", b"/\xff"),
+        ] {
+            assert_eq!(
+                posix_startup_path(Path::new(OsStr::from_bytes(source)))
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes(),
+                expected,
+            );
+        }
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(posix_startup_path(Path::new("")).unwrap(), cwd);
+        assert_eq!(
+            posix_startup_path(Path::new("not-a-directory/..")).unwrap(),
+            cwd
+        );
+        let expected = if cwd.as_os_str() == "/" {
+            b"//../target".to_vec()
+        } else {
+            cwd.join("../target").as_os_str().as_bytes().to_vec()
+        };
+        assert_eq!(
+            posix_startup_path(Path::new("../not-a-directory/../target"))
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            expected,
+        );
     }
 }
