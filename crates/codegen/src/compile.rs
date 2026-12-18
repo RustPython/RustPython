@@ -13243,42 +13243,35 @@ impl EmitArg<bytecode::Label> for BlockIdx {
 }
 
 fn clean_doc(doc: &str) -> String {
-    let doc = expandtabs(doc, 8);
-    match rustpython_compiler_core::strip_docstring_indent(&doc) {
-        alloc::borrow::Cow::Borrowed(_) => doc,
+    if !doc.as_bytes().contains(&b'\t') {
+        return rustpython_compiler_core::strip_docstring_indent(doc).into_owned();
+    }
+    let expanded = expand_docstring_tabs(doc);
+    match rustpython_compiler_core::strip_docstring_indent(&expanded) {
+        alloc::borrow::Cow::Borrowed(_) => expanded,
         alloc::borrow::Cow::Owned(cleaned) => cleaned,
     }
 }
 
-// copied from rustpython_common::str, so we don't have to depend on it just for this function
-fn expandtabs(input: &str, tab_size: usize) -> String {
-    let tab_stop = tab_size;
-    let mut expanded_str = String::with_capacity(input.len());
-    let mut tab_size = tab_stop;
-    let mut col_count = 0usize;
+// As in unicode_expandtabs_impl, columns are code points, not UTF-8 bytes,
+// and either kind of line ending resets the tab stop.
+fn expand_docstring_tabs(input: &str) -> String {
+    const TAB_SIZE: usize = 8;
+    let mut expanded = String::with_capacity(input.len());
+    let mut column = 0;
     for ch in input.chars() {
-        match ch {
-            '\t' => {
-                let num_spaces = tab_size - col_count;
-                col_count += num_spaces;
-                let expand = " ".repeat(num_spaces);
-                expanded_str.push_str(&expand);
-            }
-            '\r' | '\n' => {
-                expanded_str.push(ch);
-                col_count = 0;
-                tab_size = 0;
-            }
-            _ => {
-                expanded_str.push(ch);
-                col_count += 1;
-            }
-        }
-        if col_count >= tab_size {
-            tab_size += tab_stop;
+        if ch == '\t' {
+            expanded.extend(core::iter::repeat_n(' ', TAB_SIZE - column));
+            column = 0;
+        } else {
+            expanded.push(ch);
+            column = match ch {
+                '\r' | '\n' => 0,
+                _ => (column + 1) % TAB_SIZE,
+            };
         }
     }
-    expanded_str
+    expanded
 }
 
 pub fn ruff_int_to_bigint(int: &ast::Int) -> Result<BigInt, CodegenErrorType> {
@@ -13481,6 +13474,9 @@ mod tests {
     fn clean_doc_only_removes_ascii_indentation() {
         for (input, expected) in [
             ("ordinary", "ordinary"),
+            ("", ""),
+            ("12345678\tX", "12345678        X"),
+            ("🚀\tx\r\ty", "🚀       x\r        y"),
             ("    first", "first"),
             (
                 " \u{2003}keep\n    one\n      two",
