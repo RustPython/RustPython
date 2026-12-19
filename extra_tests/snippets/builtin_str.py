@@ -323,6 +323,44 @@ def join_broken_iterable():
 with assert_raises(RuntimeError):
     "-".join(join_broken_iterable())
 
+
+class JoinListIterator(list):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinIterable:
+    def __iter__(self):
+        return JoinListIterator(["a", "b"])
+
+
+assert "-".join(JoinIterable()) == "a-b"
+
+
+join_chunks = ["a", "b"]
+
+
+class JoinClearingIterator:
+    def __init__(self):
+        self.inner = iter(join_chunks)
+
+    def __iter__(self):
+        return self.inner
+
+    def __next__(self):
+        return next(self.inner)
+
+    def __del__(self):
+        join_chunks.clear()
+
+
+class JoinClearingIterable:
+    def __iter__(self):
+        return JoinClearingIterator()
+
+
+assert "-".join(JoinClearingIterable()) == "a-b"
+
 assert "HALLO".isupper()
 assert not "123".isupper()
 assert not "123".islower()
