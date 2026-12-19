@@ -1195,6 +1195,7 @@ jobs:
         test_json
         test_keyword
         test_numeric_tower
+        test_abstract_numbers
         test_pprint
         test_quopri
         test_textwrap
@@ -1237,6 +1238,7 @@ jobs:
         test_ntpath
         test_calendar
         test_math
+        test_cmath
         test_hashlib
         test_unicodedata
         test_baseexception
