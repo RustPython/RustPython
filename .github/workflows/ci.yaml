@@ -1162,6 +1162,9 @@ jobs:
         test_tstring
         test_type_aliases
         test_type_params
+        test_type_annotations
+        test_annotationlib
+        test_genericalias
         test_array
         test_bool
         test_bytes
