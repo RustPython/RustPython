@@ -238,6 +238,54 @@ def test_pep688_exporter_aliasing():
 test_pep688_exporter_aliasing()
 
 
+class BufferRetInt:
+    def __buffer__(self, flags):
+        return 42
+
+
+class BufferOuter:
+    class Inner:
+        __module__ = "mymod"
+
+        def __buffer__(self, flags):
+            return b"x"
+
+
+class BufferResult:
+    __module__ = "retmod"
+
+
+class BufferRetCustom:
+    def __buffer__(self, flags):
+        return BufferResult()
+
+
+def test_buffer_wrong_return_type_message():
+    with assert_raises(TypeError) as cm:
+        memoryview(BufferRetInt())
+    assert (
+        str(cm.exception)
+        == "BufferRetInt.__buffer__() must return a memoryview, not int"
+    )
+
+    with assert_raises(TypeError) as cm:
+        memoryview(BufferOuter.Inner())
+    assert (
+        str(cm.exception)
+        == "mymod.BufferOuter.Inner.__buffer__() must return a memoryview, not bytes"
+    )
+
+    with assert_raises(TypeError) as cm:
+        memoryview(BufferRetCustom())
+    assert (
+        str(cm.exception)
+        == "BufferRetCustom.__buffer__() must return a memoryview, not retmod.BufferResult"
+    )
+
+
+test_buffer_wrong_return_type_message()
+
+
 def test_release_buffer_waits_for_last_view():
     class C(bytearray):
         calls = 0
