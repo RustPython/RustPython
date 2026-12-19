@@ -1218,6 +1218,12 @@ jobs:
         test_property
         test_iter
         test_iterlen
+        test_index
+        test_userlist
+        test_userdict
+        test_userstring
+        test_defaultdict
+        test_deque
         test_listcomps
         test_dictcomps
         test_setcomps
