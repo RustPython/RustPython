@@ -469,18 +469,24 @@ pub mod module {
 
     #[pyfunction]
     pub(super) fn symlink(args: SymlinkArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        let src = args.src.into_cstring(vm)?;
-        let dst = args.dst.into_cstring(vm)?;
-        #[cfg(not(target_os = "redox"))]
+        if args.src.path.len() >= libc::PATH_MAX as usize
+            || args.dst.path.len() >= libc::PATH_MAX as usize
         {
-            rustpython_host_env::posix::symlinkat(&src, args.dir_fd.get().into(), &dst)
-                .map_err(|err| err.into_pyexception(vm))
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG).into_pyexception(vm));
         }
-        #[cfg(target_os = "redox")]
-        {
-            let [] = args.dir_fd.0;
-            rustpython_host_env::posix::symlink(&src, &dst).map_err(|err| err.into_pyexception(vm))
-        }
+
+        let mut src_buf = [0u8; libc::PATH_MAX as usize];
+        src_buf[..args.src.path.len()].copy_from_slice(args.src.path.as_encoded_bytes());
+        let src = CStr::from_bytes_with_nul(&src_buf[..=args.src.path.len()])
+            .map_err(|err| err.into_pyexception(vm))?;
+
+        let mut dst_buf = [0u8; libc::PATH_MAX as usize];
+        dst_buf[..args.dst.path.len()].copy_from_slice(args.dst.path.as_encoded_bytes());
+        let dst = CStr::from_bytes_with_nul(&dst_buf[..=args.dst.path.len()])
+            .map_err(|err| err.into_pyexception(vm))?;
+
+        rustpython_host_env::posix::symlinkat(src, args.dir_fd.get().into(), dst)
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(target_os = "redox"))]
