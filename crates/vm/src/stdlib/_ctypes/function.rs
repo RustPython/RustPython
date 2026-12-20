@@ -277,7 +277,9 @@ impl Initializer for PyCFuncPtrType {
         stg_info.checker = restype_checker(stg_info.restype.as_deref(), vm)?;
 
         if let Some(ref argtypes) = stg_info.argtypes {
-            stg_info.converters = Some(converters_from_argtypes(argtypes, vm)?);
+            let (snapshot, converters) = snapshot_argtypes_and_converters(argtypes, vm)?;
+            stg_info.argtypes_snapshot = Some(snapshot);
+            stg_info.converters = Some(converters);
         }
 
         let _ = new_type.init_traced_type_data(stg_info);
@@ -879,10 +881,11 @@ impl Constructor for PyCFuncPtr {
         // Check if first argument is a Python callable (callback creation)
         if first_arg.is_callable() {
             // Get argument types and result type from the class
-            let (class_argtypes, class_restype, class_checker) =
+            let (class_argtypes, class_argtypes_snapshot, class_restype, class_checker) =
                 cls.stg_info_opt().map_or_default(|info| {
                     (
                         info.argtypes.clone(),
+                        info.argtypes_snapshot.clone(),
                         info.restype.clone(),
                         info.checker.clone(),
                     )
@@ -906,7 +909,9 @@ impl Constructor for PyCFuncPtr {
             // Create the thunk (C-callable wrapper for the Python function)
             let thunk = PyCThunk::new(
                 first_arg.clone(),
-                class_argtypes.as_deref(),
+                class_argtypes_snapshot
+                    .as_deref()
+                    .or(class_argtypes.as_deref()),
                 class_restype.as_deref(),
                 class_flags,
                 vm,
@@ -1029,7 +1034,10 @@ struct CallInfo {
     ret: RetSpec,
 }
 
-fn converters_from_argtypes(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+fn snapshot_argtypes_and_converters(
+    argtypes: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<(PyObjectRef, PyObjectRef)> {
     let items: Vec<PyObjectRef> = argtypes
         .try_to_value(vm)
         .map_err(|_| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
@@ -1055,7 +1063,14 @@ fn converters_from_argtypes(argtypes: &PyObject, vm: &VirtualMachine) -> PyResul
             }
         }
     }
-    Ok(vm.ctx.new_tuple(converters).into())
+    Ok((
+        vm.ctx.new_tuple(items).into(),
+        vm.ctx.new_tuple(converters).into(),
+    ))
+}
+
+fn converters_from_argtypes(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+    snapshot_argtypes_and_converters(argtypes, vm).map(|(_, converters)| converters)
 }
 
 /// Determine how to retrieve the return value from restype, reproducing the
@@ -2895,6 +2910,41 @@ assert union_cb(usub, 99) == 799
                 }
                 other => panic!("expected full Sub aggregate, got {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn class_argtypes_list_mutation_does_not_affect_callback_signature() {
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            vm.import("_ctypes", 0).unwrap();
+            let scope = vm.new_scope_with_builtins();
+            let code = r#"
+import _ctypes
+
+class c_int(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class c_double(_ctypes._SimpleCData):
+    _type_ = "d"
+
+arg_list = [c_int]
+
+class MutableCallback(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = arg_list
+
+# Mutate the list in-place before constructing the callback.
+arg_list[0] = c_double
+arg_list.append(c_int)
+
+cb = MutableCallback(lambda x: x + 1)
+assert cb(41) == 42
+assert cb.argtypes is arg_list
+"#;
+            vm.run_string(scope, code, "test.py").unwrap();
         });
     }
 }

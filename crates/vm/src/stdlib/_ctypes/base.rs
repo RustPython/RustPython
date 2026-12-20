@@ -116,6 +116,8 @@ pub struct StgInfo {
 
     // Tuple of from_param callables for PyCFuncPtrType
     pub converters: Option<PyObjectRef>,
+    // Tuple snapshot of _argtypes_ captured when PyCFuncPtrType is initialized
+    pub(super) argtypes_snapshot: Option<PyObjectRef>,
 }
 
 // StgInfo is stored in type_data which requires Send + Sync.
@@ -168,6 +170,7 @@ impl Default for StgInfo {
             field_layouts: Vec::new(),
             pointer_type: None,
             converters: None,
+            argtypes_snapshot: None,
         }
     }
 }
@@ -182,6 +185,7 @@ unsafe impl Traverse for StgInfo {
         self.restype.traverse(tracer);
         self.checker.traverse(tracer);
         self.converters.traverse(tracer);
+        self.argtypes_snapshot.traverse(tracer);
     }
 
     fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
@@ -192,6 +196,7 @@ unsafe impl Traverse for StgInfo {
         out.extend(self.restype.take());
         out.extend(self.checker.take());
         out.extend(self.converters.take());
+        out.extend(self.argtypes_snapshot.take());
     }
 }
 
@@ -217,6 +222,7 @@ impl StgInfo {
             field_layouts: Vec::new(),
             pointer_type: None,
             converters: None,
+            argtypes_snapshot: None,
         }
     }
 
@@ -274,6 +280,7 @@ impl StgInfo {
             field_layouts: Vec::new(),
             pointer_type: None,
             converters: None,
+            argtypes_snapshot: None,
         }
     }
 
