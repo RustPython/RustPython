@@ -1536,6 +1536,26 @@ pub(crate) mod _thread {
     // Re-export type from vm::thread for PyGlobalState
     pub(crate) use crate::vm::thread::CurrentFrameSlot;
 
+    /// Materialize another thread's first complete frame and its `f_back`
+    /// chain. The world must already be stopped.
+    fn materialize_other_thread_frame(
+        iframe_ptr: *const crate::frame::InterpreterFrame,
+        owner_tid: u64,
+        vm: &VirtualMachine,
+    ) -> Option<FrameObjectRef> {
+        if iframe_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: caller holds the world stopped.
+        let iframe_ptr = unsafe { crate::frame::first_complete_iframe(iframe_ptr) };
+        if iframe_ptr.is_null() {
+            return None;
+        }
+        let iframe = unsafe { &*iframe_ptr };
+        // SAFETY: world stopped -> owning thread parked.
+        Some(unsafe { iframe.materialize_complete_detached_chain(vm, owner_tid) })
+    }
+
     /// Get all threads' current (top) frames. Used by sys._current_frames().
     pub(crate) fn get_all_current_frames(vm: &VirtualMachine) -> Vec<(u64, FrameObjectRef)> {
         // unix: read each thread's published top frame under stop-the-world so
@@ -1559,28 +1579,21 @@ pub(crate) mod _thread {
                         // Current thread: materialize from TLS chain
                         crate::frame::current_thread_frame_materialize(vm).map(|frame| (*id, frame))
                     } else {
-                        // Other threads: try top_frame first (FrameObject),
-                        // fall back to top_iframe (may be a stack-allocated frame).
-                        let top = slot.top_frame.load(Ordering::Relaxed);
-                        if let Some(p) = core::ptr::NonNull::new(top) {
-                            // SAFETY: world stopped -> the owning thread is parked
-                            // with this frame on its chain, so it is alive.
-                            let py = unsafe { p.as_ref() };
-                            Some((*id, py.to_owned()))
-                        } else {
-                            // Stack-allocated frame: materialize from top_iframe.
-                            // SAFETY: world stopped -> owning thread is parked.
-                            let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
-                                as *const crate::frame::InterpreterFrame;
-                            if !iframe_ptr.is_null() {
-                                let iframe = unsafe { &*iframe_ptr };
-                                // SAFETY: world stopped -> owning thread parked.
-                                let fo = unsafe { iframe.materialize_detached_chain(vm) };
-                                Some((*id, fo))
-                            } else {
-                                None
-                            }
-                        }
+                        // Other threads: materialize from top_iframe so the
+                        // object is the same one the owner would get from
+                        // sys._getframe, including stack-allocated frames.
+                        let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
+                            as *const crate::frame::InterpreterFrame;
+                        materialize_other_thread_frame(iframe_ptr, *id, vm)
+                            .map(|frame| (*id, frame))
+                            .or_else(|| {
+                                let top = slot.top_frame.load(Ordering::Relaxed);
+                                core::ptr::NonNull::new(top).map(|p| {
+                                    // SAFETY: world stopped -> the owning thread is parked
+                                    // with this frame on its chain, so it is alive.
+                                    (*id, unsafe { p.as_ref() }.to_owned())
+                                })
+                            })
                     }
                 })
                 .collect()
@@ -1600,23 +1613,20 @@ pub(crate) mod _thread {
                         crate::frame::current_thread_frame_materialize(vm).map(|frame| (*id, frame))
                     } else {
                         // Other threads: use top_iframe to include
-                        // stack-allocated frames. Materialize the entire
+                        // stack-allocated frames. Materialize the complete
                         // chain and link retained_back so f_back works.
                         // SAFETY: world stopped -> owning thread is parked.
                         let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
                             as *const crate::frame::InterpreterFrame;
-                        if !iframe_ptr.is_null() {
-                            let iframe = unsafe { &*iframe_ptr };
-                            // SAFETY: world stopped -> owning thread parked.
-                            let fo = unsafe { iframe.materialize_detached_chain(vm) };
-                            Some((*id, fo))
-                        } else {
-                            // Fall back to frames stack for FrameObject-only path
-                            let frames = slot.frames.lock();
-                            frames
-                                .last()
-                                .map(|fp| (*id, unsafe { fp.as_ref() }.to_owned()))
-                        }
+                        materialize_other_thread_frame(iframe_ptr, *id, vm)
+                            .map(|frame| (*id, frame))
+                            .or_else(|| {
+                                // Fall back to frames stack for FrameObject-only path
+                                let frames = slot.frames.lock();
+                                frames
+                                    .last()
+                                    .map(|fp| (*id, unsafe { fp.as_ref() }.to_owned()))
+                            })
                     }
                 })
                 .collect()

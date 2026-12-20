@@ -3,6 +3,8 @@
 */
 
 use super::{PyAnyDict, PyAsyncGen, PyCode, PyCoroutine, PyGenerator, PyIntRef};
+#[cfg(feature = "threading")]
+use crate::frame::with_stopped_world;
 use crate::{
     AsObject, Context, Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     class::PyClassImpl,
@@ -493,9 +495,51 @@ impl FrameObject {
         let val = if !live.is_null() {
             unsafe { (*live).lasti.load(Relaxed) }
         } else {
-            self.lasti()
+            self.cross_thread_live_lasti()
+                .unwrap_or_else(|| self.lasti())
         };
         if val == 0 { 0 } else { (val - 1) * 2 }
+    }
+
+    /// Live instruction index of a frame still running on another thread.
+    ///
+    /// `find_live_source_iframe` only walks this thread's TLS chain, so a
+    /// reader that did not materialize the frame itself would otherwise keep
+    /// the `lasti` copied at materialize time. The source pointer is only
+    /// followed with the world stopped and `attached_tid` still set: the
+    /// owner clears both in `detach()` before freeing the iframe.
+    #[cfg(feature = "threading")]
+    fn cross_thread_live_lasti(&self) -> Option<u32> {
+        let attached = self.iframe().attached_tid();
+        if attached == 0 || attached == crate::frame::current_thread_ident() {
+            return None;
+        }
+        let src = self.iframe().cold_opt()?.source_iframe.load(Relaxed);
+        if src == 0 {
+            return None;
+        }
+        crate::vm::thread::try_with_current_vm(|vm| {
+            with_stopped_world(vm, || {
+                if self.iframe().attached_tid() == 0 {
+                    return None;
+                }
+                let src = self.iframe().cold_opt()?.source_iframe.load(Relaxed);
+                if src == 0 {
+                    return None;
+                }
+                Some(unsafe {
+                    (*(src as *const crate::frame::InterpreterFrame))
+                        .lasti
+                        .load(Relaxed)
+                })
+            })
+        })
+        .flatten()
+    }
+
+    #[cfg(not(feature = "threading"))]
+    fn cross_thread_live_lasti(&self) -> Option<u32> {
+        None
     }
 }
 
@@ -603,6 +647,12 @@ impl Py<FrameObject> {
 
     #[pygetset]
     pub fn f_locals(&self, vm: &VirtualMachine) -> PyResult {
+        // A frame still running on another thread has empty fast locals on
+        // this object; copy the owner's slots with the world stopped.
+        #[cfg(feature = "threading")]
+        if self.is_executing_on_other_thread() {
+            return self.snapshot_other_thread_locals(vm).map(Into::into);
+        }
         if self.uses_locals_proxy(vm)? {
             let proxy = crate::builtins::FrameLocalsProxy::new(self.to_owned());
             Ok(proxy.into_ref(&vm.ctx).into())
@@ -641,6 +691,13 @@ impl Py<FrameObject> {
                 let retained = self.iframe().cold().retained_back.lock().clone();
                 if let Some(frame) = retained {
                     return Some(frame);
+                }
+                #[cfg(feature = "threading")]
+                {
+                    let attached = self.iframe().attached_tid();
+                    if attached != 0 && attached != crate::frame::current_thread_ident() {
+                        return f_back_from_attached_thread(self, vm, attached);
+                    }
                 }
                 return None;
             }
@@ -692,7 +749,9 @@ impl Py<FrameObject> {
             }
             // Slow path: copy the whole chain, linked through retained_back.
             // SAFETY: the world is stopped, so the owning thread is parked.
-            let fo = unsafe { prev_ref.materialize_complete_detached_chain(vm) };
+            let fo = unsafe {
+                prev_ref.materialize_complete_detached_chain(vm, self.iframe().attached_tid())
+            };
             return Some(fo);
         }
 
@@ -1025,4 +1084,34 @@ impl Py<FrameObject> {
             )),
         }
     }
+}
+
+/// `f_back` for a frame whose source iframe is still running on `owner_tid`.
+/// The world is stopped before the source pointer is followed.
+#[cfg(feature = "threading")]
+fn f_back_from_attached_thread(
+    zelf: &Py<FrameObject>,
+    vm: &VirtualMachine,
+    owner_tid: u64,
+) -> Option<PyRef<FrameObject>> {
+    with_stopped_world(vm, || {
+        if zelf.iframe().attached_tid() == 0 {
+            return None;
+        }
+        let src = zelf.iframe().cold_opt()?.source_iframe.load(Relaxed);
+        if src == 0 {
+            return None;
+        }
+        let prev = unsafe { (*(src as *const crate::frame::InterpreterFrame)).previous() };
+        // SAFETY: the world is stopped, preserving the live chain.
+        let prev = unsafe { crate::frame::first_complete_iframe(prev) };
+        if prev.is_null() {
+            return None;
+        }
+        let prev_ref = unsafe { &*prev };
+        if let Some(fo) = prev_ref.frame_obj() {
+            return Some(fo.to_owned());
+        }
+        Some(unsafe { prev_ref.materialize_complete_detached_chain(vm, owner_tid) })
+    })
 }

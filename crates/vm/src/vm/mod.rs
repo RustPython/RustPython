@@ -672,6 +672,13 @@ impl StopTheWorldState {
         self.requester.load(Ordering::Relaxed)
     }
 
+    /// True when this thread requested a stop that has already completed.
+    #[inline]
+    pub(crate) fn stopped_by_current_thread(&self) -> bool {
+        self.world_stopped.load(Ordering::Acquire)
+            && self.requester.load(Ordering::Relaxed) == crate::stdlib::_thread::get_ident()
+    }
+
     #[inline]
     pub(crate) fn notify_thread_gone(&self) {
         let _guard = self.notify_mutex.lock().unwrap();

@@ -141,4 +141,60 @@ def release_deep_snapshot():
 
 release_deep_snapshot()
 
+
+# A frame taken for another still-running thread follows that thread's
+# position, and is the same object the owner gets from sys._getframe().
+step = threading.Event()
+go = threading.Event()
+done = threading.Event()
+owned = []
+
+
+def worker_live_lineno():
+    owned.append(sys._getframe())
+    step.set()
+    go.wait()
+    done.set()
+    time.sleep(0.5)
+
+
+t = threading.Thread(target=worker_live_lineno)
+t.start()
+step.wait()
+time.sleep(0.1)
+f = sys._current_frames()[t.ident]
+while f.f_code.co_name != "worker_live_lineno":
+    f = f.f_back
+assert f is owned[0], (f, owned[0])
+l1 = f.f_lineno
+go.set()
+done.wait()
+time.sleep(0.1)
+l2 = f.f_lineno
+assert l1 != l2, (l1, l2)
+t.join()
+
+
+# A still-running thread's frame reports its fast locals to another thread.
+ready = threading.Event()
+hold = threading.Event()
+
+
+def worker_locals():
+    secret = 123
+    ready.set()
+    hold.wait()
+
+
+t = threading.Thread(target=worker_locals)
+t.start()
+ready.wait()
+time.sleep(0.05)
+f = sys._current_frames()[t.ident]
+while f.f_code.co_name != "worker_locals":
+    f = f.f_back
+assert f.f_locals.get("secret") == 123, f.f_locals
+hold.set()
+t.join()
+
 print("ok")
