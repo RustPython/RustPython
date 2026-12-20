@@ -2249,6 +2249,20 @@ fn ffi_to_python(
 }
 
 /// Convert a Python object to a C value and store it at the result pointer
+fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachine) {
+    let Some(type_code) = ty.type_code(vm) else {
+        return;
+    };
+    let size = ty.stg_info_opt().map_or(0, |info| info.size);
+    if size == 0 {
+        return;
+    }
+    let zeros = vec![0u8; size];
+    unsafe {
+        rustpython_host_env::ctypes::write_callback_result_bytes(Some(&type_code), result, &zeros);
+    }
+}
+
 fn python_to_ffi(
     obj: PyResult,
     ty: &Py<PyType>,
@@ -2335,6 +2349,9 @@ unsafe extern "C" fn thunk_callback(
                             callable_repr()
                         );
                         vm.run_unraisable(exc, Some(msg), vm.ctx.none());
+                        if let Some(ref res_type) = userdata.res_type {
+                            zero_callback_result(res_type, result as *mut c_void, vm);
+                        }
                         return;
                     }
                 }
@@ -2913,6 +2930,7 @@ assert union_cb(usub, 99) == 799
         });
     }
 
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
     fn class_argtypes_list_mutation_does_not_affect_callback_signature() {
         let builder = crate::Interpreter::builder(Default::default());
