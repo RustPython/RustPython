@@ -13,7 +13,6 @@ use crate::{
     common::{borrow::BorrowedValue, hash},
     function::{
         ArgBytesLike, ArgBytesOrStr, ArgIndex, ArgIterable, ArgNulFreeStr, Either, OptionalArg,
-        PyComparisonValue,
     },
     literal::escape::Escape,
     protocol::{BufferFlags, PyBuffer},
@@ -29,8 +28,8 @@ pub(crate) type FromObject = fn(&VirtualMachine, &PyObject) -> PyResult<Vec<u8>>
 use alloc::borrow::Cow;
 use bstr::ByteSlice;
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::ToPrimitive;
+use rustpython_bigint::BigInt;
 
 // Replacement branches compute the full output length before writing. Reserve
 // it once so subsequent pushes and slice copies cannot allocate.
@@ -237,7 +236,6 @@ impl ByteInnerNewOptions {
             i @ PyInt => {
                 Self::get_value_from_size(&i, vm)
             }
-            _s @ PyStr => Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned())),
             obj => {
                 Self::get_value_from_source(&obj, from_object, vm)
             }
@@ -260,7 +258,10 @@ impl ByteInnerNewOptions {
         let mut zero_count = false;
         let inner = match (self.source, self.encoding, self.errors) {
             (OptionalArg::Present(obj), OptionalArg::Missing, OptionalArg::Missing) => {
-                // Try __index__ first to handle int-like objects that might raise custom exceptions
+                if obj.fast_isinstance(vm.ctx.types.str_type) {
+                    return Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned()));
+                }
+                // Try __index__ to handle int-like objects that might raise custom exceptions
                 if let Some(index_result) = obj.try_index_opt(vm) {
                     match index_result {
                         Ok(index) => Self::get_value_from_size(&index, vm).inspect(|inner| {
@@ -601,24 +602,11 @@ impl PyBytesInner {
         self.elements.is_empty()
     }
 
-    pub fn cmp(
-        &self,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyComparisonValue {
-        // TODO: bytes can compare with any object implemented buffer protocol
-        // but not memoryview, and not equal if compare with unicode str(PyStr)
-        PyComparisonValue::from_option(
-            other
-                .try_bytes_like(vm, |other| {
-                    // Equality does not need the ordering, and answers two
-                    // buffers of different length without reading either.
-                    op.eval_eq(|| self.elements.as_slice() == other)
-                        .unwrap_or_else(|| op.eval_ord(self.elements.as_slice().cmp(other)))
-                })
-                .ok(),
-        )
+    pub fn cmp(&self, other: &[u8], op: PyComparisonOp) -> bool {
+        // Equality does not need the ordering, and answers two
+        // buffers of different length without reading either.
+        op.eval_eq(|| self.elements.as_slice() == other)
+            .unwrap_or_else(|| op.eval_ord(self.elements.as_slice().cmp(other)))
     }
 
     pub fn hash(&self, _vm: &VirtualMachine) -> hash::PyHash {
@@ -637,15 +625,11 @@ impl PyBytesInner {
     }
 
     pub fn isalnum(&self) -> bool {
-        !self.elements.is_empty()
-            && self
-                .elements
-                .iter()
-                .all(|x| char::from(*x).is_alphanumeric())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphanumeric())
     }
 
     pub fn isalpha(&self) -> bool {
-        !self.elements.is_empty() && self.elements.iter().all(|x| char::from(*x).is_alphabetic())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphabetic())
     }
 
     pub fn isascii(&self) -> bool {
@@ -950,24 +934,30 @@ impl PyBytesInner {
     pub fn strip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim(),
+            |s, chars| {
+                let strip = |b: u8| chars.contains(&b);
+                trim_end_bytes(trim_start_bytes(s, strip), strip)
+            },
+            |s| {
+                let s = trim_start_bytes(s, is_py_ascii_whitespace);
+                trim_end_bytes(s, is_py_ascii_whitespace)
+            },
         )
     }
 
     pub fn lstrip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_start_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_start(),
+            |s, chars| trim_start_bytes(s, |b| chars.contains(&b)),
+            |s| trim_start_bytes(s, is_py_ascii_whitespace),
         )
     }
 
     pub fn rstrip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_end_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_end(),
+            |s, chars| trim_end_bytes(s, |b| chars.contains(&b)),
+            |s| trim_end_bytes(s, is_py_ascii_whitespace),
         )
     }
 
@@ -1333,22 +1323,37 @@ impl PyBytesInner {
         }
         Ok(())
     }
+}
 
-    pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        let buffer = PyBuffer::from_object(vm, other, BufferFlags::SIMPLE)?;
-        let len = self
-            .elements
-            .len()
-            .checked_add(buffer.desc.len)
+pub(crate) fn concat_buffers(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let concat_error = || {
+        vm.new_type_error(format!(
+            "can't concat {} to {}",
+            b.class().name(),
+            a.class().name()
+        ))
+    };
+    // Protect the left operand before the right buffer callback,
+    // without holding either operand's lock across Python calls.
+    let left = PyBuffer::from_object(vm, a, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let right = PyBuffer::from_object(vm, b, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let result = (|| {
+        let len = left
+            .desc
+            .len
+            .checked_add(right.desc.len)
             .ok_or_else(|| vm.no_memory_error())?;
-        let mut result = Vec::new();
-        result
+        let mut bytes = Vec::new();
+        bytes
             .try_reserve_exact(len)
             .map_err(|_| vm.no_memory_error())?;
-        result.extend_from_slice(&self.elements);
-        buffer.append_to(&mut result);
-        Ok(result)
-    }
+        left.append_to(&mut bytes);
+        right.append_to(&mut bytes);
+        Ok(bytes)
+    })();
+    // Buffer release can run Python too; all slice guards are gone.
+    drop(left);
+    result
 }
 
 pub(crate) fn try_as_bytes<F, R>(obj: PyObjectRef, f: F) -> Option<R>
@@ -1649,6 +1654,16 @@ pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
         .iter()
         .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
         .collect()
+}
+
+fn trim_start_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let start = bytes.iter().position(|&b| !strip(b)).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn trim_end_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let end = bytes.iter().rposition(|&b| !strip(b)).map_or(0, |i| i + 1);
+    &bytes[..end]
 }
 
 #[cfg(test)]

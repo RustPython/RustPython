@@ -349,6 +349,26 @@ for mode in ("eval", "exec", "single"):
     plain = compile(source, "<format>", mode, ast.PyCF_ONLY_AST, optimize=0)
     assert isinstance(plain.body if mode == "eval" else plain.body[0].value, ast.BinOp)
 
+# A Python-created integer receiver must not become a floating-point token
+# when an attribute expression is emitted as a postponed annotation.
+for receiver, expected in (
+    (1, "1 .real"),
+    (-1, "-1 .real"),
+    (0, "0 .real"),
+    (True, "True.real"),
+    (1.0, "1.0.real"),
+    (1j, "1j.real"),
+):
+    tree = ast.parse("from __future__ import annotations\nx: placeholder.real")
+    annotation = tree.body[1].annotation
+    annotation.value = ast.copy_location(ast.Constant(receiver), annotation.value)
+    namespace = {}
+    exec(compile(tree, "<ast attribute>", "exec"), namespace)
+    annotation_text = namespace["__annotations__"]["x"]
+    assert annotation_text == expected
+    assert eval(annotation_text) == receiver.real
+
+
 # CPython retains the original Unicode value of an AST Constant. The Ruff
 # representation must not make a lone surrogate equal to U+FFFD.
 for surrogate_value in (
@@ -531,6 +551,47 @@ for fstring_source in ("f'{value}'", "f'{value=}'", "'x' f'{value!r:>8}y'"):
     assert isinstance(original.body, ast.JoinedStr)
 
 
+# AST input must preprocess the exact format spec, not Ruff's lowered copy.
+for prefix in ("f", "t"):
+    source = prefix + "'{42:{__debug__!s}}'"
+    for optimization in (0, 1, 2):
+        tree = ast.parse(source, mode="eval")
+        direct = compile(
+            source,
+            "<format spec>",
+            "eval",
+            ast.PyCF_OPTIMIZED_AST,
+            optimize=optimization,
+        )
+        roundtrip = compile(
+            tree, "<format spec>", "eval", ast.PyCF_OPTIMIZED_AST, optimize=optimization
+        )
+        assert ast.compare(direct, roundtrip), ast.dump(roundtrip)
+        fmt = "True" if optimization == 0 else "False"
+        code = compile(tree, "<format spec>", "eval", optimize=optimization)
+        if prefix == "t":
+            assert eval(code).interpolations[0].format_spec == fmt
+        else:
+            try:
+                eval(code)
+            except ValueError as error:
+                assert repr(fmt) in str(error)
+            else:
+                raise AssertionError("expected an invalid format specifier")
+
+
+# Postponed annotations unparse AST constants, not their source spelling.
+annotation_tree = ast.parse("from __future__ import annotations\nx: placeholder")
+annotation = annotation_tree.body[1]
+annotation.annotation = ast.copy_location(
+    ast.Constant((Ellipsis, -float("inf"), frozenset({-float("inf")}))),
+    annotation.annotation,
+)
+annotation_ns = {}
+exec(compile(annotation_tree, "<annotation>", "exec"), annotation_ns)
+assert annotation_ns["__annotations__"]["x"] == "(Ellipsis, -1e309, frozenset({-inf}))"
+
+
 # Constant.kind is an ASDL string: CPython accepts exact str or bytes, keeps
 # the original object in AST output, and doesn't use it to generate bytecode.
 class ConstantKindText(str):
@@ -574,3 +635,52 @@ result = compile(tree, "<kind>", "eval", ast.PyCF_ONLY_AST)
 assert result.body.elts[0].kind is kind_bytes
 assert result.body.elts[1].kind is kind_text
 assert ast.parse("u'value'", mode="eval").body.kind == "u"
+
+# Ruff normalizes U and u; CPython only stores the lowercase prefix in kind.
+for expression, expected_kind, expected_annotation in (
+    ('U"a"', None, "'a'"),
+    ('U"a" u"b"', None, "'ab'"),
+    ('u"a" U"b"', "u", "u'ab'"),
+    ('"" u"a"', None, "'a'"),
+):
+    assert ast.parse(expression, mode="eval").body.kind == expected_kind
+    namespace = {}
+    exec(f"from __future__ import annotations\ndef f(x: {expression}): pass", namespace)
+    assert namespace["f"].__annotations__["x"] == expected_annotation
+
+for prefix, expected_kind in (("U", None), ("u", "u")):
+    joined = ast.parse(f'{prefix}"a" f"{{x}}"', mode="eval").body
+    assert joined.values[0].kind == expected_kind
+
+
+# Mapping-pattern singleton keys must be genuine constants, not placeholders
+# for objects that could not be represented as AST constants.
+for key in (None, True, False, [], frozendict(), ([],)):
+    tree = ast.parse(
+        "match value:\n    case {0: captured}:\n        result = captured\n"
+    )
+    tree.body[0].cases[0].pattern.keys[0].value = key
+    if key is None or isinstance(key, bool):
+        ns = {"value": {key: "matched"}}
+        exec(compile(tree, "<mapping pattern>", "exec"), ns)
+        assert ns["result"] == "matched"
+    else:
+        try:
+            compile(tree, "<mapping pattern>", "exec")
+        except TypeError as error:
+            assert "invalid type in Constant" in str(error), error
+        else:
+            raise AssertionError(f"accepted invalid mapping key {key!r}")
+
+
+# Dictionary unpack operands require expression precedence, independently of
+# the enclosing expression, so postponed annotations must keep these parens.
+namespace = {"left": {"l": 1}, "right": {"r": 2}, "choose": False}
+exec(
+    "from __future__ import annotations\n"
+    "def f(x: {**(left if choose else right)}, y: {**(left or right)}): pass\n",
+    namespace,
+)
+annotations = namespace["f"].__annotations__
+assert eval(annotations["x"], namespace) == {"r": 2}
+assert eval(annotations["y"], namespace) == {"l": 1}

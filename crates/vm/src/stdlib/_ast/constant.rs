@@ -1,7 +1,7 @@
 use super::*;
 use crate::builtins::{PyComplex, PyFrozenSet, PyIntRef, PyTuple};
 use ast::str_prefix::StringLiteralPrefix;
-use malachite_bigint::BigInt;
+use rustpython_bigint::BigInt;
 use rustpython_codegen::compile::ruff_int_to_bigint;
 use rustpython_common::wtf8::Wtf8Buf;
 use rustpython_compiler_core::bytecode::ConstantData;
@@ -682,7 +682,9 @@ pub(super) fn string_literal_to_object(
     let prefix = value
         .iter()
         .next()
-        .map_or(StringLiteralPrefix::Empty, |part| part.flags.prefix());
+        .map_or(StringLiteralPrefix::Empty, |part| {
+            rustpython_codegen::string_literal_ast_prefix(source_file, part)
+        });
     let value = rustpython_codegen::string_literal_value(source_file, &value);
     let mut c = Constant::new_str(value, prefix, range);
     c.node_index = node_index;

@@ -1147,7 +1147,7 @@ fn member_uint_value(
 ) -> PyResult<(u32, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         // Keeps the low 32 bits whether `c_long` is 32 or 64 bits wide.
@@ -1316,10 +1316,9 @@ fn member_set_one(
         MemberKind::ObjectEx => match value {
             PySetterValue::Assign(v) => obj.set_slot(offset, Some(v)),
             PySetterValue::Delete => {
-                if obj.get_slot(offset).is_none() {
+                if obj.take_slot(offset).is_none() {
                     return Err(vm.new_attribute_error(member.name.clone()));
                 }
-                obj.set_slot(offset, None);
             }
         },
         MemberKind::Bool => {
@@ -1509,7 +1508,7 @@ fn member_ulong_value(
 ) -> PyResult<(core::ffi::c_ulong, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         return Ok((
@@ -1528,7 +1527,7 @@ fn member_ulonglong_value(
 ) -> PyResult<(u64, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         return Ok((

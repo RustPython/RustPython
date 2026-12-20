@@ -102,7 +102,7 @@ def test_pdb_basic_commands():
     ...     test_function4(1, 2, 3)
     ...     print(ret)
 
-    >>> with PdbTestInput([  # TODO: RUSTPYTHON; hangs # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE +SKIP
+    >>> with PdbTestInput([  # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
     ...     'step',       # go to line ret = test_function_2('baz')
     ...     'step',       # entering the function call
     ...     'args',       # display function args
@@ -1190,7 +1190,7 @@ def test_convenience_variables():
     >>> def test_function():
     ...     util_function()
 
-    >>> with PdbTestInput([  # TODO: RUSTPYTHON; hangs # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE +SKIP
+    >>> with PdbTestInput([  # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
     ...     'step',             # Step to try statement
     ...     '$_frame.f_lineno', # Check frame convenience variable
     ...     '$ _frame',         # This should be a syntax error
@@ -3012,8 +3012,7 @@ def test_pdb_issue_gh_91742():
     ...    about()
 
 
-    >>> # TODO: RUSTPYTHON; tried to push value onto stack but overflowed max_stackdepth (remove the skip)
-    >>> with PdbTestInput([  # doctest: +NORMALIZE_WHITESPACE +SKIP
+    >>> with PdbTestInput([  # doctest: +NORMALIZE_WHITESPACE
     ...     'step',
     ...     'step',
     ...     'next',
@@ -3059,8 +3058,7 @@ def test_pdb_issue_gh_94215():
     ...    import pdb; pdb.Pdb(nosigint=True, readrc=False).set_trace()
     ...    func()
 
-    >>> # TODO: RUSTPYTHON; tried to push value onto stack but overflowed max_stackdepth (remove the skip)
-    >>> with PdbTestInput([  # doctest: +NORMALIZE_WHITESPACE +SKIP
+    >>> with PdbTestInput([  # doctest: +NORMALIZE_WHITESPACE
     ...     'step',
     ...     'step',
     ...     'next',

@@ -106,6 +106,7 @@ pub(crate) fn format_spec_error(
         FormatSpecError::UnableToConvert => {
             vm.new_overflow_error("int too large to convert to float")
         }
+        FormatSpecError::AllocationFailed => vm.no_memory_error(),
         FormatSpecError::CodeNotInRange => vm.new_overflow_error("%c arg not in range(0x110000)"),
         FormatSpecError::IntTooLargeForCLong => {
             vm.new_overflow_error("Python int too large to convert to C long")

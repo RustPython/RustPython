@@ -164,6 +164,17 @@ impl AstSourceContext {
         self.locations.borrow().as_ref()?.get(id)
     }
 
+    pub(super) fn generated_wtf8_string(
+        &self,
+        index: NodeIndex,
+    ) -> Option<rustpython_common::wtf8::Wtf8Buf> {
+        let locations = self.locations.borrow();
+        match locations.as_ref()?.wtf8_constant(index.as_u32()?)? {
+            rustpython_compiler_core::bytecode::ConstantData::Str { value } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "codegen")]
     pub(super) fn preprocess_locations(
         &self,

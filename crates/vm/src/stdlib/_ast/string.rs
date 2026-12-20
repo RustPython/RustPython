@@ -27,8 +27,20 @@ fn push_ruff_fstring_element(
 ) {
     match element {
         ast::InterpolatedStringElement::Literal(literal) => {
+            let value = if literal.range.is_empty() {
+                source_file.generated_wtf8_string(literal.node_index.load())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags)
+            });
+            // Empty decoded token parts must not extend the next literal's range.
+            if value.is_empty() && !source_file.has_ast_object_locations() {
+                return;
+            }
             let mut constant = Constant::new_str(
-                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags),
+                value,
                 ast::str_prefix::StringLiteralPrefix::Empty,
                 literal.range,
             );
@@ -971,7 +983,7 @@ pub(super) fn fstring_to_object(
             ast::FStringPart::Literal(literal) => {
                 let mut constant = Constant::new_str(
                     rustpython_codegen::string_literal_part_value(source_file, &literal),
-                    literal.flags.prefix(),
+                    rustpython_codegen::string_literal_ast_prefix(source_file, &literal),
                     literal.range,
                 );
                 constant.node_index = literal.node_index;
@@ -1014,8 +1026,14 @@ fn push_ruff_tstring_element(
 ) {
     match element {
         ast::InterpolatedStringElement::Literal(literal) => {
+            let value =
+                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags);
+            // Empty decoded token parts must not extend the next literal's range.
+            if value.is_empty() && !source_file.has_ast_object_locations() {
+                return;
+            }
             let mut constant = Constant::new_str(
-                rustpython_codegen::interpolated_string_literal_value(source_file, &literal, flags),
+                value,
                 ast::str_prefix::StringLiteralPrefix::Empty,
                 literal.range,
             );

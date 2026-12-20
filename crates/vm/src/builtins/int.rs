@@ -2,7 +2,7 @@ use super::{PyByteArray, PyBytes, PyStr, PyType, PyTypeRef, float};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
     TryFromBorrowedObject, VirtualMachine,
-    builtins::PyUtf8StrRef,
+    builtins::{PyBaseExceptionRef, PyUtf8StrRef},
     byte::bytes_from_object,
     class::{PyClassDef, PyClassImpl},
     common::{
@@ -19,12 +19,12 @@ use crate::{
     types::{AsNumber, Comparable, Constructor, PyComparisonOp},
 };
 use alloc::fmt;
-use core::cell::Cell;
+use core::cell::RefCell;
 use core::ops::{Neg, Not};
 use core::ptr::NonNull;
-use malachite_bigint::{BigInt, BigUint, Sign};
 use num_integer::{ExtendedGcd, Integer};
 use num_traits::{One, Pow, PrimInt, Signed, ToPrimitive, Zero};
+use rustpython_bigint::{BigInt, BigUint, Sign};
 use rustpython_common::wtf8::wtf8_concat;
 
 #[pyclass(module = false, name = "int")]
@@ -52,7 +52,7 @@ where
 
 // spell-checker:ignore MAXFREELIST
 thread_local! {
-    static INT_FREELIST: Cell<crate::object::FreeList<PyInt>> = const { Cell::new(crate::object::FreeList::new()) };
+    static INT_FREELIST: RefCell<crate::object::FreeList<PyInt>> = const { RefCell::new(crate::object::FreeList::new()) };
 }
 
 impl PyPayload for PyInt {
@@ -70,32 +70,12 @@ impl PyPayload for PyInt {
 
     #[inline]
     unsafe fn freelist_push(obj: *mut PyObject) -> bool {
-        INT_FREELIST
-            .try_with(|fl| {
-                let mut list = fl.take();
-                let stored = if list.len() < Self::MAX_FREELIST {
-                    list.push(obj);
-                    true
-                } else {
-                    false
-                };
-                fl.set(list);
-                stored
-            })
-            .unwrap_or(false)
+        unsafe { crate::object::FreeList::push_local(&INT_FREELIST, obj) }
     }
 
     #[inline]
     unsafe fn freelist_pop(_payload: &Self) -> Option<NonNull<PyObject>> {
-        INT_FREELIST
-            .try_with(|fl| {
-                let mut list = fl.take();
-                let result = list.pop().map(|p| unsafe { NonNull::new_unchecked(p) });
-                fl.set(list);
-                result
-            })
-            .ok()
-            .flatten()
+        crate::object::FreeList::pop_local(&INT_FREELIST)
     }
 }
 
@@ -655,15 +635,20 @@ impl Py<PyInt> {
         if spec.is_decimal_int_format() {
             check_int_to_str_digits(zelf.as_bigint(), vm)?;
         }
+        let format_error =
+            |err| crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm);
+        if spec.is_int_character_format() {
+            return spec
+                .format_int_character(zelf.as_bigint())
+                .map_err(format_error);
+        }
         let result = if spec.has_locale_format() {
             let locale = crate::format::get_locale_info();
             spec.format_int_locale(zelf.as_bigint(), &locale)
         } else {
             spec.format_int(zelf.as_bigint())
         };
-        result.map(Wtf8Buf::from_string).map_err(|err| {
-            crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm)
-        })
+        result.map(Wtf8Buf::from_string).map_err(format_error)
     }
 
     #[pymethod]
@@ -891,7 +876,30 @@ pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> Py
     Ok(())
 }
 
+pub(crate) fn str_digit_limit_error(
+    got: usize,
+    limit: usize,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    let msg = format!(
+        "Exceeds the limit ({limit} digits) for integer string conversion: \
+         value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    vm.new_value_error(msg)
+}
+
 impl PyInt {
+    /// Check the decimal digit count of a literal already validated by a scanner.
+    /// The count excludes a sign and any separators.
+    #[inline]
+    pub fn check_str_digit_limit(digits: usize, vm: &VirtualMachine) -> PyResult<()> {
+        let limit = vm.state.int_max_str_digits.load();
+        if limit != 0 && digits > limit {
+            return Err(str_digit_limit_error(digits, limit, vm));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         check_int_to_str_digits(zelf.as_bigint(), vm)?;

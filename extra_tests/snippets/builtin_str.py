@@ -291,6 +291,9 @@ assert (
         ".",
     ]
 )
+assert "a\nb".splitlines(None) == ["a", "b"]
+assert "a\nb".splitlines("x") == ["a\n", "b"]
+assert "a\nb".splitlines(keepends=[]) == ["a", "b"]
 assert "abc\t12345\txyz".expandtabs() == "abc     12345   xyz"
 assert "-".join(["1", "2", "3"]) == "1-2-3"
 assert "-".join(("1", "2")) == "1-2"

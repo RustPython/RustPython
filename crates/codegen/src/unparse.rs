@@ -1,10 +1,14 @@
-use crate::{interpolation_debug_text, interpolation_expression_text};
+use crate::{
+    interpolated_string_literal_value, interpolation_debug_text, interpolation_expression_text,
+    string_literal_part_value,
+};
 use alloc::fmt;
 use core::fmt::Display as _;
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use rustpython_compiler_core::SourceFile;
 use rustpython_literal::escape::{AsciiEscape, UnicodeEscape};
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 pub(crate) mod precedence {
     macro_rules! precedence {
@@ -59,24 +63,39 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
         self.f.write_fmt(f)
     }
 
-    fn unparse_float(&mut self, value: f64) -> fmt::Result {
+    fn unparse_float(&mut self, value: f64, literal_inf: bool) -> fmt::Result {
         #[allow(clippy::correctness, clippy::assertions_on_constants)]
         const {
             assert!(f64::MAX_10_EXP == 308)
         };
 
-        if value.is_infinite() {
-            self.p("1e309")
+        if literal_inf && value.is_infinite() {
+            self.p(if value.is_sign_negative() {
+                "-1e309"
+            } else {
+                "1e309"
+            })
         } else {
             self.p(&rustpython_literal::float::to_string(value))
         }
     }
 
-    fn unparse_complex(&mut self, real: f64, imag: f64) -> fmt::Result {
-        self.p(&rustpython_literal::complex::to_string(real, imag).replace("inf", "1e309"))
+    fn unparse_complex(&mut self, real: f64, imag: f64, literal_inf: bool) -> fmt::Result {
+        let repr = rustpython_literal::complex::to_string(real, imag);
+        if literal_inf && (real.is_infinite() || imag.is_infinite()) {
+            self.p(&repr.replace("inf", "1e309"))
+        } else {
+            self.p(&repr)
+        }
     }
 
-    fn unparse_constant_value(&mut self, value: &ast::ConstantValue) -> fmt::Result {
+    // CPython append_ast_constant descends into tuples. Frozensets fall
+    // through to append_repr and keep inf and Ellipsis in element repr output.
+    fn unparse_constant_value(
+        &mut self,
+        value: &ast::ConstantValue,
+        literal_inf: bool,
+    ) -> fmt::Result {
         match value {
             ast::ConstantValue::None => self.p("None"),
             ast::ConstantValue::Boolean(value) => self.p(if *value { "True" } else { "False" }),
@@ -92,7 +111,7 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 let mut first = true;
                 for element in elements {
                     self.p_delim(&mut first, ", ")?;
-                    self.unparse_constant_value(element)?;
+                    self.unparse_constant_value(element, literal_inf)?;
                 }
                 self.p_if(elements.len() == 1, ",")?;
                 self.p(")")
@@ -105,14 +124,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                     let mut first = true;
                     for element in elements {
                         self.p_delim(&mut first, ", ")?;
-                        self.unparse_constant_value(element)?;
+                        self.unparse_constant_value(element, false)?;
                     }
                     self.p("})")
                 }
             }
-            ast::ConstantValue::Float(value) => self.unparse_float(*value),
-            ast::ConstantValue::Complex { real, imag } => self.unparse_complex(*real, *imag),
-            ast::ConstantValue::Ellipsis => self.p("..."),
+            ast::ConstantValue::Float(value) => self.unparse_float(*value, literal_inf),
+            ast::ConstantValue::Complex { real, imag } => {
+                self.unparse_complex(*real, *imag, literal_inf)
+            }
+            ast::ConstantValue::Ellipsis => self.p("Ellipsis"),
         }
     }
 
@@ -231,13 +252,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 ..
             }) => {
                 group_if!(precedence::TEST, {
+                    self.p("lambda")?;
                     if let Some(parameters) = parameters {
-                        self.p("lambda ")?;
+                        self.p_if(
+                            !parameters.posonlyargs.is_empty() || !parameters.args.is_empty(),
+                            " ",
+                        )?;
                         self.unparse_arguments(parameters)?;
-                    } else {
-                        self.p("lambda")?;
                     }
-                    write!(self, ": {}", UnparseExpr::new(body, self.source))?;
+                    self.p(": ")?;
+                    self.unparse_expr(body, precedence::TEST)?;
                 })
             }
             ast::Expr::If(ast::ExprIf {
@@ -266,12 +290,14 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
                 let mut first = true;
                 for item in items {
                     self.p_delim(&mut first, ", ")?;
-                    if let Some(k) = &item.key {
-                        write!(self, "{}: ", UnparseExpr::new(k, self.source))?;
+                    if let Some(key) = &item.key {
+                        self.unparse_expr(key, precedence::TEST)?;
+                        self.p(": ")?;
+                        self.unparse_expr(&item.value, precedence::TEST)?;
                     } else {
                         self.p("**")?;
+                        self.unparse_expr(&item.value, precedence::EXPR)?;
                     }
-                    self.unparse_expr(&item.value, level)?;
                 }
                 self.p("}")?;
             }
@@ -439,12 +465,22 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             ast::Expr::FString(ast::ExprFString { value, .. }) => self.unparse_fstring(value)?,
             ast::Expr::TString(ast::ExprTString { value, .. }) => self.unparse_tstring(value)?,
             ast::Expr::StringLiteral(ast::ExprStringLiteral { value, .. }) => {
-                if value.is_unicode() {
+                if value.iter().next().is_some_and(|part| {
+                    crate::string_literal_ast_prefix(self.source, part).is_unicode()
+                }) {
                     self.p("u")?
                 }
-                UnicodeEscape::new_repr(value.to_str().as_ref())
-                    .str_repr()
-                    .fmt(self.f)?
+                let decoded = value.to_str();
+                let original;
+                let decoded = if decoded.contains(char::REPLACEMENT_CHARACTER) {
+                    // CPython append_ast_constant uses the original Unicode
+                    // object. Recover lone surrogates before taking its repr.
+                    original = crate::string_literal_value(self.source, value);
+                    &*original
+                } else {
+                    decoded.as_ref()
+                };
+                UnicodeEscape::new_repr(decoded).str_repr().fmt(self.f)?
             }
             ast::Expr::BytesLiteral(ast::ExprBytesLiteral { value, .. }) => {
                 AsciiEscape::new_repr(&value.bytes().collect::<Vec<_>>())
@@ -453,11 +489,15 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             }
             ast::Expr::NumberLiteral(ast::ExprNumberLiteral { value, .. }) => match value {
                 ast::Number::Int(int) => int.fmt(self.f)?,
-                &ast::Number::Float(fp) => self.unparse_float(fp)?,
-                &ast::Number::Complex { real, imag } => self.unparse_complex(real, imag)?,
+                &ast::Number::Float(fp) => self.unparse_float(fp, true)?,
+                &ast::Number::Complex { real, imag } => self.unparse_complex(real, imag, true)?,
             },
             ast::Expr::Constant(ast::ExprConstant { value, .. }) => {
-                self.unparse_constant_value(value)?
+                if matches!(value, ast::ConstantValue::Ellipsis) {
+                    self.p("...")?;
+                } else {
+                    self.unparse_constant_value(value, true)?;
+                }
             }
             ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value, .. }) => {
                 self.p(if *value { "True" } else { "False" })?
@@ -466,11 +506,16 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
             ast::Expr::EllipsisLiteral(ast::ExprEllipsisLiteral { .. }) => self.p("...")?,
             ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
                 self.unparse_expr(value, precedence::ATOM)?;
-                let period = if let ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
-                    value: ast::Number::Int(_),
-                    ..
-                }) = value.as_ref()
-                {
+                let period = if matches!(
+                    value.as_ref(),
+                    ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
+                        value: ast::Number::Int(_),
+                        ..
+                    }) | ast::Expr::Constant(ast::ExprConstant {
+                        value: ast::ConstantValue::Integer(_),
+                        ..
+                    })
+                ) {
                     " ."
                 } else {
                     "."
@@ -597,172 +642,166 @@ impl<'a, 'b, 'c> Unparser<'a, 'b, 'c> {
         Ok(())
     }
 
-    fn unparse_fstring_body(&mut self, elements: &[ast::InterpolatedStringElement]) -> fmt::Result {
-        for elem in elements {
-            self.unparse_fstring_elem(elem)?;
-        }
-        Ok(())
-    }
-
-    fn unparse_formatted(
-        &mut self,
-        val: &ast::Expr,
-        debug_text: Option<&ast::DebugText>,
-        mut conversion: ast::ConversionFlag,
-        spec: Option<&ast::InterpolatedStringFormatSpec>,
-    ) -> fmt::Result {
-        let buffered =
-            fmt::from_fn(|f| Unparser::new(f, self.source).unparse_expr(val, precedence::TEST + 1))
-                .to_string();
-        if let Some(debug_text) = debug_text {
-            let (text, _) = interpolation_debug_text(self.source, debug_text, val.range());
-            self.unparse_fstring_str(&text)?;
-            if conversion == ast::ConversionFlag::None && spec.is_none() {
-                conversion = ast::ConversionFlag::Repr;
-            }
-        }
-        let brace = if buffered.starts_with('{') {
-            // put a space to avoid escaping the bracket
-            "{ "
-        } else {
-            "{"
-        };
-        self.p(brace)?;
-        self.p(&buffered)?;
-        drop(buffered);
-
-        if conversion != ast::ConversionFlag::None {
-            self.p("!")?;
-            let buf = &[conversion as u8];
-            let c = core::str::from_utf8(buf).unwrap();
-            self.p(c)?;
-        }
-
-        if let Some(spec) = spec {
-            self.p(":")?;
-            self.unparse_fstring_body(&spec.elements)?;
-        }
-
-        self.p("}")?;
-
-        Ok(())
-    }
-
-    fn unparse_fstring_elem(&mut self, elem: &ast::InterpolatedStringElement) -> fmt::Result {
-        match elem {
-            ast::InterpolatedStringElement::Interpolation(ast::InterpolatedElement {
-                expression,
-                debug_text,
-                conversion,
-                format_spec,
-                ..
-            }) => self.unparse_formatted(
-                expression,
-                debug_text.as_ref(),
-                *conversion,
-                format_spec.as_deref(),
-            ),
-            ast::InterpolatedStringElement::Literal(ast::InterpolatedStringLiteralElement {
-                value,
-                ..
-            }) => self.unparse_fstring_str(value),
-        }
-    }
-
-    fn unparse_fstring_str(&mut self, s: &str) -> fmt::Result {
-        let s = s.replace('{', "{{").replace('}', "}}");
-        self.p(&s)
-    }
-
     fn unparse_fstring(&mut self, value: &ast::FStringValue) -> fmt::Result {
         self.p("f")?;
-        let body = fmt::from_fn(|f| {
-            value.iter().try_for_each(|part| match part {
-                ast::FStringPartRef::Literal(lit) => f.write_str(lit),
-                ast::FStringPartRef::FString(ast::FString { elements, .. }) => {
-                    Unparser::new(f, self.source).unparse_fstring_body(elements)
+        let mut body = InterpolationBody::new(self.source);
+        for part in value {
+            match part {
+                ast::FStringPartRef::Literal(literal) => {
+                    if literal.value.contains(char::REPLACEMENT_CHARACTER) {
+                        let value = string_literal_part_value(self.source, literal);
+                        body.literal(&value);
+                    } else {
+                        body.literal(literal.value.as_ref().into());
+                    }
                 }
-            })
-        })
-        .to_string();
-        // .unparse_fstring_body(elements));
-        UnicodeEscape::new_repr(body.as_str().as_ref())
-            .str_repr()
-            .write(self.f)
+                ast::FStringPartRef::FString(fstring) => {
+                    body.formatted_elements(&fstring.elements, fstring.flags.into());
+                }
+            }
+        }
+        body.write_repr(self.f)
     }
 
     fn unparse_tstring(&mut self, value: &ast::TStringValue) -> fmt::Result {
         self.p("t")?;
-        let body = fmt::from_fn(|f| {
-            value.iter().try_for_each(|tstring| {
-                Unparser::new(f, self.source).unparse_tstring_body(&tstring.elements)
-            })
-        })
-        .to_string();
-        UnicodeEscape::new_repr(body.as_str().as_ref())
-            .str_repr()
-            .write(self.f)
-    }
-
-    fn unparse_tstring_body(&mut self, elements: &[ast::InterpolatedStringElement]) -> fmt::Result {
-        for element in elements {
-            match element {
-                ast::InterpolatedStringElement::Literal(literal) => {
-                    self.unparse_fstring_str(literal)?;
-                }
-                ast::InterpolatedStringElement::Interpolation(interpolation) => {
-                    self.unparse_tstring_interpolation(interpolation)?;
+        let mut body = InterpolationBody::new(self.source);
+        for tstring in value {
+            let flags = tstring.flags.into();
+            for element in &tstring.elements {
+                match element {
+                    ast::InterpolatedStringElement::Literal(literal) => {
+                        body.literal_element(literal, flags);
+                    }
+                    ast::InterpolatedStringElement::Interpolation(interpolation) => {
+                        body.interpolation(interpolation, flags, true);
+                    }
                 }
             }
         }
-        Ok(())
+        body.write_repr(self.f)
+    }
+}
+
+// CPython builds the whole Unicode body before taking its repr. An ordinary
+// Rust String would lose the original code points before that escaping step.
+struct InterpolationBody<'a> {
+    value: Wtf8Buf,
+    source: &'a SourceFile,
+}
+
+impl<'a> InterpolationBody<'a> {
+    fn new(source: &'a SourceFile) -> Self {
+        Self {
+            value: Wtf8Buf::new(),
+            source,
+        }
     }
 
-    fn unparse_tstring_interpolation(
+    fn write_repr(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        UnicodeEscape::new_repr(&self.value).str_repr().write(out)
+    }
+
+    fn literal(&mut self, text: &Wtf8) {
+        let mut start = 0;
+        for (index, byte) in text.as_bytes().iter().enumerate() {
+            let escaped = match byte {
+                b'{' => "{{",
+                b'}' => "}}",
+                _ => continue,
+            };
+            // ASCII braces always land on WTF-8 code point boundaries.
+            self.value.push_wtf8(&text[start..index]);
+            self.value.push_str(escaped);
+            start = index + 1;
+        }
+        self.value.push_wtf8(&text[start..]);
+    }
+
+    fn literal_element(
+        &mut self,
+        literal: &ast::InterpolatedStringLiteralElement,
+        flags: ast::AnyStringFlags,
+    ) {
+        if literal.value.contains(char::REPLACEMENT_CHARACTER) {
+            let value = interpolated_string_literal_value(self.source, literal, flags);
+            self.literal(&value);
+        } else {
+            self.literal(literal.value.as_ref().into());
+        }
+    }
+
+    fn formatted_elements(
+        &mut self,
+        elements: &[ast::InterpolatedStringElement],
+        flags: ast::AnyStringFlags,
+    ) {
+        for element in elements {
+            match element {
+                ast::InterpolatedStringElement::Literal(literal) => {
+                    self.literal_element(literal, flags);
+                }
+                ast::InterpolatedStringElement::Interpolation(interpolation) => {
+                    self.interpolation(interpolation, flags, false);
+                }
+            }
+        }
+    }
+
+    fn interpolation(
         &mut self,
         interpolation: &ast::InterpolatedElement,
-    ) -> fmt::Result {
+        flags: ast::AnyStringFlags,
+        template: bool,
+    ) {
+        use alloc::borrow::Cow;
+
         let mut conversion = interpolation.conversion;
+        let spec = interpolation.format_spec.as_deref();
         if let Some(debug_text) = &interpolation.debug_text {
             let (text, _) =
                 interpolation_debug_text(self.source, debug_text, interpolation.expression.range());
-            self.unparse_fstring_str(&text)?;
-            if conversion == ast::ConversionFlag::None && interpolation.format_spec.is_none() {
+            self.literal(text.as_str().into());
+            if conversion == ast::ConversionFlag::None && spec.is_none() {
                 conversion = ast::ConversionFlag::Repr;
             }
         }
 
-        let expression = if let Some(ast::ConstantValue::Str(value)) = &interpolation.runtime_str {
-            value.to_string()
-        } else if let Some(expression) = interpolation_expression_text(self.source, interpolation) {
-            expression
+        // CPython formats FormattedValue.value, but preserves Interpolation.str.
+        let expression = if template {
+            match &interpolation.runtime_str {
+                Some(ast::ConstantValue::Str(value)) => Some(Cow::Borrowed(value.as_ref())),
+                _ => interpolation_expression_text(self.source, interpolation).map(Cow::Owned),
+            }
         } else {
-            fmt::from_fn(|f| {
-                Unparser::new(f, self.source)
-                    .unparse_expr(&interpolation.expression, precedence::TEST + 1)
-            })
-            .to_string()
-        };
+            None
+        }
+        .unwrap_or_else(|| {
+            Cow::Owned(
+                fmt::from_fn(|f| {
+                    Unparser::new(f, self.source)
+                        .unparse_expr(&interpolation.expression, precedence::TEST + 1)
+                })
+                .to_string(),
+            )
+        });
 
-        self.p(if expression.starts_with('{') {
+        self.value.push_str(if expression.starts_with('{') {
             "{ "
         } else {
             "{"
-        })?;
-        self.p(&expression)?;
-
+        });
+        self.value.push_str(&expression);
         if conversion != ast::ConversionFlag::None {
-            self.p("!")?;
-            let conversion_byte = [conversion as u8];
-            self.p(core::str::from_utf8(&conversion_byte).unwrap())?;
+            self.value.push_char('!');
+            self.value.push_char(conversion as u8 as char);
         }
-
-        if let Some(format_spec) = &interpolation.format_spec {
-            self.p(":")?;
-            self.unparse_fstring_body(&format_spec.elements)?;
+        if let Some(spec) = spec {
+            self.value.push_char(':');
+            // A format spec uses FormattedValue children even for templates.
+            self.formatted_elements(&spec.elements, flags);
         }
-
-        self.p("}")
+        self.value.push_char('}');
     }
 }
 
@@ -780,5 +819,79 @@ impl<'a> UnparseExpr<'a> {
 impl fmt::Display for UnparseExpr<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Unparser::new(f, self.source).unparse_expr(self.expr, precedence::TEST)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_ast_constants_follow_cpython_repr_boundaries() {
+        use crate::compile::{AstInput, CompileOpts, compile_ast_with_syntax_warning_handler};
+        use ast::ConstantValue::{Complex, Ellipsis, Float, Frozenset, Tuple};
+        use rustpython_compiler_core::{Mode, SourceFileBuilder, bytecode::ConstantData};
+
+        let text = "from __future__ import annotations\nx: placeholder\n";
+        let source = SourceFileBuilder::new("annotation.py", text).finish();
+        let inf = f64::INFINITY;
+        for (value, expected) in [
+            (Float(inf), "1e309"),
+            (Float(-inf), "-1e309"),
+            (Float(-0.0), "-0.0"),
+            (Float(f64::NAN), "nan"),
+            (Ellipsis, "..."),
+            (Tuple(vec![Ellipsis, Float(-inf)]), "(Ellipsis, -1e309)"),
+            (Frozenset(vec![Float(-inf)]), "frozenset({-inf})"),
+            (
+                Tuple(vec![Frozenset(vec![Tuple(vec![
+                    Ellipsis,
+                    Complex {
+                        real: -inf,
+                        imag: inf,
+                    },
+                ])])]),
+                "(frozenset({(Ellipsis, (-inf+infj))}),)",
+            ),
+        ] {
+            let expr = ast::Expr::Constant(ast::ExprConstant {
+                node_index: ast::AtomicNodeIndex::NONE,
+                range: Default::default(),
+                value,
+                kind: None,
+                invalid_type: None,
+            });
+            assert_eq!(UnparseExpr::new(&expr, &source).to_string(), expected);
+
+            let mut syntax =
+                ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+            let ast::Mod::Module(module) = &mut syntax else {
+                unreachable!();
+            };
+            let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+                unreachable!();
+            };
+            *stmt.annotation = expr;
+            let code = compile_ast_with_syntax_warning_handler(
+                AstInput {
+                    ast: syntax,
+                    source_file: source.clone(),
+                    locations: None,
+                },
+                Mode::Exec,
+                CompileOpts::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation constant {expected:?}"
+            );
+        }
     }
 }

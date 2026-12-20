@@ -913,6 +913,8 @@ pub(crate) fn mode_type_and_name(mode: &str) -> Option<(PyRef<PyType>, &'static 
 struct TypeCommentLine<'a> {
     text: &'a str,
     comment_start: Option<usize>,
+    ends_with_header: bool,
+    with_type_comment: Option<&'a str>,
 }
 
 struct TypeCommentSource<'a> {
@@ -921,24 +923,63 @@ struct TypeCommentSource<'a> {
 
 impl<'a> TypeCommentSource<'a> {
     fn new(source: &'a str, tokens: &ast::token::Tokens) -> Self {
+        use ast::token::TokenKind;
+
         let mut comment_offsets = Vec::new();
+        let mut with_headers = Vec::new();
+        let mut with_start = None;
+        let mut previous = None;
+        let mut nesting = 0usize;
         for token in tokens {
-            if matches!(token.kind(), ast::token::TokenKind::Comment) {
-                comment_offsets.push(token.start().to_usize());
+            let kind = token.kind();
+            match kind {
+                TokenKind::With if nesting == 0 && previous != Some(TokenKind::Async) => {
+                    with_start = Some(token.start().to_usize());
+                }
+                TokenKind::Newline => with_start = None,
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => nesting += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    nesting = nesting.saturating_sub(1);
+                }
+                TokenKind::Comment => {
+                    let offset = token.start().to_usize();
+                    comment_offsets.push(offset);
+                    // with_stmt permits TYPE_COMMENT at the suite colon,
+                    // even when a parenthesized item list spans lines.
+                    if nesting == 0
+                        && previous == Some(TokenKind::Colon)
+                        && let Some(start) = with_start
+                    {
+                        with_headers.push((start, offset));
+                    }
+                }
+                _ => {}
             }
+            previous = Some(kind);
         }
 
         let mut comment_offsets = comment_offsets.into_iter().peekable();
         let mut line_start = 0usize;
+        let mut line_starts = Vec::new();
         let mut lines = Vec::new();
         for line in source.split_inclusive('\n') {
             let line_end = line_start + line.len();
             let comment_start = comment_offsets.next_if(|offset| *offset < line_end);
+            line_starts.push(line_start);
             lines.push(TypeCommentLine {
                 text: line,
                 comment_start: comment_start.map(|offset| offset - line_start),
+                ends_with_header: false,
+                with_type_comment: None,
             });
             line_start = line_end;
+        }
+
+        for (start, end) in with_headers {
+            let first_line = line_starts.partition_point(|&offset| offset <= start) - 1;
+            let last_line = line_starts.partition_point(|&offset| offset <= end) - 1;
+            lines[last_line].ends_with_header = true;
+            lines[first_line].with_type_comment = regular_type_comment_text(&lines[last_line]);
         }
 
         Self { lines }
@@ -953,7 +994,7 @@ fn type_comment_position(line: &TypeCommentLine<'_>) -> Option<usize> {
         .then_some(comment)
 }
 
-fn type_comment_text<'a>(line: &'a TypeCommentLine<'a>) -> Option<&'a str> {
+fn type_comment_text<'a>(line: &TypeCommentLine<'a>) -> Option<&'a str> {
     let comment = line.comment_start?;
     let text = line.text.trim_end_matches(['\n', '\r']);
     let mut rest = text[comment + 1..].trim_start_matches([' ', '\t']);
@@ -971,7 +1012,7 @@ fn type_ignore_tag(comment: &str) -> Option<&str> {
     Some(rest)
 }
 
-fn regular_type_comment_text<'a>(line: &'a TypeCommentLine<'a>) -> Option<&'a str> {
+fn regular_type_comment_text<'a>(line: &TypeCommentLine<'a>) -> Option<&'a str> {
     let comment = type_comment_text(line)?;
     type_ignore_tag(comment).is_none().then_some(comment)
 }
@@ -1123,9 +1164,38 @@ fn is_assignment_stmt_line(code: &str) -> bool {
 fn line_allows_stmt_type_comment(code: &str) -> bool {
     let stripped = code.trim_start();
     (stripped.starts_with("for ") || stripped.starts_with("async for ")) && stripped.ends_with(':')
-        || (stripped.starts_with("with ") || stripped.starts_with("async with "))
-            && stripped.ends_with(':')
+        || stripped.starts_with("async with ") && stripped.ends_with(':')
         || is_assignment_stmt_line(code)
+}
+
+/// CPython's lexer locates TYPE_COMMENT at the payload, not at '#'.
+/// pegen converts that token's byte offsets to character offsets for SyntaxError.
+fn rejected_type_comment(
+    source_file: &SourceFile,
+    message: &str,
+    line: &TypeCommentLine<'_>,
+    line_start: usize,
+    payload: &str,
+) -> CompileError {
+    let end = line_start + trimmed_line_end(line.text);
+    let start = end - payload.len();
+    let start = TextSize::new(start as u32);
+    let end = TextSize::new(end as u32);
+    // Parser warning and single-input boundaries follow the Ruff comment
+    // token. The visible diagnostic comes from CPython's payload range.
+    let raw_start = line_start + line.comment_start.expect("rejected comment has a token");
+    let source_code = source_file.to_source_code();
+    ParseError {
+        error: parser::ParseErrorType::OtherError(message.to_owned()),
+        raw_location: TextRange::new(TextSize::new(raw_start as u32), end),
+        location: source_code.source_location(start, PositionEncoding::Utf32),
+        end_location: source_code.source_location(end, PositionEncoding::Utf32),
+        source_path: source_file.name().to_owned(),
+        is_unclosed_bracket: false,
+        is_unclosed_string: false,
+        eof_token: None,
+    }
+    .into()
 }
 
 fn invalid_type_comment_syntax_error(
@@ -1142,15 +1212,19 @@ fn invalid_type_comment_syntax_error(
         let stripped = line.text.trim_start();
         let code_end = type_comment_position(line).unwrap_or(line.text.len());
         let code = line.text[..code_end].trim();
-        let has_regular_type_comment = regular_type_comment_text(line).is_some();
+        let payload = regular_type_comment_text(line);
+        let has_regular_type_comment = payload.is_some();
 
         if let Some(comment) = type_comment_position(line) {
-            if code == "*" || code == "*," || code.ends_with("*,") {
-                return Some(type_comment_parse_error(
+            if let Some(payload) = payload
+                && (code == "*" || code == "*," || code.ends_with("*,"))
+            {
+                return Some(rejected_type_comment(
                     source_file,
                     "bare * has associated type comment",
-                    line_start + comment,
-                    line_start + line.text.len(),
+                    line,
+                    line_start,
+                    payload,
                 ));
             }
             if previous_def_had_type_comment && code.is_empty() {
@@ -1163,16 +1237,20 @@ fn invalid_type_comment_syntax_error(
             }
             let allowed = !has_regular_type_comment
                 || in_def_header
+                || line.ends_with_header
                 || line_allows_stmt_type_comment(code)
                 || stripped.starts_with("def ")
                 || stripped.starts_with("async def ")
                 || (pending_func_type_comment && code.is_empty());
-            if !allowed {
-                return Some(type_comment_parse_error(
+            if let Some(payload) = payload
+                && !allowed
+            {
+                return Some(rejected_type_comment(
                     source_file,
                     "invalid syntax",
-                    line_start + comment,
-                    line_start + line.text.len(),
+                    line,
+                    line_start,
+                    payload,
                 ));
             }
         }
@@ -1642,10 +1720,14 @@ fn apply_type_comments_to_node(
         if let Some(arguments) = node_optional_field(vm, object, "args") {
             apply_type_comments_to_arguments(vm, lines, &arguments);
         }
+    } else if cls.is(pyast::NodeStmtWith::static_type()) {
+        let comment = node_lineno(vm, object)
+            .and_then(|line| source_line(lines, line))
+            .and_then(|line| line.with_type_comment);
+        set_type_comment(vm, object, comment);
     } else if cls.is(pyast::NodeStmtAssign::static_type())
         || cls.is(pyast::NodeStmtFor::static_type())
         || cls.is(pyast::NodeStmtAsyncFor::static_type())
-        || cls.is(pyast::NodeStmtWith::static_type())
         || cls.is(pyast::NodeStmtAsyncWith::static_type())
     {
         set_type_comment(vm, object, same_line_type_comment(vm, lines, object));
@@ -1936,6 +2018,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             .or_else(|| {
                 rustpython_compiler::normalize_starred_named_assignment_parse_error(&parsed)
             })
+            .or_else(|| {
+                rustpython_compiler::normalize_starred_annotation_parse_error(
+                    &parsed,
+                    target_version,
+                )
+            })
         {
             let compile_mode = match mode {
                 parser::Mode::Expression => rustpython_compiler::Mode::Eval,
@@ -1967,7 +2055,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         }
         if matches!(
             parse_error.error,
-            parser::ParseErrorType::InvalidYieldExpressionUsage
+            parser::ParseErrorType::UnparenthesizedYieldExpression
                 | parser::ParseErrorType::InvalidLambdaExpressionUsage
         ) {
             let compile_mode = match mode {
@@ -2807,7 +2895,7 @@ pub(crate) fn compile(
     object: PyObjectRef,
     filename: &str,
     mode: crate::compiler::Mode,
-    mut opts: codegen::CompileOpts,
+    opts: codegen::CompileOpts,
     module: Option<&Py<PyStr>>,
 ) -> PyResult {
     #[cfg(not(feature = "parser"))]
@@ -2830,6 +2918,7 @@ pub(crate) fn compile(
             return Err(vm.new_runtime_error("this compiler does not handle FunctionTypes"));
         }
     };
+    let mut opts = vm.prepare_code_compile_opts(opts);
     opts.future_features |= codegen::preprocess::future_features(&ast);
     let source = text.clone();
     let source_file = SourceFileBuilder::new(filename, text).finish();

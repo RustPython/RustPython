@@ -359,6 +359,10 @@ assert frozenset([1, 2]).__sub__(set([2, 3])) == frozenset([1])
 assert frozenset([1, 2]).__rsub__(set([2, 3])) == set([3])
 assert set([1, 2]).__sub__(frozenset([2, 3])) == set([1])
 assert set([1, 2]).__rsub__(frozenset([2, 3])) == frozenset([3])
+assert type(set([1, 2]).__rsub__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__rand__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__rxor__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__ror__(frozenset([2, 3]))) is frozenset
 
 assert frozenset([1, 2, 3]).symmetric_difference(set([1, 2])) == frozenset([3])
 assert set([1, 2, 3]).symmetric_difference(frozenset([1, 2])) == set([3])
@@ -447,6 +451,10 @@ class FS(frozenset):
 
 assert repr(FS()) == "FS()"
 assert repr(FS([1, 2, 3])) == "FS({1, 2, 3})"
+assert type(set.__rsub__(set(), FS())) is frozenset
+assert type(set.__rand__(set(), FS())) is frozenset
+assert type(set.__rxor__(set(), FS())) is frozenset
+assert type(set.__ror__(set(), FS())) is frozenset
 
 
 class StoredHashKey:

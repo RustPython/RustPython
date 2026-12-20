@@ -27,8 +27,8 @@ _ALWAYS_STR = {
 
 _INSTALL_SCHEMES = {
     'posix_prefix': {
-        'stdlib': '{installed_base}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
-        'platstdlib': '{platbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
+        'stdlib': '{installed_base}/{platlibdir}/python{py_version_short}{abi_thread}',
+        'platstdlib': '{platbase}/{platlibdir}/python{py_version_short}{abi_thread}',
         'purelib': '{base}/lib/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
         'platlib': '{platbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
         'include':
@@ -77,8 +77,8 @@ _INSTALL_SCHEMES = {
     # Downstream distributors who patch posix_prefix/nt scheme are encouraged to
     # leave the following schemes unchanged
     'posix_venv': {
-        'stdlib': '{installed_base}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
-        'platstdlib': '{platbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
+        'stdlib': '{installed_base}/{platlibdir}/python{py_version_short}{abi_thread}',
+        'platstdlib': '{platbase}/{platlibdir}/python{py_version_short}{abi_thread}',
         'purelib': '{base}/lib/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
         'platlib': '{platbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
         'include':
@@ -150,8 +150,8 @@ if _HAS_USER_BASE:
             'data': '{userbase}',
             },
         'posix_user': {
-            'stdlib': '{userbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
-            'platstdlib': '{userbase}/{platlibdir}/{implementation_lower}{py_version_short}{abi_thread}',
+            'stdlib': '{userbase}/{platlibdir}/python{py_version_short}{abi_thread}',
+            'platstdlib': '{userbase}/{platlibdir}/python{py_version_short}{abi_thread}',
             'purelib': '{userbase}/lib/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
             'platlib': '{userbase}/lib/{implementation_lower}{py_version_short}{abi_thread}/site-packages',
             'include': '{userbase}/include/{implementation_lower}{py_version_short}{abi_thread}',

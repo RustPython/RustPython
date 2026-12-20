@@ -50,7 +50,11 @@ pub fn parse_with_name_runtime(
     options: parser::ParseOptions,
     runtime: Option<&dyn parser::ParseRuntime>,
 ) -> parser::Parsed<ast::Mod> {
-    parser::parse_unchecked_with_runtime(source, options, runtime.unwrap_or(&UnicodeNames))
+    parser::parse_unchecked_with_runtime(
+        source,
+        options.with_preserved_error_order(),
+        runtime.unwrap_or(&UnicodeNames),
+    )
 }
 
 mod owned_drop;
@@ -225,6 +229,7 @@ impl CompileError {
         source_file: &SourceFile,
         mode: Mode,
     ) -> Self {
+        let error = interactive_indent_error(error, source_file.source_text());
         let raw_location = error.location;
         let at_eof_token = fails_at_eof_token(&error, source_file.source_text(), mode);
         let diagnostic = match cpython_parse_diagnostic_override(&error, source_file, mode) {
@@ -482,7 +487,7 @@ fn cpython_parse_diagnostic_override(
     // expression position at the keyword. Ruff recovers by parsing the
     // complete expression and reports its entire range.
     let rejected_keyword = match error.error {
-        ParseErrorType::InvalidYieldExpressionUsage => Some("yield"),
+        ParseErrorType::UnparenthesizedYieldExpression => Some("yield"),
         ParseErrorType::InvalidLambdaExpressionUsage => Some("lambda"),
         _ => None,
     };
@@ -527,6 +532,30 @@ fn cpython_parse_diagnostic_override(
 }
 
 /// Whether the parser fails on a token made up at the end of the input.
+/// The single-input rule fails on the token after the NEWLINE that ends a
+/// compound statement. When that token is an INDENT, as in `if x: a` followed
+/// by an indented line, CPython's tokenizer has already raised "unexpected
+/// indent", so report the indentation instead of invalid input.
+fn interactive_indent_error(mut error: parser::ParseError, source: &str) -> parser::ParseError {
+    if !matches!(error.error, parser::ParseErrorType::InvalidInteractiveInput) {
+        return error;
+    }
+    let (start, end) = (
+        error.location.start().to_usize(),
+        error.location.end().to_usize(),
+    );
+    let at_line_start = start > 0 && source[..start].ends_with(['\n', '\r']);
+    let is_indent = source.get(start..end).is_some_and(|text| {
+        !text.is_empty() && text.chars().all(|c| matches!(c, ' ' | '\t' | '\x0c'))
+    });
+    if at_line_start && is_indent {
+        // The tokenizer points at the last indentation character.
+        error.error = parser::ParseErrorType::UnexpectedIndentation;
+        error.location = ruff_text_size::TextRange::empty(error.location.end() - TextSize::new(1));
+    }
+    error
+}
+
 fn fails_at_eof_token(error: &parser::ParseError, source: &str, mode: Mode) -> bool {
     let start = error.location.start().to_usize();
     match &error.error {
@@ -1437,6 +1466,7 @@ fn first_parse_error(
     .or_else(|| normalize_raise_parse_error(&parsed))
     .or_else(|| normalize_starred_slice_parse_error(&parsed))
     .or_else(|| normalize_starred_named_assignment_parse_error(&parsed))
+    .or_else(|| normalize_starred_annotation_parse_error(&parsed, ast::PythonVersion::PY315))
     .unwrap_or_else(|| first.clone());
     let mut error = CompileError::from_ruff_parse_error(normalized, source_file, mode);
     if after_syntax_error && let CompileError::Parse(error) = &mut error {
@@ -1593,8 +1623,6 @@ pub fn normalize_starred_slice_parse_error(
 pub fn normalize_raise_parse_error(
     parsed: &parser::Parsed<ast::Mod>,
 ) -> Option<parser::ParseError> {
-    use ast::visitor::Visitor;
-
     let [error] = parsed.errors() else {
         return None;
     };
@@ -1603,7 +1631,41 @@ pub fn normalize_raise_parse_error(
     {
         return None;
     }
-    let ast::Mod::Module(module) = parsed.syntax() else {
+    let first_end = find_recovered_statement(parsed.syntax(), error.location, |stmt| {
+        let ast::Stmt::Raise(raise) = stmt else {
+            return None;
+        };
+        [raise.exc.as_deref(), raise.cause.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|expr| match expr {
+                ast::Expr::Tuple(tuple)
+                    if !tuple.parenthesized && tuple.range() == error.location =>
+                {
+                    tuple.elts.first().map(Ranged::end)
+                }
+                _ => None,
+            })
+    })?;
+    let comma = parsed
+        .tokens()
+        .iter()
+        .take_while(|token| token.start() < error.location.end())
+        .find(|token| token.start() >= first_end && token.kind() == TokenKind::Comma)?;
+    Some(parser::ParseError {
+        error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+        location: comma.range(),
+    })
+}
+
+fn find_recovered_statement<'a, T>(
+    syntax: &'a ast::Mod,
+    range: ruff_text_size::TextRange,
+    mut find: impl FnMut(&'a ast::Stmt) -> Option<T>,
+) -> Option<T> {
+    use ast::visitor::Visitor;
+
+    let ast::Mod::Module(module) = syntax else {
         return None;
     };
 
@@ -1627,36 +1689,141 @@ pub fn normalize_raise_parse_error(
     // The recovered tree has not reached AST depth validation, so only collect
     // immediate child statements per iteration and never recurse into operands.
     let mut statements = Statements {
-        range: error.location,
+        range,
         pending: Vec::new(),
     };
     statements.visit_body(&module.body);
     while let Some(stmt) = statements.pending.pop() {
-        let ast::Stmt::Raise(raise) = stmt else {
-            ast::visitor::walk_stmt(&mut statements, stmt);
-            continue;
-        };
-        let first_end = [raise.exc.as_deref(), raise.cause.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|expr| match expr {
-                ast::Expr::Tuple(tuple)
-                    if !tuple.parenthesized && tuple.range() == error.location =>
-                {
-                    tuple.elts.first().map(Ranged::end)
-                }
-                _ => None,
-            });
-        if let Some(first_end) = first_end {
-            let comma = parsed
-                .tokens()
-                .iter()
-                .take_while(|token| token.start() < error.location.end())
-                .find(|token| token.start() >= first_end && token.kind() == TokenKind::Comma)?;
-            return Some(parser::ParseError {
-                error: ParseErrorType::OtherError("invalid syntax".to_owned()),
-                location: comma.range(),
-            });
+        if let Some(result) = find(stmt) {
+            return Some(result);
+        }
+        ast::visitor::walk_stmt(&mut statements, stmt);
+    }
+    None
+}
+
+/// Report the first token excluded by CPython's grammar for starred annotations.
+pub fn normalize_starred_annotation_parse_error(
+    parsed: &parser::Parsed<ast::Mod>,
+    target_version: ast::PythonVersion,
+) -> Option<parser::ParseError> {
+    let (error, following) = parsed.errors().split_first()?;
+    let includes_star = match &error.error {
+        ParseErrorType::InvalidConditionalUnpacking {
+            double_starred: false,
+        } => true,
+        ParseErrorType::OtherError(message)
+            if matches!(
+                message.as_str(),
+                "boolean expression cannot be used here"
+                    | "comparison expression cannot be used here"
+                    | "lambda expression cannot be used here"
+            ) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    // The compiler's default Ruff dialect may record hints about features
+    // supported in 3.15. Respect those for an explicitly requested older AST
+    // dialect, but do not let advisory hints hide a real syntax error.
+    if parsed
+        .unsupported_syntax_errors()
+        .iter()
+        .any(|unsupported| unsupported.target_version == target_version)
+    {
+        return None;
+    }
+
+    let (annotation, is_vararg) =
+        find_recovered_statement(parsed.syntax(), error.location, |stmt| {
+            let ast::Stmt::FunctionDef(function) = stmt else {
+                return None;
+            };
+            function.parameters.iter().find_map(|param| {
+                let ast::Expr::Starred(annotation) = param.annotation()? else {
+                    return None;
+                };
+                let range = if includes_star {
+                    annotation.range()
+                } else {
+                    annotation.value.range()
+                };
+                let is_vararg = function
+                    .parameters
+                    .vararg
+                    .as_deref()
+                    .is_some_and(|vararg| ::core::ptr::eq(vararg, param.as_parameter()));
+                (range == error.location).then_some((annotation.range(), is_vararg))
+            })
+        })?;
+
+    let tokens = parsed.tokens();
+    let start = tokens.partition_point(|token| token.start() < annotation.start());
+    let star = tokens.get(start)?;
+    if star.kind() != TokenKind::Star || star.start() != annotation.start() {
+        return None;
+    }
+    if !is_vararg {
+        // The recovered ordinary parameter may also have the expected error
+        // on its leading star. Ignore just that secondary error.
+        match following {
+            [] => {}
+            [error]
+                if matches!(error.error, ParseErrorType::InvalidStarredExpressionUsage)
+                    && error.location == star.range() => {}
+            _ => return None,
+        }
+        // Ordinary parameter annotations use expression, not star_expression.
+        return Some(parser::ParseError {
+            error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+            location: star.range(),
+        });
+    }
+
+    if !following.is_empty() {
+        return None;
+    }
+    // Grammar/python.gram's param_star_annotation consumes "*" bitwise_or.
+    // Ruff consumes the full operand for recovery. Keep nested expressions
+    // intact, and point at the first token that is outside that grammar rule.
+    let mut nesting = 0usize;
+    for token in &tokens[start + 1..] {
+        if token.start() >= annotation.end() {
+            break;
+        }
+        match token.kind() {
+            TokenKind::Lpar
+            | TokenKind::Lsqb
+            | TokenKind::Lbrace
+            | TokenKind::FStringStart
+            | TokenKind::TStringStart => nesting += 1,
+            TokenKind::Rpar
+            | TokenKind::Rsqb
+            | TokenKind::Rbrace
+            | TokenKind::FStringEnd
+            | TokenKind::TStringEnd => nesting = nesting.checked_sub(1)?,
+            TokenKind::If
+            | TokenKind::Or
+            | TokenKind::And
+            | TokenKind::Not
+            | TokenKind::Is
+            | TokenKind::In
+            | TokenKind::Lambda
+            | TokenKind::EqEqual
+            | TokenKind::NotEqual
+            | TokenKind::Less
+            | TokenKind::LessEqual
+            | TokenKind::Greater
+            | TokenKind::GreaterEqual
+                if nesting == 0 =>
+            {
+                return Some(parser::ParseError {
+                    error: ParseErrorType::OtherError("invalid syntax".to_owned()),
+                    location: token.range(),
+                });
+            }
+            _ => {}
         }
     }
     None
@@ -2620,6 +2787,48 @@ pub fn barry_as_flufl_invalid_legacy_operator_error(
     )
 }
 
+/// CPython enables Barry tokenization when parsing an absolute future import.
+/// The symbol table checks placement later, independently of the lexer.
+fn barry_import_end(module: &ast::Mod) -> Option<TextSize> {
+    use ast::statement_visitor::{StatementVisitor, walk_stmt};
+
+    #[derive(Default)]
+    struct Pending<'a>(Vec<&'a ast::Stmt>);
+
+    impl<'a> StatementVisitor<'a> for Pending<'a> {
+        fn visit_body(&mut self, body: &'a [ast::Stmt]) {
+            self.0.extend(body.iter().rev());
+        }
+    }
+
+    let ast::Mod::Module(module) = module else {
+        return None;
+    };
+    let mut pending = Pending::default();
+    pending.visit_body(&module.body);
+    let mut first = None;
+    // The preliminary tree hasn't been depth-checked yet.
+    while let Some(stmt) = pending.0.pop() {
+        if let ast::Stmt::ImportFrom(node) = stmt
+            && node.level == 0
+            && !node.is_lazy
+            && node
+                .module
+                .as_ref()
+                .is_some_and(|name| name.as_str() == "__future__")
+            && node
+                .names
+                .iter()
+                .any(|alias| alias.name.as_str() == "barry_as_FLUFL")
+        {
+            let end = node.range().end();
+            first = Some(first.map_or(end, |pos: TextSize| pos.min(end)));
+        }
+        walk_stmt(&mut pending, stmt);
+    }
+    first
+}
+
 #[doc(hidden)]
 pub fn prepare_barry_as_flufl_source(
     source: &str,
@@ -2628,12 +2837,14 @@ pub fn prepare_barry_as_flufl_source(
 ) -> BarrySource<'_> {
     let scanned = (inherited || source.contains("barry_as_FLUFL"))
         .then(|| parse_guarded_with_unicode_names(source, parser_options));
-    let enabled = scanned.as_ref().is_some_and(|scanned| {
-        inherited
-            || codegen::preprocess::future_features(scanned.syntax())
-                .contains(core::bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL)
-    });
-    let Some(scanned) = scanned.filter(|_| enabled) else {
+    let start = if inherited {
+        Some(TextSize::new(0))
+    } else {
+        scanned
+            .as_ref()
+            .and_then(|parsed| barry_import_end(parsed.syntax()))
+    };
+    let Some((scanned, start)) = scanned.zip(start) else {
         return BarrySource {
             source: Cow::Borrowed(source),
             not_equal: None,
@@ -2644,7 +2855,7 @@ pub fn prepare_barry_as_flufl_source(
     let not_equal = scanned
         .tokens()
         .iter()
-        .find(|token| token.kind() == TokenKind::NotEqual)
+        .find(|token| token.start() >= start && token.kind() == TokenKind::NotEqual)
         .map(Ranged::range);
     let replacements = scanned
         .tokens()
@@ -2653,7 +2864,8 @@ pub fn prepare_barry_as_flufl_source(
             let [less, greater] = tokens else {
                 return None;
             };
-            (less.kind() == TokenKind::Less
+            (less.start() >= start
+                && less.kind() == TokenKind::Less
                 && greater.kind() == TokenKind::Greater
                 && less.end() == greater.start())
             .then(|| ruff_text_size::TextRange::new(less.start(), greater.end()))
@@ -3646,6 +3858,31 @@ mod tests {
     }
 
     #[test]
+    fn barry_grammar_activates_when_the_import_is_parsed() {
+        for (source, expected, offset) in [
+            (
+                "first = 1 != 2; from __future__ import barry_as_FLUFL; second = 2 != 3\n",
+                "with Barry as BDFL, use '<>' instead of '!='",
+                67,
+            ),
+            (
+                "first = 1 != 2; from __future__ import barry_as_FLUFL; second = 2 <> 3\n",
+                "from __future__ imports must occur at the beginning of the file",
+                17,
+            ),
+            (
+                "if condition:\n    from __future__ import barry_as_FLUFL\nresult = 1 != 2\n",
+                "with Barry as BDFL, use '<>' instead of '!='",
+                12,
+            ),
+        ] {
+            let error = compile(source, Mode::Exec, "<barry>", CompileOpts::default()).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{source}");
+            assert_eq!(error.python_location().1, offset, "{source}");
+        }
+    }
+
+    #[test]
     fn barry_as_flufl_does_not_rewrite_strings_or_comments() {
         compile(
             "from __future__ import barry_as_FLUFL\nx = '<>'\n# <>\n",
@@ -3799,6 +4036,56 @@ a = 0xFFFFFFFFFFFFFFFFFFFFFFFF
                 err.raw_location,
                 ruff_text_size::TextRange::at(start, TextSize::from(2)),
                 "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn starred_parameter_annotation_points_at_first_disallowed_token() {
+        for (operand, token) in [
+            ("Ts if flag else Other", "if"),
+            ("Ts and Other if flag else Third", "and"),
+            ("not Ts", "not"),
+            ("lambda: Ts", "lambda"),
+            ("(Ts if flag else Other) == Third", "=="),
+            ("F[*Ts] < Other", "<"),
+            ("f'{{{Ts if flag else Other}}}' is Third", "is"),
+        ] {
+            let source = format!("def f(*args: *{operand}): pass");
+            let error = compile(&source, Mode::Exec, "<test>", CompileOpts::default())
+                .expect_err("invalid starred annotation");
+            let CompileError::Parse(error) = error else {
+                panic!("expected a parser error: {error:?}");
+            };
+            let start = TextSize::from(u32::try_from(source.rfind(token).unwrap()).unwrap());
+            let len = TextSize::from(u32::try_from(token.len()).unwrap());
+            assert_eq!(error.error.to_string(), "invalid syntax", "{source}");
+            assert_eq!(
+                error.raw_location,
+                ruff_text_size::TextRange::at(start, len)
+            );
+        }
+    }
+
+    #[test]
+    fn starred_annotation_diagnostics_respect_the_enclosing_parameter() {
+        for (source, token) in [
+            ("def f[T](*args: *A if flag else B): pass", "if"),
+            ("def f(*args: *t'{A if flag else B}' or C): pass", "or"),
+            ("def f(x: *A if flag else B): pass", "*"),
+            ("def f(**kwargs: *A if flag else B): pass", "*"),
+        ] {
+            let error = compile(source, Mode::Exec, "<test>", CompileOpts::default())
+                .expect_err("invalid starred annotation");
+            let CompileError::Parse(error) = error else {
+                panic!("expected a parser error: {error:?}");
+            };
+            let start = TextSize::from(u32::try_from(source.rfind(token).unwrap()).unwrap());
+            let len = TextSize::from(u32::try_from(token.len()).unwrap());
+            assert_eq!(error.error.to_string(), "invalid syntax", "{source}");
+            assert_eq!(
+                error.raw_location,
+                ruff_text_size::TextRange::at(start, len)
             );
         }
     }

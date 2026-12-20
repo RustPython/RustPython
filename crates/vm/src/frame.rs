@@ -46,8 +46,8 @@ use core::ptr::NonNull;
 use core::sync::atomic;
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
+use rustpython_bigint::BigInt;
 use rustpython_common::atomic::{PyAtomic, Radium};
 use rustpython_common::{
     lock::{OnceCell, PyMutex},
@@ -3655,6 +3655,16 @@ impl ExecutingFrame<'_> {
         }
     }
 
+    /// Resume at a target selected by a LINE callback, without tracing the
+    /// target line again. CPython redispatches with frame->instr_ptr already
+    /// pointing there, so the target is also instrumentation's previous line.
+    #[cold]
+    fn apply_line_event_jump(&mut self, vm: &VirtualMachine) {
+        self.apply_pending_lineno_jump(vm);
+        let line = self.code.addr2line(self.lasti() as i32 * 2);
+        self.prev_line.set(line.max(0) as u32);
+    }
+
     /// `_YIELD_VALUE_EVENT`: fire PY_YIELD while the value is still on the
     /// stack. If the tracer assigned `f_lineno`, continue at the new lasti
     /// instead of suspending.
@@ -3860,12 +3870,7 @@ impl ExecutingFrame<'_> {
                     if lasti_cell.load(Relaxed) != (idx as u32 + 1) {
                         // set_f_lineno defers stack unwinding because we hold
                         // the state mutex.  Perform it now.
-                        let pops = self.pending_stack_pops();
-                        if pops > 0 {
-                            let from_stack = self.pending_unwind_from_stack();
-                            self.unwind_stack_for_lineno(pops as usize, from_stack, vm);
-                            self.set_pending_stack_pops(0);
-                        }
+                        self.apply_line_event_jump(vm);
                         arg_state.reset();
                         idx = lasti_cell.load(Relaxed) as usize;
                         continue;
@@ -4385,7 +4390,9 @@ impl ExecutingFrame<'_> {
         let exception = {
             let mon_events = vm.state.monitoring_events.load();
             let exception = if mon_events & MonitoringEvent::PyThrow.mask() != 0 {
-                let offset = idx as u32 * 2;
+                // CPython reports the continuation instruction, not the
+                // preceding YIELD_VALUE used for the traceback and RAISE.
+                let offset = self.lasti() * 2;
                 let exc_obj: PyObjectRef = exception.clone().into();
                 match monitoring::fire_py_throw(vm, self.code, offset, &exc_obj) {
                     Ok(()) => exception,
@@ -4966,10 +4973,12 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::FormatSimple => {
-                let value = self.pop_value();
-                let formatted = vm.format(&value, vm.ctx.new_str(""))?;
-                self.push_value(formatted.into());
-
+                // An exact str is already the result; its stack reference stays in place.
+                if !self.top_value().class().is(vm.ctx.types.str_type) {
+                    let value = self.pop_value();
+                    let formatted = vm.format(&value, vm.ctx.new_str(""))?;
+                    self.push_value(formatted.into());
+                }
                 Ok(None)
             }
             Instruction::FormatWithSpec => {
@@ -5803,14 +5812,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute this instruction (it may now be INSTRUMENTED_RESUME)
                     self.update_lasti(|i| *i -= 1);
                 } else {
@@ -8133,14 +8135,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute (may have been de-instrumented to base Resume)
                     self.update_lasti(|i| *i -= 1);
                     return Ok(None);
@@ -8420,47 +8415,58 @@ impl ExecutingFrame<'_> {
                     Err(exc)
                 }
             }
-            Instruction::InstrumentedLine => {
+            Instruction::InstrumentedLine | Instruction::InstrumentedInstruction => {
                 let idx = self.lasti() as usize - 1;
                 let offset = idx as u32 * 2;
 
-                // Read the full side-table chain before firing any events,
-                // because a callback may de-instrument and clear the tables.
-                let (real_op_byte, also_instruction) = {
+                // Fetch the wrapper and its displaced opcode under the writer's
+                // lock. The opcode fetched by the eval loop may have been
+                // replaced and its side-table entry cleared in the meantime.
+                // Snapshot before invoking callbacks, which can re-instrument.
+                let (original_op, line, instruction_event) = {
                     let data = self.code.monitoring_data.lock();
-                    let line_op = data.as_ref().map_or(0, |d| d.line_opcodes[idx]);
-                    if line_op == u8::from(Instruction::InstrumentedInstruction) {
-                        // LINE wraps INSTRUCTION: resolve the INSTRUCTION side-table too
-                        let inst_op = data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx]);
-                        (inst_op, true)
-                    } else {
-                        (line_op, false)
+                    let mut op = self.code.instructions.read_op(idx);
+                    let line = matches!(op, Instruction::InstrumentedLine);
+                    if line {
+                        let raw = data.as_ref().expect("missing LINE side table").line_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_LINE without stored opcode");
+                        op = Instruction::try_from(raw).expect("invalid opcode in LINE side table");
                     }
+                    let instruction_event = matches!(op, Instruction::InstrumentedInstruction);
+                    if instruction_event {
+                        let raw = data
+                            .as_ref()
+                            .expect("missing INSTRUCTION side table")
+                            .per_instruction_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_INSTRUCTION without stored opcode");
+                        op = Instruction::try_from(raw)
+                            .expect("invalid opcode in INSTRUCTION side table");
+                    }
+                    (op, line, instruction_event)
                 };
-                debug_assert!(
-                    real_op_byte != 0,
-                    "INSTRUMENTED_LINE at {idx} without stored opcode"
-                );
-
-                let line_active =
-                    monitoring::is_event_active_at(vm, self.code, offset, MonitoringEvent::Line);
-                let instruction_active = also_instruction
+                let wrapper_dispatch = (line
                     && monitoring::is_event_active_at(
                         vm,
                         self.code,
                         offset,
-                        MonitoringEvent::Instruction,
-                    );
-                let wrapper_dispatch = line_active || instruction_active;
+                        MonitoringEvent::Line,
+                    ))
+                    || (instruction_event
+                        && monitoring::is_event_active_at(
+                            vm,
+                            self.code,
+                            offset,
+                            MonitoringEvent::Instruction,
+                        ));
 
                 // Fire LINE event only if line changed
-                if let Some((loc, _)) = self.code.locations.get(idx) {
+                if line && let Some((loc, _)) = self.code.locations.get(idx) {
                     let line = loc.line.get() as u32;
                     if line != self.prev_line.get() && line > 0 {
                         self.prev_line.set(line);
                         monitoring::fire_line(vm, self.code, offset, line)?;
                         if self.lasti() != idx as u32 + 1 {
-                            self.apply_pending_lineno_jump(vm);
+                            self.apply_line_event_jump(vm);
                             // Restart at the callback's target without executing the
                             // old opcode or carrying its EXTENDED_ARG prefix there.
                             *do_extend_arg = false;
@@ -8469,68 +8475,11 @@ impl ExecutingFrame<'_> {
                     }
                 }
 
-                // Disabling LINE does not disable the nested INSTRUCTION event.
-                // fire_instruction still checks its current subscriptions.
-                if also_instruction {
+                // Disabling LINE does not disable a nested INSTRUCTION event.
+                if instruction_event {
                     monitoring::fire_instruction(vm, self.code, offset)?;
                 }
 
-                // NOTE: prev_line is already up to date here -- the
-                // dedup check above (`if line != self.prev_line.get() ...`)
-                // reads the same `idx`/`loc` and, when the line changed,
-                // already set `prev_line` to that same value; no further
-                // write is needed (a prior unconditional re-write here was
-                // a dead duplicate of that one, and also isn't needed for
-                // `f_lineno`, which is derived lazily from `lasti`).
-
-                // Re-dispatch to the real original opcode
-                let original_op = Instruction::try_from(real_op_byte)
-                    .expect("invalid opcode in side-table chain");
-                let lasti_before_dispatch = self.lasti();
-                let result = if original_op.to_base().is_some() {
-                    self.execute_instrumented_from(
-                        original_op,
-                        arg,
-                        wrapper_dispatch,
-                        do_extend_arg,
-                        vm,
-                    )
-                } else {
-                    self.execute_instruction(original_op, arg, do_extend_arg, vm)
-                };
-                let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
-                if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
-                    self.update_lasti(|i| *i += orig_caches as u32);
-                }
-                result
-            }
-            Instruction::InstrumentedInstruction => {
-                let idx = self.lasti() as usize - 1;
-                let offset = idx as u32 * 2;
-
-                // Get original opcode from side-table
-                let original_op_byte = {
-                    let data = self.code.monitoring_data.lock();
-                    data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx])
-                };
-                debug_assert!(
-                    original_op_byte != 0,
-                    "INSTRUMENTED_INSTRUCTION at {idx} without stored opcode"
-                );
-
-                let wrapper_dispatch = monitoring::is_event_active_at(
-                    vm,
-                    self.code,
-                    offset,
-                    MonitoringEvent::Instruction,
-                );
-
-                // Fire INSTRUCTION event
-                monitoring::fire_instruction(vm, self.code, offset)?;
-
-                // Re-dispatch to original opcode
-                let original_op = Instruction::try_from(original_op_byte)
-                    .expect("invalid opcode in instruction side-table");
                 let lasti_before_dispatch = self.lasti();
                 let result = if original_op.to_base().is_some() {
                     self.execute_instrumented_from(
@@ -12496,8 +12445,9 @@ impl ExecutingFrame<'_> {
             bytecode::IntrinsicFunction1::Print => {
                 let displayhook = vm
                     .sys_module
-                    .get_attr("displayhook", vm)
-                    .map_err(|_| vm.new_runtime_error("lost sys.displayhook"))?;
+                    .dict()
+                    .get_item_opt("displayhook", vm)?
+                    .ok_or_else(|| vm.new_runtime_error("lost sys.displayhook"))?;
                 displayhook.call((arg,), vm)
             }
             bytecode::IntrinsicFunction1::ImportStar => {

@@ -1,6 +1,7 @@
 import __future__
 
 import ast
+import dis
 
 from testutils import assert_raises
 
@@ -115,6 +116,19 @@ n = ast.parse('x = "abc" # type: str\n', type_comments=True)
 assert n.body[0].type_comment == "str"
 n = ast.parse("x = 1 # type: ignore[excuse]\n", type_comments=True)
 assert [(ti.lineno, ti.tag) for ti in n.type_ignores] == [(1, "[excuse]")]
+
+# Multiline with headers own the comment on the suite colon, not the opening line.
+tree = ast.parse(
+    "with (\n    first as a,\n    second as b,\n): # type: pair\n    pass\n",
+    type_comments=True,
+)
+assert tree.body[0].type_comment == "pair"
+assert len(tree.body[0].items) == 2
+
+# An inline suite's assignment comment belongs to the assignment alone.
+tree = ast.parse("with manager: result = 1 # type: int\n", type_comments=True)
+assert tree.body[0].type_comment is None
+assert tree.body[0].body[0].type_comment == "int"
 
 
 compile("() -> int", "<test>", "func_type", flags=ast.PyCF_ONLY_AST)
@@ -322,6 +336,30 @@ for source, line, column in (
 
 assert eval(compile("(\n  1\n)", "<test>", "eval")) == 1
 
+# Single input ends a one-line compound statement with its NEWLINE, so an
+# indented line after it is unexpected indentation, as the tokenizer reports.
+for source, column in (
+    ("if x: a\n    ", 4),
+    ("if x: a\n    b", 4),
+    ("if x: a\n    b\n", 4),
+    ("if x: a\n\t", 1),
+    ("for i in y: a\n  ", 2),
+):
+    try:
+        compile(source, "<test>", "single")
+    except IndentationError as exc:
+        assert exc.msg == "unexpected indent", (source, exc.msg)
+        assert (exc.lineno, exc.offset, exc.end_lineno, exc.end_offset) == (
+            2,
+            column,
+            2,
+            -1,
+        ), (source, exc.lineno, exc.offset, exc.end_lineno, exc.end_offset)
+    else:
+        raise AssertionError(f"{source!r} was accepted")
+compile("if x: a\n    #c", "<test>", "single")
+compile("if x: a\n    \n", "<test>", "single")
+
 # Physical CR and CRLF are translated before lexing, even inside literals.
 # Keep explicit backslash-r escapes distinct from physical line endings.
 for ending in ("\r", "\r\n", "\n\r", "\r\r\n"):
@@ -487,11 +525,82 @@ def test_parser_syntax_error_arguments():
 test_parser_syntax_error_arguments()
 
 
+def test_rejected_type_comment_payload_location():
+    import ast
+
+    filename = "<type-comment-location>"
+    cases = (
+        ("pass  # type: Foo", "invalid syntax", (1, 15, "pass  # type: Foo\n", 1, 18)),
+        ("pass  # type:\n", "invalid syntax", (1, 14, "pass  # type:\n", 1, 14)),
+        (
+            "é; pass  # type: ä\r\n",
+            "invalid syntax",
+            (1, 18, "é; pass  # type: ä\n", 1, 19),
+        ),
+        (
+            "def f(\n  *, # type: Foo\n  x\n):pass\n",
+            "bare * has associated type comment",
+            (2, 14, "  *, # type: Foo\n", 2, 17),
+        ),
+    )
+    for source, message, location in cases:
+        for flags in (
+            ast.PyCF_TYPE_COMMENTS,
+            ast.PyCF_TYPE_COMMENTS | ast.PyCF_ONLY_AST,
+        ):
+            try:
+                compile(source, filename, "exec", flags=flags)
+            except SyntaxError as error:
+                assert error.args == (message, (filename, *location)), error.args
+            else:
+                raise AssertionError(f"expected a SyntaxError for {source!r}")
+
+    # An empty payload can start at the synthetic NEWLINE in single mode.
+    # The earlier comment token still makes this input invalid.
+    try:
+        compile("pass #type:   ", filename, "single", ast.PyCF_TYPE_COMMENTS)
+    except SyntaxError as error:
+        assert (error.lineno, error.offset, error.end_lineno, error.end_offset) == (
+            1,
+            15,
+            1,
+            15,
+        )
+    else:
+        raise AssertionError("expected a SyntaxError for a type comment in single mode")
+
+    # TYPE_IGNORE is filtered out before pegen sees the bare-star production.
+    tree = ast.parse(
+        "def f(\n  *, # type: ignore[label]\n  x\n):pass\n", type_comments=True
+    )
+    assert [(ignore.lineno, ignore.tag) for ignore in tree.type_ignores] == [
+        (2, "[label]"),
+    ]
+
+
+test_rejected_type_comment_payload_location()
+
+
 def test_codegen_syntax_error_arguments():
     import ast
 
     filename = "<codegen-arguments>"
     cases = (
+        (
+            "def f():\n try: pass\n except* ValueError:\n  with cm(): return\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
+        (
+            "while True:\n try: pass\n except* ValueError:\n  with cm(): break\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
+        (
+            "while True:\n try: pass\n except* ValueError:\n  with cm(): continue\n",
+            "'break', 'continue' and 'return' cannot appear in an except* block",
+            (-1, 0, None, -1, 0),
+        ),
         ("break\n", "'break' outside loop", (1, 1, None, 1, 6)),
         ("é; return 2\n", "'return' outside function", (1, 5, None, 1, 13)),
         (
@@ -511,6 +620,13 @@ def test_codegen_syntax_error_arguments():
                 compile(value, filename, "exec")
             except SyntaxError as error:
                 assert error.args == (message, (filename, *location)), error.args
+                assert (
+                    error.lineno,
+                    error.offset,
+                    error.text,
+                    error.end_lineno,
+                    error.end_offset,
+                ) == location
             else:
                 raise AssertionError(
                     f"expected code-generator SyntaxError for {source!r}"
@@ -537,3 +653,38 @@ def test_codegen_syntax_error_arguments():
 
 
 test_codegen_syntax_error_arguments()
+
+
+def test_empty_interpolated_literal_location():
+    # A backslash-newline token decodes to nothing. It must not extend
+    # the source location of the literal preceding a debug interpolation.
+    for prefix in ("f", "t"):
+        source = prefix + "'''" + "\\\n" + "{ x = !s}'''"
+        tree = ast.parse(source, mode="eval")
+        literal, interpolation = tree.body.values
+        assert literal.value == " x = "
+        assert (
+            literal.lineno,
+            literal.col_offset,
+            literal.end_lineno,
+            literal.end_col_offset,
+        ) == (2, 1, 2, 6)
+        assert interpolation.value.id == "x"
+        if prefix == "f":
+            for variant in (source, tree):
+                code = compile(variant, "<string>", "eval")
+                loads = [
+                    instruction
+                    for instruction in dis.get_instructions(code)
+                    if instruction.opname == "LOAD_CONST"
+                    and instruction.argval == " x = "
+                ]
+                assert len(loads) == 1
+                assert tuple(loads[0].positions) == (2, 2, 1, 6)
+
+        raw = ast.parse("r" + source, mode="eval").body.values[0]
+        assert raw.value == "\\\n x = "
+        assert raw.lineno == 1
+
+
+test_empty_interpolated_literal_location()

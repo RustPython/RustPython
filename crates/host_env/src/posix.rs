@@ -1784,7 +1784,7 @@ pub fn full_fsync(fd: BorrowedFd<'_>) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub fn madvise(addr: usize, len: usize, advice: i32) -> std::io::Result<()> {
     let ret = unsafe { libc::madvise(addr as *mut libc::c_void, len, advice) };
     if ret != 0 {
@@ -1885,10 +1885,14 @@ pub fn wtermsig(status: i32) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub fn pidfd_open(pid: libc::pid_t, flags: u32) -> std::io::Result<OwnedFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) as libc::c_long };
+    // Like CPython, pass the signed PID through so the kernel can report
+    // ENOSYS or a sandbox denial even for a nonpositive PID.
+    // SAFETY: pidfd_open takes two scalar arguments and no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
     if fd == -1 {
         Err(std::io::Error::last_os_error())
     } else {
+        // SAFETY: a successful pidfd_open returns a new owned descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
     }
 }

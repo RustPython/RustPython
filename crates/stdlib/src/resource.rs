@@ -71,10 +71,15 @@ mod resource {
     #[pyattr]
     use host_resource::RLIMIT_VMEM;
 
-    #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "redox"
+    ))]
     #[pyattr]
     use host_resource::RUSAGE_THREAD;
-    #[cfg(not(any(target_os = "windows", target_os = "redox")))]
+    #[cfg(not(target_os = "windows"))]
     #[pyattr]
     use host_resource::{RUSAGE_CHILDREN, RUSAGE_SELF};
 

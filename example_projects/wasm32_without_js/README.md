@@ -89,6 +89,15 @@ python3 test_wasi_fs.py -v \
   --wasi-module ../../target/wasm32-wasip1/wasm-release/rustpython.wasm
 ```
 
+The same snippets also run against the native capability backend (`host_io`
+without `host_env`) through the `host_io_runner` example, using the same
+`--dir` / `--ro-dir` / `-c` flags:
+
+```shell
+cargo build --locked -p rustpython-vm --no-default-features --features compiler,host_io,stdio --example host_io_runner
+python3 test_wasi_fs.py -v --native ../../target/debug/examples/host_io_runner
+```
+
 This stage enables path-based FileIO only. Metadata queries and directory
 operations are not implemented. The guest still lacks filesystem `posix` hooks
 and external importlib integration; this is not a working `-m test` runner.

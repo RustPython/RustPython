@@ -10,12 +10,16 @@ Inspirational file: https://github.com/python/cpython/blob/main/Python/symtable.
 use crate::{
     IndexMap, IndexSet,
     error::{CodegenError, CodegenErrorType},
+    preprocess::{future_import, leading_future_imports},
+    source_location::{CompilerSourceSpan, node_location, signed_location},
 };
 use alloc::{borrow::Cow, fmt};
 use bitflags::bitflags;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange};
-use rustpython_compiler_core::{PositionEncoding, SourceFile, SourceLocation};
+use rustpython_compiler_core::{
+    AstLocations, OneIndexed, PositionEncoding, SourceFile, SourceLocation, SourceLocationRange,
+};
 
 const DEFAULT_RECURSION_LIMIT: usize = 1000;
 const RECURSION_ERROR: &str = "maximum recursion depth exceeded during compilation";
@@ -127,7 +131,7 @@ impl SymbolTable {
         is_nested: bool,
         block_index: usize,
     ) -> Self {
-        Self {
+        let mut table = Self {
             name,
             typ,
             line_number,
@@ -157,21 +161,20 @@ impl SymbolTable {
             has_conditional_annotations: false,
             future_annotations: false,
             mangled_names: None,
+        };
+        // Like CPython's symtable_enter_block(), install the hidden argument
+        // before scanning these evaluator scopes, but never in TypeParams.
+        if matches!(
+            typ,
+            CompilerScope::Annotation | CompilerScope::TypeVariable | CompilerScope::TypeAlias
+        ) {
+            let name = Name::new_static(".format");
+            let mut symbol = Symbol::new(name.clone());
+            symbol.flags = SymbolFlags::DEF_PARAM | SymbolFlags::USE;
+            table.symbols.insert(name.clone(), symbol);
+            table.varnames.push(name);
         }
-    }
-
-    fn add_format_parameter(&mut self) {
-        let name = Name::new_static(".format");
-        let symbol = self
-            .symbols
-            .entry(name.clone())
-            .or_insert_with(|| Symbol::new(name.clone()));
-        symbol
-            .flags
-            .insert(SymbolFlags::DEF_PARAM | SymbolFlags::USE);
-        if !self.varnames.contains(&name) {
-            self.varnames.push(name);
-        }
+        table
     }
 
     pub fn scan_program(
@@ -188,11 +191,40 @@ impl SymbolTable {
         future_annotations: bool,
         recursion_limit: usize,
     ) -> SymbolTableResult<Self> {
+        let future_end = leading_future_location(&program.body, &source_file, None);
+        let future_annotations = future_annotations
+            || leading_future_imports(&program.body).any(|import| {
+                import
+                    .names
+                    .iter()
+                    .any(|name| name.name.as_str() == "annotations")
+            });
+        Self::scan_program_with_locations(
+            program,
+            source_file,
+            allow_top_level_await,
+            future_annotations,
+            recursion_limit,
+            future_end,
+            None,
+        )
+    }
+
+    pub(crate) fn scan_program_with_locations(
+        program: &ast::ModModule,
+        source_file: SourceFile,
+        allow_top_level_await: bool,
+        future_annotations: bool,
+        recursion_limit: usize,
+        future_location: SourceLocationRange,
+        ast_locations: Option<&AstLocations>,
+    ) -> SymbolTableResult<Self> {
         let mut builder = SymbolTableBuilder::new(source_file);
         builder.allow_top_level_await = allow_top_level_await;
         builder.recursion_limit = recursion_limit;
-        builder.future_annotations = future_annotations
-            || SymbolTableBuilder::future_annotations_from_module_body(program.body.as_ref());
+        builder.future_location = future_location;
+        builder.ast_locations = ast_locations;
+        builder.future_annotations = future_annotations;
         builder.scan_statements(program.body.as_ref())?;
         builder.finish()
     }
@@ -798,21 +830,13 @@ impl SymbolTableAnalyzer {
         // closure. Keep its free names out of drop_class_free().
         let mut scope_free = IndexSet::default();
         for symbol in symbol_table.symbols.values_mut() {
+            let already_cell = symbol.scope == SymbolScope::Cell;
             self.analyze_symbol(symbol, symbol_table.typ, sub_tables, class_entry)?;
 
-            if function_like_scope
-                && symbol.scope == SymbolScope::Local
-                && annotation_free
-                    .as_ref()
-                    .is_some_and(|free| free.contains(&symbol.name))
-            {
-                symbol.scope = SymbolScope::Cell;
-            }
-
-            // analyze_cells(): once a function-like scope owns a
-            // child-requested name as a cell, that name is no longer free in
-            // the enclosing scope.
-            if function_like_scope && symbol.scope == SymbolScope::Cell {
+            // A cell copied from an inlined comprehension was already CELL
+            // before analyze_cells(); it must not consume a sibling's free
+            // entry. Only a local promoted in this block consumes it.
+            if function_like_scope && !already_cell && symbol.scope == SymbolScope::Cell {
                 newfree.shift_remove(symbol.name.as_str());
             }
 
@@ -824,16 +848,17 @@ impl SymbolTableAnalyzer {
             }
         }
 
-        // PEP 709 / symtable.c:
-        // - only promote LOCAL -> CELL in function-like scopes, where
-        //   analyze_cells() runs. Module and class scopes keep their normal
-        //   scope and rely on DEF_COMP_CELL for comprehension-only cells.
-        for symbol in symbol_table.symbols.values_mut() {
-            if inlined_cells.contains(&symbol.name)
-                && function_like_scope
-                && symbol.scope == SymbolScope::Local
-            {
-                symbol.scope = SymbolScope::Cell;
+        // CPython analyze_cells() promotes locals after merging child frees.
+        // An inlined comprehension can introduce a LOCAL that another child
+        // already refers to as FREE. That child needs a cell even when the
+        // comprehension itself does not close over the iteration variable.
+        if function_like_scope {
+            for symbol in symbol_table.symbols.values_mut() {
+                if symbol.scope == SymbolScope::Local
+                    && (newfree.shift_remove(&symbol.name) || inlined_cells.contains(&symbol.name))
+                {
+                    symbol.scope = SymbolScope::Cell;
+                }
             }
         }
 
@@ -1107,7 +1132,32 @@ struct ActiveScanRegion {
     flags: ScanRegion,
 }
 
-struct SymbolTableBuilder {
+const NO_FUTURE_LOCATION: SourceLocationRange = SourceLocationRange {
+    line: -1,
+    end_line: -1,
+    col: -1,
+    end_col: -1,
+};
+
+pub(crate) fn leading_future_location(
+    body: &[ast::Stmt],
+    source: &SourceFile,
+    locations: Option<&AstLocations>,
+) -> SourceLocationRange {
+    leading_future_imports(body)
+        .last()
+        .map_or(NO_FUTURE_LOCATION, |import| {
+            signed_location(
+                source,
+                CompilerSourceSpan {
+                    range: import.range,
+                    location: locations.and_then(|locations| node_location(locations, import)),
+                },
+            )
+        })
+}
+
+struct SymbolTableBuilder<'a> {
     class_name: Option<Name>,
     // Scope stack.
     tables: Vec<SymbolTable>,
@@ -1125,15 +1175,8 @@ struct SymbolTableBuilder {
     recursion_depth: usize,
     recursion_limit: usize,
     next_block_index: usize,
-    done_with_future_stmts: DoneWithFuture,
-}
-
-/// How far past the point where `from __future__ import` is still accepted the
-/// module body has been scanned.
-enum DoneWithFuture {
-    No,
-    DoneWithDoc,
-    Yes,
+    future_location: SourceLocationRange,
+    ast_locations: Option<&'a AstLocations>,
 }
 
 /// Enum to indicate in what mode an expression
@@ -1148,7 +1191,7 @@ enum ExpressionContext {
     Iter,
 }
 
-impl SymbolTableBuilder {
+impl SymbolTableBuilder<'_> {
     fn new(source_file: SourceFile) -> Self {
         let mut this = Self {
             class_name: None,
@@ -1163,7 +1206,8 @@ impl SymbolTableBuilder {
             recursion_depth: 0,
             recursion_limit: DEFAULT_RECURSION_LIMIT,
             next_block_index: 0,
-            done_with_future_stmts: DoneWithFuture::No,
+            future_location: NO_FUTURE_LOCATION,
+            ast_locations: None,
         };
         this.enter_scope(&"top".into(), CompilerScope::Module, 0);
         this
@@ -1181,36 +1225,6 @@ impl SymbolTableBuilder {
                 | CompilerScope::TypeVariable
                 | CompilerScope::TypeParams
         )
-    }
-
-    fn future_annotations_from_module_body(body: &[ast::Stmt]) -> bool {
-        let mut statements = body.iter();
-        if let Some(ast::Stmt::Expr(ast::StmtExpr { value, .. })) = statements.clone().next()
-            && is_docstring_expr(value)
-        {
-            statements.next();
-        }
-        for statement in statements {
-            match statement {
-                ast::Stmt::ImportFrom(ast::StmtImportFrom {
-                    module,
-                    names,
-                    level,
-                    ..
-                }) if *level == 0
-                    && module.as_ref().map(|id| id.as_str()) == Some("__future__") =>
-                {
-                    if names
-                        .iter()
-                        .any(|future| future.name.as_str() == "annotations")
-                    {
-                        return true;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        false
     }
 
     fn finish(mut self) -> Result<SymbolTable, SymbolTableError> {
@@ -1358,7 +1372,6 @@ impl SymbolTableBuilder {
             // Annotation scope in class can see class scope
             annotation_table.can_see_class_scope = can_see_class_scope;
             annotation_table.future_annotations = self.future_annotations;
-            annotation_table.add_format_parameter();
             self.tables.last_mut().unwrap().annotation_block = Some(Box::new(annotation_table));
         }
 
@@ -1403,10 +1416,6 @@ impl SymbolTableBuilder {
             .or_insert_with(|| Symbol::new(name));
         symbol.scope = SymbolScope::Free;
         symbol.flags.insert(SymbolFlags::USE);
-    }
-
-    fn add_format_parameter(&mut self) {
-        self.tables.last_mut().unwrap().add_format_parameter();
     }
 
     /// Walk up the scope chain to determine if we're inside an async function.
@@ -1464,18 +1473,6 @@ impl SymbolTableBuilder {
         // CPython reports the whole arg node, including any annotation.
         // Ruff parameter ranges also include * or **, so start at the name.
         let range = TextRange::new(parameter.name.start(), parameter.end());
-        // Check for duplicate parameter names
-        let table = self.tables.last().unwrap();
-        if table.symbols.contains_key(parameter.name.as_str()) {
-            return Err(self.error_ranged(
-                format!(
-                    "duplicate parameter '{}' in function definition",
-                    parameter.name
-                ),
-                range,
-            ));
-        }
-
         self.register_name(parameter.name.id(), SymbolUsage::Parameter, range)
     }
 
@@ -1499,7 +1496,6 @@ impl SymbolTableBuilder {
             line_number,
         );
         self.tables.last_mut().unwrap().can_see_class_scope = can_see_class_scope;
-        self.add_format_parameter();
         if can_see_class_scope {
             self.register_name(
                 &"__classdict__".into(),
@@ -1617,31 +1613,41 @@ impl SymbolTableBuilder {
         result
     }
 
-    /// Reject a `from __future__ import` that no longer opens the module.
-    ///
-    /// Only a docstring and other future statements may come first.
-    // = future_parse
-    fn track_future_statement(&mut self, statement: &ast::Stmt) -> SymbolTableResult {
-        match statement {
-            ast::Stmt::ImportFrom(ast::StmtImportFrom { module, level, .. })
-                if *level == 0 && module.as_ref().map(|id| id.as_str()) == Some("__future__") =>
-            {
-                if matches!(self.done_with_future_stmts, DoneWithFuture::Yes) {
-                    return Err(self.error_ranged(
-                        "from __future__ imports must occur at the beginning of the file"
-                            .to_owned(),
-                        statement.range(),
-                    ));
-                }
-                self.done_with_future_stmts = DoneWithFuture::DoneWithDoc;
-            }
-            ast::Stmt::Expr(ast::StmtExpr { value, .. })
-                if is_docstring_expr(value)
-                    && matches!(self.done_with_future_stmts, DoneWithFuture::No) =>
-            {
-                self.done_with_future_stmts = DoneWithFuture::DoneWithDoc;
-            }
-            _ => self.done_with_future_stmts = DoneWithFuture::Yes,
+    // = check_import_from. Only the leading directives determine the boundary;
+    // this pass compares the actual ASDL source coordinates after visiting aliases.
+    fn check_future_import_location(&self, statement: &ast::Stmt) -> SymbolTableResult {
+        let Some(import) = future_import(statement) else {
+            return Ok(());
+        };
+        let actual = signed_location(
+            &self.source_file,
+            CompilerSourceSpan {
+                range: import.range,
+                location: self
+                    .ast_locations
+                    .and_then(|locations| node_location(locations, import)),
+            },
+        );
+        let future = self.future_location;
+        if actual.line > future.line
+            || (actual.line == future.end_line && actual.col > future.end_col)
+        {
+            let location = |line: i32, column: i32| {
+                let line = OneIndexed::new(usize::try_from(line).ok()?)?;
+                let character_offset = usize::try_from(column)
+                    .ok()
+                    .and_then(|column| OneIndexed::new(column + 1))
+                    .unwrap_or(OneIndexed::MIN);
+                Some(SourceLocation {
+                    line,
+                    character_offset,
+                })
+            };
+            return Err(SymbolTableError {
+                error: "from __future__ imports must occur at the beginning of the file".to_owned(),
+                location: location(actual.line, actual.col),
+                end_location: location(actual.end_line, actual.end_col),
+            });
         }
         Ok(())
     }
@@ -1715,9 +1721,6 @@ impl SymbolTableBuilder {
         let result = (|| {
             use ast::*;
             self.validate_lazy_import(statement)?;
-            if !matches!(statement, Stmt::ImportFrom(_)) {
-                self.track_future_statement(statement)?;
-            }
             match &statement {
                 Stmt::Global(StmtGlobal { names, .. }) => {
                     for name in names {
@@ -1819,6 +1822,21 @@ impl SymbolTableBuilder {
                         )?;
                         // Set class_name for mangling in type param scope
                         self.class_name = Some(name.id().clone());
+                        // Populate the selective set before visiting bounds or
+                        // defaults, including references to later parameters.
+                        let mangled_names = self
+                            .tables
+                            .last_mut()
+                            .unwrap()
+                            .mangled_names
+                            .as_mut()
+                            .unwrap();
+                        mangled_names.extend(
+                            type_params
+                                .type_params
+                                .iter()
+                                .map(|param| param.name().id().clone()),
+                        );
                         self.scan_type_params(type_params)?;
                     }
 
@@ -1941,9 +1959,7 @@ impl SymbolTableBuilder {
                         self.register_name(&imported_name, SymbolUsage::Imported, alias.range)?;
                     }
                     // symtable_visit_stmt checks placement after visiting aliases.
-                    if matches!(statement, Stmt::ImportFrom(_)) {
-                        self.track_future_statement(statement)?;
-                    }
+                    self.check_future_import_location(statement)?;
                 }
                 Stmt::Return(StmtReturn { value, .. }) => {
                     if let Some(expression) = value {
@@ -2139,9 +2155,6 @@ impl SymbolTableBuilder {
                         CompilerScope::TypeAlias,
                         self.line_index_start(*range),
                     );
-                    // Evaluator takes a format parameter
-                    self.register_name(&".format".into(), SymbolUsage::Parameter, *range)?;
-                    self.register_name(&".format".into(), SymbolUsage::Used, *range)?;
                     if in_class {
                         if let Some(table) = self.tables.last_mut() {
                             table.can_see_class_scope = true;
@@ -2730,10 +2743,6 @@ impl SymbolTableBuilder {
         let in_class = self.tables.last().is_some_and(|t| t.can_see_class_scope);
         let line_number = self.line_index_start(expr.range());
         self.enter_scope(scope_name, CompilerScope::TypeVariable, line_number);
-        // Evaluator takes a format parameter
-        self.register_name(&".format".into(), SymbolUsage::Parameter, expr.range())?;
-        self.register_name(&".format".into(), SymbolUsage::Used, expr.range())?;
-
         if in_class {
             if let Some(table) = self.tables.last_mut() {
                 table.can_see_class_scope = true;
@@ -3155,13 +3164,6 @@ impl SymbolTableBuilder {
         let table = self.tables.last_mut().unwrap();
         let current_scope = table.typ;
 
-        // Add type param names to mangled_names set for selective mangling
-        if matches!(role, SymbolUsage::TypeParam)
-            && let Some(ref mut set) = table.mangled_names
-        {
-            set.insert(name.to_owned());
-        }
-
         let original_name = name;
         let name = &maybe_mangle_name(self.class_name.as_ref(), table.mangled_names.as_ref(), name);
         // Some checks for the symbol that present on this scope level:
@@ -3330,17 +3332,6 @@ impl SymbolTableBuilder {
     }
 }
 
-fn is_docstring_expr(expr: &ast::Expr) -> bool {
-    matches!(
-        expr,
-        ast::Expr::StringLiteral(_)
-            | ast::Expr::Constant(ast::ExprConstant {
-                value: ast::ConstantValue::Str(_),
-                ..
-            })
-    )
-}
-
 pub(crate) fn mangle_name<'a>(class_name: Option<&Name>, name: &'a Name) -> Cow<'a, Name> {
     let Some(class_name) = class_name else {
         return Cow::Borrowed(name);
@@ -3379,7 +3370,7 @@ pub(crate) fn maybe_mangle_name<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CompilerScope, SymbolFlags, SymbolTable, mangle_name};
+    use super::{CompilerScope, SymbolFlags, SymbolScope, SymbolTable, mangle_name};
     use rustpython_compiler_core::SourceFileBuilder;
 
     fn scan_source(source: &str) -> SymbolTable {
@@ -3691,6 +3682,25 @@ mod tests {
     }
 
     #[test]
+    fn inlined_comprehension_local_satisfies_sibling_free_variable() {
+        for (element, outer_scope) in [("x", SymbolScope::Local), ("lambda: x", SymbolScope::Cell)]
+        {
+            let source = format!(
+                "def outer(x, xs):\n    def inner():\n        hold = lambda: x\n        return [{element} for x in xs], hold\n    return inner\n"
+            );
+            let top = scan_source(&source);
+            let outer = top.sub_tables.iter().find(|st| st.name == "outer").unwrap();
+            let inner = outer
+                .sub_tables
+                .iter()
+                .find(|st| st.name == "inner")
+                .unwrap();
+            assert_eq!(outer.lookup(&"x".into()).unwrap().scope, outer_scope);
+            assert_eq!(inner.lookup(&"x".into()).unwrap().scope, SymbolScope::Cell);
+        }
+    }
+
+    #[test]
     fn free_class_flag_distinguishes_forwarding_from_class_symbols() {
         for (class_body, has_flag) in [
             ("", false),
@@ -3803,6 +3813,7 @@ mod tests {
         let format = alias
             .lookup(&".format".into())
             .expect("missing type alias .format parameter");
+        assert_eq!(alias.varnames, [".format"]);
         assert!(
             format
                 .flags
@@ -3824,6 +3835,8 @@ mod tests {
         let format = type_variable
             .lookup(&".format".into())
             .expect("missing type variable .format parameter");
+        assert_eq!(type_variable.varnames, [".format"]);
+        assert!(type_params.lookup(&".format".into()).is_none());
         assert!(
             format
                 .flags

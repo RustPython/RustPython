@@ -168,12 +168,16 @@ impl StringParser {
             value.push_str(before);
 
             // Add the escaped character to the string.
-            match &self.source.as_bytes()[self.cursor - 1] {
+            match self.source.as_bytes()[self.cursor - 1] {
                 // If there are any curly braces inside a `FStringMiddle` token,
                 // then they were escaped (i.e. `{{` or `}}`). This means that
                 // we need increase the location by 2 instead of 1.
-                b'{' => value.push_char('{'),
-                b'}' => value.push_char('}'),
+                brace @ (b'{' | b'}') => {
+                    if self.peek_byte() == Some(brace) {
+                        self.next_byte();
+                    }
+                    value.push_char(char::from(brace));
+                }
                 // We can encounter a `\` as the last character in a `FStringMiddle`
                 // token which is valid in this context. For example,
                 //
@@ -196,12 +200,19 @@ impl StringParser {
                 // be supported in the future, refer to point 3: https://peps.python.org/pep-0701/#rejected-ideas
                 b'\\' => {
                     if !self.flags.is_raw_string() && self.peek_byte().is_some() {
-                        match self.parse_escaped_char()? {
-                            None => {}
-                            Some(EscapedChar::Literal(c)) => value.push(c),
-                            Some(EscapedChar::Escape(c)) => {
-                                value.push_char('\\');
-                                value.push_char(c);
+                        if let Some(brace @ (b'{' | b'}')) = self.peek_byte()
+                            && self.source.as_bytes().get(self.cursor + 1).copied() == Some(brace)
+                        {
+                            // Let the next iteration collapse the doubled brace.
+                            value.push_char('\\');
+                        } else {
+                            match self.parse_escaped_char()? {
+                                None => {}
+                                Some(EscapedChar::Literal(c)) => value.push(c),
+                                Some(EscapedChar::Escape(c)) => {
+                                    value.push_char('\\');
+                                    value.push_char(c);
+                                }
                             }
                         }
                     } else {

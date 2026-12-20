@@ -11,7 +11,9 @@ license.workspace = true
 
 [features]
 capi = ["dep:rustpython-capi", "threading"]
-default = ["threading", "stdlib", "stdio", "importlib", "ssl-rustls-aws-lc", "host_env", "mimalloc", "doc", "ucd_3_2_0"]
+default = ["malachite-bigint", "threading", "stdlib", "stdio", "importlib", "ssl-rustls-aws-lc", "host_env", "mimalloc", "doc", "ucd_3_2_0"]
+malachite-bigint = ["rustpython-bigint/malachite-bigint"]
+num-bigint = ["rustpython-bigint/num-bigint"]
 doc = ["rustpython-vm/doc", "rustpython-stdlib?/doc"]
 mimalloc = ["dep:mimalloc"]
 host_env = ["rustpython-vm/host_env", "rustpython-stdlib?/host_env"]
@@ -38,6 +40,7 @@ ucd_3_2_0 = ["rustpython-stdlib?/ucd_3_2_0"]
 winresource = "0.1"
 
 [dependencies]
+rustpython-bigint = { workspace = true }
 rustpython-capi = { workspace = true, optional = true }
 rustpython-pylib = { workspace = true, optional = true }
 rustpython-stdlib = { workspace = true, optional = true, default-features = false, features = ["compiler"] }
@@ -165,6 +168,8 @@ template = "installer-config/installer.nsi"
 [package.metadata.packager.wix]
 template = "installer-config/installer.wxs"
 
+[package.metadata.cargo-shear]
+ignored = ["rustpython-bigint"]
 
 [workspace]
 resolver = "2"
@@ -183,6 +188,7 @@ repository = "https://github.com/RustPython/RustPython"
 license = "MIT"
 
 [workspace.dependencies]
+rustpython-bigint = { path = "crates/bigint", version = "0.6.1" }
 rustpython-capi = { path = "crates/capi", version = "0.6.1" }
 rustpython-compiler-core = { path = "crates/compiler-core", version = "0.6.1" }
 rustpython-compiler = { path = "crates/compiler", version = "0.6.1" }
@@ -203,10 +209,10 @@ rustpython-doc = { path = "crates/doc", version = "0.6.1" }
 
 # Use the RustPython Ruff fork for RustPython public `_ast` metadata.
 # Pin the registry versions to the Git revision's release so Cargo packages use the same AST API.
-ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.5", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
-ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.5", git = "https://github.com/RustPython/ruff.git", rev = "bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4" }
+ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.7", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
+ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
+ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
+ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
 
 der = { version = "0.8", features = ["alloc", "oid", "pem", "zeroize"] }
 phf = { version = "0.14.0", default-features = false, features = ["macros"]}
@@ -252,7 +258,7 @@ libffi = "5"
 libloading = "0.9"
 xz = "0.4.6-rc.0"
 xz-sys = "0.4.6-rc.0"
-libsqlite3-sys = "0.38"
+libsqlite3-sys = "0.40"
 libz-rs-sys = "0.6"
 zlib-rs = { version = "=0.6.8", default-features = false, features = ["rust-allocator", "__internal-api"] }
 lock_api = "0.4"
@@ -261,6 +267,7 @@ lz4_flex = "0.14"
 nix = { version = "0.32", features = ["fs", "user", "process", "term", "time", "signal", "ioctl", "socket", "sched", "zerocopy", "dir", "hostname", "net", "poll"] }
 mac_address = "1.2.1"
 mach2 = "0.7.0"
+num-bigint = "0.4"
 malachite-bigint = "0.15.0"
 malachite-q = "0.15.0"
 malachite-base = "0.15.0"
@@ -284,7 +291,7 @@ pem-rfc7468 = "1.0"
 pkcs8 = "0.11"
 proc-macro2 = "1.0.105"
 psm = "0.1"
-pymath = { git = "https://github.com/RustPython/pymath.git", rev = "6992bbfc853707545d0fb4b91931a2f36df89abe", features = ["mul_add", "malachite-bigint", "complex"] }
+pymath = { git = "https://github.com/RustPython/pymath.git", rev = "2e5a45b9c0f75ec3da840c0c6de52c5ad64b5175", features = ["mul_add", "complex"] }
 pyo3 = "0.30"
 quote = "1.0.45"
 radium = "1.1.1"

@@ -58,13 +58,14 @@ impl CompileBag<'_> {
     /// merges them, in the same order.
     fn new_code(&self, code: CodeObject) -> PyCode {
         let mut code = PyCode::new(code, &self.vm.ctx);
-        code.apply_debug_ranges(self.vm);
         code.co_exceptiontable = self.merge_one(code.co_exceptiontable);
         code.co_linetable = self.merge_one(code.co_linetable);
         code.co_names = self.merge_one(code.co_names);
         let consts = self.merge_one(code.code.constants.as_tuple().as_pytuple().clone());
         code.code.constants = bytecode::Constants::new(LiteralTuple(consts));
         code.co_localsplusnames = self.merge_one(code.co_localsplusnames);
+        // _PyCode_New drops columns after assembly and constant-cache merging.
+        code.apply_debug_ranges(self.vm);
         code
     }
 }
@@ -145,4 +146,39 @@ pub(super) fn into_pycode(code: bytecode::CodeObject, vm: &VirtualMachine) -> Py
         const_cache: &const_cache,
     };
     bag.new_code(code.map_bag(bag))
+}
+
+#[cfg(test)]
+#[cfg(feature = "rustpython-compiler")]
+mod tests {
+    use super::*;
+    use crate::{Interpreter, compiler::Mode, vm::Settings};
+
+    #[test]
+    fn no_debug_ranges_compacts_location_tables_after_cache_merge() {
+        let settings = Settings {
+            code_debug_ranges: false,
+            ..Settings::default()
+        };
+        Interpreter::without_stdlib(settings).enter(|vm| {
+            assert!(!vm.compile_opts().debug_ranges);
+            // These nested code objects have different column ranges, but
+            // identical location-table bytes after the columns are removed.
+            let code = vm
+                .compile("f, g = lambda: 1, lambda: 2", Mode::Exec, "<test>")
+                .unwrap();
+            let consts = code.co_consts();
+            let tables: Vec<_> = consts
+                .as_slice()
+                .iter()
+                .filter_map(|item| item.downcast_ref::<PyCode>())
+                .map(|item| &item.co_linetable)
+                .collect();
+            let [first, second] = tables.as_slice() else {
+                panic!("expected two nested code objects");
+            };
+            assert_eq!(first.as_bytes(), second.as_bytes());
+            assert!(!first.is(*second));
+        });
+    }
 }

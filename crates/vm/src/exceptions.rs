@@ -202,7 +202,7 @@ impl VirtualMachine {
             return;
         }
         self.dump_object(exc.as_object());
-        eprintln!("lost sys.stderr");
+        self.write_stderr_fmt(format_args!("lost sys.stderr\n"));
         if let Err(err) = file {
             self.dump_object(err.as_object());
         }
@@ -221,7 +221,7 @@ impl VirtualMachine {
             .is_err()
         {
             self.dump_object(exc.as_object());
-            eprintln!("lost sys.stderr");
+            self.write_stderr_fmt(format_args!("lost sys.stderr\n"));
         }
         let _ = self.call_method(file, "flush", ());
     }
@@ -1733,10 +1733,10 @@ impl ToOSErrorBuilder for std::io::Error {
             }
             self.to_string()
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         let msg =
             crate::host_env::errno::strerror_string(errno).unwrap_or_else(|| self.to_string());
-        #[cfg(not(any(windows, unix)))]
+        #[cfg(not(any(windows, unix, target_os = "wasi")))]
         let msg = self.to_string();
 
         #[allow(unused_mut)]

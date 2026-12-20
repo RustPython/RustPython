@@ -174,8 +174,9 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgContiguousBytesLike, ArgIterable, ArgMemoryBuffer, Either, FsPath,
-            FuncArgs, IntoFuncArgs, OptionalArg, OptionalOption, PySetterValue, PySsize,
+            ArgBytesLike, ArgContiguousBytesLike, ArgIntoBool, ArgIterable, ArgMemoryBuffer,
+            Either, FsPath, FuncArgs, IntoFuncArgs, OptionalArg, OptionalOption, PySetterValue,
+            PySsize,
         },
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
@@ -194,8 +195,8 @@ mod _io {
         sync::atomic::{AtomicBool, Ordering},
     };
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::BigInt;
     use num_traits::ToPrimitive;
+    use rustpython_bigint::BigInt;
     use std::io::{self, Cursor, SeekFrom, prelude::*};
 
     fn validate_whence(whence: i32) -> bool {
@@ -451,10 +452,7 @@ mod _io {
             let pos = self.cursor.position().to_usize()?;
             let avail_slice = self.cursor.get_ref().get(pos..)?;
             // if we don't specify the number of bytes, or it's too big, give the whole rest of the slice
-            let n = bytes.map_or_else(
-                || avail_slice.len(),
-                |n| core::cmp::min(n, avail_slice.len()),
-            );
+            let n = bytes.map_or(avail_slice.len(), |n| core::cmp::min(n, avail_slice.len()));
             let b = avail_slice[..n].to_vec();
             self.cursor.set_position((pos + n) as u64);
             Some(b)
@@ -1892,6 +1890,9 @@ mod _io {
                     "Fatal Python error: _enter_buffered_busy: could not acquire lock for {} at interpreter shutdown, possibly due to daemon threads\n",
                     describe()
                 );
+                #[cfg(native_host_io)]
+                vm.write_stderr_fmt(format_args!("{message}"));
+                #[cfg(not(native_host_io))]
                 let _ = crate::host_env::crt_fd::write_noraise(2, message.as_bytes());
                 crate::host_env::os::abort()
             }
@@ -3738,7 +3739,11 @@ mod _io {
                 if let Newlines::Universal | Newlines::Passthrough = newline {
                     let args = IncrementalNewlineDecoderArgs {
                         decoder,
-                        translate: matches!(newline, Newlines::Universal),
+                        translate: if matches!(newline, Newlines::Universal) {
+                            ArgIntoBool::TRUE
+                        } else {
+                            ArgIntoBool::FALSE
+                        },
                         errors: None,
                     };
                     Some(IncrementalNewlineDecoder::construct_and_init(args, vm)?.into())
@@ -5017,7 +5022,7 @@ mod _io {
         #[pyarg(any)]
         decoder: PyObjectRef,
         #[pyarg(any)]
-        translate: bool,
+        translate: ArgIntoBool,
         // Accepted and ignored. strict is the reported default.
         #[pyarg(any, default, py_default = "'strict'")]
         errors: Option<PyObjectRef>,
@@ -5031,7 +5036,7 @@ mod _io {
                 let mut data = zelf.lock_opt(vm)?;
                 data.replace(IncrementalNewlineDecoderData {
                     decoder: args.decoder,
-                    translate: args.translate,
+                    translate: args.translate.into_bool(),
                     pendingcr: false,
                     seennl: SeenNewline::empty(),
                 })
@@ -5064,16 +5069,17 @@ mod _io {
     impl Py<IncrementalNewlineDecoder> {
         #[pymethod]
         fn decode(&self, args: NewlineDecodeArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let r#final = args.r#final.into_bool();
             let decoder = self.lock(vm)?.decoder.clone();
             let output = if vm.is_none(&decoder) {
                 args.input
             } else {
-                vm.call_method(&decoder, "decode", (args.input, args.r#final))?
+                vm.call_method(&decoder, "decode", (args.input, r#final))?
             };
             let output = check_decoded(output, vm)?;
             // The input subclass remains owned by this scope until after the
             // newline-state guard has been released.
-            let result = self.lock(vm)?.decode(&output, args.r#final, vm);
+            let result = self.lock(vm)?.decode(&output, r#final, vm);
             Ok(result.unwrap_or(output))
         }
 
@@ -5130,8 +5136,8 @@ mod _io {
     struct NewlineDecodeArgs {
         #[pyarg(any)]
         input: PyObjectRef,
-        #[pyarg(any, default)]
-        r#final: bool,
+        #[pyarg(any, default = ArgIntoBool::FALSE)]
+        r#final: ArgIntoBool,
     }
 
     impl IncrementalNewlineDecoderData {
@@ -6675,13 +6681,24 @@ mod _io {
         Ok(())
     }
 }
+#[cfg(all(feature = "host_io", not(native_host_io)))]
+mod fileio_host {
+    pub(super) use rustpython_host_env::crt_fd::ftruncate as truncate;
+    pub(super) use rustpython_host_env::io::{
+        FileMode, inspect_file_target, is_interrupted_error, is_seekable, is_would_block_error,
+        parse_fileio_mode, read_once, reads_without_waiting, seek, seek_to_end,
+        should_forget_fd_after_inspect_error, tell, write_once,
+    };
+}
+
 // FileIO requires host descriptor access, not the full Python OS module.
 #[cfg(feature = "host_io")]
 #[pymodule]
 mod fileio {
     use super::{_io::*, Offset, iobase_finalize};
+    #[cfg(not(native_host_io))]
+    use crate::host_env::crt_fd;
     use crate::host_env::{
-        crt_fd,
         errno::errors::{EBADF, EINTR},
         os::ErrorExt,
     };
@@ -6690,21 +6707,36 @@ mod fileio {
         builtins::{PyUtf8Str, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgMemoryBuffer},
+        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor, Initializer},
     };
 
+    #[cfg(not(native_host_io))]
+    use super::fileio_host as host_io;
+    #[cfg(native_host_io)]
+    use crate::native_host_io::file_ops as host_io;
     use core::sync::atomic::{AtomicBool, Ordering};
     use crossbeam_utils::atomic::AtomicCell;
-    use rustpython_host_env::io as host_io;
+    #[cfg(native_host_io)]
+    type FileHandle<'a> = rustpython_wasi_host::Handle;
+    #[cfg(not(native_host_io))]
+    type FileHandle<'a> = crt_fd::Borrowed<'a>;
+    #[cfg(native_host_io)]
+    type BorrowedFileHandle<'a> = &'a rustpython_wasi_host::Handle;
+    #[cfg(not(native_host_io))]
+    type BorrowedFileHandle<'a> = crt_fd::Borrowed<'a>;
 
     #[pyattr]
     #[pyclass(module = "_io", name, base = _RawIOBase)]
     #[derive(Debug)]
     pub(super) struct FileIO {
         _base: _RawIOBase,
+        #[cfg(not(native_host_io))]
         fd: AtomicCell<i32>,
+        #[cfg(native_host_io)]
+        fd: crate::native_host_io::Descriptor,
+        #[cfg(not(native_host_io))]
         closefd: AtomicCell<bool>,
         mode: AtomicCell<host_io::FileMode>,
         seekable: AtomicCell<Option<bool>>,
@@ -6721,8 +6753,8 @@ mod fileio {
         // The input default is r; the mode property normalizes it to rb.
         #[pyarg(any, default, py_default = "'r'")]
         mode: Option<PyUtf8StrRef>,
-        #[pyarg(any, default = true)]
-        closefd: bool,
+        #[pyarg(any, default = ArgIntoBool::TRUE)]
+        closefd: ArgIntoBool,
         #[pyarg(any, optional)]
         opener: Option<PyObjectRef>,
     }
@@ -6731,7 +6763,11 @@ mod fileio {
         fn default() -> Self {
             Self {
                 _base: Default::default(),
+                #[cfg(not(native_host_io))]
                 fd: AtomicCell::new(-1),
+                #[cfg(native_host_io)]
+                fd: Default::default(),
+                #[cfg(not(native_host_io))]
                 closefd: AtomicCell::new(true),
                 mode: AtomicCell::new(host_io::FileMode::empty()),
                 seekable: AtomicCell::new(None),
@@ -6749,15 +6785,20 @@ mod fileio {
 
         fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
             // Reinitialization detaches the old descriptor before validation or audit.
-            if zelf.closefd.load() {
+            #[cfg(native_host_io)]
+            zelf.internal_close().map_err(|e| e.to_pyexception(vm))?;
+            #[cfg(not(native_host_io))]
+            if zelf.closefd_value() {
                 zelf.internal_close()
                     .map_err(|err| err.to_pyexception(vm))?;
             } else {
-                zelf.fd.store(-1);
+                zelf.forget_fd();
             }
             zelf.known_non_character_device_at_open
                 .store(false, Ordering::Relaxed);
             // TODO: let atomic_flag_works
+            #[cfg(native_host_io)]
+            let owner = vm.state.host_io.clone();
             let name = args.file;
             let arg_fd = super::open_file_descriptor(&name, vm)?;
             // Resolve the path before mode validation, even with a custom opener.
@@ -6779,11 +6820,17 @@ mod fileio {
             vm.audit("open", || (name.clone(), mode_str, flags))?;
 
             let fd = if let Some(fd) = arg_fd {
-                zelf.closefd.store(args.closefd);
-                fd
+                #[cfg(not(native_host_io))]
+                {
+                    zelf.closefd.store(args.closefd.into_bool());
+                    fd
+                }
+                #[cfg(native_host_io)]
+                owner.descriptor_key(fd).map_err(|e| e.to_pyexception(vm))?
             } else {
+                #[cfg(not(native_host_io))]
                 zelf.closefd.store(true);
-                if !args.closefd {
+                if !args.closefd.into_bool() {
                     return Err(vm.new_value_error("Cannot use closefd=False with file name"));
                 }
 
@@ -6796,16 +6843,27 @@ mod fileio {
                     if fd < 0 {
                         return Err(vm.new_value_error(format!("opener returned {fd}")));
                     }
-                    fd
+                    #[cfg(not(native_host_io))]
+                    let result = fd;
+                    #[cfg(native_host_io)]
+                    let result = owner.descriptor_key(fd).map_err(|e| e.to_pyexception(vm))?;
+                    result
                 } else {
                     let path = path.take().expect("a filename was resolved above");
-                    #[cfg(not(windows))]
+                    #[cfg(any(not(windows), native_host_io))]
                     let raw_path = path.into_cstring(vm)?;
-                    #[cfg(windows)]
+                    #[cfg(all(windows, not(native_host_io)))]
                     let raw_path = path.to_wide_cstring(vm)?;
                     loop {
-                        match vm.allow_threads(|| host_io::open_path(&raw_path, flags, 0o666)) {
-                            Ok(fd) => break fd.into_raw(),
+                        #[cfg(not(native_host_io))]
+                        let opened = vm.allow_threads(|| {
+                            rustpython_host_env::io::open_path(&raw_path, flags, 0o666)
+                                .map(|fd| fd.into_raw())
+                        });
+                        #[cfg(native_host_io)]
+                        let opened = vm.allow_threads(|| owner.open_path(&raw_path, flags));
+                        match opened {
+                            Ok(fd) => break fd,
                             Err(e) if e.posix_errno() == EINTR => vm.check_signals()?,
                             Err(e) => {
                                 return Err(e
@@ -6818,10 +6876,23 @@ mod fileio {
                 }
             };
             let fd_is_own = arg_fd.is_none();
+            #[cfg(not(native_host_io))]
             zelf.fd.store(fd);
-            let fd = unsafe { crt_fd::Borrowed::borrow_raw(fd) };
+            #[cfg(native_host_io)]
+            zelf.fd
+                .bind(owner, fd, args.closefd.into_bool())
+                .map_err(|e| e.to_pyexception(vm))?;
+            let fd = match zelf.get_fd(vm) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    zelf.forget_fd();
+                    return Err(error);
+                }
+            };
             // TODO: _Py_set_inheritable
 
+            #[cfg(native_host_io)]
+            let fd = &fd;
             match host_io::inspect_file_target(fd) {
                 Ok(info) => {
                     zelf.known_non_character_device_at_open
@@ -6831,7 +6902,7 @@ mod fileio {
                 }
                 Err(err) => {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
-                        zelf.fd.store(-1);
+                        zelf.forget_fd();
                     }
                     if err.posix_errno() == EBADF {
                         return Err(err.to_pyexception(vm));
@@ -6844,12 +6915,12 @@ mod fileio {
                 }
             }
 
-            #[cfg(windows)]
+            #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
             if let Err(e) = zelf.as_object().set_attr("name", name, vm) {
                 // If fd was passed by user, don't close it on error
                 if !fd_is_own {
-                    zelf.fd.store(-1);
+                    zelf.forget_fd();
                 }
                 return Err(e);
             }
@@ -6872,7 +6943,11 @@ mod fileio {
             }
             let name_repr = repr_file_obj_name(zelf.as_object(), vm)?;
             let mode = zelf.mode();
-            let closefd = if zelf.closefd.load() { "True" } else { "False" };
+            let closefd = if zelf.closefd_value() {
+                "True"
+            } else {
+                "False"
+            };
             let repr = if let Some(name_repr) = name_repr {
                 format!("<{type_name} name={name_repr} mode='{mode}' closefd={closefd}>")
             } else {
@@ -6883,10 +6958,31 @@ mod fileio {
     }
 
     impl FileIO {
+        fn closefd_value(&self) -> bool {
+            #[cfg(native_host_io)]
+            {
+                self.fd.closefd()
+            }
+            #[cfg(not(native_host_io))]
+            {
+                self.closefd.load()
+            }
+        }
+        fn forget_fd(&self) {
+            #[cfg(native_host_io)]
+            self.fd.forget();
+            #[cfg(not(native_host_io))]
+            self.fd.store(-1);
+        }
+        #[cfg(native_host_io)]
+        fn internal_close(&self) -> std::io::Result<()> {
+            self.fd.close()
+        }
+        #[cfg(not(native_host_io))]
         fn internal_close(&self) -> std::io::Result<()> {
             let fd = self.fd.swap(-1);
             if fd >= 0 {
-                host_io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })?;
+                rustpython_host_env::io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })?;
             }
             Ok(())
         }
@@ -6900,14 +6996,20 @@ mod fileio {
             }
         }
 
-        fn get_fd(&self, vm: &VirtualMachine) -> PyResult<crt_fd::Borrowed<'_>> {
+        #[cfg(native_host_io)]
+        fn get_fd(&self, vm: &VirtualMachine) -> PyResult<FileHandle<'_>> {
+            self.fileno(vm)?;
+            self.fd.pin().map_err(|e| e.to_pyexception(vm))
+        }
+        #[cfg(not(native_host_io))]
+        fn get_fd(&self, vm: &VirtualMachine) -> PyResult<FileHandle<'_>> {
             self.fileno(vm)
                 .map(|fd| unsafe { crt_fd::Borrowed::borrow_raw(fd) })
         }
 
         /// One `read()` into `buf`, retried on EINTR (PEP 475). `None` on EAGAIN.
         fn read_once_into(
-            handle: crt_fd::Borrowed<'_>,
+            handle: BorrowedFileHandle<'_>,
             buf: &mut [u8],
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
@@ -6949,7 +7051,7 @@ mod fileio {
 
         #[pygetset]
         fn closefd(&self) -> bool {
-            self.closefd.load()
+            self.closefd_value()
         }
 
         #[pygetset]
@@ -6996,6 +7098,8 @@ mod fileio {
                 ));
             }
             let handle = zelf.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let handle = &handle;
             let bytes = if let Some(read_byte) = read_byte.to_usize() {
                 let mut bytes = vm.new_zeroed_bytes(read_byte)?;
                 // Loop on EINTR (PEP 475)
@@ -7064,6 +7168,8 @@ mod fileio {
             }
 
             let handle = zelf.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let handle = &handle;
 
             if host_io::reads_without_waiting(handle) {
                 // The read answers from the file itself, so it returns without
@@ -7099,6 +7205,8 @@ mod fileio {
             }
 
             let handle = zelf.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let handle = &handle;
 
             // A pipe, socket or terminal takes the bytes only when the other
             // end makes room, which may be never; see readinto above for what
@@ -7126,8 +7234,9 @@ mod fileio {
         #[pymethod]
         fn close(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
             let res = iobase_close(zelf.as_object(), vm);
-            if !zelf.closefd.load() {
-                zelf.fd.store(-1);
+            #[cfg(not(native_host_io))]
+            if !zelf.closefd_value() {
+                zelf.forget_fd();
                 return res;
             }
             let flush_exc = res.err();
@@ -7151,6 +7260,8 @@ mod fileio {
         #[pymethod]
         fn seekable(&self, vm: &VirtualMachine) -> PyResult<bool> {
             let fd = self.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let fd = &fd;
             Ok(self.seekable.load().unwrap_or_else(|| {
                 let seekable = host_io::is_seekable(fd);
                 self.seekable.store(Some(seekable));
@@ -7162,6 +7273,8 @@ mod fileio {
         fn seek(&self, pos: PyObjectRef, whence: HowArg, vm: &VirtualMachine) -> PyResult<Offset> {
             let how = whence.whence;
             let fd = self.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let fd = &fd;
             let offset = get_offset(&pos, vm)?;
 
             host_io::seek(fd, offset, how).map_err(|e| e.into_pyexception(vm))
@@ -7170,38 +7283,58 @@ mod fileio {
         #[pymethod]
         fn tell(&self, vm: &VirtualMachine) -> PyResult<Offset> {
             let fd = self.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let fd = &fd;
             host_io::tell(fd).map_err(|e| e.into_pyexception(vm))
         }
 
         #[pymethod]
         fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult<Offset> {
             let fd = self.get_fd(vm)?;
+            #[cfg(native_host_io)]
+            let fd = &fd;
             let len = match len.size {
                 Some(l) => get_offset(&l, vm)?,
                 None => host_io::tell(fd).map_err(|e| e.into_pyexception(vm))?,
             };
-            crt_fd::ftruncate(fd, len).map_err(|e| e.into_pyexception(vm))?;
+            host_io::truncate(fd, len).map_err(|e| e.into_pyexception(vm))?;
             Ok(len)
         }
 
         #[pymethod]
         fn isatty(&self, vm: &VirtualMachine) -> PyResult<bool> {
             let fd = self.fileno(vm)?;
-            Ok(host_io::isatty(fd))
+            #[cfg(native_host_io)]
+            {
+                let _ = fd;
+                self.fd.pin().map_err(|e| e.to_pyexception(vm))?;
+                Ok(false)
+            }
+            #[cfg(not(native_host_io))]
+            {
+                Ok(rustpython_host_env::io::isatty(fd))
+            }
         }
 
         // Only open() can rely on the stat taken during initialization.
         // The public isatty() must still query the current descriptor.
         #[pymethod]
         pub(super) fn _isatty_open_only(&self, vm: &VirtualMachine) -> PyResult<bool> {
-            let fd = self.fileno(vm)?;
-            if self
-                .known_non_character_device_at_open
-                .load(Ordering::Relaxed)
+            #[cfg(native_host_io)]
             {
-                Ok(false)
-            } else {
-                Ok(host_io::isatty(fd))
+                self.isatty(vm)
+            }
+            #[cfg(not(native_host_io))]
+            {
+                let fd = self.fileno(vm)?;
+                if self
+                    .known_non_character_device_at_open
+                    .load(Ordering::Relaxed)
+                {
+                    Ok(false)
+                } else {
+                    Ok(rustpython_host_env::io::isatty(fd))
+                }
             }
         }
 
@@ -7220,7 +7353,7 @@ mod fileio {
     impl FileIO {
         /// Issue ResourceWarning if fd is still open and closefd is true.
         fn dealloc_warn(zelf: &Py<Self>, source: &PyObject, vm: &VirtualMachine) {
-            if zelf.fd.load() >= 0 && zelf.closefd.load() {
+            if zelf.fd.load() >= 0 && zelf.closefd_value() {
                 crate::warn::warn_unclosed_resource("file", source, zelf.as_object(), vm);
             }
         }

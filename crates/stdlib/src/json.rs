@@ -15,7 +15,7 @@ mod _json {
     };
     use core::cell::RefCell;
     use core::str::FromStr;
-    use malachite_bigint::BigInt;
+    use rustpython_bigint::BigInt;
     use rustpython_common::{
         json,
         wtf8::{Wtf8, Wtf8Buf},
@@ -204,10 +204,8 @@ mod _json {
             // RFC 8259 defines JSON numbers in ASCII syntax, including digits,
             // '-', '.', 'e'/'E', and an optional exponent sign, so byte iteration
             // is equivalent to char iteration here.
-            let mut i = 0;
-            if bytes.get(i) == Some(&b'-') {
-                i += 1;
-            }
+            let sign_len = usize::from(bytes.first() == Some(&b'-'));
+            let mut i = sign_len;
             match bytes.get(i) {
                 Some(b'0') => i += 1,
                 Some(b'1'..=b'9') => {
@@ -255,7 +253,10 @@ mod _json {
             } else if let Some(ref parse_int) = self.parse_int {
                 parse_int.call((buf,), vm)
             } else {
-                Ok(vm.new_pyobj(BigInt::from_str(buf).unwrap()))
+                // CPython's default scanner delegates to PyLong_FromString.
+                // Reuse its limit with the digit count already found above.
+                PyInt::check_str_digit_limit(i - sign_len, vm)
+                    .map(|()| vm.new_pyobj(BigInt::from_str(buf).unwrap()))
             };
             Some((ret, buf.len()))
         }

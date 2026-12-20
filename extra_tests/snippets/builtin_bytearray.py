@@ -31,6 +31,16 @@ assert (
 )
 with assert_raises(TypeError):
     bytearray("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytearray(IndexStr("bla"))
+assert bytearray(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytearray("bla", encoding=b"jilj")
 with assert_raises(ValueError):
@@ -146,9 +156,13 @@ assert d[8:1:-2] == bytearray(b"igec")
 
 assert bytearray(b"1a23").isalnum()
 assert not bytearray(b"1%a23").isalnum()
+assert not bytearray(b"\xea").isalnum()
+assert not bytearray(b"a\xb2").isalnum()
 
 assert bytearray(b"abc").isalpha()
 assert not bytearray(b"abc1").isalpha()
+assert not bytearray(b"\xb5").isalpha()
+assert not bytearray(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytearray(b'xyz').isascii()
@@ -452,12 +466,21 @@ assert bytearray(b"hjhtuyfjtyhuhjuyj").translate(None, delete=b"ht") == bytearra
 
 
 # strip lstrip rstrip
+b = bytearray(b"abc")
+assert b.lstrip() is not b
+assert b.rstrip() is not b
+assert type(B(b"abc").lstrip()) is bytearray
+assert type(B(b"abc").rstrip()) is bytearray
 assert bytearray(b" \n  spacious \n  ").strip() == bytearray(b"spacious")
 assert bytearray(b"www.example.com").strip(b"cmowz.") == bytearray(b"example")
 assert bytearray(b" \n  spacious   ").lstrip() == bytearray(b"spacious   ")
 assert bytearray(b"www.example.com").lstrip(b"cmowz.") == bytearray(b"example.com")
 assert bytearray(b"   spacious \n  ").rstrip() == bytearray(b"   spacious")
 assert bytearray(b"mississippi").rstrip(b"ipz") == bytearray(b"mississ")
+assert bytearray(b"\xc3a").strip(b"\xfd") == bytearray(b"\xc3a")
+assert bytearray(b"\xc3\xa9a").lstrip(b"\xc3") == bytearray(b"\xa9a")
+assert bytearray(b"a\xff").rstrip(b"\xfd") == bytearray(b"a\xff")
+assert bytearray(b"\xc2\xa0x\xc2\xa0").strip() == bytearray(b"\xc2\xa0x\xc2\xa0")
 
 
 # split
@@ -742,6 +765,9 @@ assert bytearray(b"ab c\n\nde fg\rkl\r\n").splitlines(keepends=True) == [
 ]
 assert bytearray(b"").splitlines() == []
 assert bytearray(b"One line\n").splitlines() == [b"One line"]
+assert bytearray(b"a\nb").splitlines(None) == [b"a", b"b"]
+assert bytearray(b"a\nb").splitlines("x") == [b"a\n", b"b"]
+assert bytearray(b"a\nb").splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 

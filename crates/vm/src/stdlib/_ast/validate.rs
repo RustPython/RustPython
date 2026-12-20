@@ -297,6 +297,7 @@ fn validate_pattern(vm: &VirtualMachine, pattern: &ast::Pattern, star_ok: bool) 
                         | ast::Expr::NoneLiteral(_)
                         | ast::Expr::Constant(ast::ExprConstant {
                             value: ast::ConstantValue::Boolean(_) | ast::ConstantValue::None,
+                            invalid_type: None,
                             ..
                         })
                 ) {

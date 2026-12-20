@@ -27,8 +27,8 @@ use core::{
     ops::Deref,
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
-use malachite_bigint::BigInt;
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
 use rustpython_common::wtf8::Wtf8Buf;
 use rustpython_compiler_core::{OneIndexed, bytecode::CodeUnits, bytecode::PyCodeLocationInfoKind};
 
@@ -775,6 +775,10 @@ impl PyCode {
         {
             self.code.linetable = linetable;
             self.co_linetable = vm.ctx.new_bytes(self.code.linetable.to_vec());
+            for (start, end) in &mut self.code.locations {
+                start.character_offset = OneIndexed::MIN;
+                *end = *start;
+            }
         }
     }
 

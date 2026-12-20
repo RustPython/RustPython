@@ -31,3 +31,31 @@ assert c2.co_name == "f", c2.co_name
 # assert c2.co_nlocals == 4, c2.co_nlocals #
 # assert c2.co_stacksize == 2, 'co_stacksize',
 # assert c2.co_varnames == ('x', 'y', 'power', 'z'), c2.co_varnames
+
+
+def check_displayhook_ignores_module_fallback():
+    import sys
+    from unittest.mock import patch
+
+    from testutils import assert_raises
+
+    requested = []
+
+    def fallback(name):
+        requested.append(name)
+        return lambda value: None
+
+    code = compile("42", "<displayhook>", "single")
+    with patch.object(sys, "__getattr__", fallback, create=True):
+        saved = sys.displayhook
+        try:
+            del sys.displayhook
+            with assert_raises(RuntimeError) as caught:
+                eval(code)
+            assert str(caught.exception) == "lost sys.displayhook"
+            assert not requested
+        finally:
+            sys.displayhook = saved
+
+
+check_displayhook_ignores_module_fallback()

@@ -11,6 +11,16 @@ assert b"bla"
 assert bytes("bla", "utf8") == bytes("bla", encoding="utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytes(IndexStr("bla"))
+assert bytes(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla", encoding=b"jilj")
 with assert_raises(ValueError):
@@ -74,6 +84,36 @@ assert b"foobar".__gt__(2) == NotImplemented
 assert b"foobar".__ge__(2) == NotImplemented
 assert b"foobar".__lt__(2) == NotImplemented
 assert b"foobar".__le__(2) == NotImplemented
+assert bytes.__eq__(b"a", bytearray(b"a")) is NotImplemented
+assert bytes.__lt__(b"a", bytearray(b"b")) is NotImplemented
+assert bytes.__ne__(b"a", memoryview(b"b")) is NotImplemented
+assert bytes.__ge__(b"a", memoryview(b"b")) is NotImplemented
+
+
+class CompareByteArray(bytearray):
+    def __eq__(self, other):
+        return "CompareByteArray.__eq__"
+
+
+assert (b"a" == CompareByteArray(b"a")) == "CompareByteArray.__eq__"
+assert b"a" == memoryview(b"a")
+with assert_raises(TypeError):
+    b"a" >= memoryview(b"b")
+
+
+class OtherBufferBytes(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+class BadBufferBytes(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+assert bytes.__eq__(b"a", OtherBufferBytes(b"a")) is True
+assert bytes.__lt__(b"a", OtherBufferBytes(b"a")) is False
+assert bytes.__eq__(b"a", BadBufferBytes(b"a")) is True
 
 # hash
 hash(a) == hash(b"abcd")
@@ -84,6 +124,28 @@ assert list(bytes(3)) == [0, 0, 0]
 
 # add
 assert a + b == b"abcdab"
+
+
+class AddBadBuffer(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+class AddOtherBuffer(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+with assert_raises(TypeError) as cm:
+    bytes.__add__(AddBadBuffer(b"a"), b"b")
+assert str(cm.exception) == "can't concat bytes to AddBadBuffer"
+with assert_raises(TypeError) as cm:
+    b"a" + AddBadBuffer(b"b")
+assert str(cm.exception) == "can't concat AddBadBuffer to bytes"
+assert bytes.__add__(AddOtherBuffer(b"a"), b"b") == b"zzb"
+with assert_raises(TypeError) as cm:
+    b"a" + 1
+assert str(cm.exception) == "can't concat int to bytes"
 
 # contains
 assert b"ab" in b"abcd"
@@ -113,9 +175,13 @@ assert d[8:1:-2] == b"igec"
 
 assert bytes(b"1a23").isalnum()
 assert not bytes(b"1%a23").isalnum()
+assert not bytes(b"\xea").isalnum()
+assert not bytes(b"a\xb2").isalnum()
 
 assert bytes(b"abc").isalpha()
 assert not bytes(b"abc1").isalpha()
+assert not bytes(b"\xb5").isalpha()
+assert not bytes(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytes(b'xyz').isascii()
@@ -465,6 +531,12 @@ assert b" \n  spacious   ".lstrip() == b"spacious   "
 assert b"www.example.com".lstrip(b"cmowz.") == b"example.com"
 assert b"   spacious \n  ".rstrip() == b"   spacious"
 assert b"mississippi".rstrip(b"ipz") == b"mississ"
+assert b"\xc3a".strip(b"\xfd") == b"\xc3a"
+assert b"\xc3\xa9a".lstrip(b"\xc3") == b"\xa9a"
+assert b"a\xff".rstrip(b"\xfd") == b"a\xff"
+assert b"\xc2\xa0x\xc2\xa0".strip() == b"\xc2\xa0x\xc2\xa0"
+assert b"\x85x".lstrip() == b"\x85x"
+assert b"x\x1c".rstrip() == b"x\x1c"
 
 
 # split
@@ -687,6 +759,9 @@ assert b"ab c\n\nde fg\rkl\r\n".splitlines(keepends=True) == [
 ]
 assert b"".splitlines() == []
 assert b"One line\n".splitlines() == [b"One line"]
+assert b"a\nb".splitlines(None) == [b"a", b"b"]
+assert b"a\nb".splitlines("x") == [b"a\n", b"b"]
+assert b"a\nb".splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 
@@ -962,3 +1037,11 @@ for bytes_type in (bytes, NewArgsBytes):
     newargs = bytes_type(b"a\x00b").__getnewargs__()
     assert newargs == (b"a\x00b",)
     assert type(newargs[0]) is bytes
+
+assert "__reduce__" not in bytes.__dict__
+assert "__reduce_ex__" not in bytes.__dict__
+with assert_raises(TypeError):
+    object.__reduce_ex__(b"x", 0)
+with assert_raises(TypeError):
+    b"x".__reduce_ex__(1)
+assert b"x".__reduce_ex__(2)[1] == (bytes, b"x")

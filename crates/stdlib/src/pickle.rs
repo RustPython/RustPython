@@ -22,8 +22,8 @@ mod _pickle {
     };
     use alloc::collections::TryReserveError;
     use core::sync::atomic::{AtomicI32, Ordering};
-    use malachite_bigint::BigInt;
     use num_traits::{ToPrimitive, Zero};
+    use rustpython_bigint::BigInt;
     use std::collections::HashMap;
 
     // The highest protocol number `_pickle` knows how to read.

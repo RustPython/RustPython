@@ -51,7 +51,7 @@ itertools = { workspace = true }
 indexmap = { workspace = true }
 libc = { workspace = true }
 num-complex = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true, features = ["pymath"] }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }

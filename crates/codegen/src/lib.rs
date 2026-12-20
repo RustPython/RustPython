@@ -182,6 +182,29 @@ pub fn string_literal_value(source_file: &SourceFile, string: &ast::StringLitera
     }
 }
 
+/// The prefix used for CPython's AST Constant.kind metadata.
+#[must_use]
+pub fn string_literal_ast_prefix(
+    source_file: &SourceFile,
+    string: &ast::StringLiteral,
+) -> ast::str_prefix::StringLiteralPrefix {
+    use ast::str_prefix::StringLiteralPrefix;
+    let prefix = string.flags.prefix();
+    // CPython's _PyPegen_constant_from_string checks the token's first byte
+    // for lowercase 'u'. Ruff intentionally normalizes both spellings.
+    if prefix == StringLiteralPrefix::Unicode
+        && source_file
+            .source_text()
+            .as_bytes()
+            .get(usize::from(string.range.start()))
+            != Some(&b'u')
+    {
+        StringLiteralPrefix::Empty
+    } else {
+        prefix
+    }
+}
+
 /// The value of one of the literals a string literal is written as.
 #[must_use]
 pub fn string_literal_part_value(source_file: &SourceFile, string: &ast::StringLiteral) -> Wtf8Buf {

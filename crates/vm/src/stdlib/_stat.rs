@@ -7,8 +7,8 @@ mod _stat {
     #[cfg(windows)]
     use rustpython_host_env::nt as host_nt;
 
-    use malachite_bigint::Sign;
     use num_traits::ToPrimitive;
+    use rustpython_bigint::Sign;
 
     use crate::{PyObjectRef, PyResult, VirtualMachine, convert::TryFromObject};
 

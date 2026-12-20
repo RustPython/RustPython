@@ -1,5 +1,5 @@
-use malachite_bigint::Sign;
 use num_traits::ToPrimitive;
+use rustpython_bigint::Sign;
 
 use crate::{
     Py, VirtualMachine,

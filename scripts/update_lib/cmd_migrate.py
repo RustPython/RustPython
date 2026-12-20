@@ -6,6 +6,7 @@ Usage:
     python scripts/update_lib migrate cpython/Lib/test/test_foo.py
     python scripts/update_lib migrate cpython/Lib/test/test_foo.py --patches remaining.json
     python scripts/update_lib migrate cpython/Lib/example.py --new-file-adaptations new.json
+    python scripts/update_lib migrate cpython/Lib/example.py --existing-file-adaptations existing.json
 
 Remaining metadata names the exact repository-relative target and its existing
 decorator patches. Optional "retire_conditional" entries name a "class", a
@@ -19,6 +20,10 @@ this explicit selection; an empty object retires all their guards. Canonical
 expected output is never copied from the old file. Optional "blocks" lists
 [canonical, local] source pairs to preserve exact existing changes.
 Both fragments must match uniquely; no module-specific defaults are inferred.
+Preserve explicit RustPython doctest SKIP prompts with reviewed blocks, or
+retire them by listing each exact local two-prompt block in
+"retire_doctest_skips". List each occurrence of an identical block; partial retirement of identical
+blocks is ambiguous and is rejected.
 Non-marker adaptations require reviewed blocks on each migration, for example
 {"target": "Lib/example.py", "patches": {}, "blocks": [["old = 1", "old = 2"]]}.
 Use a host Python that parses the source version (Python 3.15 for 3.15 syntax),
@@ -29,7 +34,12 @@ For a new destination only, --new-file-adaptations accepts exactly "target",
 fragment must occur uniquely, and fragments must not overlap. Only top-level
 imports and existing binding values may change; all class/function bodies are
 preserved. These adaptations still require review: preserving their AST does
-not prove behavioral equivalence. Existing destinations are never overwritten.
+not prove behavioral equivalence. The new-file mode never overwrites existing destinations.
+Use --existing-file-adaptations to edit the current local text instead, with
+the same metadata plus an exact "target_sha256". Its blocks refer to the
+current local text. It also permits string values in module-level dictionary updates, including
+conditional updates; the conditions, targets, and dictionary keys are preserved.
+This mode does not copy upstream source or remove existing adaptations.
 
 Ordinary migration will:
     1. Extract patches from Lib/test/test_foo.py (if exists)
@@ -42,9 +52,11 @@ import ast
 import collections
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import sys
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
@@ -60,14 +72,17 @@ def migrate_new_file(src_path: pathlib.Path, document: dict) -> None:
     Import and binding values still require review: AST preservation alone does
     not establish behavioral equivalence of the adapted module.
     """
-    if not isinstance(document, dict) or set(document) != {
-        "target",
-        "source_sha256",
-        "blocks",
-    }:
-        raise ValueError(
-            "New-file adaptations require target, source_sha256 and blocks"
-        )
+    _migrate_file_adaptations(src_path, document, existing=False)
+
+
+def _migrate_file_adaptations(
+    src_path: pathlib.Path, document: dict, *, existing: bool
+) -> None:
+    fields = {"target", "source_sha256", "blocks"}
+    if existing:
+        fields.add("target_sha256")
+    if not isinstance(document, dict) or set(document) != fields:
+        raise ValueError("File adaptations require " + ", ".join(sorted(fields)))
     target_name = document["target"]
     if not isinstance(target_name, str) or "\\" in target_name:
         raise ValueError("Expected a repository-relative Lib Python file")
@@ -80,21 +95,28 @@ def migrate_new_file(src_path: pathlib.Path, document: dict) -> None:
         or relative.as_posix() != target_name
         or relative != parse_lib_path(src_path)
     ):
-        raise ValueError("New-file adaptation target does not match canonical Lib path")
+        raise ValueError("Adaptation target does not match canonical Lib path")
     repository = pathlib.Path(__file__).resolve().parents[2]
     target = repository / relative
     if any(
         (repository / parent).is_symlink() for parent in (relative, *relative.parents)
     ):
-        raise ValueError("New-file destination must not contain symlinks")
-    if target.exists():
+        raise ValueError("Adaptation destination must not contain symlinks")
+    if existing:
+        if not target.is_file():
+            raise ValueError("Existing-file adaptation requires a regular target")
+    elif target.exists():
         raise ValueError("New-file adaptation destination already exists")
     if not src_path.is_file() or src_path.is_symlink():
-        raise ValueError("New-file source must be a regular canonical file")
+        raise ValueError("Adaptation source must be a regular canonical file")
     raw = src_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != document["source_sha256"]:
-        raise ValueError("New-file canonical source hash mismatch")
-    canonical = raw.decode("utf-8")
+        raise ValueError("Canonical source hash mismatch")
+    if existing:
+        raw = target.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != document["target_sha256"]:
+            raise ValueError("Existing-file adaptation target hash mismatch")
+    original = raw.decode("utf-8")
     blocks = document["blocks"]
     if (
         not isinstance(blocks, list)
@@ -106,22 +128,44 @@ def migrate_new_file(src_path: pathlib.Path, document: dict) -> None:
             for pair in blocks
         )
     ):
-        raise ValueError("New-file blocks must be nonempty canonical/local pairs")
+        raise ValueError("Adaptation blocks must be nonempty source/replacement pairs")
     edits = []
     for old, new in blocks:
-        start = canonical.find(old)
-        if start < 0 or canonical.find(old, start + 1) >= 0:
-            raise ValueError("Missing or ambiguous new-file canonical fragment")
+        start = original.find(old)
+        if start < 0 or original.find(old, start + 1) >= 0:
+            raise ValueError("Missing or ambiguous adaptation fragment")
         edits.append((start, start + len(old), new))
     edits.sort()
     if any(left[1] > right[0] for left, right in zip(edits, edits[1:])):
-        raise ValueError("Overlapping new-file adaptation fragments")
-    adapted = canonical
+        raise ValueError("Overlapping adaptation fragments")
+    adapted = original
     for start, end, new in reversed(edits):
         adapted = adapted[:start] + new + adapted[end:]
 
+    def mask_dict_string_values(node):
+        for i, value in enumerate(node.values):
+            if isinstance(value, ast.Dict):
+                mask_dict_string_values(value)
+            elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+                node.values[i] = ast.Constant(value="")
+
+    def mask_dict_updates(body):
+        for statement in body:
+            if isinstance(statement, ast.If):
+                mask_dict_updates(statement.body)
+                mask_dict_updates(statement.orelse)
+            elif (
+                isinstance(statement, ast.AugAssign)
+                and isinstance(statement.op, ast.BitOr)
+                and isinstance(statement.target, ast.Name)
+                and isinstance(statement.value, ast.Dict)
+            ):
+                mask_dict_string_values(statement.value)
+
     def protected_structure(text):
         tree = ast.parse(text)
+        if existing:
+            mask_dict_updates(tree.body)
         protected = []
         for node in tree.body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -134,12 +178,25 @@ def migrate_new_file(src_path: pathlib.Path, document: dict) -> None:
         return protected
 
     try:
-        if protected_structure(canonical) != protected_structure(adapted):
-            raise ValueError(
-                "New-file adaptations may change only imports and bindings"
-            )
+        if protected_structure(original) != protected_structure(adapted):
+            raise ValueError("Adaptations may change only imports and bindings")
     except SyntaxError as error:
-        raise ValueError("Invalid Python in new-file adaptation") from error
+        raise ValueError("Invalid Python in file adaptation") from error
+    if existing:
+        # Keep the original file intact if validation or writing fails.
+        mode = target.stat().st_mode
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
+            replacement = pathlib.Path(output.name)
+            try:
+                output.write(adapted.encode("utf-8"))
+                output.close()
+                replacement.chmod(mode)
+                if target.is_symlink() or target.read_bytes() != raw:
+                    raise ValueError("Adaptation target changed while preparing edits")
+                os.replace(replacement, target)
+            finally:
+                replacement.unlink(missing_ok=True)
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         with target.open("xb") as output:
@@ -171,7 +228,11 @@ def patch_single_content(
         The patched content, or None for an unchanged negative-syntax fixture.
     """
     from update_lib import apply_patches, extract_patches
-    from update_lib.patch_spec import apply_doctest_metadata, extract_doctest_guards
+    from update_lib.patch_spec import (
+        apply_doctest_metadata,
+        extract_doctest_guards,
+        local_doctest_skip_prompts,
+    )
 
     # Extract patches from existing file (if exists)
     if lib_path.exists():
@@ -188,6 +249,8 @@ def patch_single_content(
                 return None
             raise
     else:
+        if patches_document and patches_document.get("retire_doctest_skips"):
+            raise ValueError("Doctest SKIP retirements require an existing Lib file")
         patches = {}
 
     repository = pathlib.Path(__file__).resolve().parents[2]
@@ -232,6 +295,29 @@ def patch_single_content(
             )
         if selection is not None:
             src_content = apply_doctest_metadata(old_content, src_content, selection)
+        old_skips = local_doctest_skip_prompts(old_content)
+        new_skips = local_doctest_skip_prompts(src_content)
+        retire = (
+            patches_document.get("retire_doctest_skips", []) if patches_document else []
+        )
+        if not isinstance(retire, list) or any(
+            not isinstance(prompt, str) for prompt in retire
+        ):
+            raise ValueError("Doctest SKIP retirements must list exact local prompts")
+        retired = collections.Counter(retire)
+        if any(old_skips[prompt] != count for prompt, count in retired.items()):
+            raise ValueError(
+                "Doctest SKIP retirement must account for all matching existing prompts"
+            )
+        if retired - (old_skips - new_skips):
+            raise ValueError(
+                "Doctest SKIP retirement did not remove all listed prompts"
+            )
+        if old_skips - new_skips - retired:
+            raise ValueError(
+                "Existing RustPython doctest SKIP prompts require reviewed blocks "
+                "or explicit retirement"
+            )
     if not src_content and not patches:
         return src_content
     try:
@@ -541,24 +627,34 @@ def main(argv: list[str] | None = None) -> int:
         type=pathlib.Path,
         help="Single-file target, remaining decorator patches, and optional doctests JSON",
     )
-    parser.add_argument(
+    adaptation = parser.add_mutually_exclusive_group()
+    adaptation.add_argument(
         "--new-file-adaptations",
         type=pathlib.Path,
         help="Opt-in exact source hash and import/binding blocks for a new Lib file",
     )
+    adaptation.add_argument(
+        "--existing-file-adaptations",
+        type=pathlib.Path,
+        help="Opt-in exact source and target hashes and local import/binding blocks",
+    )
     args = parser.parse_args(argv)
 
     try:
-        if args.new_file_adaptations is not None:
+        adaptations = args.new_file_adaptations or args.existing_file_adaptations
+        if adaptations is not None:
             if (
                 args.path.is_dir()
                 or args.legacy_map is not None
                 or args.patches is not None
             ):
-                raise ValueError("--new-file-adaptations requires a single new file")
-            migrate_new_file(
+                raise ValueError(
+                    "File adaptations require a single file without other options"
+                )
+            _migrate_file_adaptations(
                 args.path,
-                json.loads(args.new_file_adaptations.read_text(encoding="utf-8")),
+                json.loads(adaptations.read_text(encoding="utf-8")),
+                existing=args.existing_file_adaptations is not None,
             )
             return 0
         if args.patches is not None and (

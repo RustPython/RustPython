@@ -108,6 +108,68 @@ class TestNewFileAdaptations(unittest.TestCase):
                 )
             self.assertEqual(target.read_bytes(), previous)
 
+    def test_existing_file_adaptation_preserves_local_code(self):
+        with self.files() as (source, target, document):
+            target.parent.mkdir(parents=True)
+            local = (
+                self.canonical.replace("assert api() == 1", "assert api() == 3")
+                + "\n# Local note\n"
+            )
+            target.write_text(local, encoding="utf-8")
+            document["target_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+            metadata = source.with_name("adapters.json")
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            self.assertEqual(main(args), 0)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                local.replace(*document["blocks"][0]),
+            )
+            previous = target.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)  # stale reviewed target
+            self.assertEqual(target.read_bytes(), previous)
+
+    def test_existing_file_adaptation_preserves_conditional_dictionary_structure(self):
+        with self.files() as (source, target, document):
+            target.parent.mkdir(parents=True)
+            local = "config = {}\nif enabled:\n    config |= {'key': 'before'}\n"
+            target.write_text(local, encoding="utf-8")
+            document["target_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+            metadata = source.with_name("adapters.json")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            for block in (
+                ["enabled", "other"],
+                ["'key'", "'other'"],
+                ["'before'", "call()"],
+            ):
+                document["blocks"] = [block]
+                metadata.write_text(json.dumps(document), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(args), 1)
+                self.assertEqual(target.read_text(encoding="utf-8"), local)
+            document["blocks"] = [["'before'", "'after'"]]
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(main(args), 0)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"), local.replace("before", "after")
+            )
+
+    def test_existing_file_adaptation_rejects_missing_target_and_body_edits(self):
+        with self.files() as (source, target, document):
+            metadata = source.with_name("adapters.json")
+            document["target_sha256"] = document["source_sha256"]
+            document["blocks"] = [["assert api() == 1", "assert api() == 2"]]
+            metadata.write_text(json.dumps(document), encoding="utf-8")
+            args = [str(source), "--existing-file-adaptations", str(metadata)]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)
+                self.assertFalse(target.exists())
+                target.parent.mkdir(parents=True)
+                target.write_bytes(source.read_bytes())
+                self.assertEqual(main(args), 1)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+
     def test_hash_path_schema_and_block_validation_before_write(self):
         for mutation in (
             {"source_sha256": "0" * 64},
@@ -334,6 +396,71 @@ class TestPatchSingleContent(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid Python"):
                     patch_file(source, target, verbose=False, patches_document=document)
                 self.assertEqual(target.read_text(), "x = 'a'\n")
+
+    def test_nested_doctest_skip_requires_reviewed_block(self):
+        canonical_prompt = "    >>> f()  # doctest: +NORMALIZE_WHITESPACE\n"
+        local_prompt = (
+            "    >>> # TODO: RUSTPYTHON; known local difference\n"
+            "    >>> f()  # doctest: +NORMALIZE_WHITESPACE +SKIP\n"
+        )
+        canonical = (
+            'def example():\n    """Example.\n'
+            + canonical_prompt
+            + '    expected output\n    """\n'
+        )
+        local = canonical.replace(canonical_prompt, local_prompt)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, target = root / "canonical.py", root / "Lib/example.py"
+            target.parent.mkdir()
+            source.write_text(canonical)
+            target.write_text(local)
+            with patch(
+                "update_lib.cmd_migrate.__file__",
+                str(root / "scripts/update_lib/cmd_migrate.py"),
+            ):
+                with self.assertRaisesRegex(ValueError, "require reviewed blocks"):
+                    patch_file(source, target, verbose=False)
+                self.assertEqual(target.read_text(), local)
+                patch_file(
+                    source,
+                    target,
+                    verbose=False,
+                    patches_document={
+                        "target": "Lib/example.py",
+                        "patches": {},
+                        "blocks": [[canonical_prompt, local_prompt]],
+                    },
+                )
+                self.assertEqual(target.read_text(), local)
+
+                document = {
+                    "target": "Lib/example.py",
+                    "patches": {},
+                    "retire_doctest_skips": [local_prompt.rstrip("\n")],
+                }
+                for retirements in (
+                    ["different"],
+                    document["retire_doctest_skips"] * 2,
+                ):
+                    with (
+                        self.subTest(retirements=retirements),
+                        self.assertRaisesRegex(
+                            ValueError, "all matching existing prompts"
+                        ),
+                    ):
+                        patch_file(
+                            source,
+                            target,
+                            verbose=False,
+                            patches_document={
+                                **document,
+                                "retire_doctest_skips": retirements,
+                            },
+                        )
+                    self.assertEqual(target.read_text(), local)
+                patch_file(source, target, verbose=False, patches_document=document)
+                self.assertEqual(target.read_text(), canonical)
 
     def migrate_doctest(self, selection=None, explicit=False):
         old = '''"""

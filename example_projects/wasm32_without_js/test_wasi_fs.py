@@ -15,9 +15,15 @@ _PARSER.add_argument("--runtime", type=Path)
 _PARSER.add_argument("--module", type=Path)
 _PARSER.add_argument("--wasmer", type=Path)
 _PARSER.add_argument("--wasi-module", type=Path)
+_PARSER.add_argument("--native", type=Path)
 _EARLY, _ = _PARSER.parse_known_args()
 RUNTIME_MODE = _EARLY.runtime is not None
 WASMER_MODE = _EARLY.wasmer is not None
+NATIVE_MODE = _EARLY.native is not None
+# run_snippet prefers the no-JS runtime, then native, then wasmer.
+SNIPPET_NATIVE = NATIVE_MODE and not RUNTIME_MODE
+# Runtime and native share preopen/capability-table semantics.
+SNIPPET_CAPABLE = RUNTIME_MODE or NATIVE_MODE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIB_DIR = REPO_ROOT / "Lib"
@@ -28,6 +34,7 @@ class WasiFsTests(unittest.TestCase):
     module: Path | None = None
     wasmer: Path | None = None
     wasi_module: Path | None = None
+    native: Path | None = None
 
     def run_snippet(
         self,
@@ -40,13 +47,16 @@ class WasiFsTests(unittest.TestCase):
     ):
         wrapped = (
             f"{source}\n{marker!r}\n"
-            if RUNTIME_MODE
+            if SNIPPET_CAPABLE
             else f"{source}\nprint({marker!r})\n"
         )
         dirs = _map_mounts(dirs)
         ro_dirs = _map_mounts(ro_dirs)
-        if RUNTIME_MODE:
-            command = [str(self.runtime), str(self.module), *extra_runtime_args]
+        if SNIPPET_CAPABLE:
+            if RUNTIME_MODE:
+                command = [str(self.runtime), str(self.module), *extra_runtime_args]
+            else:
+                command = [str(self.native)]
             for host, guest in dirs:
                 command += ["--dir", _mount_spec(host, guest)]
             for host, guest in ro_dirs:
@@ -188,7 +198,9 @@ with _io.BufferedReader(_io.FileIO('buffered', 'rb')) as buffered:
             self.assertEqual(path.read_bytes(), b"WASM")
             self.assertEqual((Path(directory) / "buffered").read_bytes(), b"x" * 200000)
 
-    @unittest.skipUnless(RUNTIME_MODE, "no-JS runner caps a transfer at 64 KiB")
+    @unittest.skipUnless(
+        SNIPPET_CAPABLE, "capability-table host caps a transfer at 64 KiB"
+    )
     def test_runner_caps_raw_write_at_64kib(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "short").touch()
@@ -202,7 +214,9 @@ assert raw.write(b'x' * 200000) == 65536
                 marker="short-ok",
             )
 
-    @unittest.skipUnless(RUNTIME_MODE, "no-JS guest has no stdio descriptors")
+    @unittest.skipUnless(
+        SNIPPET_CAPABLE, "capability-table guest has no stdio descriptors"
+    )
     def test_no_stdio_descriptors(self):
         with tempfile.TemporaryDirectory() as directory:
             self.run_snippet(
@@ -228,14 +242,17 @@ else:
                 marker="nostdio-ok",
             )
 
-    @unittest.skipUnless(RUNTIME_MODE, "read-only preopen is a runner flag")
+    @unittest.skipUnless(
+        SNIPPET_CAPABLE, "read-only preopen is a capability-table runner flag"
+    )
     def test_readonly_preopen_denies_write_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "source.py").write_bytes(b"answer = 42\n")
             self.run_snippet(
-                """
+                f"""
 import _io, errno
+NATIVE = {SNIPPET_NATIVE!r}
 with _io.FileIO('source.py', 'rb') as f:
     assert f.read() == b'answer = 42\\n'
     assert f.fileno() >= 3
@@ -243,7 +260,10 @@ for mode in ('w', 'a', 'x', 'r+'):
     try:
         _io.FileIO('source.py', mode)
     except PermissionError as e:
-        assert e.errno in (errno.ENOTCAPABLE, errno.EACCES, errno.EPERM, errno.EROFS), (mode, e)
+        if NATIVE:
+            assert e.errno == errno.EACCES, (mode, e)
+        else:
+            assert e.errno in (errno.ENOTCAPABLE, errno.EACCES, errno.EPERM, errno.EROFS), (mode, e)
     else:
         assert False, mode
 """,
@@ -260,12 +280,16 @@ for mode in ('w', 'a', 'x', 'r+'):
             self.run_snippet(
                 f"""
 import _io, errno
-RUNTIME = {RUNTIME_MODE!r}
-DotDot = PermissionError if RUNTIME else FileNotFoundError
+CAPABLE = {SNIPPET_CAPABLE!r}
+DotDot = PermissionError if CAPABLE else FileNotFoundError
 try:
     _io.FileIO('missing', 'r')
 except FileNotFoundError as e:
     assert e.errno == errno.ENOENT, e
+    if not CAPABLE:
+        import os
+
+        assert e.strerror == os.strerror(e.errno), e
 else:
     assert False
 
@@ -318,8 +342,8 @@ else:
             self.run_snippet(
                 f"""
 import _io
-RUNTIME = {RUNTIME_MODE!r}
-Escape = PermissionError if RUNTIME else OSError
+CAPABLE = {SNIPPET_CAPABLE!r}
+Escape = PermissionError if CAPABLE else OSError
 with _io.FileIO('internal', 'r') as f:
     assert f.read() == b'inside'
 with _io.FileIO('café'.encode(), 'r') as f:
@@ -347,7 +371,7 @@ denied('external_dir/secret')
             self.run_snippet(
                 f"""
 import _io, errno
-RUNTIME = {RUNTIME_MODE!r}
+CAPABLE = {SNIPPET_CAPABLE!r}
 missing_str = 'no-such-file'
 try:
     _io.FileIO(missing_str, 'r')
@@ -432,7 +456,7 @@ else:
     assert False
 assert pathlike.calls == before + 1
 
-if RUNTIME:
+if CAPABLE:
     with _io.FileIO('inside', 'r') as original:
         writer = _io.FileIO(original.fileno(), 'r+', closefd=False)
         try:
@@ -456,7 +480,9 @@ if RUNTIME:
             )
             self.assertEqual((root / "inside").read_bytes(), b"unchanged")
 
-    @unittest.skipUnless(RUNTIME_MODE, "fail-closed imports are a runner check")
+    @unittest.skipUnless(
+        RUNTIME_MODE, "fail-closed WASI imports are a no-JS runner check"
+    )
     def test_wasi_imports_require_a_preopen(self):
         result = subprocess.run(
             [str(self.runtime), str(self.module), "-c", "1"],
@@ -471,11 +497,12 @@ if RUNTIME:
 def _guest_path_for_index(index):
     """Guest path for the Nth test mount.
 
-    The no-JS runner's current directory is fixed at `/`, so the first mount
-    stays there. Wasmer mounts at `/work`, `/work2`, ... so writes reach the
-    host: a volume on guest `/` does not persist to the host.
+    The no-JS runner and native host_io_runner current directory is fixed at
+    `/`, so the first mount stays there. Wasmer mounts at `/work`, `/work2`,
+    ... so writes reach the host: a volume on guest `/` does not persist to
+    the host.
     """
-    if RUNTIME_MODE:
+    if SNIPPET_CAPABLE:
         return "/" if index == 0 else f"/work{index + 1}"
     return "/work" if index == 0 else f"/work{index + 1}"
 
@@ -498,17 +525,22 @@ if __name__ == "__main__":
     parser.add_argument("--module", type=Path)
     parser.add_argument("--wasmer", type=Path)
     parser.add_argument("--wasi-module", type=Path)
+    parser.add_argument("--native", type=Path)
     args, remaining = parser.parse_known_args()
     if (args.runtime is None) != (args.module is None):
         parser.error("provide both --runtime and --module")
     if (args.wasmer is None) != (args.wasi_module is None):
         parser.error("provide both --wasmer and --wasi-module")
-    if args.runtime is None and args.wasmer is None:
-        parser.error("provide --runtime/--module and/or --wasmer/--wasi-module")
+    if args.runtime is None and args.wasmer is None and args.native is None:
+        parser.error(
+            "provide --runtime/--module, --wasmer/--wasi-module, and/or --native"
+        )
     if args.runtime is not None:
         WasiFsTests.runtime = args.runtime.resolve(strict=True)
         WasiFsTests.module = args.module.resolve(strict=True)
     if args.wasmer is not None:
         WasiFsTests.wasmer = args.wasmer.resolve(strict=True)
         WasiFsTests.wasi_module = args.wasi_module.resolve(strict=True)
+    if args.native is not None:
+        WasiFsTests.native = args.native.resolve(strict=True)
     unittest.main(argv=[__file__, *remaining])

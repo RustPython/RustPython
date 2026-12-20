@@ -47,6 +47,7 @@ mod _testinternalcapi {
             PyTypeFlags, SelfIter,
         },
     };
+    use alloc::borrow::Cow;
     use std::collections::HashMap;
 
     // ADAPTIVE_WARMUP_VALUE + 1
@@ -435,8 +436,32 @@ mod _testinternalcapi {
 
     /// C implementation of inspect.cleandoc().
     #[pyfunction]
-    fn compiler_cleandoc(doc: PyStrRef) -> String {
-        clean_doc(doc.to_str().unwrap_or(""))
+    fn compiler_cleandoc(doc: PyStrRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let expanded = vm.call_method(doc.as_object(), "expandtabs", ())?;
+        let expanded = expanded
+            .downcast::<PyStr>()
+            .map_err(|_| vm.new_type_error("bad argument type for built-in operation"))?;
+        let text = match expanded.to_str() {
+            Some(text) => text,
+            None => {
+                let mut points = expanded.as_wtf8().code_points();
+                let start = points
+                    .position(|point| point.to_char().is_none())
+                    .expect("invalid UTF-8 in a Python string contains a surrogate");
+                let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+                return Err(vm.new_unicode_encode_error(
+                    identifier!(vm, utf_8).to_owned(),
+                    expanded,
+                    start,
+                    end,
+                    vm.ctx.new_str("surrogates not allowed"),
+                ));
+            }
+        };
+        match rustpython_compiler_core::strip_docstring_indent(text) {
+            Cow::Borrowed(_) => Ok(expanded),
+            Cow::Owned(text) => Ok(vm.ctx.new_str(text)),
+        }
     }
 
     #[pyfunction]
@@ -563,6 +588,11 @@ mod _testinternalcapi {
         let global = vm.ctx.new_dict();
         global.set_item("isolated", vm.ctx.new_bool(settings.isolated).into(), vm)?;
         global.set_item("dev_mode", vm.ctx.new_bool(settings.dev_mode).into(), vm)?;
+        global.set_item(
+            "code_debug_ranges",
+            vm.ctx.new_bool(settings.code_debug_ranges).into(),
+            vm,
+        )?;
         global.set_item("verbose", vm.ctx.new_int(settings.verbose).into(), vm)?;
         global.set_item("quiet", vm.ctx.new_bool(settings.quiet).into(), vm)?;
         global.set_item("inspect", vm.ctx.new_bool(vm.config_inspect()).into(), vm)?;
@@ -1476,60 +1506,6 @@ use crate::{
     function::OptionalArg,
 };
 use std::collections::HashSet;
-
-fn clean_doc(doc: &str) -> String {
-    let doc = expandtabs(doc, 8);
-    let margin = doc
-        .split('\n')
-        .skip(1)
-        .filter(|line| line.chars().any(|c| c != ' '))
-        .map(|line| line.chars().take_while(|c| *c == ' ').count())
-        .min()
-        .unwrap_or(0);
-
-    let mut cleaned = String::with_capacity(doc.len());
-    if let Some(first_line) = doc.split('\n').next() {
-        let trimmed = first_line.trim_start();
-        if trimmed.len() == first_line.len() && margin == 0 {
-            return doc.to_owned();
-        }
-        cleaned.push_str(trimmed);
-    }
-    for line in doc.split('\n').skip(1) {
-        cleaned.push('\n');
-        let skip = line.chars().take(margin).take_while(|c| *c == ' ').count();
-        cleaned.push_str(&line[skip..]);
-    }
-    cleaned
-}
-
-fn expandtabs(input: &str, tab_size: usize) -> String {
-    let mut expanded = String::with_capacity(input.len());
-    let mut col = 0usize;
-    let mut next_stop = tab_size;
-    for ch in input.chars() {
-        match ch {
-            '\t' => {
-                let n = next_stop - col;
-                col += n;
-                expanded.extend(core::iter::repeat_n(' ', n));
-            }
-            '\r' | '\n' => {
-                expanded.push(ch);
-                col = 0;
-                next_stop = 0;
-            }
-            _ => {
-                expanded.push(ch);
-                col += 1;
-            }
-        }
-        if col >= next_stop {
-            next_stop += tab_size;
-        }
-    }
-    expanded
-}
 
 type CodeNamespaces = (
     PyRef<PyCode>,

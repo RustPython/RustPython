@@ -21,12 +21,12 @@ use crate::{
     unparse::UnparseExpr,
 };
 use alloc::borrow::Cow;
-use core::{mem, slice};
-use malachite_bigint::BigInt;
+use core::{mem, slice, str::FromStr};
 use num_complex::Complex;
 use num_traits::{Num, ToPrimitive, Zero};
 use ruff_python_ast::{self as ast, HasNodeIndex, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
+use rustpython_bigint::BigInt;
 use rustpython_compiler_core::{
     AstLocations, Mode, OneIndexed, PositionEncoding, SourceFile, SourceLocation,
     SourceLocationRange,
@@ -141,19 +141,7 @@ pub type SyntaxWarningHandler<'a> =
     dyn FnMut(SourceLocationRange, String) -> Result<(), CodegenError> + 'a;
 
 fn warning_location(source_file: &SourceFile, span: CompilerSourceSpan) -> SourceLocationRange {
-    if let Some(location) = span.location {
-        return location;
-    }
-    let source = source_file.to_source_code();
-    let start = source.source_location(span.range.start(), PositionEncoding::Utf8);
-    let end = source.source_location(span.range.end(), PositionEncoding::Utf8);
-    let signed = |coordinate: OneIndexed| coordinate.get().to_i32().unwrap_or(i32::MAX);
-    SourceLocationRange {
-        line: signed(start.line),
-        end_line: signed(end.line),
-        col: signed(start.character_offset) - 1,
-        end_col: signed(end.character_offset) - 1,
-    }
+    crate::source_location::signed_location(source_file, span)
 }
 
 fn checked_future_features(
@@ -182,7 +170,6 @@ struct Compiler<'a> {
     future_annotations: bool,
     ctx: CompileContext,
     opts: CompileOpts,
-    in_annotation: bool,
     /// True when compiling in "single" (interactive) mode.
     /// Expression statements at module scope emit CALL_INTRINSIC_1(Print).
     interactive: bool,
@@ -256,10 +243,10 @@ pub enum FutureFeature {
     WithStatement,
 }
 
-impl TryFrom<&str> for FutureFeature {
-    type Error = String;
+impl FromStr for FutureFeature {
+    type Err = String;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Ok(match name {
             "absolute_import" => Self::AbsoluteImport,
             "annotations" => Self::Annotations,
@@ -369,6 +356,14 @@ enum ComprehensionType {
     Dict,
 }
 
+/// Where the first generator gets its input, matching CPython's IterStackPosition.
+#[derive(Clone, Copy)]
+enum ComprehensionInput {
+    IterableInLocal(oparg::VarNum),
+    IterableOnStack,
+    IteratorOnStack,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ComprehensionLoopControl {
     Iteration {
@@ -382,20 +377,6 @@ enum ComprehensionLoopControl {
     IfCleanupOnly {
         if_cleanup_block: BlockIdx,
     },
-}
-
-fn validate_duplicate_params(params: &ast::Parameters) -> Result<(), CodegenErrorType> {
-    let mut seen_params = IndexSet::default();
-    for param in params {
-        let param_name = param.name().as_str();
-        if !seen_params.insert(param_name) {
-            return Err(CodegenErrorType::SyntaxError(format!(
-                r#"Duplicate parameter "{param_name}""#
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 /// Compile an Mod produced from ruff parser
@@ -461,6 +442,14 @@ fn lower_ast<'a>(
         mut locations,
     } = input;
     opts.future_features |= checked_future_features(&ast, &source_file)?;
+    let future_location = match &ast {
+        ast::Mod::Module(module) => Some(crate::symboltable::leading_future_location(
+            &module.body,
+            &source_file,
+            locations.as_ref(),
+        )),
+        ast::Mod::Expression(_) => None,
+    };
     let future_annotations = opts
         .future_features
         .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
@@ -475,19 +464,9 @@ fn lower_ast<'a>(
             handler(warning_location(&source_file, span), message)
         })?;
     }
-    let location_error = if locations.is_none() && opts.optimize >= 2 {
-        preprocess::preprocess_parser_input_with_generated_locations(
-            &mut ast,
-            &source_file,
-            opts.optimize,
-            future_annotations,
-            matches!(mode, Mode::Single),
-            locations.insert(AstLocations::default()),
-        )
-    } else if matches!(mode, Mode::Single)
-        && let ruff_python_ast::Mod::Module(module) = &mut ast
-    {
-        if let Some(locations) = &mut locations {
+    let single = matches!(mode, Mode::Single);
+    let location_error = if let Some(locations) = &mut locations {
+        if single && let ast::Mod::Module(module) = &mut ast {
             preprocess::preprocess_statements_with_locations(
                 &mut module.body,
                 &source_file,
@@ -497,33 +476,24 @@ fn lower_ast<'a>(
                 locations,
             )
         } else {
-            preprocess::preprocess_statements(
-                &mut module.body,
+            preprocess::preprocess_mod_with_locations(
+                &mut ast,
                 &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
-            );
-            Ok(())
+                locations,
+            )
         }
-    } else if let Some(locations) = &mut locations {
-        preprocess::preprocess_mod_with_locations(
-            &mut ast,
-            &source_file,
-            opts.optimize,
-            future_annotations,
-            false,
-            locations,
-        )
     } else {
-        preprocess::preprocess_mod(
+        preprocess::preprocess_parser_input_with_generated_locations(
             &mut ast,
             &source_file,
             opts.optimize,
             future_annotations,
-            false,
-        );
-        Ok(())
+            single,
+            locations.insert(AstLocations::default()),
+        )
     };
     location_error.map_err(|error| CodegenError {
         error: CodegenErrorType::AstLocation(error),
@@ -541,7 +511,17 @@ fn lower_ast<'a>(
     compiler.save_nested_seqs = save_nested_seqs;
     match ast {
         ast::Mod::Module(module) => {
-            let symbols = scan_module_symbols(&module, &source_file, &compiler.opts)?;
+            let opts = &compiler.opts;
+            let symbols = SymbolTable::scan_program_with_locations(
+                &module,
+                source_file.clone(),
+                opts.allow_top_level_await,
+                future_annotations,
+                opts.recursion_limit,
+                future_location.expect("module gets a future boundary"),
+                compiler.ast_locations.as_ref(),
+            )
+            .map_err(|error| error.into_codegen_error(source_file.name().to_owned()))?;
             match mode {
                 Mode::Exec | Mode::Eval => compiler.compile_program(&module, symbols)?,
                 Mode::Single => compiler.compile_program_single(&module.body, symbols)?,
@@ -660,9 +640,11 @@ fn scan_expr_symbols(
 fn compile_program_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -688,9 +670,11 @@ pub fn compile_program_single(
 fn compile_program_single_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -715,9 +699,11 @@ pub fn compile_block_expression(
 fn compile_block_expression_with_syntax_warning_handler<'a>(
     ast: &ast::ModModule,
     source_file: SourceFile,
-    opts: CompileOpts,
+    mut opts: CompileOpts,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
+        .map_err(|error| error.into_codegen_error(&source_file))?;
     let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
     let mut compiler = Compiler::new_with_syntax_warning_handler(
         opts,
@@ -1279,7 +1265,6 @@ impl<'warnings> Compiler<'warnings> {
                 in_async_scope: false,
             },
             opts,
-            in_annotation: false,
             interactive: false,
             disable_warning: 0,
             syntax_warning_handler,
@@ -2210,7 +2195,12 @@ impl<'warnings> Compiler<'warnings> {
     /// Emit the generator prefix and RESUME, as the tail of
     /// codegen_enter_scope does. `is_generator` is
     /// `ste_coroutine || ste_generator`.
-    fn emit_scope_prefix(&mut self, scope_type: CompilerScope, lineno: u32, is_generator: bool) {
+    fn emit_scope_prefix(
+        &mut self,
+        scope_type: CompilerScope,
+        lineno: u32,
+        is_generator: bool,
+    ) -> ir::InstructionInfo {
         // Add the generator prefix instructions.
         if is_generator {
             // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
@@ -2249,7 +2239,7 @@ impl<'warnings> Compiler<'warnings> {
         let end_location = location; // end_lineno = lineno, end_col = 0
         let except_handler = None;
 
-        self.cpython_cfg_builder_addop(ir::InstructionInfo {
+        let resume = ir::InstructionInfo {
             instr: Instruction::Resume {
                 context: OpArgMarker::marker(),
             }
@@ -2261,7 +2251,23 @@ impl<'warnings> Compiler<'warnings> {
             except_handler,
             semantic_location: None,
             lineno_override,
-        });
+        };
+        self.cpython_cfg_builder_addop(resume);
+        resume
+    }
+
+    /// CPython's anonymous module scope shares the RESUME location with
+    /// ANNOTATIONS_PLACEHOLDER in exec, single and eval modes.
+    fn emit_anonymous_scope_prefix(&mut self, mode: Mode) {
+        let is_coroutine = self.current_symbol_table().is_coroutine;
+        let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        if !matches!(mode, Mode::BlockExpr) {
+            self.cpython_cfg_builder_addop(ir::InstructionInfo {
+                instr: PseudoInstruction::AnnotationsPlaceholder.into(),
+                arg: OpArg::NULL,
+                ..resume
+            });
+        }
     }
 
     fn push_output(
@@ -2982,9 +2988,7 @@ impl<'warnings> Compiler<'warnings> {
 
         self.symbol_table_stack.push(symbol_table);
 
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Exec);
 
         let doc_span = self.docstring_span(&body.body);
         let (doc, statements) = self.split_doc_with_range(&body.body)?;
@@ -3064,9 +3068,7 @@ impl<'warnings> Compiler<'warnings> {
         self.symbol_table_stack.push(symbol_table);
         let module_start_loc = self.module_start_location(body);
 
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Single);
 
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotations based on future_annotations flag
@@ -3105,8 +3107,7 @@ impl<'warnings> Compiler<'warnings> {
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
         self.symbol_table_stack.push(symbol_table);
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        self.emit_anonymous_scope_prefix(Mode::BlockExpr);
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -3124,7 +3125,6 @@ impl<'warnings> Compiler<'warnings> {
                     is_async,
                     ..
                 }) => {
-                    validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
                     self.compile_function_def(
                         name.id(),
                         parameters,
@@ -3180,8 +3180,7 @@ impl<'warnings> Compiler<'warnings> {
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
         self.symbol_table_stack.push(symbol_table);
-        let is_coroutine = self.current_symbol_table().is_coroutine;
-        self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        self.emit_anonymous_scope_prefix(Mode::Eval);
 
         self.compile_expression(&expression.body)?;
         self.emit_return_value();
@@ -3571,20 +3570,6 @@ impl<'warnings> Compiler<'warnings> {
         let prev_source_range = self.current_source_span;
         self.set_source_node(statement.range(), statement.node_index());
 
-        // `from __future__` still executes that `from` statement at runtime, so the
-        // ImportFrom is compiled down below as well.
-        if let ast::Stmt::ImportFrom(ast::StmtImportFrom {
-            module,
-            names,
-            level,
-            ..
-        }) = &statement
-            && *level == 0
-            && module.as_ref().map(|id| id.as_str()) == Some("__future__")
-        {
-            self.compile_future_features(names)?;
-        }
-
         match &statement {
             ast::Stmt::Import(ast::StmtImport { names, is_lazy, .. }) => {
                 // import a, b, c as d
@@ -3782,20 +3767,16 @@ impl<'warnings> Compiler<'warnings> {
                 type_params,
                 is_async,
                 ..
-            }) => {
-                validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
-
-                self.compile_function_def(
-                    name.id(),
-                    parameters,
-                    body,
-                    decorator_list,
-                    returns.as_deref(),
-                    *is_async,
-                    type_params.as_deref(),
-                    false,
-                )?
-            }
+            }) => self.compile_function_def(
+                name.id(),
+                parameters,
+                body,
+                decorator_list,
+                returns.as_deref(),
+                *is_async,
+                type_params.as_deref(),
+                false,
+            )?,
             ast::Stmt::ClassDef(ast::StmtClassDef {
                 name,
                 body,
@@ -5275,20 +5256,8 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(false);
         };
 
-        // Count annotations
-        let parameters_iter = parameters
-            .posonlyargs
-            .iter()
-            .map(|x| &x.parameter)
-            .chain(parameters.args.iter().map(|x| &x.parameter))
-            .chain(parameters.vararg.as_deref())
-            .chain(parameters.kwonlyargs.iter().map(|x| &x.parameter))
-            .chain(parameters.kwarg.as_deref());
-
-        let num_annotations =
-            u32::try_from(parameters_iter.filter(|p| p.annotation.is_some()).count())
-                .expect("too many annotations")
-                + u32::from(returns.is_some());
+        // Count entries as they are emitted, as in codegen_argannotation.
+        let mut num_annotations = 0usize;
 
         // Compile annotations inside the annotation scope
         let parameters_iter = parameters
@@ -5306,7 +5275,8 @@ impl<'warnings> Compiler<'warnings> {
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(param.name.id()).as_str().into(),
                 });
-                self.compile_annotation(annotation)?;
+                self.compile_arg_annotation(annotation)?;
+                num_annotations += 1;
             }
         }
 
@@ -5316,7 +5286,8 @@ impl<'warnings> Compiler<'warnings> {
             self.emit_load_const(ConstantData::Str {
                 value: "return".into(),
             });
-            self.compile_annotation(annotation)?;
+            self.compile_arg_annotation(annotation)?;
+            num_annotations += 1;
         }
 
         // Build the map and return it
@@ -5324,7 +5295,7 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             Instruction::BuildMap {
-                count: num_annotations,
+                count: u32::try_from(num_annotations).expect("too many annotations"),
             }
         );
         emit!(self, Instruction::ReturnValue);
@@ -5821,13 +5792,6 @@ impl<'warnings> Compiler<'warnings> {
                         .metadata
                         .cellvars
                         .get_index_of(var)
-                        .or_else(|| {
-                            parent_code
-                                .metadata
-                                .freevars
-                                .get_index_of(var)
-                                .map(|i| i + cellvars_len)
-                        })
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
@@ -5838,7 +5802,6 @@ impl<'warnings> Compiler<'warnings> {
                         .freevars
                         .get_index_of(var)
                         .map(|i| i + cellvars_len)
-                        .or_else(|| parent_code.metadata.cellvars.get_index_of(var))
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
@@ -8104,27 +8067,25 @@ impl<'warnings> Compiler<'warnings> {
                     .into(),
             });
         } else {
-            let was_in_annotation = self.in_annotation;
-            self.in_annotation = true;
-
-            // Special handling for starred annotations (*Ts -> Unpack[Ts])
-            let result = match annotation {
-                ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                    // *args: *Ts (where Ts is a TypeVarTuple).
-                    // Do [annotation_value] = [*Ts].
-                    let saved_range = self.current_source_span;
-                    self.compile_expression(value)?;
-                    self.restore_source_span(saved_range);
-                    emit!(self, Instruction::UnpackSequence { count: 1 });
-                    Ok(())
-                }
-                _ => self.compile_expression(annotation),
-            };
-
-            self.in_annotation = was_in_annotation;
-            result?;
+            self.compile_expression(annotation)?;
         }
         Ok(())
+    }
+
+    fn compile_arg_annotation(&mut self, annotation: &ast::Expr) -> CompileResult<()> {
+        if !self.future_annotations
+            && let ast::Expr::Starred(ast::ExprStarred { value, .. }) = annotation
+        {
+            // CPython codegen_argannotation: *args: *Ts unpacks exactly one
+            // value. The general expression visitor still rejects bare stars.
+            let saved_range = self.current_source_span;
+            self.compile_expression(value)?;
+            self.restore_source_span(saved_range);
+            emit!(self, Instruction::UnpackSequence { count: 1 });
+            Ok(())
+        } else {
+            self.compile_annotation(annotation)
+        }
     }
 
     fn compile_check_annotation_expression(&mut self, expression: &ast::Expr) -> CompileResult<()> {
@@ -9004,8 +8965,6 @@ impl<'warnings> Compiler<'warnings> {
             }) => {
                 let default_params = ast::Parameters::default();
                 let params = parameters.as_deref().unwrap_or(&default_params);
-                validate_duplicate_params(params).map_err(|e| self.error(e))?;
-
                 let prev_ctx = self.ctx;
                 let name = "<lambda>".to_owned();
 
@@ -9152,15 +9111,8 @@ impl<'warnings> Compiler<'warnings> {
             }) => {
                 self.compile_generator_expression(elt, generators, expression_span)?;
             }
-            ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                if self.in_annotation {
-                    // In annotation context, starred expressions are allowed (PEP 646)
-                    // For now, just compile the inner value without wrapping with Unpack
-                    // This is a temporary solution until we figure out how to properly import typing
-                    self.compile_expression(value)?;
-                } else {
-                    return Err(self.error(CodegenErrorType::InvalidStarExpr));
-                }
+            ast::Expr::Starred(_) => {
+                return Err(self.error(CodegenErrorType::InvalidStarExpr));
             }
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
@@ -10631,6 +10583,79 @@ impl<'warnings> Compiler<'warnings> {
             self._emit(init_collection, OpArg::new(0), None)
         }
 
+        let input = if comprehension_type == ComprehensionType::Generator {
+            ComprehensionInput::IteratorOnStack
+        } else {
+            ComprehensionInput::IterableInLocal(arg0)
+        };
+        self.compile_comprehension_generators(
+            input,
+            generators,
+            compile_element,
+            (comprehension_range, element_range, outer_backedge_range),
+        )?;
+
+        if return_none {
+            self.emit_return_const_no_location(ConstantData::None);
+        } else {
+            self.restore_source_span(comprehension_range);
+            self.emit_return_value();
+        }
+
+        // Close StopIteration handler and emit handler code
+        if let Some(handler_block) = stop_iteration_block {
+            self.use_cpython_label_block(handler_block);
+            emit!(
+                self,
+                Instruction::CallIntrinsic1 {
+                    func: oparg::IntrinsicFunction1::StopIterationError
+                }
+            );
+            self.set_no_location();
+            emit!(self, Instruction::Reraise { depth: 1u32 });
+            self.set_no_location();
+        }
+        self.emit_return_const_no_location(ConstantData::None);
+
+        let code = self.exit_scope();
+
+        self.ctx = prev_ctx;
+
+        // Create comprehension function with closure
+        self.restore_source_span(comprehension_range);
+        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
+
+        // The callee acquires the iterator; a genexpr does this eagerly before creation.
+        self.compile_expression(&outermost.iter)?;
+        self.symbol_table_stack
+            .last_mut()
+            .expect("no current symbol table")
+            .next_sub_table += 1;
+
+        // Call just created <listcomp> function:
+        self.restore_source_span(comprehension_range);
+        emit!(self, Instruction::Call { argc: 0 });
+        if is_async_list_set_dict_comprehension {
+            emit!(self, Instruction::GetAwaitable { r#where: 0 });
+            emit!(self, Instruction::PushNull);
+            self.emit_load_const(ConstantData::None);
+            let _ = self.compile_yield_from_sequence(true);
+        }
+
+        Ok(())
+    }
+
+    /// Shared by inline collections and scoped generator expressions, as in
+    /// CPython's codegen_comprehension_generator(). Emit the iterators and
+    /// guards in order, then close their labels in reverse rather than recurse.
+    fn compile_comprehension_generators(
+        &mut self,
+        input: ComprehensionInput,
+        generators: &[ast::Comprehension],
+        compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
+        ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
+    ) -> CompileResult<()> {
+        let (comprehension_range, element_range, outer_backedge_range) = ranges;
         let mut loop_labels = vec![];
         let mut real_loop_depth = 0;
         for (gen_index, generator) in generators.iter().enumerate() {
@@ -10669,15 +10694,21 @@ impl<'warnings> Compiler<'warnings> {
             };
 
             if gen_index == 0 {
-                // Genexpr creation has already left the acquired iterator on the stack.
-                if comprehension_type != ComprehensionType::Generator {
-                    emit!(self, Instruction::LoadFast { var_num: arg0 });
-                    let saved_span = self.current_source_span;
-                    self.emit_comprehension_get_iter(generator);
-                    self.restore_source_span(saved_span);
+                let saved_span = self.current_source_span;
+                match input {
+                    ComprehensionInput::IterableInLocal(var_num) => {
+                        emit!(self, Instruction::LoadFast { var_num });
+                        self.emit_comprehension_get_iter(generator);
+                    }
+                    ComprehensionInput::IterableOnStack => {
+                        self.emit_comprehension_get_iter(generator);
+                    }
+                    ComprehensionInput::IteratorOnStack => {
+                        // Genexpr creation acquired the outermost iterator.
+                    }
                 }
+                self.restore_source_span(saved_span);
             } else {
-                // Evaluate iterated item:
                 self.compile_comprehension_iter(generator)?;
             }
 
@@ -10772,53 +10803,6 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
 
-        if return_none {
-            self.emit_return_const_no_location(ConstantData::None);
-        } else {
-            self.restore_source_span(comprehension_range);
-            self.emit_return_value();
-        }
-
-        // Close StopIteration handler and emit handler code
-        if let Some(handler_block) = stop_iteration_block {
-            self.use_cpython_label_block(handler_block);
-            emit!(
-                self,
-                Instruction::CallIntrinsic1 {
-                    func: oparg::IntrinsicFunction1::StopIterationError
-                }
-            );
-            self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
-            self.set_no_location();
-        }
-        self.emit_return_const_no_location(ConstantData::None);
-
-        let code = self.exit_scope();
-
-        self.ctx = prev_ctx;
-
-        // Create comprehension function with closure
-        self.restore_source_span(comprehension_range);
-        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
-
-        // The callee acquires the iterator; a genexpr does this eagerly before creation.
-        self.compile_expression(&outermost.iter)?;
-        self.symbol_table_stack
-            .last_mut()
-            .expect("no current symbol table")
-            .next_sub_table += 1;
-
-        // Call just created <listcomp> function:
-        self.restore_source_span(comprehension_range);
-        emit!(self, Instruction::Call { argc: 0 });
-        if is_async_list_set_dict_comprehension {
-            emit!(self, Instruction::GetAwaitable { r#where: 0 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
-        }
-
         Ok(())
     }
 
@@ -10833,7 +10817,7 @@ impl<'warnings> Compiler<'warnings> {
         ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
         comp_source: ComprehensionSymbolSource,
     ) -> CompileResult<()> {
-        let (comprehension_range, element_range, outer_backedge_range) = ranges;
+        let (comprehension_range, _, _) = ranges;
         // Compile the outermost iterator first. Its expression may reference
         // nested scopes (e.g. lambdas) whose sub_tables sit at the current
         // position in the parent's list. Those must be consumed before we
@@ -11011,145 +10995,12 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(self, Instruction::Swap { i: 2 });
             }
 
-            // Step 5: Compile the comprehension loop(s)
-            let mut loop_labels: Vec<ComprehensionLoopControl> = vec![];
-            let mut real_loop_depth = 0;
-            for (i, generator) in generators.iter().enumerate() {
-                if i > 0
-                    && !generator.is_async
-                    && let Some(singleton_iter) =
-                        Self::singleton_comprehension_assignment_iter(&generator.iter)
-                {
-                    // CPython allocates start/if_cleanup/anchor labels before
-                    // the singleton sub-iterator fast path sets start = NO_LABEL.
-                    let _start_label = self.current_code_info().new_instr_sequence_label();
-                    let if_cleanup_block = self.new_block();
-                    let _anchor_label = self.current_code_info().new_instr_sequence_label();
-                    self.compile_expression(singleton_iter)?;
-                    self.compile_store(&generator.target)?;
-
-                    if !generator.ifs.is_empty() {
-                        for if_condition in &generator.ifs {
-                            self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                        }
-                    }
-                    loop_labels.push(ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block });
-                    continue;
-                }
-
-                let loop_block = self.new_block();
-                let (send_block, after_block, if_cleanup_block) = if generator.is_async {
-                    let send_block = self.new_block();
-                    let after_block = self.new_block();
-                    let if_cleanup_block = self.new_block();
-                    (Some(send_block), after_block, if_cleanup_block)
-                } else {
-                    let if_cleanup_block = self.new_block();
-                    let after_block = self.new_block();
-                    (None, after_block, if_cleanup_block)
-                };
-
-                if i > 0 {
-                    self.compile_comprehension_iter(generator)?;
-                } else {
-                    let saved_range = self.current_source_span;
-                    self.emit_comprehension_get_iter(generator);
-                    self.restore_source_span(saved_range);
-                }
-
-                self.use_cpython_label_block(loop_block);
-
-                let mut end_async_for_target = None;
-                if generator.is_async {
-                    let loop_label = self.instr_sequence_label_for_block(loop_block);
-                    self.push_fblock_labels(
-                        FBlockType::AsyncComprehensionGenerator,
-                        loop_label,
-                        ir::InstructionSequenceLabel::NO_LABEL,
-                        FBlockDatum::None,
-                    )?;
-                    emit!(self, PseudoInstruction::SetupFinally { delta: after_block });
-                    emit!(self, Instruction::GetAnext);
-                    emit!(self, Instruction::PushNull);
-                    self.emit_load_const(ConstantData::None);
-                    self.use_cpython_label_block(
-                        send_block.expect("async comprehension must have send block"),
-                    );
-                    let _ = self.compile_yield_from_sequence(true);
-                    end_async_for_target = send_block;
-                    emit!(self, PseudoInstruction::PopBlock);
-                } else {
-                    let saved_range = self.current_source_span;
-                    self.set_source_node(generator.iter.range(), generator.iter.node_index());
-                    emit!(self, Instruction::ForIter { delta: after_block });
-                    self.restore_source_span(saved_range);
-                }
-                self.compile_store(&generator.target)?;
-
-                real_loop_depth += if generator.is_async { 1 } else { 2 };
-                let backedge_range = if i + 1 == generators.len() {
-                    element_range
-                } else {
-                    outer_backedge_range
-                };
-                loop_labels.push(ComprehensionLoopControl::Iteration {
-                    loop_block,
-                    if_cleanup_block,
-                    after_block,
-                    backedge_range,
-                    is_async: generator.is_async,
-                    end_async_for_target,
-                });
-
-                // CPython always lowers comprehension guards through codegen_jump_if
-                // and leaves constant-folding to later CFG optimization passes.
-                for if_condition in &generator.ifs {
-                    self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                }
-            }
-
-            // Step 6: Compile the element expression and append to collection
-            compile_element(self, real_loop_depth + 1)?;
-
-            // Step 7: Close all loops
-            for loop_control in loop_labels.iter().rev().copied() {
-                match loop_control {
-                    ComprehensionLoopControl::Iteration {
-                        loop_block,
-                        if_cleanup_block,
-                        after_block,
-                        backedge_range,
-                        is_async,
-                        end_async_for_target,
-                    } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                        self.restore_source_span(backedge_range);
-                        emit!(self, PseudoInstruction::Jump { delta: loop_block });
-
-                        if is_async {
-                            let loop_label = self.instr_sequence_label_for_block(loop_block);
-                            self.pop_fblock_label(
-                                FBlockType::AsyncComprehensionGenerator,
-                                loop_label,
-                            );
-                        }
-
-                        self.use_cpython_label_block(after_block);
-                        if is_async {
-                            self.restore_source_span(comprehension_range);
-                            self.emit_end_async_for(
-                                end_async_for_target
-                                    .expect("async comprehension must have END_ASYNC_FOR target"),
-                            );
-                        } else {
-                            self.emit_sync_comprehension_end_for();
-                        }
-                    }
-                    ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                    }
-                }
-            }
+            self.compile_comprehension_generators(
+                ComprehensionInput::IterableOnStack,
+                generators,
+                compile_element,
+                ranges,
+            )?;
 
             // Step 8: Clean up - restore saved locals (and cell values)
             self.restore_source_span(comprehension_range);
@@ -11233,21 +11084,6 @@ impl<'warnings> Compiler<'warnings> {
         self.current_code_info().in_inlined_comp = was_in_inlined_comp;
 
         result
-    }
-
-    fn compile_future_features(&mut self, features: &[ast::Alias]) -> Result<(), CodegenError> {
-        for feature in features {
-            let flags = preprocess::future_alias_flags(feature.name.as_str())
-                .map_err(|kind| self.error_ranged(kind.into(), feature.range))?;
-            if flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS) {
-                self.future_annotations = true;
-            }
-            if !flags.is_empty() {
-                self.future_features |= flags;
-                self.current_code_info().flags |= flags;
-            }
-        }
-        Ok(())
     }
 
     // Low level helper functions:
@@ -12888,8 +12724,28 @@ impl<'warnings> Compiler<'warnings> {
         for element in fstring_elements {
             match element {
                 ast::InterpolatedStringElement::Literal(string) => {
-                    let value =
-                        interpolated_string_literal_value(&self.source_file, string, flags.into());
+                    let value = self
+                        .ast_locations
+                        .as_ref()
+                        .filter(|_| string.range.is_empty())
+                        .and_then(|locations| {
+                            locations.wtf8_constant(string.node_index.load().as_u32()?)
+                        })
+                        .and_then(|constant| match constant {
+                            ConstantData::Str { value } => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            interpolated_string_literal_value(
+                                &self.source_file,
+                                string,
+                                flags.into(),
+                            )
+                        });
+                    // CPython drops decoded empty token parts before folding literals.
+                    if value.is_empty() {
+                        continue;
+                    }
                     if pending_literal.is_none() {
                         *pending_literal_range = Some(self.node_span(string));
                         *pending_literal_no_location = self.node_span(string).is_artificial();
@@ -13252,6 +13108,14 @@ impl<'warnings> Compiler<'warnings> {
         for element in &tstring.elements {
             match element {
                 ast::InterpolatedStringElement::Literal(lit) => {
+                    let value = interpolated_string_literal_value(
+                        &self.source_file,
+                        lit,
+                        tstring.flags.into(),
+                    );
+                    if value.is_empty() {
+                        continue;
+                    }
                     if current_string_range.is_none() {
                         *current_string_range = Some(self.node_span(lit));
                     } else {
@@ -13260,11 +13124,7 @@ impl<'warnings> Compiler<'warnings> {
                             self.node_span(lit),
                         )?;
                     }
-                    current_string.push_wtf8(&interpolated_string_literal_value(
-                        &self.source_file,
-                        lit,
-                        tstring.flags.into(),
-                    ));
+                    current_string.push_wtf8(&value);
                 }
                 ast::InterpolatedStringElement::Interpolation(interp) => {
                     if let Some(debug_text) = &interp.debug_text {
@@ -13382,75 +13242,36 @@ impl EmitArg<bytecode::Label> for BlockIdx {
     }
 }
 
-/// Strips ASCII indentation from a docstring after expanding tabs.
-///
-/// `inspect.cleandoc` is a good reference, but has a few incompatibilities.
-// = _PyCompile_CleanDoc
 fn clean_doc(doc: &str) -> String {
-    let doc = expandtabs(doc, 8);
-    let mut lines = doc.split('\n');
-    let first_line = lines.next().unwrap_or_default();
-
-    // Find the minimum indentation among non-blank lines after the first.
-    let margin = lines
-        .clone()
-        .filter_map(|line| {
-            let indent = line.bytes().take_while(|&byte| byte == b' ').count();
-            (indent < line.len()).then_some(indent)
-        })
-        .min()
-        .unwrap_or(0);
-
-    // CPython removes ASCII spaces here, not general Unicode whitespace.
-    let first = first_line.trim_start_matches(' ');
-    if first.len() == first_line.len() && margin == 0 {
-        return doc;
+    if !doc.as_bytes().contains(&b'\t') {
+        return rustpython_compiler_core::strip_docstring_indent(doc).into_owned();
     }
-    let mut cleaned = String::with_capacity(doc.len());
-    cleaned.push_str(first);
-
-    // Copy subsequent lines with up to margin ASCII spaces removed.
-    for line in lines {
-        let skip = line
-            .bytes()
-            .take(margin)
-            .take_while(|&byte| byte == b' ')
-            .count();
-        cleaned.push('\n');
-        cleaned.push_str(&line[skip..]);
+    let expanded = expand_docstring_tabs(doc);
+    match rustpython_compiler_core::strip_docstring_indent(&expanded) {
+        alloc::borrow::Cow::Borrowed(_) => expanded,
+        alloc::borrow::Cow::Owned(cleaned) => cleaned,
     }
-    cleaned
 }
 
-// copied from rustpython_common::str, so we don't have to depend on it just for this function
-fn expandtabs(input: &str, tab_size: usize) -> String {
-    let tab_stop = tab_size;
-    let mut expanded_str = String::with_capacity(input.len());
-    let mut tab_size = tab_stop;
-    let mut col_count = 0usize;
+// As in unicode_expandtabs_impl, columns are code points, not UTF-8 bytes,
+// and either kind of line ending resets the tab stop.
+fn expand_docstring_tabs(input: &str) -> String {
+    const TAB_SIZE: usize = 8;
+    let mut expanded = String::with_capacity(input.len());
+    let mut column = 0;
     for ch in input.chars() {
-        match ch {
-            '\t' => {
-                let num_spaces = tab_size - col_count;
-                col_count += num_spaces;
-                let expand = " ".repeat(num_spaces);
-                expanded_str.push_str(&expand);
-            }
-            '\r' | '\n' => {
-                expanded_str.push(ch);
-                col_count = 0;
-                tab_size = 0;
-            }
-            _ => {
-                expanded_str.push(ch);
-                col_count += 1;
-            }
-        }
-        if col_count >= tab_size {
-            tab_size += tab_stop;
+        if ch == '\t' {
+            expanded.extend(core::iter::repeat_n(' ', TAB_SIZE - column));
+            column = 0;
+        } else {
+            expanded.push(ch);
+            column = match ch {
+                '\r' | '\n' => 0,
+                _ => (column + 1) % TAB_SIZE,
+            };
         }
     }
-    expanded_str
+    expanded
 }
 
 pub fn ruff_int_to_bigint(int: &ast::Int) -> Result<BigInt, CodegenErrorType> {
@@ -13513,9 +13334,149 @@ mod tests {
     };
 
     #[test]
+    fn star_unpack_is_only_special_at_the_root_of_signature_annotations() {
+        let source = "def f(*args: *Ts, x: int if flag else int): pass";
+        let mut parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let file = SourceFileBuilder::new("<starred annotation>", source).finish();
+        compile_top(
+            parsed.clone(),
+            file.clone(),
+            Mode::Exec,
+            CompileOpts::default(),
+        )
+        .unwrap();
+        let ast::Mod::Module(module) = &mut parsed else {
+            unreachable!();
+        };
+        let ast::Stmt::FunctionDef(function) = &mut module.body[0] else {
+            unreachable!();
+        };
+        let starred = function
+            .parameters
+            .vararg
+            .as_ref()
+            .unwrap()
+            .annotation
+            .clone()
+            .unwrap();
+        let expression = function.parameters.kwonlyargs[0]
+            .parameter
+            .annotation
+            .as_mut()
+            .unwrap();
+        let ast::Expr::If(conditional) = expression.as_mut() else {
+            unreachable!();
+        };
+        conditional.body = starred;
+        let error = compile_top(parsed, file, Mode::Exec, CompileOpts::default()).unwrap_err();
+        assert!(matches!(error.error, CodegenErrorType::InvalidStarExpr));
+    }
+
+    #[test]
+    fn future_import_placement_uses_explicit_ast_coordinates() {
+        for name in ["annotations", "no_such_feature", "braces"] {
+            let text =
+                format!("from __future__ import division\nx = 0\nfrom __future__ import {name}\n");
+            for (line, col, accepted) in
+                [(1, 0, true), (1, 32, false), (2, 0, false), (3, 0, false)]
+            {
+                let ast = ruff_python_parser::parse(&text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let ast::Stmt::ImportFrom(statement) = &module.body[2] else {
+                    unreachable!();
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line,
+                        end_line: line,
+                        col,
+                        end_col: col + i32::try_from(statement.range.len().to_usize()).unwrap(),
+                    }))
+                    .unwrap();
+                statement.node_index.set(ast::NodeIndex::from(id));
+                let result = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text.as_str()).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                );
+                if accepted {
+                    let code = result.unwrap();
+                    // Only leading directives are validated and affect compiler flags;
+                    // a coordinate-permitted late import is an ordinary import.
+                    assert!(!code.flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.error.to_string(),
+                        "from __future__ imports must occur at the beginning of the file"
+                    );
+                    let location = error.location.unwrap();
+                    assert_eq!(location.line.get(), line as usize);
+                    assert_eq!(location.character_offset.get(), col as usize + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_scope_annotation_placeholder_shares_resume_location() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "if enabled:\n    x: int\n"),
+            (Mode::Single, ParseMode::Module, "x: int\n"),
+            (Mode::Eval, ParseMode::Expression, "value"),
+            (Mode::BlockExpr, ParseMode::Module, "value\n"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let instructions = compile_codegen(ast, source, mode, CompileOpts::default())
+                .unwrap()
+                .seq
+                .python_instructions();
+            let resume = instructions[0];
+            assert_eq!(resume.opcode, Opcode::Resume as i32);
+            let placeholder = instructions[1];
+            let placeholder_opcode = bytecode::PseudoOpcode::AnnotationsPlaceholder as i32;
+            if matches!(mode, Mode::BlockExpr) {
+                assert_ne!(placeholder.opcode, placeholder_opcode);
+            } else {
+                assert_eq!(placeholder.opcode, placeholder_opcode);
+                assert_eq!(placeholder.oparg, None);
+                assert_eq!(
+                    (
+                        placeholder.lineno,
+                        placeholder.end_lineno,
+                        placeholder.col_offset,
+                        placeholder.end_col_offset,
+                    ),
+                    (0, 1, 0, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn clean_doc_only_removes_ascii_indentation() {
         for (input, expected) in [
             ("ordinary", "ordinary"),
+            ("", ""),
+            ("12345678\tX", "12345678        X"),
+            ("🚀\tx\r\ty", "🚀       x\r        y"),
             ("    first", "first"),
             (
                 " \u{2003}keep\n    one\n      two",
@@ -14174,6 +14135,71 @@ mod tests {
             )),
             "missing folded slice constant for public ast.Constant bound"
         );
+    }
+
+    #[test]
+    fn duplicate_formals_are_rejected_by_the_symbol_table_in_each_mode() {
+        use ruff_python_parser::{Mode as ParseMode, parse_unchecked};
+
+        for (source, parse_mode, mode, name, span) in [
+            (
+                "def f(a, /, *, a): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "a",
+                (1, 16, 1, 17),
+            ),
+            (
+                "async def f(a, **a):\n    pass\n",
+                ParseMode::Module,
+                Mode::Single,
+                "a",
+                (1, 18, 1, 19),
+            ),
+            (
+                "def f(*a, a): pass",
+                ParseMode::Module,
+                Mode::BlockExpr,
+                "a",
+                (1, 8, 1, 9),
+            ),
+            (
+                "lambda a, a: a",
+                ParseMode::Expression,
+                Mode::Eval,
+                "a",
+                (1, 11, 1, 12),
+            ),
+            (
+                "class C:\n    def f(__x, _C__x): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "_C__x",
+                (2, 16, 2, 21),
+            ),
+        ] {
+            let file = SourceFileBuilder::new("source_path", source).finish();
+            let ast = parse_unchecked(file.source_text(), parse_mode.into()).into_syntax();
+            let error = compile_top(ast, file, mode, CompileOpts::default())
+                .expect_err("duplicate parameter accepted");
+            assert_eq!(
+                error.error.to_string(),
+                format!("duplicate parameter '{name}' in function definition"),
+                "{source}",
+            );
+            let start = error.location.expect("missing start location");
+            let end = error.end_location.expect("missing end location");
+            assert_eq!(
+                (
+                    start.line.get(),
+                    start.character_offset.get(),
+                    end.line.get(),
+                    end.character_offset.get()
+                ),
+                span,
+                "{source}",
+            );
+        }
     }
 
     #[test]
@@ -16735,6 +16761,30 @@ def continues(xs):
     }
 
     #[test]
+    fn generic_class_bound_captures_a_private_parameter_declared_later() {
+        for (bound, evaluator) in [
+            ("__T", "A"),
+            ("(lambda: __T)()", "<lambda>"),
+            ("[__T for unused in ()]", "A"),
+        ] {
+            let source = format!("class C[A: {bound}, __T]:\n    value = __T\n");
+            let code = compile_exec(&source);
+            let scope = find_code(&code, evaluator).expect("missing evaluator");
+            assert!(
+                scope.freevars.iter().any(|name| name.as_str() == "_C__T"),
+                "private parameter must be captured by the evaluator in {source}"
+            );
+            assert!(
+                scope
+                    .names
+                    .iter()
+                    .all(|name| !matches!(name.as_str(), "__T" | "_C__T")),
+                "private parameter must not use a name lookup in {source}"
+            );
+        }
+    }
+
+    #[test]
     fn type_param_bound_scope_has_single_return_like_cpython() {
         let code = compile_exec("type Alias[T: int] = T\n");
         let type_params =
@@ -17127,6 +17177,46 @@ class C[T]: pass
     }
 
     #[test]
+    fn future_annotation_integer_ast_constant_attribute_keeps_dot_separate() {
+        let text = "from __future__ import annotations\nx: placeholder.real\n";
+        let source_file = SourceFileBuilder::new("annotation.py", text).finish();
+        let mut syntax = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let ast::Mod::Module(module) = &mut syntax else {
+            unreachable!();
+        };
+        let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+            unreachable!();
+        };
+        let ast::Expr::Attribute(attribute) = stmt.annotation.as_mut() else {
+            unreachable!();
+        };
+        *attribute.value = ast::Expr::Constant(ast::ExprConstant {
+            node_index: ast::AtomicNodeIndex::NONE,
+            range: attribute.value.range(),
+            value: ast::ConstantValue::Integer("1".into()),
+            kind: None,
+            invalid_type: None,
+        });
+        let code = compile_ast_with_syntax_warning_handler(
+            AstInput {
+                ast: syntax,
+                source_file,
+                locations: None,
+            },
+            Mode::Exec,
+            CompileOpts::default(),
+            None,
+        )
+        .unwrap();
+        assert!(code.constants.iter().any(|constant| matches!(
+            constant,
+            ConstantData::Str { value } if value.as_bytes() == b"1 .real"
+        )));
+    }
+
+    #[test]
     fn future_tstring_annotation_preserves_interpolation_source_like_cpython() {
         let code = compile_exec(
             "from __future__ import annotations\nx: t'{a    +  b}'\ny: t'{ a + b }'\nz: f'{a    + b =}'\nu: t'{a    + b =}'\nv: t'{a    + b =:>10}'\np: t'{(a)}'\nq: t'{((a))!r}'\nr: t'{ ((a)) = !r:>10}'\ns: t'{(a)=}'\nt: t'{a == b = }'\na1: t'''{a= # x=y\n}'''\na2: t'''{a # x=y\n}'''\na3: t'''{(a # x=y\n)}'''\na4: t'''{a # x=y\n!r}'''\na5: t'''{a # x=y\n:>10}'''\na6: t'''{'#'}'''\na7: t'''{('#', a) # c=d\n}'''\n",
@@ -17167,6 +17257,37 @@ class C[T]: pass
                 "t\"{('#', a) \\n}\"",
             ]
         );
+    }
+
+    #[test]
+    fn postponed_annotations_use_cpython_dict_precedence_and_lambda_spacing() {
+        let code = compile_exec(
+            "from __future__ import annotations\n\
+             a: {**(left if choose else right)}\n\
+             b: {**(left or right)}\n\
+             c: {**left | right}\n\
+             d: {'key': 1 if choose else 0}['key']\n\
+             e: lambda *args: args\n\
+             f: lambda **kwargs: kwargs\n\
+             g: lambda *, flag=False: flag\n",
+        );
+        for expected in [
+            "{**(left if choose else right)}",
+            "{**(left or right)}",
+            "{**left | right}",
+            "{'key': 1 if choose else 0}['key']",
+            "lambda*args: args",
+            "lambda**kwargs: kwargs",
+            "lambda*, flag=False: flag",
+        ] {
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation text {expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -20543,15 +20664,20 @@ def f(self, pid):
     }
 
     #[test]
-    fn percent_format_leaves_surrogates_to_the_runtime_formatter() {
-        let code = compile_exec("def f(value):\n    return '\\ud800%%:%s' % (value,)\n");
+    fn percent_format_preserves_surrogates_in_generated_literal() {
+        let source = "def f(value):\n    return '\\ud800%%:%s' % (value,)\n";
+        let parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let code = compile_top(parsed, source_file, Mode::Exec, CompileOpts::default()).unwrap();
         let f = find_code(&code, "f").expect("missing function code");
         assert!(f.constants.iter().any(|constant| {
             matches!(constant, ConstantData::Str { value }
-                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 37, 58, 37, 115]))
+                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 58]))
         }));
         assert!(
-            f.instructions
+            !f.instructions
                 .iter()
                 .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
         );
@@ -29975,6 +30101,37 @@ def f(cls, proto):
     }
 
     #[test]
+    fn future_annotations_escape_braces_in_concatenated_fstrings() {
+        for (expr, expected) in [
+            (r#"'left{' f"{value}" '}right'"#, "f'left{{{value}}}right'"),
+            (
+                r#"f"{{already escaped}}{value}" '{literal}' f"{other}{{end}}""#,
+                "f'{{already escaped}}{value}{{literal}}{other}{{end}}'",
+            ),
+            (
+                r#"f"{value!r}" "}" "{name}" f"{other:>10}""#,
+                "f'{value!r}}}{{name}}{other:>10}'",
+            ),
+            (r#""{{}}" f"{value}" "λ{}""#, "f'{{{{}}}}{value}λ{{}}'"),
+            (
+                r#"f"{value=:>{width}}" '{literal}'"#,
+                "f'value={value:>{width}}{{literal}}'",
+            ),
+        ] {
+            let code = compile_exec(&format!(
+                "from __future__ import annotations\nresult: {expr}\n"
+            ));
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "annotation {expr} must be emitted as {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn literal_only_fstring_statement_keeps_const_like_cpython() {
         let code = compile_exec(
             "\
@@ -30716,6 +30873,24 @@ def f():
     }
 
     #[test]
+    fn complex_power_nan_results_fold_like_cpython() {
+        for expression in ["(1e309 - 1e309) ** 1j", "(1e309 - 1e309) ** (2 + 3j)"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold to a complex NaN"
+            );
+            assert!(code.constants.iter().any(|constant| matches!(
+                constant,
+                ConstantData::Complex { value } if value.re.is_nan() && value.im.is_nan()
+            )));
+        }
+    }
+
+    #[test]
     fn complex_power_exception_constants_do_not_fold() {
         for expression in ["0j ** (3 - 2j)", "0j ** -101", "(1e200 + 1j) ** 5"] {
             let code = compile_exec(&format!("value = {expression}\n"));
@@ -30808,6 +30983,36 @@ class C:
             Instruction::LoadFastCheck { var_num }
                 if usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg))))) == 0
         )));
+    }
+
+    #[test]
+    fn function_annotation_map_counts_only_emitted_pairs_like_cpython() {
+        for future in ["", "from __future__ import annotations\n"] {
+            let code = compile_exec(&format!(
+                "{future}def f(a: A, skip1, /, b: B, skip2, *c: C, skip3, d: D, **e: E) -> R: pass\n"
+            ));
+            let annotate = find_code(&code, "__annotate__").expect("missing __annotate__ code");
+            let names: Vec<_> = annotate
+                .instructions
+                .iter()
+                .filter_map(|unit| match unit.op {
+                    Instruction::LoadConst { consti } => {
+                        let arg = OpArg::new(u32::from(u8::from(unit.arg)));
+                        match &annotate.constants[consti.get(arg)] {
+                            ConstantData::Str { value } => value.as_str().ok(),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .filter(|name| matches!(*name, "a" | "b" | "c" | "d" | "e" | "return"))
+                .collect();
+            assert_eq!(names, ["a", "b", "c", "d", "e", "return"]);
+            assert_eq!(
+                full_opargs_for(annotate, |op| matches!(op, Instruction::BuildMap { .. })),
+                [6]
+            );
+        }
     }
 
     #[test]
