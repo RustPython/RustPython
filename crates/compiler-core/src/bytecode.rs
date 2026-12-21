@@ -31,10 +31,12 @@ pub use crate::bytecode::{
         LoadSuperAttr, MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState,
         OpArgType, RaiseKind, SpecialMethod, UnpackExArgs,
     },
+    validate::{BytecodeValidationError, validate_stack_bounds},
 };
 
 mod instruction;
 mod opcode_metadata;
+mod validate;
 
 pub mod oparg;
 

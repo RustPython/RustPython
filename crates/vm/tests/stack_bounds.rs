@@ -1,19 +1,32 @@
 #![cfg(test)]
 #![cfg(all(feature = "compiler", feature = "gc"))]
 
-//! `CodeType.replace(co_code=...)` accepts any byte sequence that decodes to
-//! known opcodes, so an instruction operand can address a stack slot the frame
-//! does not have. The interpreter has to reject that at run time instead of
-//! reading outside the value stack (issue #10014).
+//! Untrusted bytecode supplied via `CodeType(...)`, `code.replace(...)`, or
+//! `marshal.loads(...)` must be validated for stack bounds when constructed so
+//! the eval loop can keep its hot-path `debug_assert!`s (issue #10014).
 
 use rustpython_vm::{Interpreter, bytecode::Opcode};
 
-/// Replace the body of a two-instruction function with `opcode:oparg`.
-///
-/// The fixture keeps the compiler-generated frame layout (a zero-argument
-/// code object with one stack slot) and only rewrites one instruction, which
-/// is what `code.replace(co_code=...)` allows.
-fn fixture(opcode: Opcode, oparg: u8) -> String {
+fn run_snippet(vm: &Interpreter, source: &str) {
+    vm.enter(|vm| {
+        let scope = vm.new_scope_with_builtins();
+        let code = vm
+            .compile(
+                source,
+                rustpython_vm::compiler::Mode::Exec,
+                "<stack-bounds>",
+            )
+            .map_err(|error| error.into_pyexception(vm, Some(source)))
+            .expect("the snippet itself must compile");
+        if let Err(err) = vm.run_code_obj(code, scope) {
+            let mut msg = String::new();
+            let _ = vm.write_exception(&mut msg, &err);
+            panic!("snippet failed:\n{msg}");
+        }
+    });
+}
+
+fn patch_replace_fixture(opcode: Opcode, oparg: u8) -> String {
     format!(
         r#"
 def f():
@@ -23,58 +36,165 @@ raw = bytearray(f.__code__.co_code)
 # RESUME; <load none>; RETURN_VALUE -> RESUME; <opcode>; RETURN_VALUE.
 raw[-4] = {opcode}
 raw[-3] = {oparg}
-code = f.__code__.replace(co_code=bytes(raw))
-exec(code)
+try:
+    f.__code__.replace(co_code=bytes(raw))
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError for invalid bytecode")
 "#,
         opcode = opcode.as_u8(),
         oparg = oparg,
     )
 }
 
-/// Run the fixture and assert that the interpreter rejects the stack index.
-///
-/// Reaching a bad index used to read outside the value stack in release
-/// builds, so the checks under test are what keeps this from being undefined
-/// behaviour rather than only a missing `debug_assert!`.
-fn assert_rejected(vm: &Interpreter, source: &str, expected: &str) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = vm.enter(|vm| {
-            let scope = vm.new_scope_with_builtins();
-            let code = vm
-                .compile(
-                    source,
-                    rustpython_vm::compiler::Mode::Exec,
-                    "<stack-bounds>",
-                )
-                .map_err(|error| error.into_pyexception(vm, Some(source)))
-                .expect("the fixture itself must compile");
-            vm.run_code_obj(code, scope).is_ok()
-        });
-    }));
-    match result {
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| &**s))
-                .unwrap_or_default();
-            assert!(
-                message.contains(expected),
-                "expected a {expected:?} rejection, got: {message}"
-            );
-        }
-        Ok(()) => panic!("the interpreter ran an out-of-bounds stack index"),
+#[test]
+fn invalid_stack_operands_are_rejected_on_replace() {
+    let interpreter = Interpreter::without_stdlib(Default::default());
+    for (op, arg) in [
+        (Opcode::Copy, 100),
+        (Opcode::Copy, 0),
+        (Opcode::Swap, 200),
+        (Opcode::Swap, 0),
+        (Opcode::Call, 200),
+    ] {
+        run_snippet(&interpreter, &patch_replace_fixture(op, arg));
     }
 }
 
 #[test]
-fn copy_operand_past_stack_is_rejected() {
+fn code_new_replace_and_marshal_validate_stack_bounds() {
     let interpreter = Interpreter::without_stdlib(Default::default());
-    assert_rejected(&interpreter, &fixture(Opcode::Copy, 100), "COPY index");
+    let copy_op = Opcode::Copy.as_u8();
+    let source = format!(
+        r#"
+import marshal
+
+def f():
+    return None
+
+co = f.__code__
+raw = bytearray(co.co_code)
+raw[-4] = {copy_op}
+raw[-3] = 100
+bad = bytes(raw)
+
+# code.__new__
+try:
+    type(co)(
+        co.co_argcount,
+        co.co_posonlyargcount,
+        co.co_kwonlyargcount,
+        co.co_nlocals,
+        co.co_stacksize,
+        co.co_flags,
+        bad,
+        co.co_consts,
+        co.co_names,
+        co.co_varnames,
+        co.co_filename,
+        co.co_name,
+        co.co_qualname,
+        co.co_firstlineno,
+        co.co_linetable,
+        co.co_exceptiontable,
+        co.co_freevars,
+        co.co_cellvars,
+    )
+except ValueError:
+    pass
+else:
+    raise AssertionError("CodeType() accepted invalid COPY operand")
+
+# co_stacksize=0 on pushing code
+try:
+    co.replace(co_stacksize=0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("replace(co_stacksize=0) accepted pushing code")
+
+# marshal.loads with forged code bytes
+dumped = marshal.dumps(co)
+idx = dumped.index(co.co_code)
+forged = dumped[:idx] + bad + dumped[idx + len(bad):]
+try:
+    marshal.loads(forged)
+except ValueError:
+    pass
+else:
+    raise AssertionError("marshal.loads() accepted invalid COPY operand")
+
+# valid mutations continue to work
+assert co.replace(co_name="renamed").co_name == "renamed"
+assert co.replace(co_code=co.co_code).co_code == co.co_code
+def g():
+    try:
+        return 1
+    except Exception:
+        return 2
+assert g.__code__.replace(co_exceptiontable=b"").co_exceptiontable == b""
+"#
+    );
+    run_snippet(&interpreter, &source);
 }
 
 #[test]
-fn swap_operand_past_stack_is_rejected() {
+fn invalid_join_jump_and_exception_table_are_rejected() {
     let interpreter = Interpreter::without_stdlib(Default::default());
-    assert_rejected(&interpreter, &fixture(Opcode::Swap, 200), "SWAP index");
+    let load_const = Opcode::LoadConst.as_u8();
+    let pop_jump_false = Opcode::PopJumpIfFalse.as_u8();
+    let jump_fwd = Opcode::JumpForward.as_u8();
+    let ret = Opcode::ReturnValue.as_u8();
+    let resume = Opcode::Resume.as_u8();
+    let cache = Opcode::Cache.as_u8();
+    let source = format!(
+        r#"
+def f():
+    return None
+
+co = f.__code__
+
+# Inconsistent stack depth at join
+join_bad = bytes([
+    {resume}, 0,
+    {cache}, 0,
+    {load_const}, 0,
+    {pop_jump_false}, 1,
+    {cache}, 0,
+    {load_const}, 0,
+    {ret}, 0,
+])
+try:
+    co.replace(co_code=join_bad, co_stacksize=4)
+except ValueError:
+    pass
+else:
+    raise AssertionError("accepted inconsistent join stack depth")
+
+# Jump past end of bytecode
+jump_oob = bytes([
+    {resume}, 0,
+    {cache}, 0,
+    {jump_fwd}, 50,
+    {ret}, 0,
+])
+try:
+    co.replace(co_code=jump_oob, co_stacksize=2)
+except ValueError:
+    pass
+else:
+    raise AssertionError("accepted out-of-bounds jump target")
+
+# Exception handler targeting past end (start=0, size=1, target=99, depth=0)
+bad_exc = bytes([0x80, 1, 0x41, 0x23, 0])
+try:
+    co.replace(co_exceptiontable=bad_exc)
+except ValueError:
+    pass
+else:
+    raise AssertionError("accepted invalid exception handler target")
+"#
+    );
+    run_snippet(&interpreter, &source);
 }
