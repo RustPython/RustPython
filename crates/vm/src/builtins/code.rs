@@ -740,6 +740,13 @@ impl PyCode {
         fn downcast<T: PyPayload>(obj: PyObjectRef) -> Result<PyRef<T>, MarshalError> {
             obj.downcast().map_err(|_| MarshalError::BadType)
         }
+        let exceptiontable = downcast::<super::PyBytes>(fields.exceptiontable)?;
+        bytecode::validate_stack_bounds(
+            &code.instructions,
+            exceptiontable.as_bytes(),
+            code.max_stackdepth,
+        )
+        .map_err(|_| MarshalError::InvalidBytecode)?;
         code.constants = bytecode::Constants::new(LiteralTuple(downcast(fields.consts)?));
         // The compiler's string conversion is lossy for surrogates; retain the
         // decoded value and apply code construction's exact-string interning.
@@ -750,7 +757,7 @@ impl PyCode {
         code.set_localsplusnames(downcast(fields.localsplusnames)?);
         code.co_localspluskinds = downcast(fields.localspluskinds)?;
         code.co_linetable = downcast(fields.linetable)?;
-        code.co_exceptiontable = downcast(fields.exceptiontable)?;
+        code.co_exceptiontable = exceptiontable;
         Ok(code)
     }
 
@@ -1223,7 +1230,12 @@ fn audit_code_new(
 }
 
 impl CodeConstructor {
-    fn build(&self, previous: Option<&CodeObject>, vm: &VirtualMachine) -> PyResult<PyCode> {
+    fn build(
+        &self,
+        previous: Option<&CodeObject>,
+        validate_stack: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyCode> {
         if self.argcount < self.posonlyargcount
             || self.posonlyargcount < 0
             || self.kwonlyargcount < 0
@@ -1241,6 +1253,14 @@ impl CodeConstructor {
         }
         let instructions = CodeUnits::try_from(bytecode)
             .map_err(|e| vm.new_value_error(format!("invalid bytecode: {e}")))?;
+        if validate_stack {
+            bytecode::validate_stack_bounds(
+                &instructions,
+                self.exceptiontable.as_bytes(),
+                self.stacksize as u32,
+            )
+            .map_err(|e| vm.new_value_error(format!("invalid bytecode: {e}")))?;
+        }
         let flags = CodeFlags::from_bits_retain(self.flags as u32);
         let nargs = self.argcount as u64
             + self.kwonlyargcount as u64
@@ -1387,7 +1407,7 @@ impl Constructor for PyCode {
         constructor.varnames = copy_name_tuple(&constructor.varnames, vm)?;
         constructor.freevars = copy_name_tuple(&constructor.freevars, vm)?;
         constructor.cellvars = copy_name_tuple(&constructor.cellvars, vm)?;
-        constructor.build(None, vm)
+        constructor.build(None, true, vm)
     }
 }
 
@@ -1889,6 +1909,9 @@ impl Py<PyCode> {
                 return Err(vm.new_value_error(format!("{name} must be a positive integer")));
             }
         }
+        let validate_stack = args.co_code.is_present()
+            || args.co_stacksize.is_present()
+            || args.co_exceptiontable.is_present();
         let co_code = args.co_code.unwrap_or_else(|| self.get_code(vm));
         let filename = args.co_filename.unwrap_or(default_filename);
         let name = args.co_name.unwrap_or_else(|| self.co_name.clone());
@@ -1944,7 +1967,7 @@ impl Py<PyCode> {
                 .co_exceptiontable
                 .unwrap_or_else(|| self.co_exceptiontable.clone()),
         };
-        constructor.build(Some(&self.code), vm)
+        constructor.build(Some(&self.code), validate_stack, vm)
     }
 
     #[pymethod]
