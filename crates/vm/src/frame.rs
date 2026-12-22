@@ -948,6 +948,11 @@ pub(crate) struct FrameColdData {
     /// pointer: reading it can never chase freed memory, so it stays usable
     /// as the gate for frames that belong to another thread.
     pub attached_tid: atomic::AtomicU64,
+    /// Address of the live `InterpreterFrame` this object was materialized
+    /// from, or 0. The pointee is freed when that frame returns, so a reader
+    /// may dereference it only while the world is stopped and `attached_tid`
+    /// is still non-zero: `detach()` clears both before the source is released.
+    pub source_iframe: atomic::AtomicUsize,
 }
 
 impl Default for FrameColdData {
@@ -963,6 +968,7 @@ impl Default for FrameColdData {
             pending_stack_pops: Default::default(),
             pending_unwind_from_stack: Default::default(),
             attached_tid: atomic::AtomicU64::new(0),
+            source_iframe: atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -1260,36 +1266,12 @@ impl InterpreterFrame {
         self.materialize_slow(vm)
     }
 
-    /// Take a standalone copy of this frame, values included, for a thread
-    /// that does not own it.
-    ///
-    /// Nothing links the copy back to this frame: the owning thread will not
-    /// find it at `exit_iframe` and so never writes into it once the world
-    /// restarts. That is the whole point — a linked copy is a buffer the owner
-    /// rewrites slot by slot while the reader clones out of it.
-    ///
-    /// # Safety
-    /// Caller must hold the world stopped, so the owning thread is parked and
-    /// its fast locals are not moving while they are read.
-    #[cfg(feature = "threading")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) unsafe fn materialize_detached(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        // Deliberately not `materialize_chain`: that hands back an existing
-        // linked copy when the owning thread has already made one.
-        let fo = self.materialize_slow_chain(vm);
-        unsafe {
-            fo.iframe_mut()
-                .localsplus
-                .sync_fastlocals_from(&self.localsplus)
-        };
-        fo
-    }
-
-    /// Copy this frame and everything it was called from for a thread that
-    /// does not own them, linking `f_back` along the way, and return the copy
-    /// of this frame. The links are `retained_back`, so the chain keeps
-    /// resolving once the world restarts and the real frames return.
+    /// Materialize this frame and its complete callers for a thread that does
+    /// not own them, linking `f_back` through `retained_back`, and return this
+    /// frame's object. Each object is the same one `materialize` would hand the
+    /// owner: fast locals stay empty until `exit_iframe`, so a reader cannot
+    /// clone the owner's running localsplus. `f_lineno`/`f_lasti` read the live
+    /// instruction index through `source_iframe`.
     ///
     /// # Safety
     /// Caller must hold the world stopped, so the owning thread is parked and
@@ -1297,46 +1279,29 @@ impl InterpreterFrame {
     #[cfg(feature = "threading")]
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn materialize_detached_chain(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { self.materialize_detached_chain_impl::<false>(vm) }
-    }
-
-    /// Copy the complete ancestors used by Python-visible `f_back` traversal.
-    /// The raw snapshot path above deliberately preserves every active node.
-    ///
-    /// # Safety
-    /// The caller must hold the world stopped and select a complete top frame.
-    #[cfg(feature = "threading")]
-    #[cold]
-    #[inline(never)]
     pub(crate) unsafe fn materialize_complete_detached_chain(
         &self,
         vm: &VirtualMachine,
+        owner_tid: u64,
     ) -> FrameObjectRef {
-        // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { self.materialize_detached_chain_impl::<true>(vm) }
-    }
-
-    #[cfg(feature = "threading")]
-    #[cold]
-    unsafe fn materialize_detached_chain_impl<const SKIP_INCOMPLETE: bool>(
-        &self,
-        vm: &VirtualMachine,
-    ) -> FrameObjectRef {
-        let top = unsafe { self.materialize_detached(vm) };
+        let owner_tid = if owner_tid != 0 {
+            owner_tid
+        } else {
+            owner_tid_of_iframe(vm, self as *const Self)
+        };
+        let top = self.materialize(vm).to_owned();
+        adopt_for_owner(&top, owner_tid);
         let mut child = top.clone();
         let mut cur = self.previous();
         loop {
-            if SKIP_INCOMPLETE {
-                // SAFETY: the caller holds the owning thread stopped.
-                cur = unsafe { first_complete_iframe(cur) };
-            }
+            // SAFETY: the caller holds the owning thread stopped.
+            cur = unsafe { first_complete_iframe(cur) };
             if cur.is_null() {
                 break;
             }
             let caller = unsafe { &*cur };
-            let caller_fo = unsafe { caller.materialize_detached(vm) };
+            let caller_fo = caller.materialize(vm).to_owned();
+            adopt_for_owner(&caller_fo, owner_tid);
             {
                 let mut guard = child.iframe().cold().retained_back.lock();
                 if guard.is_none() {
@@ -1417,6 +1382,7 @@ impl InterpreterFrame {
             materialized: Radium::new(0),
             cold: OnceCell::from(Box::new(FrameColdData {
                 attached_tid: atomic::AtomicU64::new(current_thread_ident()),
+                source_iframe: atomic::AtomicUsize::new(self as *const Self as usize),
                 ..FrameColdData::default()
             })),
         };
@@ -1623,6 +1589,7 @@ impl InterpreterFrame {
     pub(crate) fn detach(&self) {
         if let Some(cold) = self.cold_opt() {
             cold.attached_tid.store(0, atomic::Ordering::Release);
+            cold.source_iframe.store(0, atomic::Ordering::Release);
         }
     }
 }
@@ -2243,6 +2210,110 @@ impl FrameObject {
         Ok(self.has_active_hidden_locals())
     }
 
+    /// True when this frame is executing on a thread other than the caller.
+    ///
+    /// Covers both a FrameObject linked to another thread's stack iframe
+    /// (`attached_tid`) and a thread-owned heap frame whose iframe is not on
+    /// this thread's chain.
+    pub(crate) fn is_executing_on_other_thread(&self) -> bool {
+        let attached = self.iframe().attached_tid();
+        if attached != 0 && attached != current_thread_ident() {
+            return true;
+        }
+        let owner = FrameOwner::from_i8(self.iframe().owner.load(atomic::Ordering::Acquire));
+        if owner != FrameOwner::Thread {
+            return false;
+        }
+        !self.is_on_current_thread_chain()
+    }
+
+    fn is_on_current_thread_chain(&self) -> bool {
+        let self_iframe = self.iframe() as *const InterpreterFrame;
+        let self_py_ptr = unsafe { Py::<Self>::from_payload_ptr(self) } as usize;
+        let mut cur = crate::vm::thread::get_current_frame();
+        while !cur.is_null() {
+            if core::ptr::eq(cur, self_iframe) {
+                return true;
+            }
+            let materialized = unsafe { (*cur).materialized.load(Relaxed) };
+            if materialized == self_py_ptr {
+                return true;
+            }
+            cur = unsafe { (*cur).previous.load(Relaxed) as *const InterpreterFrame };
+        }
+        false
+    }
+
+    /// Live source iframe if this object is still attached, otherwise this
+    /// object's own iframe. The pointer is only valid while the world is
+    /// stopped: `detach()` clears `source_iframe` before the source is freed.
+    #[cfg(feature = "threading")]
+    fn source_iframe_for_locals_snapshot(&self) -> *const InterpreterFrame {
+        if self.iframe().attached_tid() != 0 {
+            let src = self
+                .iframe()
+                .cold_opt()
+                .map_or(0, |c| c.source_iframe.load(Relaxed));
+            if src != 0 {
+                return src as *const InterpreterFrame;
+            }
+        }
+        self.iframe() as *const InterpreterFrame
+    }
+
+    /// Copy Python-visible fast locals (and extra locals) from the live
+    /// source iframe. The world must be stopped so the owner is parked.
+    #[cfg(feature = "threading")]
+    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+        let (items, extra) = with_stopped_world(vm, || {
+            let iframe = self.source_iframe_for_locals_snapshot();
+            // SAFETY: the world is stopped, so the owner is parked. A
+            // non-zero `source_iframe` is valid until `detach()`; otherwise
+            // this object's own iframe holds the slots.
+            let fastlocals = unsafe { (*iframe).localsplus.fastlocals() };
+            let code = self.iframe().code();
+            let mut items = Vec::new();
+            for i in 0..code.localspluskinds.len() {
+                if let Some(value) = visible_fastlocal(code, fastlocals, i) {
+                    items.push((i, value));
+                }
+            }
+            let extra = self
+                .iframe()
+                .cold_opt()
+                .and_then(|c| c.f_extra_locals.lock().clone());
+            (items, extra)
+        });
+        let dict = vm.ctx.new_dict();
+        let code = self.iframe().code();
+        for (i, value) in items {
+            let key: PyObjectRef = localsplus_name(code, i).to_owned().into();
+            dict.set_item(&*key, value, vm)?;
+        }
+        if let Some(extra) = extra {
+            dict.merge_object_if_missing(extra.into(), vm)?;
+        }
+        Ok(dict)
+    }
+
+    /// Locals of a frame still running on another thread: a dict of fast
+    /// locals copied with the world stopped, or the frame's namespace mapping.
+    #[cfg(feature = "threading")]
+    pub(crate) fn snapshot_other_thread_locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
+        if self
+            .iframe()
+            .code()
+            .flags
+            .contains(bytecode::CodeFlags::OPTIMIZED)
+            || self.has_hidden_local_slots()
+        {
+            self.snapshot_fastlocals_dict(vm)
+                .map(ArgMapping::from_dict_exact)
+        } else {
+            Ok(self.iframe().locals.clone_mapping(vm))
+        }
+    }
+
     /// Reject locals access for a frame that is executing on another thread.
     ///
     /// A thread-owned frame mutates `localsplus` without synchronization, so
@@ -2252,42 +2323,20 @@ impl FrameObject {
     /// builtin, trace callbacks) is fine: the frame sits on the current
     /// thread's frame chain and is at a bytecode boundary.
     pub(crate) fn check_locals_access(&self, vm: &VirtualMachine) -> PyResult<()> {
-        // A frame object materialized from a running data stack frame is
-        // FrameObject-owned, so the owner test below cannot speak for it: the
-        // thread running that frame fills these slots when it returns.
-        let attached = self.iframe().attached_tid();
-        if attached != 0 && attached != current_thread_ident() {
-            return Err(vm.new_runtime_error(
+        if self.is_executing_on_other_thread() {
+            Err(vm.new_runtime_error(
                 "cannot access frame locals while the frame is executing in another thread",
-            ));
+            ))
+        } else {
+            Ok(())
         }
-        let owner = FrameOwner::from_i8(self.iframe().owner.load(atomic::Ordering::Acquire));
-        if owner != FrameOwner::Thread {
-            return Ok(());
-        }
-        let self_iframe = self.iframe() as *const InterpreterFrame;
-        // Get the Py<FrameObject> address from &FrameObject (payload).
-        // materialized stores a *const Py<FrameObject>.
-        let self_py_ptr = unsafe { Py::<Self>::from_payload_ptr(self) } as usize;
-        let mut cur = crate::vm::thread::get_current_frame();
-        while !cur.is_null() {
-            if core::ptr::eq(cur, self_iframe) {
-                return Ok(());
-            }
-            // Also match if this FrameObject is the materialized version
-            // of a stack-allocated frame in the chain.
-            let materialized = unsafe { (*cur).materialized.load(Relaxed) };
-            if materialized == self_py_ptr {
-                return Ok(());
-            }
-            cur = unsafe { (*cur).previous.load(Relaxed) as *const InterpreterFrame };
-        }
-        Err(vm.new_runtime_error(
-            "cannot access frame locals while the frame is executing in another thread",
-        ))
     }
 
     pub fn locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
+        #[cfg(feature = "threading")]
+        if self.is_executing_on_other_thread() {
+            return self.snapshot_other_thread_locals(vm);
+        }
         if self.uses_locals_proxy(vm)? {
             Ok(ArgMapping::from_dict_exact(
                 self.framelocalsproxy_snapshot(vm)?,
@@ -2307,27 +2356,10 @@ impl FrameObject {
     /// Read a fast-local slot's visible value, dereferencing cells. `None` if
     /// the slot is empty or its cell holds no value.
     fn framelocalsproxy_getval(&self, i: usize) -> Option<PyObjectRef> {
-        use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE};
         // SAFETY: callers first pass through `check_locals_access`, so the
         // frame is not executing on another thread.
         let fastlocals = unsafe { self.live_fastlocals() };
-        let obj = fastlocals.get(i)?.as_ref()?;
-        let kind = self
-            .iframe()
-            .code()
-            .localspluskinds
-            .get(i)
-            .copied()
-            .unwrap_or(0);
-        if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
-            if let Some(cell) = obj.downcast_ref::<PyCell>() {
-                cell.get()
-            } else {
-                Some(obj.clone())
-            }
-        } else {
-            Some(obj.clone())
-        }
+        visible_fastlocal(self.iframe().code(), fastlocals, i)
     }
 
     /// Write `value` into fast-local slot `i`, routing through the cell when
@@ -2718,6 +2750,25 @@ impl Py<FrameObject> {
     }
 }
 
+/// Run `f` with every other thread parked. Nested calls from a thread that
+/// already stopped the world do not stop it again.
+#[cfg(feature = "threading")]
+pub(crate) fn with_stopped_world<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
+    let stw = &vm.state.stop_the_world;
+    let started = if stw.stopped_by_current_thread() {
+        false
+    } else {
+        stw.stop_the_world(&vm.state);
+        true
+    };
+    let _guard = started.then(|| {
+        scopeguard::guard((), |_| {
+            vm.state.stop_the_world.start_the_world(&vm.state);
+        })
+    });
+    f()
+}
+
 /// Identity of the calling thread, or 0 where there is only one thread to be.
 /// 0 doubles as "no thread", which is what `attached_tid` wants for a build
 /// that cannot have a frame running anywhere else.
@@ -2731,6 +2782,44 @@ pub(crate) fn current_thread_ident() -> u64 {
     {
         0
     }
+}
+
+/// Rebind a just-created frame object from the materializing thread onto the
+/// thread that is actually running the source iframe. An existing object that
+/// already belongs to the owner, or that has already detached, is left alone.
+#[cfg(feature = "threading")]
+fn adopt_for_owner(fo: &Py<FrameObject>, owner_tid: u64) {
+    if owner_tid == 0 {
+        return;
+    }
+    let cold = fo.iframe().cold();
+    let attached = cold.attached_tid.load(atomic::Ordering::Acquire);
+    if attached == current_thread_ident() && attached != owner_tid {
+        cold.attached_tid
+            .store(owner_tid, atomic::Ordering::Release);
+    }
+}
+
+/// Thread whose published chain currently contains `iframe`, or 0.
+///
+/// The world must be stopped so the chain cannot be popped during the walk.
+#[cfg(feature = "threading")]
+fn owner_tid_of_iframe(vm: &VirtualMachine, iframe: *const InterpreterFrame) -> u64 {
+    let registry = vm.state.thread_frames.lock();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "lookup by pointer, iteration order does not matter"
+    )]
+    for (&id, slot) in registry.iter() {
+        let mut cur = slot.top_iframe.load(atomic::Ordering::Relaxed) as *const InterpreterFrame;
+        while !cur.is_null() {
+            if core::ptr::eq(cur, iframe) {
+                return id;
+            }
+            cur = unsafe { (*cur).previous() };
+        }
+    }
+    0
 }
 
 /// Byte offset from the start of a datastack allocation to the LocalsPlus data,
@@ -3102,6 +3191,27 @@ fn specialization_nonnegative_compact_index(i: &Py<PyInt>, vm: &VirtualMachine) 
 /// Get the variable name for a localsplus index of `code`.
 fn localsplus_name(code: &Py<PyCode>, idx: usize) -> &'static PyStrInterned {
     code.localsplus_name(idx)
+}
+
+/// Visible value of fast-local slot `i`. `None` if the slot is empty or its
+/// cell holds no value.
+fn visible_fastlocal(
+    code: &Py<PyCode>,
+    fastlocals: &[Option<PyObjectRef>],
+    i: usize,
+) -> Option<PyObjectRef> {
+    use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE};
+    let obj = fastlocals.get(i)?.as_ref()?;
+    let kind = code.localspluskinds.get(i).copied().unwrap_or(0);
+    if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
+        if let Some(cell) = obj.downcast_ref::<PyCell>() {
+            cell.get()
+        } else {
+            Some(obj.clone())
+        }
+    } else {
+        Some(obj.clone())
+    }
 }
 
 /// Free a finished call frame's data stack storage.
