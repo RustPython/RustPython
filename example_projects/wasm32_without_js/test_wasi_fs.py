@@ -181,6 +181,38 @@ assert os.access in os.supports_follow_symlinks
 fd = os.open('.', os.O_RDONLY)
 try:
     assert os.access('lent file', os.F_OK, dir_fd=fd)
+
+    calls = []
+
+    class Index:
+        def __index__(self):
+            calls.append('dir_fd')
+            return fd
+
+    class Flag:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+
+        def __bool__(self):
+            calls.append(self.name)
+            return self.value
+
+    effective_ids = Flag('effective_ids', False)
+    follow_symlinks = Flag('follow_symlinks', True)
+    assert os.access('lent file', os.F_OK, dir_fd=Index(),
+                     effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+    assert calls == ['dir_fd', 'effective_ids', 'follow_symlinks'], calls
+
+    calls.clear()
+    try:
+        os.access('lent file', os.F_OK, dir_fd=object(),
+                  effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('invalid dir_fd accepted')
+    assert calls == [], calls
 finally:
     os.close(fd)
 """,
