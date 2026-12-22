@@ -66,7 +66,9 @@ mod statistics;
 mod suggestions;
 
 // TODO: maybe make this an extension module, if we ever get those
-// mod re;
+#[cfg(false)]
+mod re;
+
 #[cfg(all(
     feature = "host_env",
     not(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "wasi"))
