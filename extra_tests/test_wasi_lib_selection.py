@@ -130,6 +130,7 @@ def test_parallel_timeout_is_retried_after_other_suites(tmp_path, monkeypatch, c
             if calls[name] == 1:
                 return "timeout", ""
             assert calls["test_normal"] == 1
+            assert timeout == 240
         return "passed", ""
 
     monkeypatch.setattr(runner, "run_suite", run)

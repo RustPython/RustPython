@@ -135,7 +135,7 @@ def main():
         # Distinguish slow work on a loaded host from a reproducible hang.
         # Do not retry failed tests or traps.
         for name in sorted(timeouts):
-            state, output = run_suite(name, work, args.timeout)
+            state, output = run_suite(name, work, 2 * args.timeout)
             report(name, state, output, retry=True)
             retried += state == "passed"
 
@@ -144,7 +144,9 @@ def main():
         f"{len(failures)} failed, {len(blocked)} blocked"
     )
     if timeouts:
-        print(f"Serial timeout retries: {retried}/{len(timeouts)} passed")
+        print(
+            f"Serial timeout retries: {retried}/{len(timeouts)} passed (limit {2 * args.timeout}s)"
+        )
     for name in sorted(skipped):
         print(f"No tests ran: {name}")
     for name, state in sorted(failures):
