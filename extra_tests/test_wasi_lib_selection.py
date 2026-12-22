@@ -66,9 +66,14 @@ def test_dotted_blocklist_uses_full_name(tmp_path):
 @pytest.mark.parametrize(
     ("script", "timeout", "expected"),
     [
-        ("print('pass')", 5, "passed"),
+        (
+            "print('Total tests: run=1')",
+            5,
+            "failed (missing or invalid test report)",
+        ),
+        ("print('Result: SUCCESS')", 5, "failed (missing test totals)"),
         ("print('Total tests: run=0')", 5, "no tests ran"),
-        ("print('Total tests: run=10 skipped=3')", 5, "passed"),
+        ("print('Total tests: run=0 skipped=1')", 5, "no tests ran"),
         ("print('Result: NO TESTS RAN'); raise SystemExit(4)", 5, "no tests ran"),
         (
             "print('Result: \x1b[1;33mNO TESTS RAN\x1b[0m'); raise SystemExit(4)",
@@ -85,6 +90,32 @@ def test_real_subprocess_result(tmp_path, script, timeout, expected):
         state, _ = runner.run_suite("test_example", tmp_path, timeout)
     assert state == expected
     assert list(Path(tmp_path).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("totals", "cases", "state"),
+    [
+        ("run=2 skipped=2", "<testcase><skipped/></testcase>" * 2, "no tests ran"),
+        (
+            "run=2 \x1b[33mskipped=3\x1b[0m",
+            "<testcase/><testcase><skipped/></testcase>",
+            "passed",
+        ),
+        ("run=1,200", "<testcase/>" * 1200, "passed"),
+        ("run=2", "<testcase/>", "failed (incomplete test report)"),
+        ("run=1", "</bad>", "failed (missing or invalid test report)"),
+    ],
+)
+def test_case_report(tmp_path, totals, cases, state):
+    xml = f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
+    script = (
+        "import sys; from pathlib import Path; "
+        f"Path(sys.argv[sys.argv.index('--junit-xml') + 1]).write_text({xml!r}); "
+        f"print({'Total tests: ' + totals!r})"
+    )
+    with patch.object(runner, "REGRTEST", [sys.executable, "-c", script]):
+        result, _ = runner.run_suite("test_example", tmp_path, 5)
+    assert result == state
 
 
 def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
