@@ -1247,6 +1247,10 @@ jobs:
         test_unicodedata
         test_baseexception
         test_csv
+        test_configparser
+        test_tomllib
+        test_plistlib
+        test_netrc
         test_itertools
         test_pickletools
         test_statistics
