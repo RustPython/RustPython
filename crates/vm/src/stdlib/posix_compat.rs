@@ -119,7 +119,7 @@ pub(crate) mod module {
         path: AccessPath,
         #[pyarg(any)]
         mode: ArgCInt,
-        #[pyarg(named, default)]
+        #[pyarg(named, default = None)]
         dir_fd: Option<PyObjectRef>,
         #[pyarg(named, default = ArgIntoBool::FALSE)]
         effective_ids: ArgIntoBool,
