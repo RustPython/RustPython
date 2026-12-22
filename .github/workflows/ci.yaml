@@ -1222,6 +1222,12 @@ jobs:
         test_dictcomps
         test_setcomps
         test_genexps
+        test_generator_stop
+        test_decorators
+        test_except_star
+        test_funcattrs
+        test_pep646_syntax
+        test_compare
         test_types
         test_typechecks
         test_collections
