@@ -1260,6 +1260,9 @@ jobs:
         test_cmath
         test_hashlib
         test_unicodedata
+        test_ucn
+        test_unicode_identifiers
+        test_utf8source
         test_baseexception
         test_csv
         test_configparser
