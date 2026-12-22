@@ -855,9 +855,9 @@ pub mod module {
             // Codec registry RwLock
             vm.state.codec_registry.reinit_after_fork();
 
-            // GC state (multiple Mutex + RwLock), shared lists and this
-            // interpreter's own policy state.
-            crate::gc_state::gc_state().reinit_after_fork();
+            // GC state (multiple Mutex + RwLock): the lists no interpreter
+            // holds, and this interpreter's own.
+            crate::gc_state::reinit_lists_after_fork();
             vm.state.gc.reinit_after_fork();
 
             // Import lock (RawReentrantMutex<RawMutex, RawThreadId>)

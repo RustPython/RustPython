@@ -115,6 +115,14 @@ pub(crate) struct ManagedStaticTypeState {
     pub(crate) weaklist: crate::object::WeakRefList,
 }
 
+impl ManagedStaticTypeState {
+    fn namespace_dict(&self) -> Option<&Py<PyDict>> {
+        self.ready
+            .load(Ordering::Acquire)
+            .then(|| self.attributes.get()?.as_dict())?
+    }
+}
+
 impl Default for ManagedStaticTypeState {
     fn default() -> Self {
         Self {
@@ -243,12 +251,35 @@ impl StaticTypesState {
 
     pub(crate) fn clear_attributes(&self) {
         self.for_each_slot_rev(|slot| {
-            if slot.ready.load(Ordering::Acquire)
-                && let Some(ns) = slot.attributes.get()
-                && let Some(dict) = ns.as_dict()
-            {
+            if let Some(dict) = slot.namespace_dict() {
                 dict.clear();
             }
+        });
+    }
+
+    /// Clear the attributes of the static types whose attributes Python code
+    /// can set. The other static types stay usable, and Python code can run
+    /// afterwards.
+    pub(crate) fn clear_mutable_attributes(&self, vm: &VirtualMachine) {
+        self.for_each_slot(|index, slot| {
+            let Some(dict) = slot.namespace_dict() else {
+                return;
+            };
+            let typ = managed_static_runtime().types.lock()[index].typ;
+            let Some(typ) =
+                typ.filter(|typ| !typ.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE))
+            else {
+                return;
+            };
+            // As when setting one attribute: invalidate cached lookups before
+            // the change, and drop the old values outside the type lock.
+            let old: Vec<_> = PyType::with_type_lock(vm, || {
+                typ.modified_inner();
+                let old = dict.into_iter().collect();
+                dict.clear();
+                old
+            });
+            drop(old);
         });
     }
 

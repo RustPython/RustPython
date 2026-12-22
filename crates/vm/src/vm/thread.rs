@@ -213,11 +213,15 @@ impl core::ops::Deref for GilStateVm {
 #[cfg(feature = "threading")]
 impl Drop for GilStateVm {
     fn drop(&mut self) {
-        if let Some(_owner) = self.0.get_mut().take() {
+        if let Some(owner) = self.0.get_mut().take() {
             // Matched release takes the owner before this TLS destructor runs.
             // This is only defensive cleanup for an unmatched attachment:
             // arbitrary callback TLS may already have been destroyed.
             PYTHON_CALLBACKS_DISABLED.with(|disabled| disabled.set(true));
+            // As in `release_current_thread`.
+            let _state = owner.vm.state.clone();
+            drop(owner);
+            let _ = VM_STACK.try_with(|vms| vms.borrow_mut().clear());
         }
     }
 }
@@ -506,6 +510,10 @@ pub fn release_current_thread(state: CurrentVmAttachState) {
     if let Some(owner) = &gilstate_vm {
         owner.vm.clear_async_exception();
     }
+    // The VM stays on the stack while it drops, and what it frees can allocate.
+    // Those objects are tracked through its state, so the state has to outlive
+    // the stack entry even if this VM is the last to hold it.
+    let _state = gilstate_vm.as_ref().map(|owner| owner.vm.state.clone());
     drop(gilstate_vm);
 
     VM_STACK.with(|vms| {

@@ -1,3 +1,4 @@
+import gc
 import subprocess
 import sys
 import tempfile
@@ -859,3 +860,57 @@ for _ in range(2):
     finally:
         interp.close()
 exec(monitoring_source, {})
+
+
+# The collector of one interpreter counts, lists and freezes only its own objects.
+interp = _interpreters.create()
+gc_was_enabled = gc.isenabled()
+gc.disable()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+import gc
+gc.disable()
+count = sum(gc.get_count())
+tracked = len(gc.get_objects())
+""",
+    )
+    assert res is None, res
+
+    main_tracked = len(gc.get_objects())
+    main_objects = [[] for _ in range(20_000)]
+    assert len(gc.get_objects()) - main_tracked >= 20_000
+    gc.freeze()
+    assert gc.get_freeze_count() >= 20_000
+
+    res = _interpreters.exec(
+        interp,
+        """
+# Running this code tracks a few objects of its own.
+grown = sum(gc.get_count()) - count
+assert abs(grown) < 1_000, grown
+grown = len(gc.get_objects()) - tracked
+assert abs(grown) < 1_000, grown
+
+assert gc.get_freeze_count() == 0
+gc.unfreeze()
+gc.freeze()
+frozen = gc.get_freeze_count()
+assert 0 < frozen < tracked + 1_000, (frozen, tracked)
+""",
+    )
+    assert res is None, res
+
+    assert gc.get_freeze_count() >= 20_000
+    gc.unfreeze()
+    assert gc.get_freeze_count() == 0
+    del main_objects
+
+    res = _interpreters.exec(interp, "assert gc.get_freeze_count() > 0; gc.unfreeze()")
+    assert res is None, res
+finally:
+    gc.unfreeze()
+    if gc_was_enabled:
+        gc.enable()
+    _interpreters.destroy(interp)

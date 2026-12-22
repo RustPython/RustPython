@@ -86,9 +86,9 @@ impl InterpreterRegistry {
 /// The interpreter registry.
 ///
 /// With `threading` this is one process-global table. Without it, `PyRc` is
-/// `Rc` and each OS thread owns an independent `Context::genesis()` and
-/// `GcState`, so the registry is thread-local for the same reason `gc_state()`
-/// is: an `Rc` handle must never be reachable from another thread.
+/// `Rc` and each OS thread owns an independent `Context::genesis()` and GC
+/// lists table, so the registry is thread-local for the same reason those are:
+/// an `Rc` handle must never be reachable from another thread.
 /// `static_cell!` provides exactly that split.
 fn registry() -> &'static InterpreterRegistry {
     rustpython_common::static_cell! {

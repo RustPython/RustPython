@@ -154,6 +154,20 @@ impl MonitoringState {
 /// Lives in PyGlobalState alongside the PyMutex<MonitoringState>.
 pub(crate) type MonitoringEventsMask = AtomicCell<u32>;
 
+/// Drop every tool, callback and sentinel, and stop firing events.
+pub(crate) fn clear(vm: &VirtualMachine) {
+    let old = {
+        let mut state = vm.state.monitoring.lock();
+        let old = core::mem::take(&mut *state);
+        if old.combined_events() != 0 {
+            update_events_mask(vm, &state);
+        }
+        old
+    };
+    // A callback's finalizer may use the monitoring state.
+    drop(old);
+}
+
 /// Get the MISSING sentinel, creating it if necessary.
 pub(crate) fn get_missing(vm: &VirtualMachine) -> PyObjectRef {
     let mut state = vm.state.monitoring.lock();

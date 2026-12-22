@@ -126,7 +126,7 @@ mod gc {
 
     #[pyfunction]
     fn get_count(vm: &VirtualMachine) -> PyObjectRef {
-        let (c0, c1, c2) = gc_state::gc_state().get_count();
+        let (c0, c1, c2) = vm.state.gc.get_count();
         vm.ctx
             .new_tuple(vec![
                 vm.ctx.new_int(c0).into(),
@@ -323,8 +323,8 @@ mod gc {
     }
 
     #[pyfunction]
-    fn get_freeze_count() -> usize {
-        gc_state::gc_state().get_freeze_count()
+    fn get_freeze_count(vm: &VirtualMachine) -> usize {
+        vm.state.gc.get_freeze_count()
     }
 
     // gc.garbage - list of uncollectable objects

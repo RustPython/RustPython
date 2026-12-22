@@ -70,6 +70,12 @@ impl LazyImportsState {
         drop(pending);
     }
 
+    /// Drop every object held here that Python code can choose.
+    pub(crate) fn clear(&self) {
+        self.clear_bookkeeping();
+        self.set_filter(None);
+    }
+
     pub(crate) fn filter(&self) -> Option<PyObjectRef> {
         self.filter.lock().clone()
     }

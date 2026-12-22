@@ -254,6 +254,21 @@ impl CodecsRegistry {
         self.inner.write().errors = errors;
     }
 
+    /// `_PyCodec_Fini`: drop every search function, codec and error handler.
+    /// Later lookups fail as they do for an unknown name.
+    pub(crate) fn clear(&self) {
+        let old = {
+            let mut inner = self.inner.write();
+            (
+                core::mem::take(&mut inner.search_path),
+                core::mem::take(&mut inner.search_cache),
+                core::mem::take(&mut inner.errors),
+            )
+        };
+        // Finalizers may use the registry, so its lock is released by now.
+        drop(old);
+    }
+
     fn check_text_encoding_errors(
         &self,
         encoding: &str,

@@ -873,7 +873,7 @@ pub(crate) struct CallableCache {
 ///
 /// Not process-global: each [`Interpreter`] (main or subinterpreter) owns its own
 /// `PyGlobalState`. Process-wide pieces live elsewhere (`Context::genesis`,
-/// GC, the interpreter registry in [`runtime`]).
+/// the interpreter registry in [`runtime`]).
 pub struct PyGlobalState {
     #[cfg(native_host_io)]
     pub(crate) host_io: crate::native_host_io::HostIo,
@@ -973,7 +973,8 @@ pub struct PyGlobalState {
     /// Stop-the-world state for pre-fork thread suspension
     #[cfg(feature = "threading")]
     pub stop_the_world: StopTheWorldState,
-    /// This interpreter's garbage collector policy and results.
+    /// This interpreter's garbage collector: the objects it tracks, the policy
+    /// applied to them and the results.
     pub gc: crate::gc_state::GcInterpreterState,
     /// Isolated-interpreter feature flags (PEP 684 / PEP 734 config).
     pub feature_flags: runtime::InterpFeatureFlags,
@@ -1481,12 +1482,7 @@ impl VirtualMachine {
             for obj in [module.dict().as_object(), module.as_object()] {
                 // SAFETY: `new` allocated both untracked, and no other thread
                 // can reach them yet.
-                unsafe {
-                    crate::gc_state::gc_state().track_object(
-                        core::ptr::NonNull::from(obj),
-                        crate::gc_state::current_owner(),
-                    );
-                }
+                unsafe { crate::gc_state::track_object(core::ptr::NonNull::from(obj)) };
             }
         }
         self.builtins
@@ -2676,16 +2672,9 @@ impl VirtualMachine {
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
         self.state.lazy_imports.clear_bookkeeping();
-        // Do not keep initialization snapshots alive after interpreter teardown.
-        for dict in [
-            &self.state.builtins_copy,
-            &self.state.sysdict_copy,
-            &self.state.modules,
-        ] {
-            if let Some(dict) = dict.get() {
-                dict.clear();
-            }
-        }
+
+        // Modules are here only if a destructor imported them.
+        self.finalize_clear_modules_dict();
     }
 
     /// Phase 1: Set special sys attributes to None and restore stdio.
@@ -3281,10 +3270,7 @@ impl VirtualMachine {
             if mat_ptr != 0 {
                 let fo = unsafe { &*(mat_ptr as *const crate::Py<crate::frame::FrameObject>) };
                 unsafe {
-                    crate::gc_state::gc_state().track_object(
-                        core::ptr::NonNull::from(fo.as_object()),
-                        crate::gc_state::current_owner(),
-                    );
+                    crate::gc_state::track_object(core::ptr::NonNull::from(fo.as_object()));
                     let live_iframe = &*iframe_ptr;
                     live_iframe.cold().temporary_refs.lock().clear();
                 }

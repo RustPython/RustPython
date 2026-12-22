@@ -11,7 +11,9 @@ use crate::object::{GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcLin
 use crate::vm::stop_the_world::StopTheWorldGroup;
 use crate::{AsObject, PyObject, PyObjectRef};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicUsize, Ordering,
+};
 
 fn elapsed_secs(
     #[cfg(target_arch = "wasm32")] _start: (),
@@ -23,6 +25,8 @@ fn elapsed_secs(
     }
 }
 
+/// Write a line to the current interpreter's stderr. This can allocate and run
+/// Python, so never call it with a list lock held or the world stopped.
 fn write_gc_debug(args: core::fmt::Arguments<'_>) {
     if crate::vm::thread::current_vm_is_set() {
         crate::vm::thread::with_current_vm(|vm| vm.write_stderr_fmt(format_args!("{args}\n")));
@@ -70,9 +74,7 @@ pub struct GcStats {
 
 /// One generation's collection policy and statistics, per interpreter.
 ///
-/// The objects themselves live in the process-wide lists on [`GcState`], so the
-/// occupancy count sits there; what an interpreter owns is when to collect and
-/// what its own collections have done.
+/// The objects themselves, and so the occupancy count, are on [`GcLists`].
 pub struct GcGeneration {
     /// Threshold for triggering collection
     threshold: AtomicI32,
@@ -144,20 +146,11 @@ impl GcGeneration {
 
 /// Drop one from a generation's occupancy.
 ///
-/// A collection resets the counts of the generations it emptied, but it only
-/// empties its own interpreter's objects; another interpreter's stay behind with
-/// the count already zeroed, and untracking one of those must not wrap.
+/// A collection resets the counts of the generations it emptied after the world
+/// has restarted, so an object tracked in between is on its list with the count
+/// already zeroed, and untracking it must not wrap.
 fn release_count(count: &AtomicUsize) {
     let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-}
-
-/// Whether `owner`'s collections act on `obj`.
-///
-/// Objects with no owner — the ones an interpreter that is gone left behind —
-/// belong to all of them.
-fn is_owned_by(obj: &PyObject, owner: GcOwner) -> bool {
-    let obj_owner = obj.gc_owner();
-    obj_owner == owner || obj_owner == GC_NO_OWNER
 }
 
 /// Wrapper for NonNull<PyObject> to impl Hash/Eq for use in temporary collection sets.
@@ -204,19 +197,27 @@ type GcBuildHasher = core::hash::BuildHasherDefault<GcPtrHasher>;
 type GcSet<T> = std::collections::HashSet<T, GcBuildHasher>;
 type GcMap<K, V> = std::collections::HashMap<K, V, GcBuildHasher>;
 
-/// The process-wide object lists every interpreter's collections walk.
+/// The lists of the objects one interpreter tracks, which are the only ones its
+/// collections walk.
 ///
-/// Interpreter-owned policy and results live in [`GcInterpreterState`]; what is
-/// here is shared because the lists are: an object is untracked from
-/// `default_dealloc`, where no interpreter is in scope, so it has to be findable
-/// without one.
-pub struct GcState {
+/// Being on one of these lists is what makes an object the interpreter's. An
+/// object is untracked from `default_dealloc`, where no interpreter is in
+/// scope, so its header names the lists it is on: `gc_owner` is their tag and
+/// [`GcListsTable`] maps that back to them.
+///
+/// The lists and their tag are never freed. [`GcInterpreterState`] holds them
+/// from its creation to its drop, which empties them and hands them to a later
+/// interpreter, so a thread that looked them up just before that still has
+/// valid locks to take.
+// Interpreters allocate in parallel, each writing to its own lists only.
+#[repr(align(128))]
+pub(crate) struct GcLists {
     /// Per-generation intrusive linked lists for object tracking.
     /// Objects start in gen0, survivors are promoted to gen1, then gen2.
     generation_lists: [PyRwLock<LinkedList<GcLink>>; 3],
     /// Frozen/permanent objects (excluded from normal GC)
     permanent_list: PyRwLock<LinkedList<GcLink>>,
-    /// Number of tracked objects per generation, across all interpreters.
+    /// Number of tracked objects per generation.
     ///
     /// Advisory: they drive the collection threshold and `gc.get_count()`, and
     /// the generation locks — not these counters — order the list changes they
@@ -225,32 +226,160 @@ pub struct GcState {
     counts: [AtomicUsize; 3],
     /// Number of frozen objects. Advisory, like `counts`.
     permanent_count: AtomicUsize,
-    /// Mutex for collection (prevents concurrent collections)
+    /// Mutex for collection (prevents concurrent collections of these lists)
     collecting: PyMutex<()>,
-    /// Next `gc_owner` tag to hand to an interpreter.
-    next_owner: AtomicU16,
-    /// Tags of interpreters that are gone. Their objects outlived them, so a
-    /// collection adopts them — tags them `GC_NO_OWNER` again — as it walks,
-    /// rather than leaving them for a collector that will never come.
-    retired: PyMutex<Vec<GcOwner>>,
+    /// `gc_owner` of the objects on these lists. Never changes.
+    owner: GcOwner,
+    /// While no interpreter holds these lists: the tag of the next free ones,
+    /// or `GC_NO_OWNER`.
+    next_free: AtomicU16,
 }
 
 // SAFETY: All fields are either inherently Send/Sync (atomics, RwLock, Mutex) or protected by PyMutex.
 // LinkedList<GcLink> is Send+Sync because GcLink's Target (PyObject) is Send+Sync.
 #[cfg(feature = "threading")]
-unsafe impl Send for GcState {}
+unsafe impl Send for GcLists {}
 #[cfg(feature = "threading")]
-unsafe impl Sync for GcState {}
+unsafe impl Sync for GcLists {}
 
-impl Default for GcState {
-    fn default() -> Self {
-        Self::new()
+/// Bucket `i` of a [`GcListsTable`] holds the lists of tags `2^i..2^(i+1)`.
+const GC_LISTS_BUCKETS: usize = GcOwner::BITS as usize;
+
+/// Every [`GcLists`] ever allocated, indexed by tag.
+///
+/// Append-only segmented table: finding the lists of a tag is one atomic load.
+/// A missing bucket is allocated under `alloc_lock`, and none is ever moved or
+/// freed. Lists given back are reused before new ones are taken, so the table
+/// grows with the number of interpreters alive at once.
+///
+/// `alloc_lock` orders the changes, but each of them also takes effect in a
+/// single store. A thread creating or dropping an interpreter is not one that
+/// fork waits for, and where it was cut off the child finds either the state
+/// before or the state after.
+struct GcListsTable {
+    buckets: [AtomicPtr<GcLists>; GC_LISTS_BUCKETS],
+    alloc_lock: PyMutex<()>,
+    /// Highest tag handed out so far.
+    last_owner: AtomicU16,
+    /// Tag of the first free lists, or `GC_NO_OWNER`.
+    first_free: AtomicU16,
+}
+
+impl GcListsTable {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicPtr::new(core::ptr::null_mut()) }; GC_LISTS_BUCKETS],
+            alloc_lock: PyMutex::new(()),
+            last_owner: AtomicU16::new(GC_NO_OWNER),
+            first_free: AtomicU16::new(GC_NO_OWNER),
+        }
+    }
+
+    const fn position(owner: GcOwner) -> (usize, usize) {
+        debug_assert!(owner != GC_NO_OWNER);
+        let bucket = (GcOwner::BITS - 1 - owner.leading_zeros()) as usize;
+        (bucket, owner as usize - (1 << bucket))
+    }
+
+    /// The lists tagged `owner`, which must have been handed out.
+    #[inline]
+    fn get(&self, owner: GcOwner) -> &'static GcLists {
+        let (bucket, offset) = Self::position(owner);
+        let ptr = self.buckets[bucket].load(Ordering::Acquire);
+        debug_assert!(!ptr.is_null(), "gc_owner {owner} was never handed out");
+        // SAFETY: the bucket was allocated before the tag was handed out, and
+        // is never freed.
+        unsafe { &*ptr.add(offset) }
+    }
+
+    /// Take lists that no interpreter holds. They are empty.
+    ///
+    /// # Panics
+    /// When every tag belongs to an interpreter that still exists. Sharing the
+    /// tag of one would mix up their objects, so there is nothing to fall back
+    /// to.
+    fn acquire(&self) -> &'static GcLists {
+        let _guard = self.alloc_lock.lock();
+        let free = self.first_free.load(Ordering::Relaxed);
+        if free != GC_NO_OWNER {
+            let lists = self.get(free);
+            self.first_free
+                .store(lists.next_free.load(Ordering::Relaxed), Ordering::Release);
+            debug_assert!(lists.is_empty(), "an object was tracked on free lists");
+            return lists;
+        }
+
+        let owner = self
+            .last_owner
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .expect("too many interpreters are alive");
+        let (bucket, _) = Self::position(owner);
+        if self.buckets[bucket].load(Ordering::Relaxed).is_null() {
+            let first = 1usize << bucket;
+            let lists: Box<[GcLists]> = (first..2 * first)
+                .map(|owner| GcLists::new(owner as GcOwner))
+                .collect();
+            let ptr = Box::into_raw(lists).cast::<GcLists>();
+            self.buckets[bucket].store(ptr, Ordering::Release);
+        }
+        self.last_owner.store(owner, Ordering::Release);
+        self.get(owner)
+    }
+
+    /// Give back the lists of an interpreter that is gone, after
+    /// [`GcLists::untrack_all`] emptied them.
+    fn release(&self, lists: &'static GcLists) {
+        let _guard = self.alloc_lock.lock();
+        lists
+            .next_free
+            .store(self.first_free.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.first_free.store(lists.owner, Ordering::Release);
+    }
+
+    /// Make the table usable in a fork child.
+    ///
+    /// Resets the locks of all lists, not only of those an interpreter holds:
+    /// a thread that is gone may have been emptying some, or untracking an
+    /// object that outlived its interpreter.
+    ///
+    /// # Safety
+    /// Must only be called after fork() in the child process when no other
+    /// threads exist. The calling thread must NOT hold any of these locks.
+    #[cfg(all(unix, feature = "threading"))]
+    unsafe fn reinit_after_fork(&self) {
+        unsafe {
+            crate::common::lock::reinit_mutex_after_fork(&self.alloc_lock);
+            for owner in 1..=self.last_owner.load(Ordering::Acquire) {
+                self.get(owner).reinit_after_fork();
+            }
+        }
     }
 }
 
-impl GcState {
-    #[must_use]
-    pub const fn new() -> Self {
+/// In threading mode this is a true global (OnceLock).
+/// In non-threading mode this is thread-local, because PyRwLock/PyMutex
+/// use Cell-based locks that are not Sync.
+fn gc_lists_table() -> &'static GcListsTable {
+    rustpython_common::static_cell! {
+        static GC_LISTS_TABLE: GcListsTable;
+    }
+    GC_LISTS_TABLE.get_or_init(GcListsTable::new)
+}
+
+/// Reset the locks of every interpreter's lists, and of the lists no
+/// interpreter holds, after fork().
+///
+/// # Safety
+/// Must only be called after fork() in the child process when no other
+/// threads exist. The calling thread must NOT hold any of these locks.
+#[cfg(all(unix, feature = "threading"))]
+pub(crate) unsafe fn reinit_lists_after_fork() {
+    unsafe { gc_lists_table().reinit_after_fork() };
+}
+
+impl GcLists {
+    const fn new(owner: GcOwner) -> Self {
         Self {
             generation_lists: [
                 PyRwLock::new(LinkedList::new()),
@@ -265,37 +394,13 @@ impl GcState {
             ],
             permanent_count: AtomicUsize::new(0),
             collecting: PyMutex::new(()),
-            next_owner: AtomicU16::new(GC_NO_OWNER + 1),
-            retired: PyMutex::new(Vec::new()),
+            owner,
+            next_free: AtomicU16::new(GC_NO_OWNER),
         }
     }
 
-    /// Reserve a tag for a new interpreter. Tags are never reused; exhausting
-    /// the tag space falls back to `GC_NO_OWNER`, which costs isolation but
-    /// stays correct, rather than aliasing a live interpreter.
-    fn alloc_owner(&self) -> GcOwner {
-        self.next_owner
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .unwrap_or(GC_NO_OWNER)
-    }
-
-    /// Record that `owner`'s interpreter is gone, so the next collection adopts
-    /// whatever it left behind. Retagging the objects here would mean walking
-    /// every list under an interpreter drop, which happens while a collection
-    /// holds the collecting lock.
-    fn retire_owner(&self, owner: GcOwner) {
-        if owner == GC_NO_OWNER {
-            return;
-        }
-        self.retired.lock().push(owner);
-    }
-
-    /// Get counts for all generations. Tracked objects are shared, so these are
-    /// process-wide even though the thresholds they are compared against are
-    /// per interpreter.
-    pub fn get_count(&self) -> (usize, usize, usize) {
+    /// Get counts for all generations.
+    fn get_count(&self) -> (usize, usize, usize) {
         (
             self.counts[0].load(Ordering::Relaxed),
             self.counts[1].load(Ordering::Relaxed),
@@ -303,22 +408,23 @@ impl GcState {
         )
     }
 
-    /// Track a new object (add to gen0) as owned by `owner`.
+    /// Track a new object (add to gen0).
     /// O(1) — intrusive linked list push_front, no hashing.
     ///
     /// # Safety
-    /// obj must be a valid pointer to a PyObject
-    pub unsafe fn track_object(&self, obj: NonNull<PyObject>, owner: GcOwner) {
+    /// obj must be a valid pointer to an untracked PyObject, and the
+    /// interpreter that holds these lists must be running.
+    unsafe fn track_object(&self, obj: NonNull<PyObject>) {
         let obj_ref = unsafe { obj.as_ref() };
         obj_ref.set_gc_tracked();
+        obj_ref.set_gc_owner(self.owner);
         obj_ref.set_gc_generation(0);
-        obj_ref.set_gc_owner(owner);
 
         self.generation_lists[0].write().push_front(obj);
         self.counts[0].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Track a freshly allocated object (add to gen0) as owned by `owner`.
+    /// Track a freshly allocated object (add to gen0).
     ///
     /// Like [`Self::track_object`], but for the hot allocation path only:
     /// `obj`'s `gc_bits` must still hold its freshly-initialized value of `0`
@@ -332,11 +438,11 @@ impl GcState {
     ///
     /// # Safety
     /// obj must be a valid pointer to a PyObject whose `gc_bits` is still `0`.
-    unsafe fn track_object_fresh(&self, obj: NonNull<PyObject>, owner: GcOwner) {
+    unsafe fn track_object_fresh(&self, obj: NonNull<PyObject>) {
         let obj_ref = unsafe { obj.as_ref() };
         obj_ref.init_gc_tracked_bit();
+        obj_ref.set_gc_owner(self.owner);
         obj_ref.set_gc_generation(0);
-        obj_ref.set_gc_owner(owner);
 
         self.generation_lists[0].write().push_front(obj);
         self.counts[0].fetch_add(1, Ordering::Relaxed);
@@ -350,13 +456,13 @@ impl GcState {
     ///
     /// # Safety
     /// Both must be valid pointers to PyObjects whose `gc_bits` is still `0`.
-    unsafe fn track_pair_fresh(&self, a: NonNull<PyObject>, b: NonNull<PyObject>, owner: GcOwner) {
+    unsafe fn track_pair_fresh(&self, a: NonNull<PyObject>, b: NonNull<PyObject>) {
         debug_assert_ne!(a, b);
         for obj in [a, b] {
             let obj_ref = unsafe { obj.as_ref() };
             obj_ref.init_gc_tracked_bit();
+            obj_ref.set_gc_owner(self.owner);
             obj_ref.set_gc_generation(0);
-            obj_ref.set_gc_owner(owner);
         }
 
         {
@@ -367,74 +473,82 @@ impl GcState {
         self.counts[0].fetch_add(2, Ordering::Relaxed);
     }
 
-    /// Untrack an object (remove from GC lists).
-    /// O(1) — intrusive linked list remove by node pointer.
-    ///
-    /// # Safety
-    /// obj must be a valid pointer to a PyObject that is currently tracked.
-    /// The object's memory must still be valid (pointers are read).
-    pub unsafe fn untrack_object(&self, obj: NonNull<PyObject>) {
-        let obj_ref = unsafe { obj.as_ref() };
-
-        loop {
-            let obj_gen = obj_ref.gc_generation();
-
-            let (list_lock, count) = if obj_gen <= 2 {
-                (
-                    &self.generation_lists[obj_gen as usize] as &PyRwLock<LinkedList<GcLink>>,
-                    &self.counts[obj_gen as usize],
-                )
-            } else if obj_gen == GC_PERMANENT {
-                (&self.permanent_list, &self.permanent_count)
-            } else {
-                return; // GC_UNTRACKED or unknown — already untracked
-            };
-
-            let mut list = list_lock.write();
-            // Re-check generation under lock (may have changed due to promotion)
-            if obj_ref.gc_generation() != obj_gen {
-                continue; // Retry with the updated generation
+    /// The list that holds these lists' objects of generation `generation`, and
+    /// its occupancy. `None` for `GC_UNTRACKED`.
+    fn list_of(&self, generation: u8) -> Option<(&PyRwLock<LinkedList<GcLink>>, &AtomicUsize)> {
+        match generation {
+            0..=2 => {
+                let index = generation as usize;
+                Some((&self.generation_lists[index], &self.counts[index]))
             }
-            if unsafe { list.remove(obj) }.is_some() {
-                release_count(count);
-                obj_ref.clear_gc_tracked();
-                obj_ref.set_gc_generation(GC_UNTRACKED);
-            } else {
-                // Object claims to be in this generation but wasn't found in the list.
-                // This indicates a bug: the object was already removed from the list
-                // without updating gc_generation, or was never inserted.
-                write_gc_debug(format_args!(
-                    "GC WARNING: untrack_object failed to remove obj={obj:p} from gen={obj_gen}, \
-                     tracked={}, gc_gen={}",
-                    obj_ref.is_gc_tracked(),
-                    obj_ref.gc_generation()
-                ));
-            }
-            return;
+            GC_PERMANENT => Some((&self.permanent_list, &self.permanent_count)),
+            _ => None,
         }
     }
 
-    /// Get the objects `owner` tracks (for gc.get_objects), plus the ones no
-    /// interpreter owns.
-    /// If generation is None, returns all such objects.
-    /// If generation is Some(n), returns those in generation n only.
-    pub fn get_objects(&self, generation: Option<i32>, owner: GcOwner) -> Vec<PyObjectRef> {
-        self.get_objects_impl(generation, owner, true)
+    /// Untrack every object, for an interpreter that is gone.
+    ///
+    /// The objects left outlived it, held by another interpreter or by a cycle
+    /// that nothing will collect. They stay valid, and an interpreter that gets
+    /// hold of one can track it again.
+    ///
+    /// The interpreter must not be running on any thread, so that nothing is
+    /// tracked here meanwhile. Other threads may untrack.
+    fn untrack_all(&self) {
+        const BATCH: usize = 256;
+
+        debug_assert!(!self.collecting.is_locked());
+        let mut batch = Vec::new();
+        for generation in [0, 1, 2, GC_PERMANENT] {
+            let (list_lock, count) = self.list_of(generation).unwrap();
+            loop {
+                {
+                    let mut list = list_lock.write();
+                    while batch.len() < BATCH
+                        && let Some(obj) = list.pop_front()
+                    {
+                        // SAFETY: an object is untracked under this lock before
+                        // it is freed, and this one was still on the list.
+                        let obj_ref = unsafe { obj.as_ref() };
+                        if let Some(strong) = obj_ref.try_to_owned() {
+                            // Deallocating reads the tracked bit without the
+                            // lock. This reference is dropped after the last
+                            // access here, which orders the two.
+                            obj_ref.set_gc_generation(GC_UNTRACKED);
+                            obj_ref.clear_gc_tracked();
+                            batch.push(strong);
+                        } else {
+                            // Already being deallocated. The tracked bit stays,
+                            // so that `untrack_object` still runs for it, and
+                            // pairs with this store before the memory is freed.
+                            obj_ref.set_gc_untracked_release();
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                // The last reference to an object may be the one held here, and
+                // dropping it runs arbitrary code.
+                batch.clear();
+            }
+            count.store(0, Ordering::Relaxed);
+        }
     }
 
-    fn get_objects_impl(
-        &self,
-        generation: Option<i32>,
-        owner: GcOwner,
-        include_permanent: bool,
-    ) -> Vec<PyObjectRef> {
-        fn collect_from_list(
-            list: &LinkedList<GcLink>,
-            owner: GcOwner,
-        ) -> impl Iterator<Item = PyObjectRef> + '_ {
-            list.iter()
-                .filter(move |obj| is_owned_by(obj, owner))
-                .filter_map(|obj| obj.try_to_owned())
+    fn is_empty(&self) -> bool {
+        self.generation_lists
+            .iter()
+            .chain([&self.permanent_list])
+            .all(|list| list.read().is_empty())
+    }
+
+    /// Get the tracked objects (for gc.get_objects).
+    /// If generation is None, returns all of them.
+    /// If generation is Some(n), returns those in generation n only.
+    fn get_objects(&self, generation: Option<i32>, include_permanent: bool) -> Vec<PyObjectRef> {
+        fn collect_from_list(list: &LinkedList<GcLink>) -> impl Iterator<Item = PyObjectRef> + '_ {
+            list.iter().filter_map(|obj| obj.try_to_owned())
         }
 
         match generation {
@@ -442,32 +556,34 @@ impl GcState {
                 // Return all tracked objects from all generations + permanent
                 let mut result = Vec::new();
                 for gen_list in &self.generation_lists {
-                    result.extend(collect_from_list(&gen_list.read(), owner));
+                    result.extend(collect_from_list(&gen_list.read()));
                 }
                 if include_permanent {
-                    result.extend(collect_from_list(&self.permanent_list.read(), owner));
+                    result.extend(collect_from_list(&self.permanent_list.read()));
                 }
                 result
             }
             Some(g) if (0..=2).contains(&g) => {
                 let guard = self.generation_lists[g as usize].read();
-                collect_from_list(&guard, owner).collect()
+                collect_from_list(&guard).collect()
             }
             _ => Vec::new(),
         }
     }
+}
 
+impl GcInterpreterState {
     /// Check if automatic GC should run and run it if needed.
     /// Called after object allocation.
     /// Returns true if GC was run, false otherwise.
-    fn maybe_collect(&self, gc: &GcInterpreterState) -> bool {
-        if !gc.is_enabled() {
+    fn maybe_collect(&self) -> bool {
+        if !self.is_enabled() {
             return false;
         }
 
         // Check gen0 threshold
-        let count0 = self.counts[0].load(Ordering::Relaxed) as u32;
-        let threshold0 = gc.generations[0].threshold();
+        let count0 = self.lists.counts[0].load(Ordering::Relaxed) as u32;
+        let threshold0 = self.generations[0].threshold();
         if threshold0 != 0 && i64::from(count0) > i64::from(threshold0) {
             #[cfg(feature = "threading")]
             {
@@ -476,14 +592,14 @@ impl GcState {
                 // (e.g. a lazily-initialized frame locals cell) that another
                 // thread is blocked on with no way to reach a safepoint —
                 // a deadlock. At a safepoint no such lock is held.
-                gc.scheduled.store(true, Ordering::Relaxed);
+                self.scheduled.store(true, Ordering::Relaxed);
                 return false;
             }
             // Without threading there is no safepoint to defer to and no other
             // thread whose frames could be read mid-mutation, so collect inline.
             #[cfg(not(feature = "threading"))]
             {
-                self.collect_inner(gc, 0, false);
+                self.collect_inner(0, false);
                 return true;
             }
         }
@@ -491,49 +607,44 @@ impl GcState {
         false
     }
 
-    fn collect_inner(
-        &self,
-        gc: &GcInterpreterState,
-        generation: usize,
-        force: bool,
-    ) -> CollectResult {
-        self.collect_with_callbacks(gc, generation, force, || {}, |_| {})
+    fn collect_inner(&self, generation: usize, force: bool) -> CollectResult {
+        self.collect_with_callbacks(generation, force, || {}, |_| {})
     }
 
     fn collect_with_callbacks(
         &self,
-        gc: &GcInterpreterState,
         generation: usize,
         force: bool,
         before: impl FnOnce(),
         after: impl FnOnce(&CollectResult),
     ) -> CollectResult {
-        if !force && !gc.is_enabled() {
+        if !force && !self.is_enabled() {
             #[cfg(feature = "threading")]
-            gc.scheduled.store(false, Ordering::Relaxed);
+            self.scheduled.store(false, Ordering::Relaxed);
             return CollectResult::default();
         }
 
         // Try to acquire the collecting lock
-        let Some(_guard) = self.collecting.try_lock() else {
+        let Some(_guard) = self.lists.collecting.try_lock() else {
             return CollectResult::default();
         };
 
-        // A busy collector must not consume another interpreter's request.
+        // A busy collector must not consume a request made since it started.
         // Clear only after acquiring the lock, before callbacks can request
         // a later collection.
         #[cfg(feature = "threading")]
-        gc.scheduled.store(false, Ordering::Relaxed);
+        self.scheduled.store(false, Ordering::Relaxed);
 
         before();
         // Drop the body's generation locks, STW guards and temporary roots
         // before Python callbacks run, but retain the collecting lock.
-        let result = self.collect_locked(gc, generation);
+        let result = self.collect_locked(generation);
         after(&result);
         result
     }
 
-    fn collect_locked(&self, gc: &GcInterpreterState, generation: usize) -> CollectResult {
+    fn collect_locked(&self, generation: usize) -> CollectResult {
+        let lists = self.lists;
         let start_time = cfg_select! {
             target_arch = "wasm32" => (),
             _ => std::time::Instant::now(),
@@ -544,7 +655,7 @@ impl GcState {
         core::sync::atomic::fence(Ordering::SeqCst);
 
         let generation = generation.min(2);
-        let debug = gc.get_debug();
+        let debug = self.get_debug();
 
         // Clear the method cache to release strong references that
         // might prevent cycle collection (_PyType_ClearCache).
@@ -583,21 +694,13 @@ impl GcState {
         // Step 1: Gather objects from generations 0..=generation
         // Hold read locks for the entire scan to prevent concurrent modifications.
         let gen_locks: Vec<_> = (0..=generation)
-            .map(|i| self.generation_lists[i].read())
+            .map(|i| lists.generation_lists[i].read())
             .collect();
 
-        // Only this interpreter's objects, plus the ones no interpreter owns.
-        // Another interpreter's objects stay out of the candidate set, so they
-        // act as external roots: anything they reference survives this pass.
-        let owner = gc.owner;
-        // Sorted so that the test below, which every scanned object pays for,
-        // stays logarithmic in the number of interpreters that have been
-        // dropped instead of linear.
-        let retired = {
-            let mut retired = self.retired.lock().clone();
-            retired.sort_unstable();
-            retired
-        };
+        // Only this interpreter's objects are on its lists. Another
+        // interpreter's stay out of the candidate set, so they act as external
+        // roots: anything they reference survives this pass.
+        //
         // Each candidate carries its own count, with `GcBits::COLLECTING`
         // saying the count is there. Every edge in the heap is answered from
         // that bit and that field; a table keyed by address turned each of
@@ -611,11 +714,13 @@ impl GcState {
         let mut atomic_tuples = Vec::new();
         for gen_list in &gen_locks {
             for obj in gen_list.iter() {
-                if retired.binary_search(&obj.gc_owner()).is_ok() {
-                    obj.set_gc_owner(GC_NO_OWNER);
-                }
+                debug_assert_eq!(
+                    obj.gc_owner(),
+                    lists.owner,
+                    "candidate {obj:p} belongs to another interpreter"
+                );
                 let strong_count = obj.strong_count();
-                if strong_count > 0 && is_owned_by(obj, owner) && !obj.is_gc_collecting() {
+                if strong_count > 0 && !obj.is_gc_collecting() {
                     if obj.downcast_ref::<PyTuple>().is_some_and(|tuple| {
                         PyTuple::static_cell()
                             .get()
@@ -636,40 +741,30 @@ impl GcState {
             }
         }
 
-        // A full collection is the only one that sees every generation, so it
-        // is where adoption finishes and the tags stop being tracked.
-        if generation == 2 && !retired.is_empty() {
-            for obj in self.permanent_list.read().iter() {
-                if retired.binary_search(&obj.gc_owner()).is_ok() {
-                    obj.set_gc_owner(GC_NO_OWNER);
-                }
-            }
-            // Only the tags this scan saw: one retired while it ran still has
-            // objects nobody has adopted.
-            self.retired
-                .lock()
-                .retain(|tag| retired.binary_search(tag).is_err());
-        }
+        // Written once the world has restarted.
+        let mut untrack_failures = Vec::new();
 
         if candidate_ptrs.is_empty() {
             drop(gen_locks);
             for tuple in &atomic_tuples {
                 // SAFETY: pinned exact tuples, with the world still stopped.
-                unsafe { self.untrack_object(NonNull::from(tuple.as_ref())) };
+                untrack_failures
+                    .extend(unsafe { try_untrack_object(NonNull::from(tuple.as_ref())) }.err());
             }
             #[cfg(feature = "threading")]
             stw.restart();
+            untrack_failures.iter().for_each(UntrackFailure::write);
             drop(atomic_tuples);
             // Reset counts for generations whose objects were promoted away.
             // For gen2 (oldest), survivors stay in-place so don't reset gen2 count.
             let reset_end = if generation >= 2 { 2 } else { generation + 1 };
-            for count in self.counts.iter().take(reset_end) {
+            for count in lists.counts.iter().take(reset_end) {
                 count.store(0, Ordering::Relaxed);
             }
 
             let duration = elapsed_secs(start_time);
 
-            gc.generations[generation].update_stats(0, 0, 0, duration);
+            self.generations[generation].update_stats(0, 0, 0, duration);
             return CollectResult {
                 collected: 0,
                 uncollectable: 0,
@@ -679,12 +774,6 @@ impl GcState {
         }
 
         let candidates = candidate_ptrs.len();
-
-        if debug.contains(GcDebugFlags::STATS) {
-            write_gc_debug(format_args!(
-                "gc: collecting {candidates} objects from generations 0..={generation}"
-            ));
-        }
 
         // Step 3: Subtract internal references
         // Pre-compute referent pointers once per object so that both step 3
@@ -796,14 +885,6 @@ impl GcState {
             }
         }
 
-        if debug.contains(GcDebugFlags::STATS) {
-            write_gc_debug(format_args!(
-                "gc: {} reachable, {} unreachable",
-                reachable.len(),
-                unreachable.len()
-            ));
-        }
-
         // Create strong references while read locks are still held.
         // After dropping gen_locks, other threads can untrack+free objects,
         // making the raw pointers in `reachable`/`unreachable` dangling.
@@ -838,22 +919,37 @@ impl GcState {
         for tuple in &atomic_tuples {
             // SAFETY: pinned exact tuples; no thread can insert a new edge
             // between the atomic check and untracking while stopped.
-            unsafe { self.untrack_object(NonNull::from(tuple.as_ref())) };
+            untrack_failures
+                .extend(unsafe { try_untrack_object(NonNull::from(tuple.as_ref())) }.err());
         }
         #[cfg(feature = "threading")]
         stw.restart();
+        untrack_failures
+            .drain(..)
+            .for_each(|failure| failure.write());
         drop(atomic_tuples);
 
+        if debug.contains(GcDebugFlags::STATS) {
+            write_gc_debug(format_args!(
+                "gc: collecting {candidates} objects from generations 0..={generation}"
+            ));
+            write_gc_debug(format_args!(
+                "gc: {} reachable, {} unreachable",
+                reachable.len(),
+                unreachable.len()
+            ));
+        }
+
         if unreachable.is_empty() {
-            self.promote_survivors(generation, &survivor_refs);
+            lists.promote_survivors(generation, &survivor_refs);
             let reset_end = if generation >= 2 { 2 } else { generation + 1 };
-            for count in self.counts.iter().take(reset_end) {
+            for count in lists.counts.iter().take(reset_end) {
                 count.store(0, Ordering::Relaxed);
             }
 
             let duration = elapsed_secs(start_time);
 
-            gc.generations[generation].update_stats(0, 0, candidates, duration);
+            self.generations[generation].update_stats(0, 0, candidates, duration);
             return CollectResult {
                 collected: 0,
                 uncollectable: 0,
@@ -865,15 +961,15 @@ impl GcState {
         // Step 6: Finalize unreachable objects and handle resurrection
 
         if unreachable_refs.is_empty() {
-            self.promote_survivors(generation, &survivor_refs);
+            lists.promote_survivors(generation, &survivor_refs);
             let reset_end = if generation >= 2 { 2 } else { generation + 1 };
-            for count in self.counts.iter().take(reset_end) {
+            for count in lists.counts.iter().take(reset_end) {
                 count.store(0, Ordering::Relaxed);
             }
 
             let duration = elapsed_secs(start_time);
 
-            gc.generations[generation].update_stats(0, 0, candidates, duration);
+            self.generations[generation].update_stats(0, 0, candidates, duration);
             return CollectResult {
                 collected: 0,
                 uncollectable: 0,
@@ -980,11 +1076,11 @@ impl GcState {
         // move_legacy_finalizer_reachable → delete_garbage order ensures
         // survivor_refs are dropped before tp_clear, so reachable objects
         // aren't kept alive beyond the deferred-drop phase.
-        self.promote_survivors(generation, &survivor_refs);
+        lists.promote_survivors(generation, &survivor_refs);
         drop(survivor_refs);
 
         // Resurrected objects stay tracked and survive this collection too.
-        self.promote_survivors(generation, &resurrected);
+        lists.promote_survivors(generation, &resurrected);
         drop(resurrected);
 
         if debug.contains(GcDebugFlags::COLLECTABLE) {
@@ -998,8 +1094,8 @@ impl GcState {
         }
 
         if debug.contains(GcDebugFlags::SAVEALL) {
-            self.promote_survivors(generation, &truly_dead);
-            let mut garbage_guard = gc.garbage.lock();
+            lists.promote_survivors(generation, &truly_dead);
+            let mut garbage_guard = self.garbage.lock();
             for obj_ref in &truly_dead {
                 garbage_guard.push(obj_ref.clone());
             }
@@ -1033,7 +1129,8 @@ impl GcState {
                 for obj_ref in &truly_dead {
                     let obj = obj_ref.as_ref();
                     if obj.is_gc_tracked() {
-                        unsafe { self.untrack_object(NonNull::from(obj)) };
+                        untrack_failures
+                            .extend(unsafe { try_untrack_object(NonNull::from(obj)) }.err());
                     }
                     // One strong reference held by the `truly_dead` vec itself.
                     expected_counts.insert(GcPtr(NonNull::from(obj)), 1);
@@ -1081,10 +1178,7 @@ impl GcState {
                     reason = "Iteration order doesn't matter here"
                 )]
                 for &ptr in &late_resurrected {
-                    // Re-tracking a resurrected object: it keeps the owner it
-                    // was allocated under.
-                    let owner = unsafe { ptr.0.as_ref() }.gc_owner();
-                    unsafe { self.track_object(ptr.0, owner) };
+                    unsafe { lists.track_object(ptr.0) };
                 }
             }
             // Clear every weakref in or pointing to objects that will be
@@ -1101,6 +1195,7 @@ impl GcState {
             // edges or invoke arbitrary Python through deallocation.
             #[cfg(feature = "threading")]
             clear_stw.restart();
+            untrack_failures.iter().for_each(UntrackFailure::write);
             rustpython_common::refcount::with_deferred_drops(|| {
                 if !save_all {
                     for obj_ref in &truly_dead {
@@ -1120,13 +1215,13 @@ impl GcState {
         // Reset counts for generations whose objects were promoted away.
         // For gen2 (oldest), survivors stay in-place so don't reset gen2 count.
         let reset_end = if generation >= 2 { 2 } else { generation + 1 };
-        for count in self.counts.iter().take(reset_end) {
+        for count in lists.counts.iter().take(reset_end) {
             count.store(0, Ordering::Relaxed);
         }
 
         let duration = elapsed_secs(start_time);
 
-        gc.generations[generation].update_stats(collected, 0, candidates, duration);
+        self.generations[generation].update_stats(collected, 0, candidates, duration);
 
         CollectResult {
             collected,
@@ -1135,7 +1230,9 @@ impl GcState {
             duration,
         }
     }
+}
 
+impl GcLists {
     /// Promote surviving objects to the next generation, or gen2 for a full collection.
     ///
     /// `survivors` must be strong references (`PyObjectRef`) to keep objects alive,
@@ -1186,28 +1283,19 @@ impl GcState {
     }
 
     /// Get count of frozen objects
-    pub fn get_freeze_count(&self) -> usize {
+    fn get_freeze_count(&self) -> usize {
         self.permanent_count.load(Ordering::Relaxed)
     }
 
-    /// Freeze the objects `owner` could collect (move them to the permanent
-    /// generation).
+    /// Freeze the collectable objects (move them to the permanent generation).
     /// Lock order: generation_lists[i] → permanent_list (consistent with unfreeze).
-    fn freeze(&self, owner: GcOwner) {
+    fn freeze(&self) {
         let mut count = 0usize;
 
         for (gen_idx, gen_list) in self.generation_lists.iter().enumerate() {
             let mut list = gen_list.write();
             let mut perm = self.permanent_list.write();
-            let moving: Vec<_> = list
-                .iter()
-                .filter(|obj| is_owned_by(obj, owner))
-                .map(NonNull::from)
-                .collect();
-            for ptr in moving {
-                if unsafe { list.remove(ptr) }.is_none() {
-                    continue;
-                }
+            while let Some(ptr) = list.pop_front() {
                 perm.push_front(ptr);
                 unsafe { ptr.as_ref().set_gc_generation(GC_PERMANENT) };
                 count += 1;
@@ -1218,23 +1306,15 @@ impl GcState {
         self.permanent_count.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Unfreeze the objects `owner` froze (move them from permanent to gen2).
+    /// Unfreeze the frozen objects (move them from permanent to gen2).
     /// Lock order: generation_lists[2] → permanent_list (consistent with freeze).
-    fn unfreeze(&self, owner: GcOwner) {
+    fn unfreeze(&self) {
         let mut count = 0usize;
 
         {
             let mut gen2 = self.generation_lists[2].write();
             let mut perm_list = self.permanent_list.write();
-            let moving: Vec<_> = perm_list
-                .iter()
-                .filter(|obj| is_owned_by(obj, owner))
-                .map(NonNull::from)
-                .collect();
-            for ptr in moving {
-                if unsafe { perm_list.remove(ptr) }.is_none() {
-                    continue;
-                }
+            while let Some(ptr) = perm_list.pop_front() {
                 gen2.push_front(ptr);
                 unsafe { ptr.as_ref().set_gc_generation(2) };
                 count += 1;
@@ -1258,12 +1338,11 @@ impl GcState {
     /// Must only be called after fork() in the child process when no other
     /// threads exist. The calling thread must NOT hold any of these locks.
     #[cfg(all(unix, feature = "threading"))]
-    pub unsafe fn reinit_after_fork(&self) {
+    unsafe fn reinit_after_fork(&self) {
         use crate::common::lock::{reinit_mutex_after_fork, reinit_rwlock_after_fork};
 
         unsafe {
             reinit_mutex_after_fork(&self.collecting);
-            reinit_mutex_after_fork(&self.retired);
 
             for rw in &self.generation_lists {
                 reinit_rwlock_after_fork(rw);
@@ -1275,13 +1354,12 @@ impl GcState {
 
 /// Per-interpreter garbage collector state (≈ `PyInterpreterState.gc`).
 ///
-/// The generation lists are process-wide (see [`GcState`]); what an interpreter
-/// owns is the policy applied to them and the results — which objects its
-/// collections consider, whether they run automatically, and where uncollectable
-/// objects end up.
+/// An interpreter collects only the objects it tracks, which are the ones on its
+/// `lists`. The rest is the policy applied to them and the results: whether
+/// collections run automatically, and where uncollectable objects end up.
 pub struct GcInterpreterState {
-    /// Tag written into every object this interpreter tracks.
-    owner: GcOwner,
+    /// The objects this interpreter tracks. The same lists for its whole life.
+    lists: &'static GcLists,
     /// Per-generation thresholds and statistics.
     pub generations: [GcGeneration; 3],
     /// GC enabled flag
@@ -1307,12 +1385,15 @@ impl Default for GcInterpreterState {
 }
 
 impl GcInterpreterState {
-    /// `_PyGC_InitState`: thresholds, counters, and the owner tag. Allocates no
+    /// `_PyGC_InitState`: thresholds, counters, and empty lists. Allocates no
     /// Python object, since the interpreter is not current yet.
+    ///
+    /// # Panics
+    /// When 65535 interpreters are alive.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            owner: gc_state().alloc_owner(),
+            lists: gc_lists_table().acquire(),
             generations: [
                 GcGeneration::new(2000), // young
                 GcGeneration::new(10),   // old[0]
@@ -1333,6 +1414,19 @@ impl GcInterpreterState {
     pub(crate) fn init(&self, ctx: &crate::vm::Context) {
         self.py_garbage.get_or_init(|| ctx.new_list(Vec::new()));
         self.py_callbacks.get_or_init(|| ctx.new_list(Vec::new()));
+    }
+
+    /// Empty `gc.garbage` and `gc.callbacks`.
+    pub(crate) fn clear_garbage_and_callbacks(&self) {
+        // Drop each batch once its lock is released, since that can run Python.
+        let garbage = core::mem::take(&mut *self.garbage.lock());
+        drop(garbage);
+        for list in [&self.py_garbage, &self.py_callbacks] {
+            if let Some(list) = list.get() {
+                let items = core::mem::take(&mut *list.borrow_vec_mut());
+                drop(items);
+            }
+        }
     }
 
     #[inline]
@@ -1362,7 +1456,7 @@ impl GcInterpreterState {
     #[cfg(feature = "threading")]
     #[inline]
     pub(crate) fn collection_ready(&self) -> bool {
-        self.scheduled.load(Ordering::Relaxed) && !gc_state().collecting.is_locked()
+        self.scheduled.load(Ordering::Relaxed) && !self.lists.collecting.is_locked()
     }
 
     /// Enable GC
@@ -1416,12 +1510,12 @@ impl GcInterpreterState {
 
     /// Perform garbage collection on the given generation
     pub fn collect(&self, generation: usize) -> CollectResult {
-        gc_state().collect_inner(self, generation, false)
+        self.collect_inner(generation, false)
     }
 
     /// Force collection even if GC is disabled (for manual gc.collect() calls)
     pub fn collect_force(&self, generation: usize) -> CollectResult {
-        gc_state().collect_inner(self, generation, true)
+        self.collect_inner(generation, true)
     }
 
     /// Keep the existing collector exclusion active through Python callbacks.
@@ -1431,12 +1525,22 @@ impl GcInterpreterState {
         before: impl FnOnce(),
         after: impl FnOnce(&CollectResult),
     ) -> CollectResult {
-        gc_state().collect_with_callbacks(self, generation, true, before, after)
+        self.collect_with_callbacks(generation, true, before, after)
     }
 
-    /// The tracked objects this interpreter can reach (for gc.get_objects).
+    /// Get the number of objects this interpreter tracks per generation.
+    pub fn get_count(&self) -> (usize, usize, usize) {
+        self.lists.get_count()
+    }
+
+    /// Get the number of objects this interpreter froze.
+    pub fn get_freeze_count(&self) -> usize {
+        self.lists.get_freeze_count()
+    }
+
+    /// The objects this interpreter tracks (for gc.get_objects).
     pub fn get_objects(&self, generation: Option<i32>) -> Vec<PyObjectRef> {
-        gc_state().get_objects(generation, self.owner)
+        self.lists.get_objects(generation, true)
     }
 
     /// Public introspection excludes permanent objects, unlike shutdown's
@@ -1445,18 +1549,18 @@ impl GcInterpreterState {
         &self,
         generation: Option<i32>,
     ) -> Vec<PyObjectRef> {
-        gc_state().get_objects_impl(generation, self.owner, false)
+        self.lists.get_objects(generation, false)
     }
 
     /// Move the objects this interpreter could collect into the permanent
     /// generation.
     pub fn freeze(&self) {
-        gc_state().freeze(self.owner);
+        self.lists.freeze();
     }
 
     /// Move them back out of it.
     pub fn unfreeze(&self) {
-        gc_state().unfreeze(self.owner);
+        self.lists.unfreeze();
     }
 
     /// Reset this interpreter's GC locks to unlocked state after fork().
@@ -1467,6 +1571,7 @@ impl GcInterpreterState {
     #[cfg(all(unix, feature = "threading"))]
     pub unsafe fn reinit_after_fork(&self) {
         unsafe {
+            self.lists.reinit_after_fork();
             crate::common::lock::reinit_mutex_after_fork(&self.garbage);
             for generation in &self.generations {
                 generation.reinit_stats_after_fork();
@@ -1476,21 +1581,110 @@ impl GcInterpreterState {
 }
 
 impl Drop for GcInterpreterState {
+    /// `_PyGC_Fini`.
+    ///
+    /// Runs when the `PyGlobalState` this belongs to drops, not when the
+    /// interpreter is finalized: a daemon thread, or a handle that is never
+    /// finalized, can still allocate after that. Objects are tracked through a
+    /// VM on this thread's VM stack, and each of those keeps its state alive,
+    /// so by now no thread can track one here. Whatever `PyGlobalState` frees
+    /// after this is untracked already.
     fn drop(&mut self) {
-        // Objects this interpreter tracked can outlive it (another interpreter
-        // may still hold one). Clearing the tag hands them to every collection
-        // instead of stranding them. The tag itself is not handed back: it stays
-        // retired so that a later interpreter cannot inherit these objects.
-        gc_state().retire_owner(self.owner);
+        self.garbage.get_mut().clear();
+        self.py_garbage.take();
+        self.py_callbacks.take();
+
+        self.lists.untrack_all();
+        gc_lists_table().release(self.lists);
     }
 }
 
-/// The tag `track_object` should write for the interpreter running now.
-#[must_use]
-pub fn current_owner() -> GcOwner {
-    // SAFETY: the pointee is owned by the `PyGlobalState` of the VM on top of
-    // this thread's VM stack, which outlives the section this call runs in.
-    crate::vm::thread::current_gc_state().map_or(GC_NO_OWNER, |gc| unsafe { gc.as_ref() }.owner)
+/// An object whose header names a list it is not on.
+struct UntrackFailure {
+    obj: NonNull<PyObject>,
+    generation: u8,
+}
+
+impl UntrackFailure {
+    /// The object must still be alive, and no list lock held.
+    #[cold]
+    fn write(&self) {
+        let Self { obj, generation } = *self;
+        // SAFETY: the caller keeps the object alive.
+        let obj_ref = unsafe { obj.as_ref() };
+        write_gc_debug(format_args!(
+            "GC WARNING: untrack_object failed to remove obj={obj:p} from gen={generation}, \
+             tracked={}, gc_gen={}",
+            obj_ref.is_gc_tracked(),
+            obj_ref.gc_generation()
+        ));
+    }
+}
+
+/// Untrack an object (remove from GC lists), whichever interpreter tracks it.
+/// No-op if it is not tracked.
+///
+/// # Safety
+/// obj must be a valid pointer to a PyObject.
+/// The object's memory must still be valid (pointers are read).
+pub unsafe fn untrack_object(obj: NonNull<PyObject>) {
+    if let Err(failure) = unsafe { try_untrack_object(obj) } {
+        failure.write();
+    }
+}
+
+/// [`untrack_object`], for a caller that cannot write a failure where it is.
+/// O(1) — intrusive linked list remove by node pointer.
+///
+/// # Safety
+/// As for [`untrack_object`].
+unsafe fn try_untrack_object(obj: NonNull<PyObject>) -> Result<(), UntrackFailure> {
+    let obj_ref = unsafe { obj.as_ref() };
+
+    loop {
+        // Acquire: a thread emptying the lists may have stored this without
+        // holding a reference, and the caller may be about to free the object.
+        let generation = obj_ref.gc_generation_acquire();
+        if generation == GC_UNTRACKED {
+            return Ok(());
+        }
+        let owner = obj_ref.gc_owner();
+        let Some((list_lock, count)) = gc_lists_table().get(owner).list_of(generation) else {
+            return Ok(());
+        };
+
+        let mut list = list_lock.write();
+        // What named this list was read without its lock. The object may have
+        // been promoted since, or untracked because its interpreter is gone, in
+        // which case these lists may belong to another interpreter by now.
+        // Only the two together say that it is on this list.
+        if obj_ref.gc_owner() != owner || obj_ref.gc_generation() != generation {
+            continue;
+        }
+        if unsafe { list.remove(obj) }.is_none() {
+            // Object claims to be in this generation but wasn't found in the list.
+            // This indicates a bug: the object was already removed from the list
+            // without updating gc_generation, or was never inserted.
+            return Err(UntrackFailure { obj, generation });
+        }
+        release_count(count);
+        obj_ref.clear_gc_tracked();
+        obj_ref.set_gc_generation(GC_UNTRACKED);
+        return Ok(());
+    }
+}
+
+/// Track an object under the interpreter running now. With none running it is
+/// left untracked, since there is no list for it.
+///
+/// # Safety
+/// obj must be a valid pointer to an untracked PyObject.
+pub unsafe fn track_object(obj: NonNull<PyObject>) {
+    if let Some(gc) = crate::vm::thread::current_gc_state() {
+        // SAFETY: the pointee is owned by the `PyGlobalState` of the VM on top of
+        // this thread's VM stack, which outlives the section this call runs in.
+        unsafe { gc.as_ref().lists.track_object(obj) };
+    }
 }
 
 /// Track a freshly allocated object under the interpreter running now, and let
@@ -1515,12 +1709,11 @@ pub(crate) unsafe fn track_new_object_impl(obj: NonNull<PyObject>, allow_collect
         // untracked.
         return;
     };
-    let state = gc_state();
-    // SAFETY: as in `current_owner`.
+    // SAFETY: as in `track_object`.
     let gc = unsafe { gc.as_ref() };
-    unsafe { state.track_object_fresh(obj, gc.owner) };
+    unsafe { gc.lists.track_object_fresh(obj) };
     if allow_collection {
-        state.maybe_collect(gc);
+        gc.maybe_collect();
     }
 }
 
@@ -1536,42 +1729,25 @@ pub(crate) unsafe fn track_new_pair(obj: NonNull<PyObject>, frame: NonNull<PyObj
         // As in `track_new_object_impl`: no owner, so neither is tracked.
         return;
     };
-    let state = gc_state();
-    // SAFETY: as in `current_owner`.
+    // SAFETY: as in `track_object`.
     let gc = unsafe { gc.as_ref() };
-    unsafe { state.track_pair_fresh(obj, frame, gc.owner) };
-    state.maybe_collect(gc);
+    unsafe { gc.lists.track_pair_fresh(obj, frame) };
+    gc.maybe_collect();
 }
 
 #[cfg(test)]
-impl GcState {
-    /// Call `f` on every tracked object, whoever owns it. `f` runs under a list
-    /// lock, so it must not allocate or drop a tracked object.
-    pub(crate) fn for_each_tracked(&self, mut f: impl FnMut(&PyObject)) {
-        for list in self.generation_lists.iter().chain([&self.permanent_list]) {
-            list.read().iter().for_each(&mut f);
+impl GcInterpreterState {
+    /// Call `f` on every object this interpreter tracks, and with whether its
+    /// header says so. `f` runs under a list lock, so it must not allocate or
+    /// drop a tracked object.
+    pub(crate) fn for_each_tracked(&self, mut f: impl FnMut(&PyObject, bool)) {
+        let lists = self.lists;
+        for list in lists.generation_lists.iter().chain([&lists.permanent_list]) {
+            for obj in list.read().iter() {
+                f(obj, obj.gc_owner() == lists.owner);
+            }
         }
     }
-}
-
-/// Get a reference to the GC state.
-///
-/// In threading mode this is a true global (OnceLock).
-/// In non-threading mode this is thread-local, because PyRwLock/PyMutex
-/// use Cell-based locks that are not Sync.
-///
-/// Every interpreter's tracked objects live in these lists, because untracking
-/// happens in `default_dealloc`, where no interpreter is in scope to route to.
-/// What a collection *acts on* is still one interpreter's own objects, selected
-/// by the `gc_owner` tag; [`GcInterpreterState`] holds the rest of the state
-/// that goes with that. The counts here, and so `gc.get_count()` and
-/// `gc.get_freeze_count()`, stay process-wide: they measure how full these
-/// lists are.
-pub fn gc_state() -> &'static GcState {
-    rustpython_common::static_cell! {
-        static GC_STATE: GcState;
-    }
-    GC_STATE.get_or_init(GcState::new)
 }
 
 #[cfg(test)]
@@ -1617,15 +1793,82 @@ mod tests {
         );
     }
 
-    /// Live interpreters never share an owner tag, or their collections would
-    /// reach each other's objects.
+    /// Live interpreters never share lists, or their collections would reach
+    /// each other's objects.
     #[test]
     fn gc_owner_tags_are_distinct_while_live() {
         let first = interpreter_state();
         let second = interpreter_state();
-        assert_ne!(first.owner, second.owner);
-        assert_ne!(first.owner, GC_NO_OWNER);
-        assert_ne!(second.owner, GC_NO_OWNER);
+        assert_ne!(first.lists.owner, second.lists.owner);
+        assert_ne!(first.lists.owner, GC_NO_OWNER);
+        assert_ne!(second.lists.owner, GC_NO_OWNER);
+    }
+
+    #[test]
+    fn gc_lists_table_reuses_released_lists() {
+        let table = GcListsTable::new();
+        let lists: Vec<_> = (0..100).map(|_| table.acquire()).collect();
+        for (index, lists) in lists.iter().enumerate() {
+            assert_eq!(usize::from(lists.owner), index + 1);
+            assert!(core::ptr::eq(*lists, table.get(lists.owner)));
+        }
+
+        table.release(lists[6]);
+        table.release(lists[41]);
+        assert_eq!(table.acquire().owner, 42);
+        assert_eq!(table.acquire().owner, 7);
+        assert_eq!(table.acquire().owner, 101);
+        // The buckets of this private table are leaked, like those of the real
+        // one.
+    }
+
+    /// Other threads can be freeing the objects an interpreter leaves behind
+    /// while it goes away and its lists pass to the next one.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn untracking_races_with_reuse_of_the_lists() {
+        use std::sync::Barrier;
+
+        fn track_lists(state: &GcInterpreterState, count: usize) -> Vec<PyObjectRef> {
+            let ctx = crate::vm::Context::genesis();
+            (0..count)
+                .map(|_| {
+                    let obj: PyObjectRef = ctx.new_list(Vec::new()).into();
+                    unsafe { state.lists.track_object(NonNull::from(obj.as_ref())) };
+                    obj
+                })
+                .collect()
+        }
+
+        for round in 0..300 {
+            let state = interpreter_state();
+            let mut left_behind = track_lists(&state, 600);
+            // Free from either end of the list the drop below empties.
+            if round % 2 == 0 {
+                left_behind.reverse();
+            }
+            let start = Barrier::new(3);
+            std::thread::scope(|scope| {
+                for objects in [left_behind.split_off(300), left_behind] {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        drop(objects);
+                    });
+                }
+                start.wait();
+                drop(state);
+                let next = interpreter_state();
+                let objects = track_lists(&next, 100);
+                let tracked = next.get_objects(None);
+                assert_eq!(tracked.len(), objects.len());
+                drop(next);
+                for obj in objects {
+                    assert_eq!(obj.gc_generation(), GC_UNTRACKED);
+                    assert!(!obj.is_gc_tracked());
+                }
+            });
+        }
     }
 
     #[cfg(feature = "threading")]
@@ -1635,16 +1878,16 @@ mod tests {
         let second = crate::Interpreter::without_stdlib(Default::default());
         first.enter(|vm| vm.state.gc.scheduled.store(false, Ordering::Relaxed));
         second.enter(|vm| vm.state.gc.scheduled.store(false, Ordering::Relaxed));
-        // An isolated allocation counter makes crossing the threshold
-        // deterministic without depending on the rest of the test process.
-        let allocations = GcState::new();
-        allocations.counts[0].store(1, Ordering::Relaxed);
         first.enter(|vm| {
-            vm.state.gc.set_threshold(1, None, None);
-            assert!(!allocations.maybe_collect(&vm.state.gc));
-            assert!(!vm.state.gc.scheduled.load(Ordering::Relaxed));
-            allocations.counts[0].store(2, Ordering::Relaxed);
-            assert!(!allocations.maybe_collect(&vm.state.gc));
+            // Setting the count makes crossing the threshold deterministic
+            // without depending on what the interpreter has allocated.
+            let gc = &vm.state.gc;
+            gc.set_threshold(1, None, None);
+            gc.lists.counts[0].store(1, Ordering::Relaxed);
+            assert!(!gc.maybe_collect());
+            assert!(!gc.scheduled.load(Ordering::Relaxed));
+            gc.lists.counts[0].store(2, Ordering::Relaxed);
+            assert!(!gc.maybe_collect());
         });
         second.enter(|vm| {
             assert!(!vm.state.gc.scheduled.load(Ordering::Relaxed));
@@ -1659,7 +1902,7 @@ mod tests {
     #[test]
     fn automatic_gc_request_survives_busy_collector() {
         let state = interpreter_state();
-        let _guard = gc_state().collecting.lock();
+        let _guard = state.lists.collecting.lock();
         state.scheduled.store(true, Ordering::Relaxed);
         state.collect(0);
         assert!(state.scheduled.load(Ordering::Relaxed));
@@ -1705,40 +1948,19 @@ mod tests {
 
     #[test]
     fn survivor_promotion_handles_mixed_and_stale_generations() {
-        // Isolate list membership and counters from other tests' collections.
-        // Detach every object before its normal deallocator consults gc_state().
-        struct Heap {
-            state: GcState,
-            objects: Vec<PyObjectRef>,
-        }
-
-        impl Drop for Heap {
-            fn drop(&mut self) {
-                for obj in &self.objects {
-                    unsafe { self.state.untrack_object(NonNull::from(obj.as_ref())) };
-                }
-            }
-        }
-
+        // No other interpreter's collection reaches these lists.
+        let interpreter = interpreter_state();
+        let state = interpreter.lists;
         let ctx = crate::vm::Context::genesis();
-        // A global collector must not retain a promotion snapshot containing
-        // objects that this test has moved into its private lists.
-        let _collector = gc_state().collecting.lock();
-        let mut heap = Heap {
-            state: GcState::new(),
-            objects: Vec::new(),
-        };
-        for _ in 0..600 {
-            let obj: PyObjectRef = ctx.new_list(Vec::new()).into();
-            let ptr = NonNull::from(obj.as_ref());
-            unsafe {
-                gc_state().untrack_object(ptr);
-                heap.state.track_object(ptr, 1);
-            }
-            heap.objects.push(obj);
-        }
+        let objects: Vec<PyObjectRef> = (0..600)
+            .map(|_| {
+                let obj: PyObjectRef = ctx.new_list(Vec::new()).into();
+                unsafe { state.track_object(NonNull::from(obj.as_ref())) };
+                obj
+            })
+            .collect();
+        let objects = &objects[..];
 
-        let Heap { state, objects } = &heap;
         // More than one batch, with survivors initially in all three generations.
         state.promote_survivors(0, &objects[..200]);
         state.promote_survivors(1, &objects[..100]);
@@ -1746,9 +1968,16 @@ mod tests {
 
         // Finalizers or another thread may freeze/untrack a survivor after the
         // collection took its snapshot, but before promotion acquires the locks.
-        objects[250].set_gc_owner(2);
-        state.freeze(2);
-        unsafe { state.untrack_object(NonNull::from(objects[500].as_ref())) };
+        {
+            let frozen = NonNull::from(objects[250].as_ref());
+            let mut young = state.generation_lists[0].write();
+            let mut permanent = state.permanent_list.write();
+            unsafe { young.remove(frozen) }.expect("not promoted yet");
+            permanent.push_front(frozen);
+            objects[250].set_gc_generation(GC_PERMANENT);
+            state.permanent_count.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { untrack_object(NonNull::from(objects[500].as_ref())) };
         // Counts are advisory and may have been reset by an earlier collection.
         state.counts[0].store(0, Ordering::Relaxed);
 

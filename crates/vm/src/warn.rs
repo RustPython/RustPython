@@ -81,6 +81,14 @@ impl WarningsState {
         }
     }
 
+    /// `_PyWarnings_Fini`: empty the filters and the once registry. They stay
+    /// readable, and a warning issued later gets the default action.
+    pub(crate) fn clear(&self) {
+        let filters = core::mem::take(&mut *self.filters.to_owned().borrow_vec_mut());
+        drop(filters);
+        self.once_registry.to_owned().clear();
+    }
+
     pub fn acquire_lock(&self) {
         self.lock_count.fetch_add(1, Ordering::SeqCst);
     }

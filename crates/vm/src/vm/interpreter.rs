@@ -827,6 +827,9 @@ impl Interpreter {
     /// 1. Module finalization (finalize_modules).
     /// 1. Clear interpreter-owned cross-interpreter data.
     /// 1. Final stdout/stderr flush.
+    /// 1. Drop the import machinery and the Python objects the interpreter state holds.
+    /// 1. Last forced GC collection pass.
+    /// 1. Clear the warnings state, sys, builtins and the static types.
     ///
     /// Note that calling `finalize` is not necessary by purpose though.
     pub fn finalize(self, exc: Option<PyBaseExceptionRef>) -> u32 {
@@ -840,23 +843,30 @@ impl Interpreter {
         self.finalize_inner(|_| exit_code)
     }
 
-    fn finalize_inner(self, exit_code: impl FnOnce(&VirtualMachine) -> u32) -> u32 {
+    fn finalize_inner(mut self, exit_code: impl FnOnce(&VirtualMachine) -> u32) -> u32 {
         // A PyInterpreterState_New-style state has never run Python and has
         // no modules, streams or shutdown callbacks to finalize.
-        if self.whence() == InterpreterWhence::Unknown {
-            return exit_code(&self.vm);
-        }
-        self.enter(|vm| {
-            // See if any exception leaked out:
-            let exit_code = exit_code(vm);
+        let exit_code = if self.whence() == InterpreterWhence::Unknown {
+            exit_code(&self.vm)
+        } else {
+            self.enter(|vm| {
+                // See if any exception leaked out:
+                let exit_code = exit_code(vm);
 
-            // A failed shutdown flush overrides even an explicit nonzero exit code.
-            if vm.finalize_ex() < 0 {
-                EXITCODE_FLUSH_FAILURE
-            } else {
-                exit_code
-            }
-        })
+                // A failed shutdown flush overrides even an explicit nonzero exit code.
+                if vm.finalize_ex() < 0 {
+                    EXITCODE_FLUSH_FAILURE
+                } else {
+                    exit_code
+                }
+            })
+        };
+        let import_core = self.vm.take_import_core();
+        self.enter(|vm| {
+            drop(import_core);
+            vm.clear_interpreter_state();
+        });
+        exit_code
     }
 }
 
@@ -873,10 +883,12 @@ impl VirtualMachine {
         } else {
             status
         };
+        // The import machinery stays, since this VM is only borrowed.
+        self.clear_interpreter_state();
         crate::host_env::os::exit(status as i32)
     }
 
-    /// The steps of Py_FinalizeEx.
+    /// The steps of Py_FinalizeEx up to and including module finalization.
     /// Return a negative value if any flush failed.
     fn finalize_ex(&self) -> i32 {
         let vm = self;
@@ -996,21 +1008,107 @@ impl VirtualMachine {
         #[cfg(feature = "threading")]
         crate::object::qsbr::QSBR.process();
 
+        flush_status
+    }
+
+    /// `_PyImport_ClearCore`: detach the import machinery, for the caller to
+    /// drop while this VM is current. The VMs of other threads keep their own
+    /// references.
+    fn take_import_core(&mut self) -> impl Sized + use<> {
+        let none = self.ctx.none();
+        (
+            core::mem::replace(&mut self.importlib, none.clone()),
+            core::mem::replace(&mut self.import_func, none),
+            self.startup_error.take(),
+            #[cfg(feature = "threading")]
+            self.thread_factory.take(),
+        )
+    }
+
+    /// `finalize_interp_clear`: drop the Python objects this thread and the
+    /// interpreter state hold, collect the cycles that leaves behind, and clear
+    /// what the finalizers run until then still needed.
+    ///
+    /// Daemon threads may read any of this until they hang, so every cell that
+    /// is set for the life of the interpreter stays set; the objects inside are
+    /// emptied instead.
+    fn clear_interpreter_state(&self) {
+        /// Drop the old value once the lock is released: a finalizer may take
+        /// the same lock.
+        fn clear<T: Default>(cell: &crate::common::lock::PyMutex<T>) {
+            let old = core::mem::take(&mut *cell.lock());
+            drop(old);
+        }
+
+        let vm = self;
+        let state = &vm.state;
+
+        // A second span like the one in `finalize_ex`.
+        #[cfg(feature = "threading")]
+        crate::signal::begin_finalize_request();
+        #[cfg(feature = "threading")]
+        scopeguard::defer! { crate::signal::end_finalize_request(); }
+
+        // `PyThreadState_Clear`. Drop outside the `RefCell` borrows so a
+        // finalizer can use contextvars and the hooks again.
         vm.clear_async_exception();
-        // `PyThreadState_Clear` drops `tstate->context` before
-        // `_PyTypes_FiniTypes`. A `__del__` may still look up attributes
-        // on static types. Drop outside the `RefCell` borrow so a finalizer
-        // can use contextvars again.
         drop(vm.context_stack.take());
+        crate::stdlib::sys::clear_tracing(vm);
+        for hook in [
+            &vm.async_gen_firstiter,
+            &vm.async_gen_finalizer,
+            &vm.asyncio_running_loop,
+            &vm.asyncio_running_task,
+        ] {
+            drop(hook.take());
+        }
+
+        // `interpreter_clear`
+        clear(&state.audit_hooks);
+        clear(&state.global_trace_func);
+        clear(&state.global_profile_func);
+        crate::stdlib::sys::monitoring::clear(vm);
+        state.codec_registry.clear();
+        if let Some(pycodecs) = state.pycodecs.get()
+            && let Some(module) = pycodecs.downcast_ref::<crate::builtins::PyModule>()
+        {
+            module.dict().clear();
+        }
+        state.lazy_imports.clear();
+        for dict in [&state.modules, &state.sysdict_copy, &state.builtins_copy] {
+            if let Some(dict) = dict.get() {
+                dict.clear();
+            }
+        }
+        clear(&state.before_forkers);
+        clear(&state.after_forkers_parent);
+        clear(&state.after_forkers_child);
+        clear(&state.atexit_funcs);
+        state.gc.clear_garbage_and_callbacks();
+
+        // Last garbage collection on this interpreter. It calls no
+        // `gc.callbacks`, but can save objects in `gc.garbage`.
+        state.gc.collect_force(2);
+        // Python code can set attributes on some static types, such as a
+        // property on an AST node. What those reach was not collectable yet.
+        // The types every finalizer relies on are immutable and keep theirs.
+        state.types.clear_mutable_attributes(vm);
+        state.gc.collect_force(2);
+        state.gc.clear_garbage_and_callbacks();
+
+        // After the last collection, so that any finalizer can issue warnings.
+        state.warnings().clear();
+        // Clearing everything above can run Python code that requires these.
+        vm.sys_module.dict().clear();
+        vm.builtins.dict().clear();
 
         // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
-        // that can run `__del__` are gone.
-        vm.state.types.clear_subclasses();
-        vm.state.types.cache.clear();
-        vm.state.types.clear_attributes();
-        vm.state.types.clear_weakrefs();
-
-        flush_status
+        // that can run `__del__` are gone, since a `__del__` may still look up
+        // attributes on static types.
+        state.types.clear_subclasses();
+        state.types.cache.clear();
+        state.types.clear_attributes();
+        state.types.clear_weakrefs();
     }
 }
 
@@ -1751,9 +1849,6 @@ mod tests {
     /// A cycle allocated in one interpreter is not the parent's to collect.
     #[test]
     fn collections_only_reach_the_collecting_interpreter() {
-        use core::time::Duration;
-        use std::time::Instant;
-
         const CYCLE: &str = "class Node:\n    pass\n\
                              a = Node()\n\
                              b = Node()\n\
@@ -1783,46 +1878,30 @@ mod tests {
         });
 
         // A collection in the parent walks its own tracked objects and leaves
-        // the sub's cycle where it is. Collections are serialized process-wide
-        // by a `try_lock`, so one running elsewhere in the suite makes
-        // `collect_force` a no-op; retry until this one gets to run. Each retry
-        // waits outside `enter`, since a thread that is entered but not running
-        // bytecode never reaches a safepoint, and the collection this is
-        // waiting for cannot stop it.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !main.enter(|vm| vm.state.gc.collect_force(2).candidates > 0) {
-            assert!(
-                Instant::now() < deadline,
-                "no collection ran in the parent interpreter"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // the sub's cycle where it is. Collections running in other
+        // interpreters do not make this one a no-op.
+        assert!(main.enter(|vm| vm.state.gc.collect_force(2).candidates > 0));
         sub.enter(|vm| assert_eq!(live_nodes(vm), 2));
 
         sub.enter(|_| drop(sub_scope));
     }
 
-    /// Every tracked object has an owner, and no static type is tracked, even
-    /// one a subinterpreter was the first to create.
-    ///
-    /// Runs in a child process: the objects that interpreters dropped by other
-    /// tests left behind have no owner, and which interpreter is first to import
-    /// a module depends on those tests too.
+    /// Run `check`, the body of the test `name`, in a child process, where no
+    /// other test creates interpreters.
     #[allow(
         clippy::disallowed_methods,
         reason = "the child is this test binary, not something Python launches"
     )]
-    #[test]
-    fn tracked_objects_have_an_owner() {
-        const CHILD: &str = "RUSTPYTHON_TEST_TRACKED_OBJECTS_CHILD";
-        const NAME: &str = "vm::interpreter::tests::tracked_objects_have_an_owner";
+    fn run_alone(name: &str, check: fn()) {
+        const CHILD: &str = "RUSTPYTHON_TEST_RUN_ALONE_CHILD";
 
         if std::env::var_os(CHILD).is_some() {
-            check_tracked_objects();
+            check();
             return;
         }
+        let name = format!("vm::interpreter::tests::{name}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME])
+            .args(["--exact", &name])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -1832,6 +1911,16 @@ mod tests {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Every tracked object has an owner, and no static type is tracked, even
+    /// one a subinterpreter was the first to create.
+    ///
+    /// Runs alone, because which interpreter is first to import a module depends
+    /// on the other tests.
+    #[test]
+    fn tracked_objects_have_an_owner() {
+        run_alone("tracked_objects_have_an_owner", check_tracked_objects);
     }
 
     fn check_tracked_objects() {
@@ -1852,11 +1941,13 @@ mod tests {
         }
 
         let mut unowned = BTreeMap::<String, usize>::new();
-        crate::gc_state::gc_state().for_each_tracked(|obj| {
-            if obj.gc_owner() == crate::object::GC_NO_OWNER {
-                *unowned.entry(obj.class().name().to_string()).or_default() += 1;
-            }
-        });
+        for interpreter in [&sub, &main] {
+            interpreter.global_state.gc.for_each_tracked(|obj, owned| {
+                if !owned {
+                    *unowned.entry(obj.class().name().to_string()).or_default() += 1;
+                }
+            });
+        }
         let mut shared = BTreeMap::<String, usize>::new();
         PyType::for_each_managed_static(|typ| {
             if !typ.slots.flags.has_feature(PyTypeFlags::HEAPTYPE)
@@ -1880,7 +1971,7 @@ mod tests {
         }
         assert!(
             unowned.is_empty() && shared.is_empty(),
-            "tracked objects with no owner, by type: {unowned:#?}\n\
+            "tracked objects not tagged with their owner, by type: {unowned:#?}\n\
              tracked objects every interpreter shares: {shared:#?}"
         );
     }
@@ -1921,6 +2012,348 @@ mod tests {
 
         main.enter(|_| drop(main_scope));
         sub.enter(|_| drop(sub_scope));
+    }
+
+    /// Counts, freezing and unfreezing stay within the calling interpreter.
+    #[test]
+    fn counts_and_freezing_are_per_interpreter() {
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        sub.enter(|vm| vm.state.gc.disable());
+
+        let sub_count = sub.enter(|vm| vm.state.gc.get_count());
+        let sub_objects = sub.enter(|vm| vm.state.gc.get_objects(None).len());
+        assert!(sub_objects > 0);
+
+        let (kept, frozen) = main.enter(|vm| {
+            vm.state.gc.disable();
+            let before = vm.state.gc.get_count().0;
+            let kept: Vec<_> = (0..5000).map(|_| vm.ctx.new_list(Vec::new())).collect();
+            assert!(vm.state.gc.get_count().0 >= before + kept.len());
+
+            vm.state.gc.freeze();
+            let frozen = vm.state.gc.get_freeze_count();
+            assert!(frozen >= kept.len());
+            assert_eq!(vm.state.gc.get_count(), (0, 0, 0));
+            (kept, frozen)
+        });
+
+        sub.enter(|vm| {
+            let gc = &vm.state.gc;
+            assert_eq!(gc.get_count(), sub_count);
+            assert_eq!(gc.get_objects(None).len(), sub_objects);
+            assert_eq!(gc.get_freeze_count(), 0);
+            // Nothing here is frozen, so this must not thaw the parent.
+            gc.unfreeze();
+            assert_eq!(gc.get_count(), sub_count);
+            gc.freeze();
+            assert_eq!(gc.get_freeze_count(), sub_objects);
+        });
+
+        main.enter(|vm| {
+            let gc = &vm.state.gc;
+            assert_eq!(gc.get_freeze_count(), frozen);
+            gc.unfreeze();
+            assert_eq!(gc.get_freeze_count(), 0);
+            assert_eq!(gc.get_count(), (0, 0, frozen));
+            drop(kept);
+        });
+        sub.enter(|vm| assert_eq!(vm.state.gc.get_freeze_count(), sub_objects));
+    }
+
+    /// Objects that outlive their interpreter can be freed, resurrected, and
+    /// tracked by another interpreter, whether or not a new interpreter has
+    /// taken over the lists they were on.
+    #[test]
+    fn objects_outlive_their_interpreter() {
+        run_alone(
+            "objects_outlive_their_interpreter",
+            check_objects_outlive_their_interpreter,
+        );
+    }
+
+    fn check_objects_outlive_their_interpreter() {
+        use crate::object::GC_UNTRACKED;
+        use core::ptr::NonNull;
+
+        const SOURCE: &str = "class Node:\n    pass\n\
+                              class Phoenix:\n    \
+                                  def __del__(self):\n        \
+                                      revived.append(self)\n\
+                              revived = []\n\
+                              node = Node()\n\
+                              phoenix = Phoenix()\n\
+                              cycle = []\n\
+                              cycle.append(cycle)\n";
+
+        let main = Interpreter::without_stdlib(Default::default());
+        for reuse_lists in [false, true] {
+            let sub = main.create_subinterpreter();
+            let [node, phoenix, cycle, revived] = sub.enter(|vm| {
+                let scope = vm.new_scope_with_builtins();
+                run(vm, &scope, SOURCE);
+                ["node", "phoenix", "cycle", "revived"].map(|name| {
+                    let obj = scope.globals.get_item(name, vm).unwrap();
+                    scope.globals.del_item(name, vm).unwrap();
+                    if name == "revived" {
+                        scope.globals.set_item(name, obj.clone(), vm).unwrap();
+                    }
+                    assert!(obj.is_gc_tracked(), "{name}");
+                    obj
+                })
+            });
+            let owner = node.gc_owner();
+            drop(sub);
+            for obj in [&node, &phoenix, &cycle, &revived] {
+                assert!(!obj.is_gc_tracked());
+                assert_eq!(obj.gc_generation(), GC_UNTRACKED);
+            }
+
+            let next = reuse_lists.then(|| {
+                let next = main.create_subinterpreter();
+                next.enter(|vm| {
+                    assert_eq!(vm.ctx.new_list(Vec::new()).as_object().gc_owner(), owner)
+                });
+                next
+            });
+            let next_objects = |next: &Interpreter| next.global_state.gc.get_objects(None).len();
+            let before = next.as_ref().map(next_objects);
+
+            drop(node);
+            main.enter(|vm| {
+                drop(phoenix);
+                assert_eq!(revived.length(vm).unwrap(), 1);
+                let phoenix = revived.get_item(&0, vm).unwrap();
+                assert!(!phoenix.is_gc_tracked());
+                vm.call_method(&revived, "clear", ()).unwrap();
+                assert_eq!(phoenix.strong_count(), 1);
+                drop(phoenix);
+                assert_eq!(revived.length(vm).unwrap(), 0);
+
+                // Nothing collects the cycle until an interpreter tracks it.
+                vm.state.gc.disable();
+                vm.state.gc.collect_force(2);
+                unsafe { crate::gc_state::track_object(NonNull::from(cycle.as_object())) };
+                assert!(cycle.is_gc_tracked());
+                drop(cycle);
+                assert_eq!(vm.state.gc.collect_force(2).collected, 1);
+            });
+
+            assert_eq!(next.as_ref().map(next_objects), before);
+            if let Some(next) = next {
+                next.enter(|vm| assert!(vm.state.gc.collect_force(2).candidates > 0));
+            }
+        }
+    }
+
+    /// Finalizing drops every object the interpreter state, the thread and the
+    /// import machinery hold, and collects the cycles among them.
+    #[test]
+    fn finalized_interpreters_leave_no_cycles() {
+        run_alone(
+            "finalized_interpreters_leave_no_cycles",
+            check_finalized_interpreters_leave_no_cycles,
+        );
+    }
+
+    fn check_finalized_interpreters_leave_no_cycles() {
+        // Each probe is reachable only from the root it is named after. A class
+        // is a cycle, so its instance needs a collection after that root is gone.
+        const SOURCE: &str = "\
+import sys, gc, _ast, _codecs
+def probe():
+    class Probe:
+        pass
+    probe = Probe()
+    Probe.instance = probe
+    def hook(*args):
+        probe
+    return probe, hook
+def register():
+    probes['codecs'], hook = probe()
+    _codecs.register(hook)
+    probes['codec errors'], hook = probe()
+    _codecs.register_error('probe', hook)
+    probes['importlib'], sys.modules.pop('_frozen_importlib').probe = probe()
+    probes['audit'], hook = probe()
+    sys.addaudithook(hook)
+    probes['monitoring'], hook = probe()
+    sys.monitoring.use_tool_id(0, 'probe')
+    sys.monitoring.register_callback(0, sys.monitoring.events.LINE, hook)
+    probes['lazy imports'], hook = probe()
+    sys.set_lazy_imports_filter(hook)
+    probes['async generators'], hook = probe()
+    sys.set_asyncgen_hooks(hook, hook)
+    probes['gc callbacks'], hook = probe()
+    gc.callbacks.append(hook)
+    probes['gc garbage'], hook = probe()
+    gc.garbage.append(hook)
+    probes['static type'], _ast.Tuple.probe = probe()
+    probes['profile'], hook = probe()
+    sys.setprofile(hook)
+probes = {}
+register()
+";
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let sub = main.create_subinterpreter();
+            let probes = sub.enter(|vm| {
+                let scope = vm.new_scope_with_builtins();
+                run(vm, &scope, SOURCE);
+                let probes = scope.globals.get_item("probes", vm).unwrap();
+                let probes = probes.downcast::<crate::builtins::PyDict>().unwrap();
+                let weakrefs: Vec<_> = (&probes)
+                    .into_iter()
+                    .map(|(root, probe)| {
+                        let root = root.downcast_ref::<PyStr>().unwrap().to_string();
+                        (root, probe.downgrade(None, vm).unwrap())
+                    })
+                    .collect();
+                probes.clear();
+                vm.state.gc.collect_force(2);
+                for (root, weakref) in &weakrefs {
+                    assert!(
+                        weakref.upgrade().is_some(),
+                        "{root} does not hold its probe"
+                    );
+                }
+                weakrefs
+            });
+            let state = sub.global_state.clone();
+            sub.finalize(None);
+
+            let alive: Vec<_> = probes
+                .iter()
+                .filter(|(_, weakref)| weakref.upgrade().is_some())
+                .map(|(root, _)| root)
+                .collect();
+            assert!(alive.is_empty(), "still alive: {alive:?}");
+            drop(probes);
+
+            // What the state itself holds until it is freed, such as the empty
+            // namespaces of static types, is still tracked. Without the state,
+            // only a cycle keeps any of it alive.
+            let mut left = state.gc.get_objects(None);
+            found.push(left.len());
+            drop(state);
+            loop {
+                let before = left.len();
+                left.retain(|obj| obj.strong_count() > 1);
+                if left.len() == before {
+                    break;
+                }
+            }
+            let left: Vec<_> = left.iter().map(|obj| obj.class().name()).collect();
+            assert!(left.is_empty(), "leaked: {left:?}");
+        }
+        assert!(
+            found.iter().all(|&count| count == found[0]),
+            "objects still tracked, by round: {found:?}"
+        );
+    }
+
+    /// The last collections run finalizers while attributes of built-in types
+    /// and the warnings state are still there.
+    #[test]
+    fn last_collection_runs_finalizers() {
+        // Only the codec registry holds the first object, and only a static type
+        // the second, so no earlier collection frees them. By then the builtins
+        // are gone, so they bring what they use.
+        const SOURCE: &str = "\
+import sys, _ast, _codecs, _warnings
+class Late:
+    def __del__(self, warn=_warnings.warn, str=str, dict=dict, repr=repr, log=log, sys=sys,
+                Exception=Exception, AttributeError=AttributeError):
+        log.append(str.upper(self.name))
+        log.append(dict(late=1).get('late'))
+        log.append('x'.join(['a', 'b']))
+        warn('late warning')
+        log.append('warned')
+        try:
+            repr(sys)
+        except Exception:
+            pass
+        try:
+            self.missing
+        except AttributeError:
+            log.append('caught')
+def late(name):
+    late = Late()
+    late.name = name
+    late.hook = lambda name: late
+    return late
+_codecs.register(late('codec').hook)
+_ast.Tuple.late = late('type')
+";
+        let main = Interpreter::without_stdlib(Default::default());
+        let log = main.enter(|vm| vm.ctx.new_list(Vec::new()));
+        let sub = main.create_subinterpreter();
+        sub.enter(|vm| {
+            let scope = vm.new_scope_with_builtins();
+            scope
+                .globals
+                .set_item("log", log.clone().into(), vm)
+                .unwrap();
+            run(vm, &scope, SOURCE);
+            vm.state.gc.collect_force(2);
+            vm.finalize_modules();
+            assert!(log.borrow_vec().is_empty());
+        });
+        sub.finalize(None);
+        main.enter(|vm| {
+            let log = log.as_object().repr(vm).unwrap();
+            assert_eq!(
+                log.as_wtf8(),
+                "['CODEC', 1, 'axb', 'warned', 'caught', \
+                 'TYPE', 1, 'axb', 'warned', 'caught']"
+            );
+        });
+    }
+
+    /// The number of interpreters alive at once bounds how many lists exist, not
+    /// the number ever created.
+    #[test]
+    fn gc_lists_are_reused_by_later_interpreters() {
+        run_alone("gc_lists_are_reused_by_later_interpreters", || {
+            let main = Interpreter::without_stdlib(Default::default());
+            let mut owners = std::collections::HashSet::new();
+            for _ in 0..200 {
+                let sub = main.create_subinterpreter();
+                owners.insert(sub.enter(|vm| vm.ctx.new_list(Vec::new()).as_object().gc_owner()));
+            }
+            assert_eq!(owners.len(), 1);
+        });
+    }
+
+    /// Two interpreters can be collecting at the same time: neither makes the
+    /// other's collection a no-op, and both get to stop the world.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn interpreters_collect_concurrently() {
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let workers = [&main, &sub].map(|interpreter| {
+            let thread_vm = interpreter.enter(|vm| {
+                vm.state.gc.disable();
+                vm.new_thread()
+            });
+            std::thread::spawn(move || {
+                thread_vm.run(|vm| {
+                    vm.state.gc.collect_force(2);
+                    for _ in 0..200 {
+                        let cycle = vm.ctx.new_list(Vec::new());
+                        cycle.borrow_vec_mut().push(cycle.clone().into());
+                        drop(cycle);
+                        assert_eq!(vm.state.gc.collect_force(2).collected, 1);
+                    }
+                });
+            })
+        });
+        for worker in workers {
+            worker.join().expect("collecting worker panicked");
+        }
     }
 
     /// The runtime can own a subinterpreter by id and hand it back on destroy.
@@ -1984,10 +2417,8 @@ mod tests {
         let _ = sub2.finalize(None);
     }
 
-    /// A collection must stop every interpreter, not just the collecting one:
-    /// the generation lists are process-global, so the reachability walk reads
-    /// objects owned by other interpreters while their threads would otherwise
-    /// still be mutating them.
+    /// A collection stops every interpreter, not just the collecting one, and
+    /// gets to run while another one keeps allocating and collecting.
     #[cfg(all(feature = "threading", feature = "rustpython-compiler"))]
     #[test]
     fn gc_collect_is_safe_while_another_interpreter_runs() {
@@ -1999,8 +2430,7 @@ mod tests {
         };
         use std::time::Instant;
 
-        // Each interpreter churns reference cycles so both contribute tracked
-        // objects to the shared generation lists.
+        // Each interpreter churns reference cycles so both have tracked objects.
         const CHURN: &str = "\
 for _ in range(40):
     a = {}
@@ -2051,9 +2481,7 @@ for _ in range(40):
     }
 
     /// A thread entered in one interpreter can park another interpreter's
-    /// threads. This is what makes a collection safe: the generation lists are
-    /// process-global, so the collector must be able to stop every interpreter,
-    /// not only its own.
+    /// threads, which stopping every interpreter relies on.
     #[cfg(all(feature = "threading", feature = "rustpython-compiler"))]
     #[test]
     fn stop_the_world_parks_threads_of_another_interpreter() {

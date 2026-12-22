@@ -396,12 +396,7 @@ impl PyTuple<PyObjectRef> {
         if !zelf.as_object().is_gc_tracked() {
             // SAFETY: the caller owns mutation access and holds the live,
             // currently untracked tuple throughout registration.
-            unsafe {
-                crate::gc_state::gc_state().track_object(
-                    NonNull::from(zelf.as_object()),
-                    crate::gc_state::current_owner(),
-                );
-            }
+            unsafe { crate::gc_state::track_object(NonNull::from(zelf.as_object())) };
         }
     }
 
