@@ -1,6 +1,6 @@
 //! Static control-flow stack-depth validation for untrusted bytecode.
 
-use super::{CodeUnit, Opcode, decode_exception_table};
+use super::{CodeUnit, Opcode, StackEffect, decode_exception_table};
 use alloc::{vec, vec::Vec};
 use core::fmt;
 
@@ -76,6 +76,37 @@ fn requires_nonzero_oparg(op: Opcode) -> bool {
     )
 }
 
+fn popped_before_raise(op: Opcode, effect: StackEffect) -> u32 {
+    match op {
+        Opcode::CleanupThrow
+        | Opcode::Copy
+        | Opcode::ForIter
+        | Opcode::GetAnext
+        | Opcode::GetLen
+        | Opcode::ImportFrom
+        | Opcode::MatchKeys
+        | Opcode::MatchMapping
+        | Opcode::MatchSequence
+        | Opcode::PushExcInfo
+        | Opcode::Swap
+        | Opcode::WithExceptStart
+        // `yield_value_event` runs before popping, and `gen.throw()` pushes
+        // `None` back onto the stack before calling `unwind_blocks`.
+        | Opcode::YieldValue => 0,
+        Opcode::CheckExcMatch
+        | Opcode::DictMerge
+        | Opcode::DictUpdate
+        | Opcode::ListAppend
+        | Opcode::ListExtend
+        | Opcode::Reraise
+        | Opcode::Send
+        | Opcode::SetAdd
+        | Opcode::SetUpdate => 1,
+        Opcode::MapAdd => 2,
+        _ => effect.popped(),
+    }
+}
+
 /// Validate that every reachable instruction in `instructions` stays within
 /// `0..=stacksize`, never underflows the value stack, lands only on valid
 /// instruction boundaries, and arrives at join points with a consistent depth.
@@ -109,37 +140,66 @@ pub fn validate_stack_bounds(
     }
 
     let handlers = decode_exception_table(exceptiontable);
-    let mut depths = vec![-1i32; len];
+    let mut nom_depths = vec![-1i32; len];
+    let mut slacks = vec![0u32; len];
+    let mut revisits = vec![0u8; len];
     let mut worklist = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     let push_state = |target: usize,
-                      depth: u32,
-                      depths: &mut [i32],
+                      nom: u32,
+                      mut slack: u32,
+                      widen_cap: Option<u32>,
+                      nom_depths: &mut [i32],
+                      slacks: &mut [u32],
+                      revisits: &mut [u8],
                       worklist: &mut Vec<usize>|
      -> Result<(), BytecodeValidationError> {
         if target >= len || !is_instr_start[target] {
             return Err(BytecodeValidationError::InvalidJumpTarget(target));
         }
-        if depth > stacksize {
+        if nom > stacksize {
             return Err(BytecodeValidationError::StackOverflow(target));
         }
-        let existing = depths[target];
-        let depth_i32 = depth as i32;
+        let existing = nom_depths[target];
+        let nom_i32 = nom as i32;
         if existing < 0 {
-            depths[target] = depth_i32;
+            nom_depths[target] = nom_i32;
+            slacks[target] = slack;
             worklist.push(target);
             Ok(())
-        } else if existing == depth_i32 {
+        } else if existing == nom_i32 {
+            if slack > slacks[target] {
+                revisits[target] = revisits[target].saturating_add(1);
+                if revisits[target] >= 4 {
+                    slack = slack.max(widen_cap.unwrap_or(nom));
+                }
+                if slack > slacks[target] {
+                    slacks[target] = slack;
+                    worklist.push(target);
+                }
+            }
             Ok(())
         } else {
             Err(BytecodeValidationError::InconsistentStackDepth(target))
         }
     };
 
-    push_state(0, 0, &mut depths, &mut worklist)?;
+    push_state(
+        0,
+        0,
+        0,
+        None,
+        &mut nom_depths,
+        &mut slacks,
+        &mut revisits,
+        &mut worklist,
+    )?;
 
     while let Some(start_pc) = worklist.pop() {
-        let depth = depths[start_pc] as u32;
+        let nom = nom_depths[start_pc] as u32;
+        let slack = slacks[start_pc];
+        let min_depth = nom - slack;
 
         // Decode EXTENDED_ARG prefix chain.
         let mut oparg = 0u32;
@@ -184,22 +244,36 @@ pub fn validate_stack_bounds(
             .filter(|&v| v <= len)
             .ok_or(BytecodeValidationError::TruncatedCache(final_pc))?;
 
-        if oparg > MAX_SAFE_OPARG || (requires_nonzero_oparg(op) && oparg == 0) {
+        if oparg > MAX_SAFE_OPARG
+            || (requires_nonzero_oparg(op) && oparg == 0)
+            || (matches!(op, Opcode::BuildSlice) && !matches!(oparg, 2 | 3))
+            || (matches!(op, Opcode::RaiseVarargs) && oparg > 3)
+        {
             return Err(BytecodeValidationError::OpargOutOfRange(final_pc));
         }
 
+        let effect = op.stack_effect_info(oparg);
+        if min_depth < effect.popped() {
+            return Err(BytecodeValidationError::StackUnderflow(final_pc));
+        }
+        let new_nom = (nom - effect.popped())
+            .checked_add(effect.pushed())
+            .ok_or(BytecodeValidationError::StackOverflow(final_pc))?;
+        if new_nom > stacksize {
+            return Err(BytecodeValidationError::StackOverflow(final_pc));
+        }
+
         // First covering exception handler matches `find_exception_handler`.
-        //
-        // Unwinding pops down to `entry.depth` before pushing the exception, so
-        // a depth below the recorded one is harmless: `while stack_len > depth`
-        // simply does not run. Only the handler entry state has to fit.
+        // Track any shortfall between `entry.depth` and the minimum live depth
+        // at raise time so handlers like `<genexpr>`'s `StopIterationError`
+        // cleanup pass while handlers that pop below what unwinding left fail.
         let final_pc_u32 = u32::try_from(final_pc).unwrap_or(u32::MAX);
         if let Some(entry) = handlers
             .iter()
             .find(|entry| final_pc_u32 >= entry.start && final_pc_u32 < entry.end)
         {
             let unwind_depth = u32::from(entry.depth);
-            let handler_depth = unwind_depth
+            let handler_nom = unwind_depth
                 .checked_add(u32::from(entry.push_lasti))
                 .and_then(|d| d.checked_add(1))
                 .ok_or(BytecodeValidationError::InvalidExceptionHandler(final_pc))?;
@@ -207,21 +281,21 @@ pub fn validate_stack_bounds(
             if target >= len || !is_instr_start[target] {
                 return Err(BytecodeValidationError::InvalidExceptionHandler(final_pc));
             }
-            if handler_depth > stacksize {
+            if handler_nom > stacksize {
                 return Err(BytecodeValidationError::StackOverflow(target));
             }
-            push_state(target, handler_depth, &mut depths, &mut worklist)?;
-        }
-
-        let effect = op.stack_effect_info(oparg);
-        if depth < effect.popped() {
-            return Err(BytecodeValidationError::StackUnderflow(final_pc));
-        }
-        let new_depth = (depth - effect.popped())
-            .checked_add(effect.pushed())
-            .ok_or(BytecodeValidationError::StackOverflow(final_pc))?;
-        if new_depth > stacksize {
-            return Err(BytecodeValidationError::StackOverflow(final_pc));
+            let min_at_raise = min_depth - popped_before_raise(op, effect);
+            let handler_slack = unwind_depth.saturating_sub(min_at_raise);
+            push_state(
+                target,
+                handler_nom,
+                handler_slack,
+                Some(unwind_depth),
+                &mut nom_depths,
+                &mut slacks,
+                &mut revisits,
+                &mut worklist,
+            )?;
         }
 
         if op.has_jump() && !matches!(op, Opcode::EndAsyncFor) {
@@ -246,16 +320,35 @@ pub fn validate_stack_bounds(
                 } else {
                     target
                 };
-                push_state(adjusted, depth, &mut depths, &mut worklist)?;
+                push_state(
+                    adjusted,
+                    nom,
+                    slack,
+                    None,
+                    &mut nom_depths,
+                    &mut slacks,
+                    &mut revisits,
+                    &mut worklist,
+                )?;
             } else {
-                let jump_depth = i64::from(depth) + i64::from(op.stack_effect_jump(oparg));
-                if jump_depth < 0 {
+                let jump_delta = i64::from(op.stack_effect_jump(oparg));
+                if i64::from(min_depth) + jump_delta < 0 {
                     return Err(BytecodeValidationError::StackUnderflow(final_pc));
                 }
-                if jump_depth > i64::from(stacksize) {
+                let jump_nom = i64::from(nom) + jump_delta;
+                if jump_nom > i64::from(stacksize) {
                     return Err(BytecodeValidationError::StackOverflow(final_pc));
                 }
-                push_state(target, jump_depth as u32, &mut depths, &mut worklist)?;
+                push_state(
+                    target,
+                    jump_nom as u32,
+                    slack,
+                    None,
+                    &mut nom_depths,
+                    &mut slacks,
+                    &mut revisits,
+                    &mut worklist,
+                )?;
             }
         }
 
@@ -263,7 +356,16 @@ pub fn validate_stack_bounds(
             if next_pc >= len {
                 return Err(BytecodeValidationError::FallthroughPastEnd(final_pc));
             }
-            push_state(next_pc, new_depth, &mut depths, &mut worklist)?;
+            push_state(
+                next_pc,
+                new_nom,
+                slack,
+                None,
+                &mut nom_depths,
+                &mut slacks,
+                &mut revisits,
+                &mut worklist,
+            )?;
         }
     }
 
@@ -482,5 +584,143 @@ mod tests {
             validate_stack_bounds(&code, &table, 4),
             Err(BytecodeValidationError::StackOverflow(2))
         );
+    }
+
+    #[test]
+    fn rejects_bad_exception_handler_depth() {
+        let code = [
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::ReturnValue, 0),
+            unit(Instruction::Copy { i: Arg::marker() }, 2),
+            unit(Instruction::ReturnValue, 0),
+        ];
+        let table = encode_exception_table(&[ExceptionTableEntry::new(0, 1, 2, 2, false)]);
+        assert_eq!(
+            validate_stack_bounds(&code, &table, 4),
+            Err(BytecodeValidationError::StackUnderflow(2))
+        );
+
+        let binop_code = [
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::BinaryOp { op: Arg::marker() }, 0),
+            unit(Instruction::Cache, 0),
+            unit(Instruction::Cache, 0),
+            unit(Instruction::Cache, 0),
+            unit(Instruction::Cache, 0),
+            unit(Instruction::Cache, 0),
+            unit(Instruction::ReturnValue, 0),
+            unit(Instruction::Copy { i: Arg::marker() }, 3),
+            unit(Instruction::ReturnValue, 0),
+        ];
+        let binop_table = encode_exception_table(&[ExceptionTableEntry::new(3, 4, 10, 2, false)]);
+        assert_eq!(
+            validate_stack_bounds(&binop_code, &binop_table, 4),
+            Err(BytecodeValidationError::StackUnderflow(10))
+        );
+    }
+
+    #[test]
+    fn accepts_genexpr_stopiteration_handler_shortfall() {
+        let code = [
+            unit(
+                Instruction::Resume {
+                    context: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::Cache, 0),
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::ReturnValue, 0),
+            unit(
+                Instruction::CallIntrinsic1 {
+                    func: Arg::marker(),
+                },
+                3,
+            ),
+            unit(
+                Instruction::Reraise {
+                    depth: Arg::marker(),
+                },
+                1,
+            ),
+        ];
+        let table = encode_exception_table(&[ExceptionTableEntry::new(2, 3, 4, 2, true)]);
+        assert_eq!(validate_stack_bounds(&code, &table, 4), Ok(()));
+    }
+
+    #[test]
+    fn accepts_yield_value_cleanup_throw_handler() {
+        let code = [
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::YieldValue { arg: Arg::marker() }, 1),
+            unit(Instruction::ReturnValue, 0),
+            unit(Instruction::CleanupThrow, 0),
+            unit(Instruction::ReturnValue, 0),
+        ];
+        let table = encode_exception_table(&[ExceptionTableEntry::new(3, 4, 5, 3, false)]);
+        assert_eq!(validate_stack_bounds(&code, &table, 4), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_build_slice_oparg() {
+        for bad in [0u8, 1u8] {
+            let code = [
+                unit(
+                    Instruction::BuildSlice {
+                        argc: Arg::marker(),
+                    },
+                    bad,
+                ),
+                unit(Instruction::ReturnValue, 0),
+            ];
+            assert_eq!(
+                validate_stack_bounds(&code, &[], 4),
+                Err(BytecodeValidationError::OpargOutOfRange(0))
+            );
+        }
     }
 }
