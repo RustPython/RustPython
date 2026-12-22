@@ -7,6 +7,8 @@
 
 use crate::vm::{Paths, Settings};
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -105,6 +107,136 @@ fn search_up_file<P: AsRef<Path>>(start: P, landmarks: &[&str]) -> Option<PathBu
 #[cfg(not(windows))]
 fn search_up_dir<P: AsRef<Path>>(start: P, landmarks: &[&str]) -> Option<PathBuf> {
     search_up(start, landmarks, |p| p.is_dir())
+}
+
+/// = getpath_abspath
+///
+/// Like `_Py_abspath`, joins without normalizing the result again.
+#[cfg(unix)]
+pub fn abspath(path: &OsStr) -> io::Result<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let path = normpath(path.as_bytes());
+    if path.starts_with(b"/") {
+        return Ok(OsString::from_vec(path));
+    }
+    let mut abspath = crate::host_env::os::current_dir()?
+        .into_os_string()
+        .into_vec();
+    if !path.is_empty() && path != b"." {
+        abspath.push(b'/');
+        abspath.extend_from_slice(&path);
+    }
+    Ok(OsString::from_vec(abspath))
+}
+
+/// = _Py_normpath_and_size on POSIX
+pub(crate) fn normpath(path: &[u8]) -> Vec<u8> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let mut buf = path.to_vec();
+    let size = buf.len();
+    let (drvsize, rootsize) = skiproot(&buf);
+    let mut p1 = drvsize + rootsize;
+    let mut p2 = p1;
+    let min_p2 = p2.saturating_sub(1);
+    let mut last_c = if drvsize + rootsize > 0 {
+        buf[min_p2]
+    } else {
+        b'\0'
+    };
+
+    if p1 < size && buf[p1] == b'.' && sep_or_end(&buf, p1 + 1, size) {
+        p1 += 1;
+        last_c = if p1 < size { buf[p1] } else { b'\0' };
+        while p1 < size && buf[p1] == b'/' {
+            p1 += 1;
+        }
+    }
+
+    while p1 < size {
+        let c = buf[p1];
+        if last_c == b'/' {
+            if c == b'.' {
+                let sep_at_1 = sep_or_end(&buf, p1 + 1, size);
+                let sep_at_2 = !sep_at_1 && sep_or_end(&buf, p1 + 2, size);
+                if sep_at_2 && p1 + 1 < size && buf[p1 + 1] == b'.' {
+                    let mut p3 = p2;
+                    while p3 != min_p2 && {
+                        p3 -= 1;
+                        buf[p3] == b'/'
+                    } {}
+                    while p3 != min_p2 && buf[p3 - 1] != b'/' {
+                        p3 -= 1;
+                    }
+                    if p2 == min_p2
+                        || (buf.get(p3) == Some(&b'.')
+                            && buf.get(p3 + 1) == Some(&b'.')
+                            && (p3 + 2 >= size || buf[p3 + 2] == b'/'))
+                    {
+                        buf[p2] = b'.';
+                        p2 += 1;
+                        buf[p2] = b'.';
+                        p2 += 1;
+                        last_c = b'.';
+                    } else if buf.get(p3) == Some(&b'/') {
+                        p2 = p3 + 1;
+                    } else {
+                        p2 = p3;
+                    }
+                    p1 += 1;
+                } else if sep_at_1 {
+                } else {
+                    buf[p2] = c;
+                    p2 += 1;
+                    last_c = c;
+                }
+            } else if c != b'/' {
+                buf[p2] = c;
+                p2 += 1;
+                last_c = c;
+            }
+        } else {
+            buf[p2] = c;
+            p2 += 1;
+            last_c = c;
+        }
+        p1 += 1;
+    }
+
+    if p2 != min_p2 {
+        while p2 != 0 {
+            p2 -= 1;
+            if p2 == min_p2 || buf[p2] != b'/' {
+                break;
+            }
+        }
+        buf.truncate(p2 + 1);
+    } else if p2 > 0 {
+        buf.truncate(p2);
+    } else {
+        buf.clear();
+    }
+    buf
+}
+
+/// = _Py_skiproot on POSIX
+fn skiproot(path: &[u8]) -> (usize, usize) {
+    if path.first() != Some(&b'/') {
+        return (0, 0);
+    }
+    let c1 = path.get(1).copied().unwrap_or(b'\0');
+    let c2 = path.get(2).copied().unwrap_or(b'\0');
+    if c1 != b'/' || c2 == b'/' {
+        (0, 1)
+    } else {
+        (0, 2)
+    }
+}
+
+fn sep_or_end(path: &[u8], idx: usize, size: usize) -> bool {
+    idx >= size || path[idx] == b'/'
 }
 
 // Path computation functions
@@ -708,6 +840,34 @@ mod tests {
     #[test]
     fn executable_is_the_loaded_image() {
         assert_eq!(get_executable_path(), env::current_exe().ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abspath_normalizes_before_joining_the_working_directory() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let absolute = |path: &[u8]| abspath(OsStr::from_bytes(path)).unwrap().into_vec();
+        for (source, expected) in [
+            (&b"//not-a-directory/../x"[..], &b"//x"[..]),
+            (b"////not-a-directory/./x", b"/not-a-directory/x"),
+            (b"/../../x", b"/x"),
+            (b"/a/../\xff", b"/\xff"),
+        ] {
+            assert_eq!(absolute(source), expected);
+        }
+
+        let cwd = crate::host_env::os::current_dir()
+            .unwrap()
+            .into_os_string()
+            .into_vec();
+        for source in [&b""[..], b".", b"not-a-directory/.."] {
+            assert_eq!(absolute(source), cwd);
+        }
+        assert_eq!(
+            absolute(b"../not-a-directory/../target"),
+            [&cwd[..], b"/../target"].concat()
+        );
     }
 
     #[test]

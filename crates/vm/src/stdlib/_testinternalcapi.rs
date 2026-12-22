@@ -337,7 +337,8 @@ mod _testinternalcapi {
 
     #[pyfunction]
     fn normalize_path(filename: PyStrRef, _vm: &VirtualMachine) -> String {
-        normpath(filename.to_str().unwrap_or(""))
+        let normalized = crate::getpath::normpath(filename.to_str().unwrap_or("").as_bytes());
+        String::from_utf8(normalized).expect("only ASCII separators and dots are rewritten")
     }
 
     #[pyfunction(name = "EncodeLocaleEx")]
@@ -1924,113 +1925,6 @@ fn locale_codec(
             Err(exc)
         }
     }
-}
-
-fn normpath(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    let mut buf: Vec<char> = path.chars().collect();
-    let size = buf.len();
-    let (drvsize, rootsize) = skiproot(&buf);
-    let mut p1 = drvsize + rootsize;
-    let mut p2 = p1;
-    let min_p2 = p2.saturating_sub(1);
-    let mut last_c = if drvsize + rootsize > 0 {
-        buf[min_p2]
-    } else {
-        '\0'
-    };
-
-    if p1 < size && buf[p1] == '.' && sep_or_end(&buf, p1 + 1, size) {
-        p1 += 1;
-        last_c = if p1 < size { buf[p1] } else { '\0' };
-        while p1 < size && buf[p1] == '/' {
-            p1 += 1;
-        }
-    }
-
-    while p1 < size {
-        let c = buf[p1];
-        if last_c == '/' {
-            if c == '.' {
-                let sep_at_1 = sep_or_end(&buf, p1 + 1, size);
-                let sep_at_2 = !sep_at_1 && sep_or_end(&buf, p1 + 2, size);
-                if sep_at_2 && p1 + 1 < size && buf[p1 + 1] == '.' {
-                    let mut p3 = p2;
-                    while p3 != min_p2 && {
-                        p3 -= 1;
-                        buf[p3] == '/'
-                    } {}
-                    while p3 != min_p2 && buf[p3 - 1] != '/' {
-                        p3 -= 1;
-                    }
-                    if p2 == min_p2
-                        || (buf.get(p3) == Some(&'.')
-                            && buf.get(p3 + 1) == Some(&'.')
-                            && (p3 + 2 >= size || buf[p3 + 2] == '/'))
-                    {
-                        buf[p2] = '.';
-                        p2 += 1;
-                        buf[p2] = '.';
-                        p2 += 1;
-                        last_c = '.';
-                    } else if buf.get(p3) == Some(&'/') {
-                        p2 = p3 + 1;
-                    } else {
-                        p2 = p3;
-                    }
-                    p1 += 1;
-                } else if sep_at_1 {
-                } else {
-                    buf[p2] = c;
-                    p2 += 1;
-                    last_c = c;
-                }
-            } else if c != '/' {
-                buf[p2] = c;
-                p2 += 1;
-                last_c = c;
-            }
-        } else {
-            buf[p2] = c;
-            p2 += 1;
-            last_c = c;
-        }
-        p1 += 1;
-    }
-
-    if p2 != min_p2 {
-        while p2 != 0 {
-            p2 -= 1;
-            if p2 == min_p2 || buf[p2] != '/' {
-                break;
-            }
-        }
-        buf.truncate(p2 + 1);
-    } else if p2 > 0 {
-        buf.truncate(p2);
-    } else {
-        buf.clear();
-    }
-    buf.into_iter().collect()
-}
-
-fn skiproot(path: &[char]) -> (usize, usize) {
-    if path.first() != Some(&'/') {
-        return (0, 0);
-    }
-    let c1 = path.get(1).copied().unwrap_or('\0');
-    let c2 = path.get(2).copied().unwrap_or('\0');
-    if c1 != '/' || c2 == '/' {
-        (0, 1)
-    } else {
-        (0, 2)
-    }
-}
-
-fn sep_or_end(path: &[char], idx: usize, size: usize) -> bool {
-    idx >= size || path[idx] == '/'
 }
 
 #[cfg(feature = "threading")]

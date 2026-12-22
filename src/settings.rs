@@ -229,7 +229,17 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
 
     if !ignore_environment && settings.under_pth.is_none() {
         settings.path_list.extend(get_paths("RUSTPYTHONPATH"));
-        settings.path_list.extend(get_paths("PYTHONPATH"));
+        let pythonpath = get_paths("PYTHONPATH");
+        #[cfg(unix)]
+        for path in pythonpath {
+            let path = rustpython_vm::getpath::abspath(&path).unwrap_or_else(|err| {
+                eprintln!("Fatal Python error: error evaluating path: {err}");
+                std::process::exit(1);
+            });
+            settings.path_list.push(path);
+        }
+        #[cfg(not(unix))]
+        settings.path_list.extend(pythonpath);
     }
 
     // Now process command line flags:
