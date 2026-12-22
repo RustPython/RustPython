@@ -1,5 +1,7 @@
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -97,9 +99,15 @@ def test_real_subprocess_result(tmp_path, script, timeout, expected):
     [
         ("run=2 skipped=2", "<testcase><skipped/></testcase>" * 2, "no tests ran"),
         (
-            "run=2 \x1b[33mskipped=3\x1b[0m",
+            "run=2 \x1b[33mskipped=1\x1b[0m",
             "<testcase/><testcase><skipped/></testcase>",
             "passed",
+        ),
+        ("run=1 skipped=1", "<testcase/>", "failed (ambiguous skip report)"),
+        (
+            "run=2 skipped=3",
+            "<testcase/><testcase><skipped/></testcase>",
+            "failed (ambiguous skip report)",
         ),
         ("run=1,200", "<testcase/>" * 1200, "passed"),
         ("run=2", "<testcase/>", "failed (incomplete test report)"),
@@ -116,6 +124,30 @@ def test_case_report(tmp_path, totals, cases, state):
     with patch.object(runner, "REGRTEST", [sys.executable, "-c", script]):
         result, _ = runner.run_suite("test_example", tmp_path, 5)
     assert result == state
+
+
+@pytest.mark.skipif(
+    not shutil.which("wasmer")
+    or not (
+        runner.ROOT / "target/wasm32-wasip1/wasm-release/rustpython.wasm"
+    ).is_file(),
+    reason="requires the WASI build and Wasmer",
+)
+def test_empty_skip_from_regrtest():
+    with tempfile.TemporaryDirectory(dir=runner.ROOT) as root:
+        Path(root, "test_empty_skip.py").write_text(
+            "import unittest\n"
+            "class TestEmptySkip(unittest.TestCase):\n"
+            "    @unittest.skip('')\n"
+            "    def test_skip(self):\n"
+            "        raise AssertionError('skipped test body ran')\n",
+            encoding="utf-8",
+        )
+        regrtest = [*runner.REGRTEST, "--testdir", root]
+        with patch.object(runner, "REGRTEST", regrtest):
+            state, output = runner.run_suite("test_empty_skip", root, 60)
+    assert "Total tests: run=1 skipped=1" in runner.ANSI_COLOR.sub("", output)
+    assert state == "failed (ambiguous skip report)"
 
 
 def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
@@ -143,7 +175,12 @@ def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
     )
 
 
-def test_parallel_timeout_is_retried_after_other_suites(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("retry_state", "exit_failed"), [("passed", False), ("no tests ran", True)]
+)
+def test_parallel_timeout_is_retried_after_other_suites(
+    tmp_path, monkeypatch, capsys, retry_state, exit_failed
+):
     from collections import Counter
 
     blocklist = tmp_path / "blocklist.txt"
@@ -162,8 +199,13 @@ def test_parallel_timeout_is_retried_after_other_suites(tmp_path, monkeypatch, c
                 return "timeout", ""
             assert calls["test_normal"] == 1
             assert timeout == 240
+            return retry_state, ""
         return "passed", ""
 
     monkeypatch.setattr(runner, "run_suite", run)
-    assert runner.main() is False
-    assert "Serial timeout retries: 1/1 passed" in capsys.readouterr().out
+    assert runner.main() is exit_failed
+    output = capsys.readouterr().out
+    if exit_failed:
+        assert "timeout (retry ran no tests): test_slow" in output
+    else:
+        assert "Serial timeout retries: 1/1 passed" in output

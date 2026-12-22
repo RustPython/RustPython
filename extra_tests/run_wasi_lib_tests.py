@@ -15,7 +15,8 @@ REGRTEST = [*RUNNER, "-m", "test", "-u", "none"]
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SUITE_NAME = re.compile(r"(?:test\.)?test_[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
 TEST_TOTALS = re.compile(
-    r"^Total tests: run=([0-9,]+)(?:\s|$)",
+    r"^Total tests: run=([0-9,]+)(?: \(filtered\))?"
+    r"(?: failures=[0-9,]+)?(?: skipped=([0-9,]+))?$",
     re.M,
 )
 
@@ -85,7 +86,7 @@ def successful_suite_state(summary, report):
     totals = TEST_TOTALS.search(summary)
     if totals is None:
         return "failed (missing test totals)"
-    run = int(totals[1].replace(",", ""))
+    run, skipped = (int((count or "0").replace(",", "")) for count in totals.groups())
     if run == 0:
         return "no tests ran"
     # Regrtest includes class and subtest skips in its aggregate skip count;
@@ -96,9 +97,14 @@ def successful_suite_state(summary, report):
         return "failed (missing or invalid test report)"
     if len(cases) != run:
         return "failed (incomplete test report)"
-    if all(case.find("skipped") is not None for case in cases):
+    reported_skips = sum(case.find("skipped") is not None for case in cases)
+    if reported_skips == run:
         return "no tests ran"
-    return "passed"
+    if skipped < run or reported_skips == skipped:
+        return "passed"
+    # Regrtest's XML omits skipped elements with an empty reason. If the
+    # totals do not prove a case ran, a missing XML marker alone is not a pass.
+    return "failed (ambiguous skip report)"
 
 
 def main():
@@ -147,6 +153,7 @@ def main():
             failures.append((name, state))
 
     # Wasmer mounts the checkout, so suite work directories must be in it.
+    # These directories separate test state, not privileges; only use trusted tests.
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".wasi-test-") as work:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
@@ -159,6 +166,8 @@ def main():
         # Do not retry failed tests or traps.
         for name in sorted(timeouts):
             state, output = run_suite(name, work, 2 * args.timeout)
+            if state == "no tests ran":
+                state = "timeout (retry ran no tests)"
             report(name, state, output, retry=True)
             retried += state == "passed"
 
