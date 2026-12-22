@@ -275,7 +275,7 @@ pub(super) mod _os {
     pub(crate) const MKDIR_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const STAT_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
     const UTIME_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
-    pub(crate) const SYMLINK_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
+    pub(crate) const SYMLINK_DIR_FD: bool = cfg!(not(windows));
     pub(crate) const UNLINK_DIR_FD: bool = cfg!(not(windows));
     const LINK_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const RENAME_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));

@@ -467,8 +467,9 @@ pub fn symlinkat(src: &CStr, dir_fd: BorrowedFd<'_>, dst: &CStr) -> std::io::Res
 }
 
 #[cfg(target_os = "redox")]
-pub fn symlink(src: &CStr, dst: &CStr) -> std::io::Result<()> {
-    let ret = unsafe { libc::symlink(src.as_ptr(), dst.as_ptr()) };
+pub fn symlinkat(src: &CStr, dir_fd: BorrowedFd<'_>, dst: &CStr) -> std::io::Result<()> {
+    // TODO: https://github.com/nix-rust/nix/pull/2898
+    let ret = unsafe { libc::symlinkat(src.as_ptr(), dir_fd.as_raw_fd(), dst.as_ptr()) };
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
