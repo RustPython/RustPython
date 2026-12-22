@@ -32,6 +32,7 @@ use crate::{
 use core::{cmp::Ordering, fmt::Debug, ops::Range};
 use crossbeam_utils::atomic::AtomicCell;
 use rustpython_common::lock::PyMutex;
+use rustpython_common::wtf8::wtf8_concat;
 
 mod format;
 use format::{NativeFormat, comparison_format};
@@ -1651,9 +1652,17 @@ pub(crate) fn buffer_from_python_getbuffer(
 ) -> PyResult<PyBuffer> {
     let flags_obj = vm.ctx.new_int(flags.bits() as i32);
     let ret = vm.call_special_method(obj, identifier!(vm, __buffer__), (flags_obj,))?;
-    let mv = ret
-        .downcast::<PyMemoryView>()
-        .map_err(|_| vm.new_type_error("__buffer__ returned non-memoryview object"))?;
+    let mv = match ret.downcast::<PyMemoryView>() {
+        Ok(mv) => mv,
+        Err(ret) => {
+            let message = wtf8_concat!(
+                obj.class().fully_qualified_name(vm)?,
+                ".__buffer__() must return a memoryview, not ",
+                ret.class().fully_qualified_name(vm)?
+            );
+            return Err(vm.new_type_error(message));
+        }
+    };
 
     // PyObject_GetBuffer(ret, buffer, flags): the returned view has to satisfy
     // the request in its own right.
