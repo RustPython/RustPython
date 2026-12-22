@@ -181,3 +181,27 @@ for form, expected in (
     namespace = {}
     exec(compile(tree, "<test>", "exec"), namespace)
     assert namespace["annotated"].__annotations__["x"] == expected
+
+
+# Synthetic TemplateStr values keep their literal text and Interpolation.str.
+tree = ast.parse("from __future__ import annotations\ndef annotated(x: marker): pass")
+tree.body[1].args.args[0].annotation = ast.TemplateStr(values=[
+    ast.Constant("{literal}\ud800"),
+    ast.Interpolation(
+        value=ast.Name(id="ignored", ctx=ast.Load()),
+        str="item +  1",
+        conversion=ord("r"),
+        format_spec=ast.JoinedStr(values=[
+            ast.Constant(">"),
+            ast.FormattedValue(
+                value=ast.Name(id="width", ctx=ast.Load()),
+                conversion=-1,
+            ),
+        ]),
+    ),
+])
+namespace = {}
+exec(compile(ast.fix_missing_locations(tree), "<test>", "exec"), namespace)
+assert namespace["annotated"].__annotations__["x"] == (
+    r"t'{{literal}}\ud800{item +  1!r:>{width}}'"
+)

@@ -468,7 +468,7 @@ impl<'a, 'b> Unparser<'a, 'b> {
                 self.p(")")?;
             }
             ast::Expr::FString(fstring) => self.unparse_fstring(fstring)?,
-            ast::Expr::TString(ast::ExprTString { value, .. }) => self.unparse_tstring(value)?,
+            ast::Expr::TString(tstring) => self.unparse_tstring(tstring)?,
             ast::Expr::StringLiteral(ast::ExprStringLiteral { value, .. }) => {
                 if value.iter().next().is_some_and(|part| {
                     crate::string_literal_ast_prefix(self.source, part).is_unicode()
@@ -671,10 +671,16 @@ impl<'a, 'b> Unparser<'a, 'b> {
         body.write_repr(self.out)
     }
 
-    fn unparse_tstring(&mut self, value: &ast::TStringValue) -> fmt::Result {
+    fn unparse_tstring(&mut self, template: &ast::ExprTString) -> fmt::Result {
         self.p("t")?;
         let mut body = InterpolationBody::new(self.source, self.locations);
-        for tstring in value {
+        if let Some(values) = &template.runtime_template_str {
+            for value in values {
+                body.template_element(value);
+            }
+            return body.write_repr(self.out);
+        }
+        for tstring in &template.value {
             let flags = tstring.flags.into();
             for element in &tstring.elements {
                 match element {
@@ -784,6 +790,24 @@ impl<'a> InterpolationBody<'a> {
         }
     }
 
+    // A Python AST Interpolation is stored as a single t-string element.
+    fn template_element(&mut self, value: &ast::Expr) {
+        if let ast::Expr::TString(template) = value
+            && let [tstring] = template.value.as_slice()
+        {
+            let mut elements = tstring.elements.iter();
+            if let Some(ast::InterpolatedStringElement::Interpolation(interpolation)) =
+                elements.next()
+                && elements.next().is_none()
+                && interpolation.runtime_str.is_some()
+            {
+                self.interpolation(interpolation, tstring.flags.into(), true);
+                return;
+            }
+        }
+        self.joined_element(value, false);
+    }
+
     fn literal_element(
         &mut self,
         literal: &ast::InterpolatedStringLiteralElement,
@@ -865,7 +889,11 @@ impl<'a> InterpolationBody<'a> {
             self.value.push_char('!');
             self.value.push_char(conversion as u8 as char);
         }
-        let runtime_spec = interpolation.runtime_formatted_value_format_spec.as_deref();
+        let runtime_spec = if template {
+            interpolation.runtime_interpolation_format_spec.as_deref()
+        } else {
+            interpolation.runtime_formatted_value_format_spec.as_deref()
+        };
         if let Some(runtime_spec) = runtime_spec {
             self.value.push_char(':');
             self.joined_element(runtime_spec, true);
