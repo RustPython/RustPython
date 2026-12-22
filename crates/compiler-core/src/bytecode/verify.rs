@@ -1,6 +1,6 @@
 //! Stack-depth and jump-target checks for unverified bytecode.
 
-use super::{CodeObject, Constant, ExceptionTableEntry, Instruction, Opcode};
+use super::{Constant, ExceptionTableEntry, Instruction, Opcode, UnverifiedCodeObject};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt;
 
@@ -328,7 +328,9 @@ fn handler_lookup(entries: &[ExceptionTableEntry], n: usize) -> Vec<Option<Excep
     at
 }
 
-pub(super) fn verify_code<C: Constant>(code: &CodeObject<C>) -> Result<(), CodeVerifyError> {
+pub(super) fn verify_code<C: Constant>(
+    code: &UnverifiedCodeObject<C>,
+) -> Result<(), CodeVerifyError> {
     let units = &*code.instructions;
     if units.is_empty() {
         return Err(CodeVerifyError::EmptyCode);
@@ -493,27 +495,27 @@ mod tests {
             line: OneIndexed::MIN,
             character_offset: OneIndexed::from_zero_indexed(0),
         };
-        UnverifiedCodeObject::new(
-            CodeUnits::from(units),
-            vec![(loc, loc); n].into_boxed_slice(),
-            CodeFlags::empty(),
-            0,
-            0,
-            0,
-            String::from("<test>"),
-            Some(OneIndexed::MIN),
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from(units),
+            locations: vec![(loc, loc); n].into_boxed_slice(),
+            flags: CodeFlags::empty(),
+            posonlyarg_count: 0,
+            arg_count: 0,
+            kwonlyarg_count: 0,
+            source_path: String::from("<test>"),
+            first_line_number: Some(OneIndexed::MIN),
             max_stackdepth,
-            String::from("<test>"),
-            String::from("<test>"),
-            Constants::from_iter([ConstantData::None]),
-            Names::from_iter(core::iter::empty::<String>()),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
+            obj_name: String::from("<test>"),
+            qualname: String::from("<test>"),
+            constants: Constants::from_iter([ConstantData::None]),
+            names: Names::from_iter(core::iter::empty::<String>()),
+            varnames: Box::new([]),
+            cellvars: Box::new([]),
+            freevars: Box::new([]),
+            localspluskinds: Box::new([]),
+            linetable: Box::new([]),
             exceptiontable,
-        )
+        }
     }
 
     fn unit(op: Opcode, arg: u8) -> CodeUnit {

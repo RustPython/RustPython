@@ -4286,28 +4286,28 @@ fn assemble_code_object(
     );
     Ok(unsafe {
         // SAFETY: the compiler emits valid bytecode.
-        UnverifiedCodeObject::new(
-            CodeUnits::from(assembled.instructions),
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from(assembled.instructions),
             locations,
             flags,
             posonlyarg_count,
-            code_arg_count,
+            arg_count: code_arg_count,
             kwonlyarg_count,
             source_path,
-            Some(first_line_number),
+            first_line_number: Some(first_line_number),
             // Room for one value is always reserved, even where nothing is pushed.
-            max_stackdepth.max(1),
-            obj_name.clone(),
-            qualname.unwrap_or(obj_name),
-            constants.into_iter().collect(),
-            name_cache.into_iter().collect(),
-            varname_cache.into_iter().collect(),
-            localsplusinfo.cellvars,
-            freevar_cache.into_iter().collect(),
-            localsplusinfo.kinds,
-            assembled.linetable,
-            assembled.exceptiontable,
-        )
+            max_stackdepth: max_stackdepth.max(1),
+            obj_name: obj_name.clone(),
+            qualname: qualname.unwrap_or(obj_name),
+            constants: constants.into_iter().collect(),
+            names: name_cache.into_iter().collect(),
+            varnames: varname_cache.into_iter().collect(),
+            cellvars: localsplusinfo.cellvars,
+            freevars: freevar_cache.into_iter().collect(),
+            localspluskinds: localsplusinfo.kinds,
+            linetable: assembled.linetable,
+            exceptiontable: assembled.exceptiontable,
+        }
         .unchecked_verified()
     })
 }

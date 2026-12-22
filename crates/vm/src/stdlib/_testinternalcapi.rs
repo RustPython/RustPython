@@ -2145,27 +2145,27 @@ fn snapshot_code_constant(
     let map_names = |names: &[&PyStrInterned]| -> Box<[String]> {
         names.iter().map(|name| map_name(name)).collect()
     };
-    UnverifiedCodeObject::new(
+    UnverifiedCodeObject {
         instructions,
-        source.locations.clone(),
-        source.flags,
-        source.posonlyarg_count,
-        source.arg_count,
-        source.kwonlyarg_count,
-        map_name(code.source_path()),
-        source.first_line_number,
-        source.max_stackdepth,
-        map_name(source.obj_name),
-        map_name(source.qualname),
-        constants.into_iter().collect(),
-        map_names(source.names.as_slice()).into(),
-        map_names(&source.varnames),
-        map_names(&source.cellvars),
-        map_names(&source.freevars),
-        source.localspluskinds.clone(),
-        source.linetable.clone(),
-        source.exceptiontable.clone(),
-    )
+        locations: source.locations.clone(),
+        flags: source.flags,
+        posonlyarg_count: source.posonlyarg_count,
+        arg_count: source.arg_count,
+        kwonlyarg_count: source.kwonlyarg_count,
+        source_path: map_name(code.source_path()),
+        first_line_number: source.first_line_number,
+        max_stackdepth: source.max_stackdepth,
+        obj_name: map_name(source.obj_name),
+        qualname: map_name(source.qualname),
+        constants: constants.into_iter().collect(),
+        names: map_names(source.names.as_slice()).into(),
+        varnames: map_names(&source.varnames),
+        cellvars: map_names(&source.cellvars),
+        freevars: map_names(&source.freevars),
+        localspluskinds: source.localspluskinds.clone(),
+        linetable: source.linetable.clone(),
+        exceptiontable: source.exceptiontable.clone(),
+    }
     .verify()
     .map_err(|err| vm.new_value_error(err.to_string()))
 }

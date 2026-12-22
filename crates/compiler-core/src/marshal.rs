@@ -329,7 +329,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     // Use original localspluskinds from marshal data (preserves CO_FAST_HIDDEN etc.)
     let localspluskinds = localspluskinds.into_boxed_slice();
 
-    Ok(UnverifiedCodeObject::new(
+    Ok(UnverifiedCodeObject {
         instructions,
         locations,
         flags,
@@ -343,13 +343,13 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
         qualname,
         constants,
         names,
-        lp.varnames.iter().map(|s| bag.make_name(s)).collect(),
-        lp.cellvars.iter().map(|s| bag.make_name(s)).collect(),
-        lp.freevars.iter().map(|s| bag.make_name(s)).collect(),
+        varnames: lp.varnames.iter().map(|s| bag.make_name(s)).collect(),
+        cellvars: lp.cellvars.iter().map(|s| bag.make_name(s)).collect(),
+        freevars: lp.freevars.iter().map(|s| bag.make_name(s)).collect(),
         localspluskinds,
         linetable,
         exceptiontable,
-    ))
+    })
 }
 
 /// Reserve a ref slot if `FLAG_REF` was present, returning its index.
@@ -1050,39 +1050,42 @@ fn deserialize_code_value_inner<R: Read, Bag: MarshalBag>(
     let instructions = bag.code_units_from_bytes(&code_bytes)?;
     let locations = linetable_to_locations(&linetable, first_line_raw, instructions.len());
     let constant_bag = bag.constant_bag();
-    let code = UnverifiedCodeObject::new(
+    let code = UnverifiedCodeObject {
         instructions,
         locations,
         flags,
         posonlyarg_count,
         arg_count,
         kwonlyarg_count,
-        constant_bag.make_name(&source_path_raw),
+        source_path: constant_bag.make_name(&source_path_raw),
         first_line_number,
         max_stackdepth,
-        constant_bag.make_name(&obj_name_raw),
-        constant_bag.make_name(&qualname_raw),
+        obj_name: constant_bag.make_name(&obj_name_raw),
+        qualname: constant_bag.make_name(&qualname_raw),
         constants,
-        names_raw
+        names: names_raw
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        lp.varnames
+        varnames: lp
+            .varnames
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        lp.cellvars
+        cellvars: lp
+            .cellvars
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        lp.freevars
+        freevars: lp
+            .freevars
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        localspluskinds.into_boxed_slice(),
+        localspluskinds: localspluskinds.into_boxed_slice(),
         linetable,
         exceptiontable,
-    );
+    };
     bag.make_code(
         code,
         CodeFields {
@@ -2094,27 +2097,27 @@ mod tests {
             line: OneIndexed::MIN,
             character_offset: OneIndexed::from_zero_indexed(0),
         };
-        UnverifiedCodeObject::new(
-            CodeUnits::from(units),
-            alloc::vec![(loc, loc); n].into_boxed_slice(),
-            CodeFlags::empty(),
-            0,
-            0,
-            0,
-            alloc::string::String::from("<test>"),
-            Some(OneIndexed::MIN),
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from(units),
+            locations: alloc::vec![(loc, loc); n].into_boxed_slice(),
+            flags: CodeFlags::empty(),
+            posonlyarg_count: 0,
+            arg_count: 0,
+            kwonlyarg_count: 0,
+            source_path: alloc::string::String::from("<test>"),
+            first_line_number: Some(OneIndexed::MIN),
             max_stackdepth,
-            alloc::string::String::from("<test>"),
-            alloc::string::String::from("<test>"),
+            obj_name: alloc::string::String::from("<test>"),
+            qualname: alloc::string::String::from("<test>"),
             constants,
-            Names::from_iter(core::iter::empty::<alloc::string::String>()),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-            Box::new([]),
-        )
+            names: Names::from_iter(core::iter::empty::<alloc::string::String>()),
+            varnames: Box::new([]),
+            cellvars: Box::new([]),
+            freevars: Box::new([]),
+            localspluskinds: Box::new([]),
+            linetable: Box::new([]),
+            exceptiontable: Box::new([]),
+        }
     }
 
     fn unit(op: Opcode, arg: u8) -> CodeUnit {

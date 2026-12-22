@@ -1314,28 +1314,28 @@ impl CodeConstructor {
             };
             vec![(loc, loc); instructions.len()].into_boxed_slice()
         };
-        let code = UnverifiedCodeObject::new(
+        let code = UnverifiedCodeObject {
             instructions,
             locations,
             flags,
-            self.posonlyargcount as u32,
-            self.argcount as u32,
-            self.kwonlyargcount as u32,
-            vm.ctx.intern_str(self.filename.as_wtf8()),
+            posonlyarg_count: self.posonlyargcount as u32,
+            arg_count: self.argcount as u32,
+            kwonlyarg_count: self.kwonlyargcount as u32,
+            source_path: vm.ctx.intern_str(self.filename.as_wtf8()),
             first_line_number,
             // Room for one value is always reserved, even where nothing is pushed.
-            self.stacksize.max(1) as u32,
-            vm.ctx.intern_str(self.name.as_wtf8()),
-            vm.ctx.intern_str(self.qualname.as_wtf8()),
-            bytecode::Constants::new(LiteralTuple(self.consts.clone())),
-            names.into(),
+            max_stackdepth: self.stacksize.max(1) as u32,
+            obj_name: vm.ctx.intern_str(self.name.as_wtf8()),
+            qualname: vm.ctx.intern_str(self.qualname.as_wtf8()),
+            constants: bytecode::Constants::new(LiteralTuple(self.consts.clone())),
+            names: names.into(),
             varnames,
             cellvars,
             freevars,
             localspluskinds,
-            self.linetable.as_bytes().into(),
-            self.exceptiontable.as_bytes().into(),
-        )
+            linetable: self.linetable.as_bytes().into(),
+            exceptiontable: self.exceptiontable.as_bytes().into(),
+        }
         .verify()
         .map_err(|err| vm.new_value_error(err.to_string()))?;
         let mut code = PyCode::new(code, &vm.ctx);
