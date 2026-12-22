@@ -1201,6 +1201,9 @@ jobs:
         test_ipaddress
         test_json
         test_keyword
+        test_pkgutil
+        test_pyclbr
+        test_runpy
         test_numeric_tower
         test_abstract_numbers
         test_pprint
