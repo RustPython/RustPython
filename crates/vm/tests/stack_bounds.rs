@@ -148,6 +148,7 @@ fn invalid_join_jump_and_exception_table_are_rejected() {
     let ret = Opcode::ReturnValue.as_u8();
     let resume = Opcode::Resume.as_u8();
     let cache = Opcode::Cache.as_u8();
+    let copy_op = Opcode::Copy.as_u8();
     let source = format!(
         r#"
 def f():
@@ -194,6 +195,24 @@ except ValueError:
     pass
 else:
     raise AssertionError("accepted invalid exception handler target")
+
+# Exception handler claiming depth=10 over a depth=0 instruction whose handler
+# reads 10 items (start=0, size=1, target=4, depth=10, push_lasti=False).
+exc_underflow_code = bytes([
+    {resume}, 0,
+    {cache}, 0,
+    {load_const}, 0,
+    {ret}, 0,
+    {copy_op}, 10,
+    {ret}, 0,
+])
+underflow_exc = bytes([0x80, 1, 4, 20])
+try:
+    co.replace(co_code=exc_underflow_code, co_stacksize=12, co_exceptiontable=underflow_exc)
+except ValueError:
+    pass
+else:
+    raise AssertionError("accepted underflowing exception handler depth")
 "#
     );
     run_snippet(&interpreter, &source);
