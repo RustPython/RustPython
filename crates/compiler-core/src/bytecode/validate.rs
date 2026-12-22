@@ -290,7 +290,11 @@ pub(super) fn validate_stack_bounds(
             || op.is_instrumented()
             || matches!(
                 op,
-                Opcode::Cache | Opcode::Reserved | Opcode::EnterExecutor | Opcode::TraceRecord
+                Opcode::Cache
+                    | Opcode::Reserved
+                    | Opcode::EnterExecutor
+                    | Opcode::TraceRecord
+                    | Opcode::InterpreterExit
             )
         {
             return Err(BytecodeValidationError::InvalidOpcode(final_pc));
@@ -417,7 +421,7 @@ pub(super) fn validate_stack_bounds(
             }
         }
 
-        if !op.is_no_fallthrough() && !matches!(op, Opcode::InterpreterExit) {
+        if !op.is_no_fallthrough() {
             if next_pc >= len {
                 return Err(BytecodeValidationError::FallthroughPastEnd(final_pc));
             }
@@ -541,6 +545,23 @@ mod tests {
         assert_eq!(
             validate_stack_bounds(&call_oob, &[], 4),
             Err(BytecodeValidationError::StackUnderflow(1))
+        );
+    }
+
+    #[test]
+    fn rejects_opcode_the_eval_loop_does_not_execute() {
+        let code = [
+            unit(
+                Instruction::LoadConst {
+                    consti: Arg::marker(),
+                },
+                0,
+            ),
+            unit(Instruction::InterpreterExit, 0),
+        ];
+        assert_eq!(
+            validate_stack_bounds(&code, &[], 1),
+            Err(BytecodeValidationError::InvalidOpcode(1))
         );
     }
 
