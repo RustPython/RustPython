@@ -23,12 +23,10 @@ impl<B: AsRef<[u8]>> FrozenCodeObject<B> {
     fn _decode<Bag: ConstantBag>(data: &[u8], bag: Bag) -> CodeObject<Bag::Constant> {
         let decompressed = lz4_flex::decompress_size_prepended(data)
             .expect("deserialize frozen CodeObject failed");
-        // SAFETY: frozen bytecode is produced by our compiler at build time.
-        let unverified =
-            unsafe { marshal::deserialize_code_unchecked(&mut &decompressed[..], bag) }
-                .expect("deserializing frozen CodeObject failed");
-        // SAFETY: frozen bytecode is produced by our compiler at build time.
-        unsafe { unverified.unchecked_verified() }
+        marshal::deserialize_code(&mut &decompressed[..], bag)
+            .expect("deserializing frozen CodeObject failed")
+            .verify()
+            .expect("frozen CodeObject failed verification")
     }
 }
 

@@ -229,33 +229,13 @@ impl<B: AsRef<[u8]>> Read for Cursor<B> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Trust {
-    Verify,
-    Trusted,
-}
-
 /// Deserialize a code object (CPython field order).
 pub fn deserialize_code<R: Read, Bag: ConstantBag>(
     rdr: &mut R,
     bag: Bag,
 ) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     let mut refs: Vec<Option<Bag::Constant>> = Vec::new();
-    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs, Trust::Verify)
-}
-
-/// Deserialize a code object without verifying nested code objects.
-///
-/// # Safety
-///
-/// The bytes must be marshal output of code objects produced by this crate's
-/// compiler, for example frozen modules. Nested code objects are not verified.
-pub unsafe fn deserialize_code_unchecked<R: Read, Bag: ConstantBag>(
-    rdr: &mut R,
-    bag: Bag,
-) -> Result<UnverifiedCodeObject<Bag::Constant>> {
-    let mut refs: Vec<Option<Bag::Constant>> = Vec::new();
-    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs, Trust::Trusted)
+    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs)
 }
 
 /// Inner code-object deserializer that shares a ref table with caller.
@@ -266,7 +246,6 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
-    trust: Trust,
 ) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
@@ -282,7 +261,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     let code_bytes = read_marshal_bytes(rdr, &bag, refs)?;
 
     // 7: co_consts
-    let constants = read_marshal_const_tuple(rdr, bag, depth, refs, trust)?;
+    let constants = read_marshal_const_tuple(rdr, bag, depth, refs)?;
 
     // 8: co_names
     let names = read_marshal_name_tuple(rdr, &bag, refs)?;
@@ -511,7 +490,6 @@ fn read_marshal_const_tuple<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
-    trust: Trust,
 ) -> Result<Constants<Bag::Constant>> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
@@ -537,7 +515,7 @@ fn read_marshal_const_tuple<R: Read, Bag: ConstantBag>(
     let slot = reserve_ref_slot(has_flag, refs);
     let child_depth = depth - 1;
     let items: Vec<Bag::Constant> = (0..n)
-        .map(|_| read_const_value(rdr, bag, child_depth, refs, trust))
+        .map(|_| read_const_value(rdr, bag, child_depth, refs))
         .collect::<Result<_>>()?;
     if let Some(idx) = slot {
         refs[idx] =
@@ -556,7 +534,6 @@ fn read_const_value<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
-    trust: Trust,
 ) -> Result<Bag::Constant> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
@@ -573,16 +550,8 @@ fn read_const_value<R: Read, Bag: ConstantBag>(
     let slot = reserve_ref_slot(flag, refs);
     let typ = Type::try_from(type_code)?;
     let value = if matches!(typ, Type::Code) {
-        let code = deserialize_code_inner(rdr, bag, depth - 1, refs, trust)?;
-        let code = match trust {
-            Trust::Verify => code.verify()?,
-            Trust::Trusted => {
-                // SAFETY: `deserialize_code_unchecked` requires the bytes to be
-                // marshal output of code objects produced by this crate's
-                // compiler, for example frozen modules.
-                unsafe { code.unchecked_verified() }
-            }
-        };
+        let code = deserialize_code_inner(rdr, bag, depth - 1, refs)?;
+        let code = code.verify()?;
         bag.make_code(code)
     } else {
         deserialize_value_typed(rdr, bag, depth, refs, typ, slot)?
@@ -1955,14 +1924,8 @@ mod tests {
         let bytes = hex_to_bytes(hex);
         let mut data: &[u8] = &bytes;
         let mut refs = Vec::new();
-        let value = read_const_value(
-            &mut data,
-            BasicBag,
-            MAX_MARSHAL_STACK_DEPTH,
-            &mut refs,
-            Trust::Trusted,
-        )
-        .expect("decode failed");
+        let value = read_const_value(&mut data, BasicBag, MAX_MARSHAL_STACK_DEPTH, &mut refs)
+            .expect("decode failed");
         match value {
             ConstantData::Code { code } => *code,
             other => panic!("expected Code, got {other:?}"),
@@ -1984,14 +1947,8 @@ mod tests {
         let slot = reserve_ref_slot(flag, &mut refs);
         let items: Vec<ConstantData> = (0..n)
             .map(|_| {
-                read_const_value(
-                    &mut data,
-                    BasicBag,
-                    MAX_MARSHAL_STACK_DEPTH - 1,
-                    &mut refs,
-                    Trust::Trusted,
-                )
-                .expect("decode failed")
+                read_const_value(&mut data, BasicBag, MAX_MARSHAL_STACK_DEPTH - 1, &mut refs)
+                    .expect("decode failed")
             })
             .collect();
         if let Some(idx) = slot {
@@ -2002,14 +1959,14 @@ mod tests {
         items
     }
 
-    /// CPython 3.14 marshal output for: `compile("x = 1", "<t>", "exec")`.
+    /// CPython 3.15 marshal output for: `compile("x = 1", "<t>", "exec")`.
     /// Exercises FLAG_REF on the code object and TYPE_REF for qualname
     /// pointing back at the obj_name slot.
     #[test]
-    fn cpython_314_trivial_assignment() {
-        let hex = "e30000000000000000000000000100000000000000f30a00000080005e017400520123002902\
-                   e9010000004e2901da0178a900f300000000da033c743eda083c6d6f64756c653e72070000000100\
-                   0000730a000000f003010101d8040582017205000000";
+    fn cpython_315_trivial_assignment() {
+        let hex = "e30000000000000000000000000100000000000000f30c000000800000005d017300500721002901\
+                   e9010000002901da0178a900f300000000da033c743eda083c6d6f64756c653e7207000000010000\
+                   00730a000000f103010101d8040582017205000000";
         let code = decode_code(hex);
         assert_eq!(code.obj_name.as_str(), "<module>");
         assert_eq!(code.qualname.as_str(), "<module>");
@@ -2018,34 +1975,33 @@ mod tests {
         assert_eq!(code.max_stackdepth, 1);
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
-        assert_eq!(code.constants.len(), 2);
-        // (1, None)
+        assert_eq!(code.constants.len(), 1);
+        // (1,)
         let consts: &[ConstantData] = &code.constants;
         assert!(matches!(
             consts[0],
             ConstantData::Integer { ref value } if *value == 1.into(),
         ));
-        assert!(matches!(consts[1], ConstantData::None));
     }
 
-    /// CPython 3.14 marshal output for a module with a nested function
+    /// CPython 3.15 marshal output for a module with a nested function
     /// and a string constant. Verifies that nested code objects inside
     /// a const tuple share the surrounding code's ref space.
     #[test]
-    fn cpython_314_nested_code_and_string_const() {
-        let hex = "e30000000000000000000000000100000000000000f310000000800052001700740052017401\
-                   520223002903630200000000000000000000000200000003000000f3120000008000570\
-                   12c0000000000000000000000230029014ea9002902da0161da016273020000002626da033c743e\
-                   da0361646472070000000200000073090000008000d80b0c8d35804cf300000000da0568656c6c\
-                   6f4e29027207000000da084752454554494e47720300000072080000007206000000da083c6d6f\
-                   64756c653e720b000000010000007311000000f003010101f204010111f006000c1382087208000000";
+    fn cpython_315_nested_code_and_string_const() {
+        let hex = "e30000000000000000000000000100000000000000f3120000008000000051001500730051017301\
+                   500721002902630200000000000000000000000200000003000000f3140000008000000056012a00\
+                   00000000000000000000210029014ea9002902da0161da016273020000002626da033c743eda0361\
+                   646472070000000200000073090000008100d80b0c8d35804cf300000000da0568656c6c6f290272\
+                   07000000da084752454554494e47720300000072080000007206000000da083c6d6f64756c653e72\
+                   0b000000010000007311000000f103010101f204010111f006000c1382087208000000";
         let code = decode_code(hex);
         assert_eq!(code.obj_name.as_str(), "<module>");
         assert_eq!(code.names.len(), 2);
         assert_eq!(code.names.as_slice()[0].as_str(), "add");
         assert_eq!(code.names.as_slice()[1].as_str(), "GREETING");
-        assert_eq!(code.constants.len(), 3);
-        // Inner code, "hello", None
+        assert_eq!(code.constants.len(), 2);
+        // Inner code, "hello"
         let consts: &[ConstantData] = &code.constants;
         let inner = match &consts[0] {
             ConstantData::Code { code } => code,
@@ -2061,18 +2017,17 @@ mod tests {
             consts[1],
             ConstantData::Str { ref value } if value.as_str().ok() == Some("hello"),
         ));
-        assert!(matches!(consts[2], ConstantData::None));
     }
 
-    /// CPython 3.14 marshal output for:
+    /// CPython 3.15 marshal output for:
     /// `(compile("x = 1", "<t>", "exec"),)`.
     /// The outer tuple occupies ref slot 0 and the code object occupies
     /// slot 1, so code-object fields must preserve that global ref offset.
     #[test]
-    fn cpython_314_code_inside_tuple_preserves_ref_indexes() {
-        let hex = "a901630000000000000000000000000100000000000000f30a00000080005e017400\
-                   520123002902e9010000004e2901da0178a900f300000000da033c743eda083c6d6f\
-                   64756c653e720700000001000000730a000000f003010101d8040582017205000000";
+    fn cpython_315_code_inside_tuple_preserves_ref_indexes() {
+        let hex = "a901630000000000000000000000000100000000000000f30c000000800000005d01730050072100\
+                   2901e9010000002901da0178a900f300000000da033c743eda083c6d6f64756c653e720700000001\
+                   000000730a000000f103010101d8040582017205000000";
         let tuple = decode_tuple(hex);
         assert_eq!(tuple.len(), 1);
         let code = match &tuple[0] {
@@ -2084,7 +2039,7 @@ mod tests {
         assert_eq!(code.source_path.as_str(), "<t>");
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
-        assert_eq!(code.constants.len(), 2);
+        assert_eq!(code.constants.len(), 1);
     }
 
     fn unverified_code(
@@ -2151,9 +2106,5 @@ mod tests {
             Ok(_) => panic!("nested COPY 100 must fail verification"),
         };
         assert!(matches!(err, MarshalError::CodeVerify(_)), "{err:?}");
-
-        // SAFETY: the payload is marshal output of a CodeObject built in this test.
-        unsafe { deserialize_code_unchecked(&mut &buf[..], BasicBag) }
-            .expect("unchecked deserialize must succeed");
     }
 }
