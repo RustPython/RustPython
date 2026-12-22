@@ -155,6 +155,38 @@ assert errno.EAGAIN == errno.EWOULDBLOCK
                 dirs=[(directory, "/")],
             )
 
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "lent file").touch()
+            self.run_snippet(
+                """
+import os
+from pathlib import Path
+
+for path in ('lent file', b'lent file', Path('lent file')):
+    assert os.access(path, os.F_OK)
+    assert os.access(path, os.R_OK)
+assert not os.access('missing', os.F_OK)
+assert not os.access('lent file', -1)
+assert not os.access('lent file', os.F_OK, dir_fd=-1)
+assert os.access('lent file', os.F_OK, effective_ids=True)
+assert not os.access('lent file', os.F_OK, follow_symlinks=False)
+assert os.access in os.supports_dir_fd
+assert os.access in os.supports_effective_ids
+assert os.access in os.supports_follow_symlinks
+
+fd = os.open('.', os.O_RDONLY)
+try:
+    assert os.access('lent file', os.F_OK, dir_fd=fd)
+finally:
+    os.close(fd)
+""",
+                dirs=[(directory, "/")],
+            )
+
     def test_read_write_seek_truncate_and_buffering(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lent file"

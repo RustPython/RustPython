@@ -263,7 +263,7 @@ pub(super) mod _os {
     use std::{fs, io, path::PathBuf, time::SystemTime};
 
     pub(crate) const ACCESS_DIR_FD: bool = cfg!(all(
-        unix,
+        any(unix, target_os = "wasi"),
         not(any(
             target_os = "android",
             target_os = "espidf",
@@ -2579,7 +2579,7 @@ pub(super) mod _os {
                 Some(false),
                 Some(ACCESS_DIR_FD),
                 Some(cfg!(all(
-                    unix,
+                    any(unix, target_os = "wasi"),
                     not(any(
                         target_os = "espidf",
                         target_os = "horizon",
@@ -2588,7 +2588,7 @@ pub(super) mod _os {
                 ))),
             )
             .with_effective_ids(Some(cfg!(all(
-                unix,
+                any(unix, target_os = "wasi"),
                 not(any(
                     target_os = "android",
                     target_os = "espidf",
