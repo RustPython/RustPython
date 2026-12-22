@@ -19,7 +19,7 @@
         "serve": "^14.2.8",
         "webpack": "^5.113.0",
         "webpack-cli": "^7.3.3",
-        "webpack-dev-server": "^6.2.0"
+        "webpack-dev-server": "^6.2.1"
     },
     "scripts": {
         "dev": "webpack serve",
