@@ -1,3 +1,4 @@
+import sys
 import zlib
 
 from testutils import assert_raises
@@ -123,12 +124,20 @@ for bufsize in (1, 100):
     assert zlib.decompress(raw, -15, bufsize) == b"x" * 1168
 
 # A buffer size that cannot be allocated raises instead of aborting.
-compressed = zlib.compress(b"hello")
-with assert_raises(MemoryError):
-    zlib.decompress(compressed, 15, 2**62)
+if sys.maxsize >= 2**62:
+    compressed = zlib.compress(b"hello")
+    with assert_raises(MemoryError):
+        zlib.decompress(compressed, 15, 2**62)
 
-d = zlib.decompressobj()
-assert d.decompress(compressed, 1) == b"h"
-with assert_raises(MemoryError):
-    d.flush(2**62)
-assert d.flush() == b"ello"
+    d = zlib.decompressobj()
+    assert d.decompress(compressed, 1) == b"h"
+    with assert_raises(MemoryError):
+        d.flush(2**62)
+    assert d.flush() == b"ello"
+
+    # The failed flush keeps the stream, also at its end.
+    d = zlib.decompressobj()
+    assert d.decompress(compressed) == b"hello"
+    with assert_raises(MemoryError):
+        d.flush(2**62)
+    assert d.copy().flush() == b""

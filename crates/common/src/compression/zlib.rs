@@ -767,7 +767,8 @@ impl Decompressor {
         let data = core::mem::take(&mut self.unconsumed_tail);
         let (ret, stream_end) = self.decompress_inner(&data, length, None, true)?;
         self.eof |= stream_end;
-        if self.eof {
+        // a flush that could not allocate its buffer did not touch the stream
+        if self.eof && !matches!(ret, Err(DecompressError::Memory)) {
             self.decompress = None;
         }
         ret
