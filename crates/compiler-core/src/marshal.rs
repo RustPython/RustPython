@@ -31,6 +31,8 @@ pub enum MarshalError {
     NullObject,
     /// A container length that is negative or does not fit, named by what it counts
     BadSize(&'static str),
+    /// Bytecode failed stack-depth or jump-target checks
+    CodeVerify(CodeVerifyError),
 }
 
 impl core::fmt::Display for MarshalError {
@@ -47,7 +49,14 @@ impl core::fmt::Display for MarshalError {
             Self::InvalidRef => f.write_str("invalid reference"),
             Self::NullObject => f.write_str("NULL object in marshal data for object"),
             Self::BadSize(what) => write!(f, "{what} size out of range"),
+            Self::CodeVerify(error) => write!(f, "{error}"),
         }
+    }
+}
+
+impl From<CodeVerifyError> for MarshalError {
+    fn from(error: CodeVerifyError) -> Self {
+        Self::CodeVerify(error)
     }
 }
 
@@ -220,13 +229,33 @@ impl<B: AsRef<[u8]>> Read for Cursor<B> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Trust {
+    Verify,
+    Trusted,
+}
+
 /// Deserialize a code object (CPython field order).
 pub fn deserialize_code<R: Read, Bag: ConstantBag>(
     rdr: &mut R,
     bag: Bag,
-) -> Result<CodeObject<Bag::Constant>> {
+) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     let mut refs: Vec<Option<Bag::Constant>> = Vec::new();
-    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs)
+    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs, Trust::Verify)
+}
+
+/// Deserialize a code object without verifying nested code objects.
+///
+/// # Safety
+///
+/// The bytes must be marshal output of code objects produced by this crate's
+/// compiler, for example frozen modules. Nested code objects are not verified.
+pub unsafe fn deserialize_code_unchecked<R: Read, Bag: ConstantBag>(
+    rdr: &mut R,
+    bag: Bag,
+) -> Result<UnverifiedCodeObject<Bag::Constant>> {
+    let mut refs: Vec<Option<Bag::Constant>> = Vec::new();
+    deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs, Trust::Trusted)
 }
 
 /// Inner code-object deserializer that shares a ref table with caller.
@@ -237,7 +266,8 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
-) -> Result<CodeObject<Bag::Constant>> {
+    trust: Trust,
+) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
     }
@@ -252,7 +282,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     let code_bytes = read_marshal_bytes(rdr, &bag, refs)?;
 
     // 7: co_consts
-    let constants = read_marshal_const_tuple(rdr, bag, depth, refs)?;
+    let constants = read_marshal_const_tuple(rdr, bag, depth, refs, trust)?;
 
     // 8: co_names
     let names = read_marshal_name_tuple(rdr, &bag, refs)?;
@@ -299,7 +329,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     // Use original localspluskinds from marshal data (preserves CO_FAST_HIDDEN etc.)
     let localspluskinds = localspluskinds.into_boxed_slice();
 
-    Ok(CodeObject {
+    Ok(UnverifiedCodeObject::new(
         instructions,
         locations,
         flags,
@@ -313,13 +343,13 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
         qualname,
         constants,
         names,
-        varnames: lp.varnames.iter().map(|s| bag.make_name(s)).collect(),
-        cellvars: lp.cellvars.iter().map(|s| bag.make_name(s)).collect(),
-        freevars: lp.freevars.iter().map(|s| bag.make_name(s)).collect(),
+        lp.varnames.iter().map(|s| bag.make_name(s)).collect(),
+        lp.cellvars.iter().map(|s| bag.make_name(s)).collect(),
+        lp.freevars.iter().map(|s| bag.make_name(s)).collect(),
         localspluskinds,
         linetable,
         exceptiontable,
-    })
+    ))
 }
 
 /// Reserve a ref slot if `FLAG_REF` was present, returning its index.
@@ -481,6 +511,7 @@ fn read_marshal_const_tuple<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
+    trust: Trust,
 ) -> Result<Constants<Bag::Constant>> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
@@ -506,7 +537,7 @@ fn read_marshal_const_tuple<R: Read, Bag: ConstantBag>(
     let slot = reserve_ref_slot(has_flag, refs);
     let child_depth = depth - 1;
     let items: Vec<Bag::Constant> = (0..n)
-        .map(|_| read_const_value(rdr, bag, child_depth, refs))
+        .map(|_| read_const_value(rdr, bag, child_depth, refs, trust))
         .collect::<Result<_>>()?;
     if let Some(idx) = slot {
         refs[idx] =
@@ -525,6 +556,7 @@ fn read_const_value<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
+    trust: Trust,
 ) -> Result<Bag::Constant> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
@@ -541,7 +573,16 @@ fn read_const_value<R: Read, Bag: ConstantBag>(
     let slot = reserve_ref_slot(flag, refs);
     let typ = Type::try_from(type_code)?;
     let value = if matches!(typ, Type::Code) {
-        let code = deserialize_code_inner(rdr, bag, depth - 1, refs)?;
+        let code = deserialize_code_inner(rdr, bag, depth - 1, refs, trust)?;
+        let code = match trust {
+            Trust::Verify => code.verify()?,
+            Trust::Trusted => {
+                // SAFETY: `deserialize_code_unchecked` requires the bytes to be
+                // marshal output of code objects produced by this crate's
+                // compiler, for example frozen modules.
+                unsafe { code.unchecked_verified() }
+            }
+        };
         bag.make_code(code)
     } else {
         deserialize_value_typed(rdr, bag, depth, refs, typ, slot)?
@@ -593,7 +634,7 @@ pub trait MarshalBag: Copy {
     /// object-valued fields that `code` was decoded from.
     fn make_code(
         &self,
-        code: CodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
+        code: UnverifiedCodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
         fields: CodeFields<Self::Value>,
     ) -> Result<Self::Value>;
 
@@ -773,10 +814,10 @@ impl<Bag: ConstantBag> MarshalBag for Bag {
 
     fn make_code(
         &self,
-        code: CodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
+        code: UnverifiedCodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
         _fields: CodeFields<Self::Value>,
     ) -> Result<Self::Value> {
-        Ok(self.make_code(code))
+        Ok(self.make_code(code.verify()?))
     }
 
     fn make_stop_iter(&self) -> Result<Self::Value> {
@@ -1009,42 +1050,39 @@ fn deserialize_code_value_inner<R: Read, Bag: MarshalBag>(
     let instructions = bag.code_units_from_bytes(&code_bytes)?;
     let locations = linetable_to_locations(&linetable, first_line_raw, instructions.len());
     let constant_bag = bag.constant_bag();
-    let code = CodeObject {
+    let code = UnverifiedCodeObject::new(
         instructions,
         locations,
         flags,
         posonlyarg_count,
         arg_count,
         kwonlyarg_count,
-        source_path: constant_bag.make_name(&source_path_raw),
+        constant_bag.make_name(&source_path_raw),
         first_line_number,
         max_stackdepth,
-        obj_name: constant_bag.make_name(&obj_name_raw),
-        qualname: constant_bag.make_name(&qualname_raw),
+        constant_bag.make_name(&obj_name_raw),
+        constant_bag.make_name(&qualname_raw),
         constants,
-        names: names_raw
+        names_raw
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        varnames: lp
-            .varnames
+        lp.varnames
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        cellvars: lp
-            .cellvars
+        lp.cellvars
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        freevars: lp
-            .freevars
+        lp.freevars
             .iter()
             .map(|name| constant_bag.make_name(name))
             .collect(),
-        localspluskinds: localspluskinds.into_boxed_slice(),
+        localspluskinds.into_boxed_slice(),
         linetable,
         exceptiontable,
-    };
+    );
     bag.make_code(
         code,
         CodeFields {
@@ -1912,7 +1950,16 @@ mod tests {
 
     fn decode_code(hex: &str) -> CodeObject<ConstantData> {
         let bytes = hex_to_bytes(hex);
-        let value = deserialize_value(&mut &bytes[..], BasicBag).expect("decode failed");
+        let mut data: &[u8] = &bytes;
+        let mut refs = Vec::new();
+        let value = read_const_value(
+            &mut data,
+            BasicBag,
+            MAX_MARSHAL_STACK_DEPTH,
+            &mut refs,
+            Trust::Trusted,
+        )
+        .expect("decode failed");
         match value {
             ConstantData::Code { code } => *code,
             other => panic!("expected Code, got {other:?}"),
@@ -1921,11 +1968,35 @@ mod tests {
 
     fn decode_tuple(hex: &str) -> Vec<ConstantData> {
         let bytes = hex_to_bytes(hex);
-        let value = deserialize_value(&mut &bytes[..], BasicBag).expect("decode failed");
-        match value {
-            ConstantData::Tuple { elements } => elements,
-            other => panic!("expected Tuple, got {other:?}"),
+        let mut data: &[u8] = &bytes;
+        let mut refs = Vec::new();
+        let raw = data.read_u8().expect("type byte");
+        let flag = raw & FLAG_REF != 0;
+        let type_code = raw & !FLAG_REF;
+        let n = match type_code {
+            b'(' => data.read_len("tuple").expect("tuple len"),
+            b')' => data.read_u8().expect("small tuple len") as usize,
+            other => panic!("expected tuple type, got {other:#x}"),
+        };
+        let slot = reserve_ref_slot(flag, &mut refs);
+        let items: Vec<ConstantData> = (0..n)
+            .map(|_| {
+                read_const_value(
+                    &mut data,
+                    BasicBag,
+                    MAX_MARSHAL_STACK_DEPTH - 1,
+                    &mut refs,
+                    Trust::Trusted,
+                )
+                .expect("decode failed")
+            })
+            .collect();
+        if let Some(idx) = slot {
+            refs[idx] = Some(ConstantData::Tuple {
+                elements: items.clone(),
+            });
         }
+        items
     }
 
     /// CPython 3.14 marshal output for: `compile("x = 1", "<t>", "exec")`.
@@ -2011,5 +2082,75 @@ mod tests {
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
         assert_eq!(code.constants.len(), 2);
+    }
+
+    fn unverified_code(
+        units: Vec<CodeUnit>,
+        max_stackdepth: u32,
+        constants: Constants<ConstantData>,
+    ) -> UnverifiedCodeObject {
+        let n = units.len();
+        let loc = SourceLocation {
+            line: OneIndexed::MIN,
+            character_offset: OneIndexed::from_zero_indexed(0),
+        };
+        UnverifiedCodeObject::new(
+            CodeUnits::from(units),
+            alloc::vec![(loc, loc); n].into_boxed_slice(),
+            CodeFlags::empty(),
+            0,
+            0,
+            0,
+            alloc::string::String::from("<test>"),
+            Some(OneIndexed::MIN),
+            max_stackdepth,
+            alloc::string::String::from("<test>"),
+            alloc::string::String::from("<test>"),
+            constants,
+            Names::from_iter(core::iter::empty::<alloc::string::String>()),
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+        )
+    }
+
+    fn unit(op: Opcode, arg: u8) -> CodeUnit {
+        CodeUnit::new(op.as_instruction(), OpArgByte::new(arg))
+    }
+
+    #[test]
+    fn deserialize_code_verifies_nested_code_objects() {
+        let nested = unverified_code(
+            alloc::vec![unit(Opcode::Nop, 0), unit(Opcode::Copy, 100)],
+            1,
+            Constants::from_iter([ConstantData::None]),
+        );
+        // SAFETY: test fixture assembled only to exercise marshal verification.
+        let nested = unsafe { nested.unchecked_verified() };
+        let outer = unverified_code(
+            alloc::vec![unit(Opcode::LoadConst, 0), unit(Opcode::ReturnValue, 0)],
+            1,
+            Constants::from_iter([ConstantData::Code {
+                code: Box::new(nested),
+            }]),
+        );
+        // SAFETY: test fixture assembled only to exercise marshal verification.
+        let outer = unsafe { outer.unchecked_verified() };
+
+        let mut buf = Vec::new();
+        serialize_code(&mut buf, &outer);
+
+        let err = match deserialize_code(&mut &buf[..], BasicBag) {
+            Err(err) => err,
+            Ok(_) => panic!("nested COPY 100 must fail verification"),
+        };
+        assert!(matches!(err, MarshalError::CodeVerify(_)), "{err:?}");
+
+        // SAFETY: the payload is marshal output of a CodeObject built in this test.
+        unsafe { deserialize_code_unchecked(&mut &buf[..], BasicBag) }
+            .expect("unchecked deserialize must succeed");
     }
 }

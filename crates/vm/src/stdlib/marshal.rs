@@ -3,7 +3,7 @@ pub(crate) use decl::module_def;
 
 #[pymodule(name = "marshal")]
 mod decl {
-    use crate::builtins::code::{CodeObject, Literal, PyVmBag};
+    use crate::builtins::code::{Literal, PyVmBag};
     use crate::builtins::dict::DictIter;
     use crate::class::StaticType;
     use crate::common::wtf8::Wtf8;
@@ -21,7 +21,10 @@ mod decl {
     use core::cell::RefCell;
     use num_traits::{ToPrimitive, Zero};
     use rustpython_bigint::BigInt;
-    use rustpython_compiler_core::marshal::{self, DumpableValue};
+    use rustpython_compiler_core::{
+        bytecode::UnverifiedCodeObject,
+        marshal::{self, DumpableValue},
+    };
 
     #[pyattr(name = "version")]
     use marshal::FORMAT_VERSION;
@@ -675,7 +678,7 @@ mod decl {
         }
         fn make_code(
             &self,
-            code: CodeObject,
+            code: UnverifiedCodeObject<Literal>,
             fields: marshal::CodeFields<Self::Value>,
         ) -> Result<Self::Value, marshal::MarshalError> {
             if !self.allow_code {
@@ -684,6 +687,7 @@ mod decl {
                         .new_value_error("unmarshalling code objects is disallowed"),
                 ));
             }
+            let code = code.verify()?;
             let mut code = PyCode::from_marshal(code, fields, &self.vm.ctx)?;
             code.apply_debug_ranges(self.vm);
             Ok(code.into_ref(&self.vm.ctx).into())
@@ -850,6 +854,7 @@ mod decl {
             marshal::MarshalError::Eof => vm.new_eof_error("EOF read where not expected"),
             marshal::MarshalError::EofObject => vm.new_eof_error("EOF read where object expected"),
             marshal::MarshalError::DataTooShort => vm.new_eof_error("marshal data too short"),
+            marshal::MarshalError::CodeVerify(error) => vm.new_value_error(error.to_string()),
             error @ marshal::MarshalError::NullObject => vm.new_type_error(error.to_string()),
             error @ (marshal::MarshalError::BadSize(_)
             | marshal::MarshalError::UnknownType

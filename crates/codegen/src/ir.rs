@@ -19,7 +19,8 @@ use rustpython_compiler_core::{
         AnyInstruction, AnyOpcode, CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL,
         CO_FAST_FREE, CO_FAST_HIDDEN, CO_FAST_LOCAL, CodeFlags, CodeObject, CodeUnit, CodeUnits,
         ConstantData, InstrDisplayContext, Instruction, IntrinsicFunction1, OpArg, OpArgByte,
-        Opcode, PseudoInstruction, PseudoOpcode, PyCodeLocationInfoKind, oparg,
+        Opcode, PseudoInstruction, PseudoOpcode, PyCodeLocationInfoKind, UnverifiedCodeObject,
+        oparg,
     },
     varint::{write_signed_varint, write_varint},
 };
@@ -4283,27 +4284,31 @@ fn assemble_code_object(
         first_line_number.get() as i32,
         assembled.instructions.len(),
     );
-    Ok(CodeObject {
-        flags,
-        posonlyarg_count,
-        arg_count: code_arg_count,
-        kwonlyarg_count,
-        source_path,
-        first_line_number: Some(first_line_number),
-        obj_name: obj_name.clone(),
-        qualname: qualname.unwrap_or(obj_name),
-        // Room for one value is always reserved, even where nothing is pushed.
-        max_stackdepth: max_stackdepth.max(1),
-        instructions: CodeUnits::from(assembled.instructions),
-        locations,
-        constants: constants.into_iter().collect(),
-        names: name_cache.into_iter().collect(),
-        varnames: varname_cache.into_iter().collect(),
-        cellvars: localsplusinfo.cellvars,
-        freevars: freevar_cache.into_iter().collect(),
-        localspluskinds: localsplusinfo.kinds,
-        linetable: assembled.linetable,
-        exceptiontable: assembled.exceptiontable,
+    Ok(unsafe {
+        // SAFETY: the compiler emits valid bytecode.
+        UnverifiedCodeObject::new(
+            CodeUnits::from(assembled.instructions),
+            locations,
+            flags,
+            posonlyarg_count,
+            code_arg_count,
+            kwonlyarg_count,
+            source_path,
+            Some(first_line_number),
+            // Room for one value is always reserved, even where nothing is pushed.
+            max_stackdepth.max(1),
+            obj_name.clone(),
+            qualname.unwrap_or(obj_name),
+            constants.into_iter().collect(),
+            name_cache.into_iter().collect(),
+            varname_cache.into_iter().collect(),
+            localsplusinfo.cellvars,
+            freevar_cache.into_iter().collect(),
+            localsplusinfo.kinds,
+            assembled.linetable,
+            assembled.exceptiontable,
+        )
+        .unchecked_verified()
     })
 }
 impl CodeInfo {

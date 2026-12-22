@@ -37,8 +37,11 @@ pub use crate::bytecode::{
 mod instruction;
 mod opcode_metadata;
 mod validate;
+mod verify;
 
 pub mod oparg;
+
+pub use verify::CodeVerifyError;
 
 /// Exception table entry for zero-cost exception handling
 /// Format: (start, size, target, depth<<1|lasti)
@@ -518,6 +521,11 @@ pub const CO_FAST_LOCAL: u8 = CoFastFlags::from_element(CoFastFlag::Local).bits(
 pub const CO_FAST_CELL: u8 = CoFastFlags::from_element(CoFastFlag::Cell).bits();
 pub const CO_FAST_FREE: u8 = CoFastFlags::from_element(CoFastFlag::Free).bits();
 
+/// Witness that a [`CodeObject`] was built through verification or an
+/// explicit unsafe opt-out. The type cannot be constructed outside this module.
+#[derive(Clone, Copy)]
+struct CodeObjectToken;
+
 /// Primary container of a single code object. Each python function has
 /// a code object. Also a module has a code object.
 #[derive(Clone)]
@@ -549,6 +557,16 @@ pub struct CodeObject<C: Constant = ConstantData> {
     pub linetable: Box<[u8]>,
     /// Exception handling table
     pub exceptiontable: Box<[u8]>,
+    _verified: CodeObjectToken,
+}
+
+/// A [`CodeObject`] that has not yet been checked for stack-depth and
+/// jump-target safety.
+///
+/// The only way to obtain a [`CodeObject`] from outside this module is
+/// [`Self::verify`] or [`Self::unchecked_verified`].
+pub struct UnverifiedCodeObject<C: Constant = ConstantData> {
+    inner: CodeObject<C>,
 }
 
 bitflags! {
@@ -1361,6 +1379,52 @@ impl<N: AsRef<str>> fmt::Debug for Arguments<'_, N> {
 }
 
 impl<C: Constant> CodeObject<C> {
+    #[expect(clippy::too_many_arguments)]
+    fn from_parts(
+        instructions: CodeUnits,
+        locations: Box<[(SourceLocation, SourceLocation)]>,
+        flags: CodeFlags,
+        posonlyarg_count: u32,
+        arg_count: u32,
+        kwonlyarg_count: u32,
+        source_path: C::Name,
+        first_line_number: Option<OneIndexed>,
+        max_stackdepth: u32,
+        obj_name: C::Name,
+        qualname: C::Name,
+        constants: Constants<C>,
+        names: Names<C::Name>,
+        varnames: Box<[C::Name]>,
+        cellvars: Box<[C::Name]>,
+        freevars: Box<[C::Name]>,
+        localspluskinds: Box<[u8]>,
+        linetable: Box<[u8]>,
+        exceptiontable: Box<[u8]>,
+    ) -> Self {
+        Self {
+            instructions,
+            locations,
+            flags,
+            posonlyarg_count,
+            arg_count,
+            kwonlyarg_count,
+            source_path,
+            first_line_number,
+            max_stackdepth,
+            obj_name,
+            qualname,
+            constants,
+            names,
+            varnames,
+            cellvars,
+            freevars,
+            localspluskinds,
+            linetable,
+            exceptiontable,
+            _verified: CodeObjectToken,
+        }
+    }
+
     /// Get all arguments of the code object
     /// like inspect.getargs
     pub fn arg_names(&self) -> Arguments<'_, C::Name> {
@@ -1414,72 +1478,141 @@ impl<C: Constant> CodeObject<C> {
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect::<Box<[_]>>()
         };
-        CodeObject {
-            constants: self
-                .constants
+        CodeObject::from_parts(
+            self.instructions,
+            self.locations,
+            self.flags,
+            self.posonlyarg_count,
+            self.arg_count,
+            self.kwonlyarg_count,
+            bag.make_name(self.source_path.as_ref()),
+            self.first_line_number,
+            self.max_stackdepth,
+            bag.make_name(self.obj_name.as_ref()),
+            bag.make_name(self.qualname.as_ref()),
+            self.constants
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: self
-                .names
+            self.names
                 .iter()
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect(),
-            varnames: map_names(self.varnames),
-            cellvars: map_names(self.cellvars),
-            freevars: map_names(self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
-
-            instructions: self.instructions,
-            locations: self.locations,
-            flags: self.flags,
-            posonlyarg_count: self.posonlyarg_count,
-            arg_count: self.arg_count,
-            kwonlyarg_count: self.kwonlyarg_count,
-            first_line_number: self.first_line_number,
-            max_stackdepth: self.max_stackdepth,
-            localspluskinds: self.localspluskinds,
-            linetable: self.linetable,
-            exceptiontable: self.exceptiontable,
-        }
+            map_names(self.varnames),
+            map_names(self.cellvars),
+            map_names(self.freevars),
+            self.localspluskinds,
+            self.linetable,
+            self.exceptiontable,
+        )
     }
 
     /// Same as `map_bag` but clones `self`
     pub fn map_clone_bag<Bag: ConstantBag>(&self, bag: &Bag) -> CodeObject<Bag::Constant> {
         let map_names =
             |names: &[C::Name]| names.iter().map(|x| bag.make_name(x.as_ref())).collect();
-        CodeObject {
-            constants: self
-                .constants
+        CodeObject::from_parts(
+            self.instructions.clone(),
+            self.locations.clone(),
+            self.flags,
+            self.posonlyarg_count,
+            self.arg_count,
+            self.kwonlyarg_count,
+            bag.make_name(self.source_path.as_ref()),
+            self.first_line_number,
+            self.max_stackdepth,
+            bag.make_name(self.obj_name.as_ref()),
+            bag.make_name(self.qualname.as_ref()),
+            self.constants
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: self
-                .names
+            self.names
                 .iter()
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect(),
-            varnames: map_names(&self.varnames),
-            cellvars: map_names(&self.cellvars),
-            freevars: map_names(&self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
+            map_names(&self.varnames),
+            map_names(&self.cellvars),
+            map_names(&self.freevars),
+            self.localspluskinds.clone(),
+            self.linetable.clone(),
+            self.exceptiontable.clone(),
+        )
+    }
+}
 
-            instructions: self.instructions.clone(),
-            locations: self.locations.clone(),
-            flags: self.flags,
-            posonlyarg_count: self.posonlyarg_count,
-            arg_count: self.arg_count,
-            kwonlyarg_count: self.kwonlyarg_count,
-            first_line_number: self.first_line_number,
-            max_stackdepth: self.max_stackdepth,
-            localspluskinds: self.localspluskinds.clone(),
-            linetable: self.linetable.clone(),
-            exceptiontable: self.exceptiontable.clone(),
+impl<C: Constant> UnverifiedCodeObject<C> {
+    /// Build an unverified code object from its fields.
+    #[expect(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        instructions: CodeUnits,
+        locations: Box<[(SourceLocation, SourceLocation)]>,
+        flags: CodeFlags,
+        posonlyarg_count: u32,
+        arg_count: u32,
+        kwonlyarg_count: u32,
+        source_path: C::Name,
+        first_line_number: Option<OneIndexed>,
+        max_stackdepth: u32,
+        obj_name: C::Name,
+        qualname: C::Name,
+        constants: Constants<C>,
+        names: Names<C::Name>,
+        varnames: Box<[C::Name]>,
+        cellvars: Box<[C::Name]>,
+        freevars: Box<[C::Name]>,
+        localspluskinds: Box<[u8]>,
+        linetable: Box<[u8]>,
+        exceptiontable: Box<[u8]>,
+    ) -> Self {
+        Self {
+            inner: CodeObject::from_parts(
+                instructions,
+                locations,
+                flags,
+                posonlyarg_count,
+                arg_count,
+                kwonlyarg_count,
+                source_path,
+                first_line_number,
+                max_stackdepth,
+                obj_name,
+                qualname,
+                constants,
+                names,
+                varnames,
+                cellvars,
+                freevars,
+                localspluskinds,
+                linetable,
+                exceptiontable,
+            ),
         }
+    }
+
+    /// Check stack depths and jump targets, then return a [`CodeObject`].
+    pub fn verify(self) -> Result<CodeObject<C>, CodeVerifyError> {
+        verify::verify_code(&self.inner)?;
+        Ok(self.inner)
+    }
+
+    /// Skip verification.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees the code satisfies what [`Self::verify`] checks
+    /// (for example compiler output, or frozen bytecode produced by our compiler
+    /// at build time).
+    #[must_use]
+    pub unsafe fn unchecked_verified(self) -> CodeObject<C> {
+        self.inner
+    }
+}
+
+impl<C: Constant> From<CodeObject<C>> for UnverifiedCodeObject<C> {
+    fn from(code: CodeObject<C>) -> Self {
+        Self { inner: code }
     }
 }
 
