@@ -2167,7 +2167,7 @@ fn snapshot_code_constant(
         exceptiontable: source.exceptiontable.clone(),
     }
     .verify()
-    .map_err(|err| vm.new_value_error(err.to_string()))
+    .map_err(|err| vm.new_value_error(format!("invalid bytecode: {err}")))
 }
 
 #[cfg(feature = "codegen")]

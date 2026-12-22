@@ -854,7 +854,7 @@ mod decl {
             marshal::MarshalError::Eof => vm.new_eof_error("EOF read where not expected"),
             marshal::MarshalError::EofObject => vm.new_eof_error("EOF read where object expected"),
             marshal::MarshalError::DataTooShort => vm.new_eof_error("marshal data too short"),
-            marshal::MarshalError::CodeVerify(error) => vm.new_value_error(error.to_string()),
+            error @ marshal::MarshalError::CodeVerify(_) => vm.new_value_error(error.to_string()),
             error @ marshal::MarshalError::NullObject => vm.new_type_error(error.to_string()),
             error @ (marshal::MarshalError::BadSize(_)
             | marshal::MarshalError::UnknownType

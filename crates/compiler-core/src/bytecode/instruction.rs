@@ -235,6 +235,18 @@ macro_rules! define_opcodes {
             $instr_vis fn stack_effect(&self, oparg: u32) -> i32 {
                 self.as_opcode().stack_effect(oparg)
             }
+
+            /// Returns `true` if `oparg` converts to this instruction's argument
+            /// type, so that [`Arg::get`] does not panic on it.
+            #[must_use]
+            $instr_vis fn accepts_oparg(&self, oparg: OpArg) -> bool {
+                match self {
+                    $(
+                        Self::$op_name $({ $arg_name })? =>
+                            true $(&& $arg_name.try_get(oparg).is_ok())?,
+                    )*
+                }
+            }
         }
 
         impl From<$instr_name> for $opcode_name {

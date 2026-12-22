@@ -32,7 +32,7 @@ pub enum MarshalError {
     /// A container length that is negative or does not fit, named by what it counts
     BadSize(&'static str),
     /// Bytecode failed stack-depth or jump-target checks
-    CodeVerify(CodeVerifyError),
+    CodeVerify(BytecodeValidationError),
 }
 
 impl core::fmt::Display for MarshalError {
@@ -49,13 +49,13 @@ impl core::fmt::Display for MarshalError {
             Self::InvalidRef => f.write_str("invalid reference"),
             Self::NullObject => f.write_str("NULL object in marshal data for object"),
             Self::BadSize(what) => write!(f, "{what} size out of range"),
-            Self::CodeVerify(error) => write!(f, "{error}"),
+            Self::CodeVerify(error) => write!(f, "invalid bytecode: {error}"),
         }
     }
 }
 
-impl From<CodeVerifyError> for MarshalError {
-    fn from(error: CodeVerifyError) -> Self {
+impl From<BytecodeValidationError> for MarshalError {
+    fn from(error: BytecodeValidationError) -> Self {
         Self::CodeVerify(error)
     }
 }

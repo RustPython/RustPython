@@ -106,13 +106,24 @@ except ValueError:
 else:
     raise AssertionError("CodeType() accepted invalid COPY operand")
 
-# co_stacksize=0 on pushing code
+# At least one slot is always reserved, so co_stacksize=0 is enough for code
+# that pushes a single value
+def one_slot():
+    return 7
+one = one_slot.__code__.replace(co_stacksize=0)
+assert one.co_stacksize == 1, one.co_stacksize
+assert type(one_slot)(one, globals())() == 7
+
+# co_stacksize below what the code pushes
+def two_slots(a, b):
+    return a + b
+assert two_slots.__code__.co_stacksize >= 2
 try:
-    co.replace(co_stacksize=0)
+    two_slots.__code__.replace(co_stacksize=1)
 except ValueError:
     pass
 else:
-    raise AssertionError("replace(co_stacksize=0) accepted pushing code")
+    raise AssertionError("replace(co_stacksize=1) accepted code needing 2 slots")
 
 # marshal.loads with forged code bytes
 dumped = marshal.dumps(co)

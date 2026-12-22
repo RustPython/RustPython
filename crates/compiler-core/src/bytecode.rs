@@ -31,17 +31,14 @@ pub use crate::bytecode::{
         LoadSuperAttr, MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState,
         OpArgType, RaiseKind, SpecialMethod, UnpackExArgs,
     },
-    validate::{BytecodeValidationError, validate_stack_bounds},
+    validate::BytecodeValidationError,
 };
 
 mod instruction;
 mod opcode_metadata;
 mod validate;
-mod verify;
 
 pub mod oparg;
-
-pub use verify::CodeVerifyError;
 
 /// Exception table entry for zero-cost exception handling
 /// Format: (start, size, target, depth<<1|lasti)
@@ -1576,8 +1573,12 @@ impl<C: Constant> UnverifiedCodeObject<C> {
     }
 
     /// Check stack depths and jump targets, then return a [`CodeObject`].
-    pub fn verify(self) -> Result<CodeObject<C>, CodeVerifyError> {
-        verify::verify_code(&self)?;
+    pub fn verify(self) -> Result<CodeObject<C>, BytecodeValidationError> {
+        validate::validate_stack_bounds(
+            &self.instructions,
+            &self.exceptiontable,
+            self.max_stackdepth,
+        )?;
         Ok(self.into_code())
     }
 
