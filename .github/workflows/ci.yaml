@@ -1166,6 +1166,10 @@ jobs:
         test_bool
         test_bytes
         test_codecs
+        test_charmapcodec
+        test_codeccallbacks
+        test_multibytecodec
+        test_codecencodings_kr
         test_complex
         test_enumerate
         test_float
