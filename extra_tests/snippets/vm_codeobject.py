@@ -1,5 +1,6 @@
 import marshal
 import opcode
+import sys
 import types
 
 
@@ -27,17 +28,19 @@ def _reject(co_code, match=None):
     raise AssertionError("expected ValueError")
 
 
-# Issue #10014: COPY 100 on an empty stack
-_reject(
-    _instr("NOP") + _instr("COPY", 100),
-    match="COPY at offset 2 needs 100 stack items, has 0",
-)
+# Only RustPython verifies bytecode when a code object is created
+if sys.implementation.name == "rustpython":
+    # Issue #10014: COPY 100 on an empty stack
+    _reject(
+        _instr("NOP") + _instr("COPY", 100),
+        match="COPY at offset 2 needs 100 stack items, has 0",
+    )
 
-# SWAP 0 is not a legal stack index
-_reject(_instr("NOP") + _instr("SWAP", 0))
+    # SWAP 0 is not a legal stack index
+    _reject(_instr("NOP") + _instr("SWAP", 0))
 
-# CALL with more args than the stack holds
-_reject(_instr("NOP") + _instr("CALL", 5) + _caches("CALL"))
+    # CALL with more args than the stack holds
+    _reject(_instr("NOP") + _instr("CALL", 5) + _caches("CALL"))
 
 # Unchanged replace still works
 g = types.FunctionType(f.__code__.replace(), f.__globals__)
