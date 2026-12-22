@@ -1,0 +1,112 @@
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import run_wasi_lib_tests as runner
+
+
+def test_discovery_normalizes_package_names(monkeypatch):
+    def run(command, **kwargs):
+        assert command[-1] == "--list-tests"
+        return subprocess.CompletedProcess(
+            command, 0, "test_int\ntest.test_io.test_io\n"
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    assert runner.discover() == ["test_int", "test_io.test_io"]
+
+
+@pytest.mark.parametrize("output", ["", "warning\n", "test_int\ntest.test_int\n"])
+def test_rejects_invalid_discovery(monkeypatch, output):
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, output),
+    )
+    with pytest.raises(ValueError):
+        runner.discover()
+
+
+@pytest.mark.parametrize(
+    "entry", ["test_io\n", "test_io # x\ntest_io # y\n", "test_missing # x\n"]
+)
+def test_rejects_unsound_blocklist_entries(tmp_path, entry):
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text(entry, encoding="utf-8")
+    with pytest.raises(ValueError):
+        runner.read_blocklist(blocklist, {"test_io"})
+
+
+def test_blocklist_is_exact(tmp_path):
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text("test_io # missing API\n", encoding="utf-8")
+    assert runner.read_blocklist(blocklist, {"test_io", "test_io_extra"}) == {
+        "test_io": "missing API"
+    }
+
+
+def test_dotted_blocklist_uses_full_name(tmp_path):
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text(
+        "test_asyncio.test_context # known failure\n", encoding="utf-8"
+    )
+    names = {
+        "test_asyncio.test_context",
+        "test_context",
+        "test_free_threading.test_context",
+    }
+    assert names - runner.read_blocklist(blocklist, names).keys() == {
+        "test_context",
+        "test_free_threading.test_context",
+    }
+
+
+@pytest.mark.parametrize(
+    ("script", "timeout", "expected"),
+    [
+        ("print('pass')", 5, "passed"),
+        ("print('Total tests: run=0')", 5, "no tests ran"),
+        ("print('Total tests: run=10 skipped=3')", 5, "passed"),
+        ("print('Result: NO TESTS RAN'); raise SystemExit(4)", 5, "no tests ran"),
+        (
+            "print('Result: \x1b[1;33mNO TESTS RAN\x1b[0m'); raise SystemExit(4)",
+            5,
+            "no tests ran",
+        ),
+        ("raise SystemExit(4)", 5, "failed (4)"),
+        ("print('bad'); raise SystemExit(2)", 5, "failed (2)"),
+        ("import time; time.sleep(20)", 1, "timeout"),
+    ],
+)
+def test_real_subprocess_result(tmp_path, script, timeout, expected):
+    with patch.object(runner, "REGRTEST", [sys.executable, "-c", script]):
+        state, _ = runner.run_suite("test_example", tmp_path, timeout)
+    assert state == expected
+    assert list(Path(tmp_path).iterdir()) == []
+
+
+def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text("test_blocked # known hang\n", encoding="utf-8")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["runner", "--blocklist", str(blocklist)])
+    monkeypatch.setattr(
+        runner,
+        "discover",
+        lambda: ["test_bad", "test_blocked", "test_new", "test_skip"],
+    )
+    outcomes = {
+        "test_bad": "failed (2)",
+        "test_new": "passed",
+        "test_skip": "no tests ran",
+    }
+    monkeypatch.setattr(
+        runner, "run_suite", lambda name, work, timeout: (outcomes[name], "")
+    )
+    assert runner.main() is True
+    assert (
+        "WASI suites: 1 passed, 1 no tests ran, 1 failed, 1 blocked"
+        in capsys.readouterr().out
+    )
