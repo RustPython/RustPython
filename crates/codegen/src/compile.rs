@@ -8063,8 +8063,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(annotation.range(), annotation.node_index());
             self.emit_load_const(ConstantData::Str {
                 value: UnparseExpr::new(annotation, &self.source_file)
-                    .to_string()
-                    .into(),
+                    .to_wtf8(self.ast_locations.as_ref()),
             });
         } else {
             self.compile_expression(annotation)?;
