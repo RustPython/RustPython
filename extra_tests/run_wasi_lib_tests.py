@@ -7,18 +7,19 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = [str(ROOT / "extra_tests/rustpython_wasi.sh"), "-X", "frozen_modules=off"]
 REGRTEST = [*RUNNER, "-m", "test", "-u", "none"]
+RUN_REGRTEST = [
+    *RUNNER,
+    str(ROOT / "extra_tests/wasi_regrtest_report.py"),
+    "-u",
+    "none",
+]
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SUITE_NAME = re.compile(r"(?:test\.)?test_[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
-TEST_TOTALS = re.compile(
-    r"^Total tests: run=([0-9,]+)(?: \(filtered\))?"
-    r"(?: failures=[0-9,]+)?(?: skipped=([0-9,]+))?$",
-    re.M,
-)
+TEST_TOTALS = re.compile(r"^Total tests: run=[0-9,]+(?:\s|$)", re.M)
 
 
 def discover():
@@ -56,10 +57,9 @@ def read_blocklist(path, names):
 
 def run_suite(name, root, timeout):
     with tempfile.TemporaryDirectory(dir=root) as work:
-        report = Path(work) / "results.xml"
         try:
             result = subprocess.run(
-                [*REGRTEST, "--tempdir", work, "--junit-xml", str(report), name],
+                [*RUN_REGRTEST, "--tempdir", work, name],
                 cwd=ROOT,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -72,7 +72,7 @@ def run_suite(name, root, timeout):
             return "timeout", output
         summary = ANSI_COLOR.sub("", result.stdout)
         if result.returncode == 0:
-            return successful_suite_state(summary, report), result.stdout
+            return successful_suite_state(summary), result.stdout
     # libregrtest can also exit 4 when no cases were selected or run.
     # Do not mistake an unrelated Wasmer exit with status 4 for a skip.
     if result.returncode == 4 and re.search(
@@ -82,29 +82,17 @@ def run_suite(name, root, timeout):
     return f"failed ({result.returncode})", result.stdout
 
 
-def successful_suite_state(summary, report):
-    totals = TEST_TOTALS.search(summary)
-    if totals is None:
+def successful_suite_state(summary):
+    if not TEST_TOTALS.search(summary):
         return "failed (missing test totals)"
-    run, skipped = (int((count or "0").replace(",", "")) for count in totals.groups())
-    if run == 0:
-        return "no tests ran"
-    # Regrtest includes class and subtest skips in its aggregate skip count;
-    # subtracting it from testsRun does not identify executed test cases.
-    try:
-        cases = ElementTree.parse(report).findall(".//testcase")
-    except (OSError, ElementTree.ParseError):
-        return "failed (missing or invalid test report)"
-    if len(cases) != run:
-        return "failed (incomplete test report)"
-    reported_skips = sum(case.find("skipped") is not None for case in cases)
-    if reported_skips == run:
-        return "no tests ran"
-    if skipped < run or reported_skips == skipped:
-        return "passed"
-    # Regrtest's XML omits skipped elements with an empty reason. If the
-    # totals do not prove a case ran, a missing XML marker alone is not a pass.
-    return "failed (ambiguous skip report)"
+    _, _, evidence = summary.rstrip().rpartition("\n")
+    match evidence:
+        case "WASI_LIB_TEST_EXECUTED=1":
+            return "passed"
+        case "WASI_LIB_TEST_EXECUTED=0":
+            return "no tests ran"
+        case _:
+            return "failed (missing test execution evidence)"
 
 
 def main():

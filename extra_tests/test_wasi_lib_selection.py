@@ -68,14 +68,18 @@ def test_dotted_blocklist_uses_full_name(tmp_path):
 @pytest.mark.parametrize(
     ("script", "timeout", "expected"),
     [
-        (
-            "print('Total tests: run=1')",
-            5,
-            "failed (missing or invalid test report)",
-        ),
+        ("print('Total tests: run=1')", 5, "failed (missing test execution evidence)"),
         ("print('Result: SUCCESS')", 5, "failed (missing test totals)"),
-        ("print('Total tests: run=0')", 5, "no tests ran"),
-        ("print('Total tests: run=0 skipped=1')", 5, "no tests ran"),
+        (
+            "print('Total tests: run=0'); print('WASI_LIB_TEST_EXECUTED=0')",
+            5,
+            "no tests ran",
+        ),
+        (
+            "print('Total tests: run=1 skipped=1'); print('WASI_LIB_TEST_EXECUTED=1')",
+            5,
+            "passed",
+        ),
         ("print('Result: NO TESTS RAN'); raise SystemExit(4)", 5, "no tests ran"),
         (
             "print('Result: \x1b[1;33mNO TESTS RAN\x1b[0m'); raise SystemExit(4)",
@@ -88,42 +92,10 @@ def test_dotted_blocklist_uses_full_name(tmp_path):
     ],
 )
 def test_real_subprocess_result(tmp_path, script, timeout, expected):
-    with patch.object(runner, "REGRTEST", [sys.executable, "-c", script]):
+    with patch.object(runner, "RUN_REGRTEST", [sys.executable, "-c", script]):
         state, _ = runner.run_suite("test_example", tmp_path, timeout)
     assert state == expected
     assert list(Path(tmp_path).iterdir()) == []
-
-
-@pytest.mark.parametrize(
-    ("totals", "cases", "state"),
-    [
-        ("run=2 skipped=2", "<testcase><skipped/></testcase>" * 2, "no tests ran"),
-        (
-            "run=2 \x1b[33mskipped=1\x1b[0m",
-            "<testcase/><testcase><skipped/></testcase>",
-            "passed",
-        ),
-        ("run=1 skipped=1", "<testcase/>", "failed (ambiguous skip report)"),
-        (
-            "run=2 skipped=3",
-            "<testcase/><testcase><skipped/></testcase>",
-            "failed (ambiguous skip report)",
-        ),
-        ("run=1,200", "<testcase/>" * 1200, "passed"),
-        ("run=2", "<testcase/>", "failed (incomplete test report)"),
-        ("run=1", "</bad>", "failed (missing or invalid test report)"),
-    ],
-)
-def test_case_report(tmp_path, totals, cases, state):
-    xml = f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
-    script = (
-        "import sys; from pathlib import Path; "
-        f"Path(sys.argv[sys.argv.index('--junit-xml') + 1]).write_text({xml!r}); "
-        f"print({'Total tests: ' + totals!r})"
-    )
-    with patch.object(runner, "REGRTEST", [sys.executable, "-c", script]):
-        result, _ = runner.run_suite("test_example", tmp_path, 5)
-    assert result == state
 
 
 @pytest.mark.skipif(
@@ -133,21 +105,45 @@ def test_case_report(tmp_path, totals, cases, state):
     ).is_file(),
     reason="requires the WASI build and Wasmer",
 )
-def test_empty_skip_from_regrtest():
-    with tempfile.TemporaryDirectory(dir=runner.ROOT) as root:
-        Path(root, "test_empty_skip.py").write_text(
-            "import unittest\n"
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
             "class TestEmptySkip(unittest.TestCase):\n"
             "    @unittest.skip('')\n"
             "    def test_skip(self):\n"
             "        raise AssertionError('skipped test body ran')\n",
-            encoding="utf-8",
+            "no tests ran",
+        ),
+        (
+            "class TestPass(unittest.TestCase):\n"
+            "    def test_pass(self): pass\n"
+            "class TestClassSkip(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls): raise unittest.SkipTest('unsupported')\n"
+            "    def test_skip(self):\n"
+            "        raise AssertionError('skipped test body ran')\n",
+            "passed",
+        ),
+        (
+            "class TestSubtests(unittest.TestCase):\n"
+            "    def test_subtests(self):\n"
+            "        with self.subTest('run'): pass\n"
+            "        with self.subTest('skip'): self.skipTest('')\n",
+            "passed",
+        ),
+    ],
+)
+def test_actual_regrtest_execution_report(source, expected):
+    with tempfile.TemporaryDirectory(dir=runner.ROOT) as root:
+        Path(root, "test_outcomes.py").write_text(
+            "import unittest\n" + source, encoding="utf-8"
         )
-        regrtest = [*runner.REGRTEST, "--testdir", root]
-        with patch.object(runner, "REGRTEST", regrtest):
-            state, output = runner.run_suite("test_empty_skip", root, 60)
+        regrtest = [*runner.RUN_REGRTEST, "--testdir", root]
+        with patch.object(runner, "RUN_REGRTEST", regrtest):
+            state, output = runner.run_suite("test_outcomes", root, 60)
     assert "Total tests: run=1 skipped=1" in runner.ANSI_COLOR.sub("", output)
-    assert state == "failed (ambiguous skip report)"
+    assert state == expected
 
 
 def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
