@@ -838,7 +838,8 @@ thread.join()
     proc = subprocess.run(
         [sys.executable, "-S", "-c", code], stderr=subprocess.PIPE, timeout=60
     )
-    assert proc.returncode == 0, (code, proc.returncode, proc.stderr)
+    # An exception in the other thread shows only in stderr.
+    assert (proc.returncode, proc.stderr) == (0, b""), (code, proc)
 
 
 # Legacy profiling excludes constructors and callable instances, and binds a
