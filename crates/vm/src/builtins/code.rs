@@ -1302,7 +1302,7 @@ impl CodeConstructor {
             bytecode::validate_stack_bounds(
                 &instructions,
                 self.exceptiontable.as_bytes(),
-                self.stacksize as u32,
+                self.stacksize.max(1) as u32,
             )
             .map_err(|e| vm.new_value_error(format!("invalid bytecode: {e}")))?;
         }
