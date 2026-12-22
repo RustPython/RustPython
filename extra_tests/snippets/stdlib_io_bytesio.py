@@ -249,3 +249,16 @@ for value, expected_name in (
         assert str(exc) == f"integer argument expected, got '{expected_name}'"
     else:
         raise AssertionError("non-int size accepted")
+
+
+# A write that needs a buffer too large to allocate raises instead of aborting.
+stream = BytesIO(b"abc")
+stream.seek(2**62)
+try:
+    stream.write(b"x")
+except MemoryError:
+    pass
+else:
+    raise AssertionError("huge write accepted")
+assert stream.tell() == 2**62
+assert stream.getvalue() == b"abc"

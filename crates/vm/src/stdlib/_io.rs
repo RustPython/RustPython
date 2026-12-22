@@ -5864,11 +5864,16 @@ mod _io {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             if !b.is_empty() {
-                buffer
+                let end = buffer
                     .tell()
                     .checked_add(b.len() as u64)
                     .filter(|&position| isize::try_from(position).is_ok())
                     .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?;
+                // The position can be far past the end. Reserve here, because
+                // the cursor aborts the process when it cannot allocate.
+                let data = buffer.cursor.get_mut();
+                data.try_reserve((end as usize).saturating_sub(data.len()))
+                    .map_err(|_| vm.no_memory_error())?;
             }
             b.with_ref(|bytes| buffer.write(bytes))
                 .ok_or_else(|| vm.new_type_error("Error Writing Bytes"))
