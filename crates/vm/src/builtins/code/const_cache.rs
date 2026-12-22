@@ -8,7 +8,7 @@ use crate::builtins::{PyDict, PyDictRef, PyTuple};
 
 /// `const_cache_insert`. Items of a tuple or frozenset constant are created
 /// through the cache before the container, so a single non-recursive insert
-/// also merges them.
+/// also merges them. Slice bounds are not recursively merged.
 fn const_cache_insert(
     const_cache: &Py<PyDict>,
     o: PyObjectRef,
@@ -95,18 +95,6 @@ impl ConstantBag for CompileBag<'_> {
             .unwrap()
             .into_ref(&vm.ctx)
             .into(),
-            BorrowedConstant::Slice { elements } => {
-                let [start, stop, step] = elements
-                    .each_ref()
-                    .map(|item| self.make_constant(item.borrow_constant()).0);
-                crate::builtins::PySlice {
-                    start: Some(start),
-                    stop,
-                    step: Some(step),
-                }
-                .into_ref(&vm.ctx)
-                .into()
-            }
             _ => PyVmBag(vm).make_constant(constant).0,
         };
         Literal(self.merge(obj))
