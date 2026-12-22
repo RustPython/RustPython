@@ -914,3 +914,79 @@ finally:
     if gc_was_enabled:
         gc.enable()
     _interpreters.destroy(interp)
+
+
+# Adapters, converters and the callback traceback flag belong to one interpreter.
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
+
+if sqlite3 is not None:
+    sqlite_helpers = """
+import sqlite3
+import sys
+
+def observe():
+    reported = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = lambda args: reported.append(args.exc_type)
+    con = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)
+    try:
+        con.create_function("fail", 0, lambda: 1 / 0)
+        try:
+            con.execute("select fail()")
+        except sqlite3.OperationalError:
+            pass
+        else:
+            raise AssertionError("fail() must raise")
+        row = con.execute('select ?, ?, x\\'41\\' as "x [probe]"', (1, 1j)).fetchone()
+    except sqlite3.ProgrammingError:
+        row = con.execute('select ?, null, x\\'41\\' as "x [probe]"', (1,)).fetchone()
+    finally:
+        con.close()
+        sys.unraisablehook = hook
+    return row, reported
+
+def configure(tag):
+    sqlite3.register_adapter(int, lambda value: f"int {tag}")
+    sqlite3.register_adapter(complex, lambda value: f"complex {tag}")
+    sqlite3.register_converter("probe", lambda value: f"probe {tag}")
+    sqlite3.enable_callback_tracebacks(True)
+
+def check_default():
+    assert observe() == ((1, None, b"A"), []), observe()
+    assert (int, sqlite3.PrepareProtocol) not in sqlite3.adapters
+    assert "PROBE" not in sqlite3.converters
+
+def check_configured(tag):
+    row = (f"int {tag}", f"complex {tag}", f"probe {tag}")
+    assert observe() == (row, [ZeroDivisionError]), observe()
+    assert sqlite3.adapt(1) == f"int {tag}"
+    assert sqlite3.adapters[int, sqlite3.PrepareProtocol](1) == f"int {tag}"
+    assert sqlite3.converters["PROBE"](b"") == f"probe {tag}"
+"""
+
+    def sqlite_exec(interp, source):
+        res = _interpreters.exec(interp, source)
+        assert res is None, res
+
+    sqlite_main = {}
+    exec(sqlite_helpers, sqlite_main)
+    interp = _interpreters.create()
+    try:
+        sqlite_exec(interp, sqlite_helpers + "check_default(); configure('sub')")
+        sqlite_main["check_default"]()
+        sqlite_main["configure"]("main")
+        sqlite_exec(interp, "check_configured('sub')")
+        sqlite_main["check_configured"]("main")
+    finally:
+        _interpreters.destroy(interp)
+    sqlite_main["check_configured"]("main")
+
+    interp = _interpreters.create()
+    try:
+        sqlite_exec(interp, sqlite_helpers + "check_default()")
+    finally:
+        _interpreters.destroy(interp)
+        sqlite3.enable_callback_tracebacks(False)
