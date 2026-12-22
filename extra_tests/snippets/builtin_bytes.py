@@ -386,6 +386,35 @@ with assert_raises(TypeError):
 assert b"abc".join((b"123", b"xyz")) == b"123abcxyz"
 
 
+class JoinListIterator(list):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinIterable:
+    def __iter__(self):
+        return JoinListIterator([b"a", b"b"])
+
+
+assert b"-".join(JoinIterable()) == b"a-b"
+assert bytearray(b"-").join(JoinIterable()) == bytearray(b"a-b")
+
+
+class JoinIntIterator(int):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinReturnsInt:
+    def __iter__(self):
+        return JoinIntIterator(5)
+
+
+with assert_raises(TypeError) as cm:
+    b"-".join(JoinReturnsInt())
+assert str(cm.exception) == "'JoinIntIterator' object is not iterable"
+
+
 class JoinBytes(bytes):
     def __buffer__(self, flags):
         return memoryview(b"override")

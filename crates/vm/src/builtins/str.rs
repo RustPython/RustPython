@@ -1417,7 +1417,7 @@ impl Py<PyStr> {
         // and which has its own wording for what it cannot iterate.
         let iterable = ArgIterable::<PyObjectRef>::try_from_object(vm, iterable)
             .map_err(|_| vm.new_type_error("can only join an iterable"))?;
-        let items = iterable.iter_sized(vm)?.collect::<PyResult<Vec<_>>>()?;
+        let items = iterable.collect_sized(vm)?;
         PyStr::join_items(&zelf, &items, vm)
     }
 

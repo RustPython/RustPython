@@ -114,10 +114,18 @@ impl<T> ArgIterable<T> {
         Ok(self.get_iter(vm)?.into_iter(vm))
     }
 
-    /// [`Self::iter`] for a caller that fills a sized container from the
-    /// iterator, the way `PySequence_Fast()` does.
-    pub fn iter_sized<'a>(&self, vm: &'a VirtualMachine) -> PyResult<PyIterIter<'a, T>> {
-        self.get_iter(vm)?.into_iter_sized(vm)
+    /// Collects the items into a sized container, the way `PySequence_Fast()`
+    /// does.
+    pub fn collect_sized(&self, vm: &VirtualMachine) -> PyResult<Vec<T>>
+    where
+        T: TryFromObject,
+    {
+        // Drain `iter()` of the iterator, as `list(iter(obj))` would, and keep
+        // the iterator alive until that is done.
+        let iter = self.get_iter(vm)?;
+        let items = iter.as_object().get_iter(vm)?;
+        let length_hint = vm.length_hint_opt_ref(iter.as_object())?;
+        PyIterIter::<T>::new(vm, items.into(), length_hint).collect()
     }
 }
 
