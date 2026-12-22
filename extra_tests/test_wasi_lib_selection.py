@@ -110,3 +110,28 @@ def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
         "WASI suites: 1 passed, 1 no tests ran, 1 failed, 1 blocked"
         in capsys.readouterr().out
     )
+
+
+def test_parallel_timeout_is_retried_after_other_suites(tmp_path, monkeypatch, capsys):
+    from collections import Counter
+
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["runner", "--blocklist", str(blocklist), "--jobs", "2"]
+    )
+    monkeypatch.setattr(runner, "discover", lambda: ["test_slow", "test_normal"])
+    calls = Counter()
+
+    def run(name, work, timeout):
+        calls[name] += 1
+        if name == "test_slow":
+            if calls[name] == 1:
+                return "timeout", ""
+            assert calls["test_normal"] == 1
+        return "passed", ""
+
+    monkeypatch.setattr(runner, "run_suite", run)
+    assert runner.main() is False
+    assert "Serial timeout retries: 1/1 passed" in capsys.readouterr().out

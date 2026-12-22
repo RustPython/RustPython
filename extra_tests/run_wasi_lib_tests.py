@@ -105,31 +105,46 @@ def main():
     passed = 0
     skipped = []
     failures = []
-    with (
-        # Wasmer mounts the checkout, so suite work directories must be in it.
-        tempfile.TemporaryDirectory(dir=ROOT, prefix=".wasi-test-") as work,
-        ThreadPoolExecutor(max_workers=args.jobs) as pool,
-    ):
-        futures = {
-            pool.submit(run_suite, name, work, args.timeout): name for name in selected
-        }
-        for future in as_completed(futures):
-            name = futures[future]
-            state, output = future.result()
-            print(f"::group::WASI {name}: {state}")
-            print(output.rstrip())
-            print("::endgroup::", flush=True)
-            if state == "passed":
-                passed += 1
-            elif state == "no tests ran":
-                skipped.append(name)
-            else:
-                failures.append((name, state))
+    timeouts = []
+    retried = 0
+
+    def report(name, state, output, *, retry=False):
+        nonlocal passed
+        label = "WASI retry" if retry else "WASI"
+        print(f"::group::{label} {name}: {state}")
+        print(output.rstrip())
+        print("::endgroup::", flush=True)
+        if state == "passed":
+            passed += 1
+        elif state == "no tests ran":
+            skipped.append(name)
+        elif state == "timeout" and not retry and args.jobs > 1:
+            timeouts.append(name)
+        else:
+            failures.append((name, state))
+
+    # Wasmer mounts the checkout, so suite work directories must be in it.
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix=".wasi-test-") as work:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futures = {
+                pool.submit(run_suite, name, work, args.timeout): name
+                for name in selected
+            }
+            for future in as_completed(futures):
+                report(futures[future], *future.result())
+        # Distinguish slow work on a loaded host from a reproducible hang.
+        # Do not retry failed tests or traps.
+        for name in sorted(timeouts):
+            state, output = run_suite(name, work, args.timeout)
+            report(name, state, output, retry=True)
+            retried += state == "passed"
 
     print(
         f"WASI suites: {passed} passed, {len(skipped)} no tests ran, "
         f"{len(failures)} failed, {len(blocked)} blocked"
     )
+    if timeouts:
+        print(f"Serial timeout retries: {retried}/{len(timeouts)} passed")
     for name in sorted(skipped):
         print(f"No tests ran: {name}")
     for name, state in sorted(failures):
