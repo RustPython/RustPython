@@ -6549,7 +6549,11 @@ mod _io {
         rustpython_common::static_cell! {
             static CELL: PyTypeRef;
         }
-        CELL.get_or_init(|| create_unsupported_operation(Context::genesis()))
+        CELL.get_or_init(|| {
+            let typ = create_unsupported_operation(Context::genesis());
+            typ.untrack_shared();
+            typ
+        })
     }
 
     #[cfg(all(feature = "host_env", feature = "stdio"))]

@@ -167,15 +167,15 @@ fn get_warnings_filters(vm: &VirtualMachine) -> PyResult<PyListRef> {
         let filters = PyListRef::try_from_object(vm, filters_obj)
             .map_err(|_| vm.new_value_error("_warnings.filters must be a list"))?;
         vm.state
-            .warnings
+            .warnings()
             .filters
             .swap_to_temporary_refs(filters, vm);
     }
-    Ok(vm.state.warnings.filters.to_owned())
+    Ok(vm.state.warnings().filters.to_owned())
 }
 
 fn get_warnings_context_filters(vm: &VirtualMachine) -> PyResult<Option<PyListRef>> {
-    let Some(ctx_var) = vm.state.warnings.context_var.get() else {
+    let Some(ctx_var) = vm.state.warnings().context_var.get() else {
         return Ok(None);
     };
     if vm.is_none(ctx_var) {
@@ -269,7 +269,7 @@ pub(crate) fn get_source_line(
 }
 
 /// Get the default action from `sys.modules['warnings'].defaultaction`,
-/// falling back to vm.state.warnings.default_action.
+/// falling back to vm.state.warnings().default_action.
 fn get_default_action(vm: &VirtualMachine) -> PyResult<PyObjectRef> {
     if let Some(action) = get_warnings_attr(vm, identifier!(vm, defaultaction), false)? {
         if !action.class().is(vm.ctx.types.str_type) {
@@ -280,15 +280,15 @@ fn get_default_action(vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         }
         let action = PyStrRef::try_from_object(vm, action)?;
         vm.state
-            .warnings
+            .warnings()
             .default_action
             .swap_to_temporary_refs(action, vm);
     }
-    Ok(vm.state.warnings.default_action.to_owned().into())
+    Ok(vm.state.warnings().default_action.to_owned().into())
 }
 
 /// Get the once registry from `sys.modules['warnings'].onceregistry`,
-/// falling back to vm.state.warnings.once_registry.
+/// falling back to vm.state.warnings().once_registry.
 fn get_once_registry(vm: &VirtualMachine) -> PyResult<PyObjectRef> {
     if let Some(registry) = get_warnings_attr(vm, identifier!(vm, onceregistry), false)? {
         if !registry.class().is(vm.ctx.types.dict_type) {
@@ -299,11 +299,11 @@ fn get_once_registry(vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         }
         let registry = PyDictRef::try_from_object(vm, registry)?;
         vm.state
-            .warnings
+            .warnings()
             .once_registry
             .swap_to_temporary_refs(registry, vm);
     }
-    Ok(vm.state.warnings.once_registry.to_owned().into())
+    Ok(vm.state.warnings().once_registry.to_owned().into())
 }
 
 fn already_warned(
@@ -316,7 +316,7 @@ fn already_warned(
         return Ok(false);
     }
 
-    let current_version = vm.state.warnings.filters_version.load(Ordering::SeqCst);
+    let current_version = vm.state.warnings().filters_version.load(Ordering::SeqCst);
     let version_obj = registry.get_item(identifier!(&vm.ctx, version), vm).ok();
 
     let version_matches = version_obj.as_ref().is_some_and(|v| {

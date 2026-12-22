@@ -45,7 +45,11 @@ pub fn exception_group() -> &'static Py<PyType> {
     ::rustpython_vm::common::static_cell! {
         static CELL: ::rustpython_vm::builtins::PyTypeRef;
     }
-    CELL.get_or_init(|| create_exception_group(Context::genesis()))
+    CELL.get_or_init(|| {
+        let typ = create_exception_group(Context::genesis());
+        typ.untrack_shared();
+        typ
+    })
 }
 
 pub(super) mod types {

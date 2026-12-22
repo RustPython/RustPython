@@ -2,10 +2,10 @@
 //!
 //! Generational garbage collection using an intrusive doubly-linked list.
 
-use crate::builtins::PyTuple;
+use crate::builtins::{PyListRef, PyTuple};
 use crate::class::StaticType;
 use crate::common::linked_list::LinkedList;
-use crate::common::lock::{PyMutex, PyRwLock};
+use crate::common::lock::{OnceCell, PyMutex, PyRwLock};
 use crate::object::{GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcLink, GcOwner};
 #[cfg(feature = "threading")]
 use crate::vm::stop_the_world::StopTheWorldGroup;
@@ -153,8 +153,8 @@ fn release_count(count: &AtomicUsize) {
 
 /// Whether `owner`'s collections act on `obj`.
 ///
-/// Objects with no owner — everything the shared context allocates, and anything
-/// allocated with no interpreter current — belong to all of them.
+/// Objects with no owner — the ones an interpreter that is gone left behind —
+/// belong to all of them.
 fn is_owned_by(obj: &PyObject, owner: GcOwner) -> bool {
     let obj_owner = obj.gc_owner();
     obj_owner == owner || obj_owner == GC_NO_OWNER
@@ -1294,14 +1294,23 @@ pub struct GcInterpreterState {
     /// Uncollectable objects saved by this interpreter's collections, drained
     /// into `py_garbage` by `gc.collect()`.
     pub garbage: PyMutex<Vec<PyObjectRef>>,
-    /// `gc.garbage`
-    pub py_garbage: crate::builtins::PyListRef,
-    /// `gc.callbacks`
-    pub py_callbacks: crate::builtins::PyListRef,
+    /// `gc.garbage`. Allocated by [`Self::init`].
+    py_garbage: OnceCell<PyListRef>,
+    /// `gc.callbacks`. Allocated by [`Self::init`].
+    py_callbacks: OnceCell<PyListRef>,
+}
+
+impl Default for GcInterpreterState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GcInterpreterState {
-    pub fn new(ctx: &crate::vm::Context) -> Self {
+    /// `_PyGC_InitState`: thresholds, counters, and the owner tag. Allocates no
+    /// Python object, since the interpreter is not current yet.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             owner: gc_state().alloc_owner(),
             generations: [
@@ -1314,9 +1323,30 @@ impl GcInterpreterState {
             scheduled: AtomicBool::new(false),
             debug: AtomicU32::new(0),
             garbage: PyMutex::new(Vec::new()),
-            py_garbage: ctx.new_list(Vec::new()),
-            py_callbacks: ctx.new_list(Vec::new()),
+            py_garbage: OnceCell::new(),
+            py_callbacks: OnceCell::new(),
         }
+    }
+
+    /// `_PyGC_Init`: allocate `gc.garbage` and `gc.callbacks`. Runs once this
+    /// interpreter is current, so that it owns them.
+    pub(crate) fn init(&self, ctx: &crate::vm::Context) {
+        self.py_garbage.get_or_init(|| ctx.new_list(Vec::new()));
+        self.py_callbacks.get_or_init(|| ctx.new_list(Vec::new()));
+    }
+
+    #[inline]
+    pub fn py_garbage(&self) -> &PyListRef {
+        self.py_garbage
+            .get()
+            .expect("gc.garbage is allocated once the interpreter is current")
+    }
+
+    #[inline]
+    pub fn py_callbacks(&self) -> &PyListRef {
+        self.py_callbacks
+            .get()
+            .expect("gc.callbacks is allocated once the interpreter is current")
     }
 
     /// Check if GC is enabled.
@@ -1480,13 +1510,12 @@ pub(crate) unsafe fn track_new_object(obj: NonNull<PyObject>) {
 /// obj must be a valid pointer to an untracked PyObject with freshly zeroed `gc_bits`.
 #[inline]
 pub(crate) unsafe fn track_new_object_impl(obj: NonNull<PyObject>, allow_collection: bool) {
-    let state = gc_state();
     let Some(gc) = crate::vm::thread::current_gc_state() else {
-        // No interpreter is running: the shared context builds its own objects
-        // this way. They are left unowned, so every interpreter collects them.
-        unsafe { state.track_object_fresh(obj, GC_NO_OWNER) };
+        // No interpreter is running, so none would own the object: leave it
+        // untracked.
         return;
     };
+    let state = gc_state();
     // SAFETY: as in `current_owner`.
     let gc = unsafe { gc.as_ref() };
     unsafe { state.track_object_fresh(obj, gc.owner) };
@@ -1503,15 +1532,26 @@ pub(crate) unsafe fn track_new_object_impl(obj: NonNull<PyObject>, allow_collect
 /// Both must be valid pointers to distinct PyObjects that are not already
 /// tracked and whose `gc_bits` is still `0`.
 pub(crate) unsafe fn track_new_pair(obj: NonNull<PyObject>, frame: NonNull<PyObject>) {
-    let state = gc_state();
     let Some(gc) = crate::vm::thread::current_gc_state() else {
-        unsafe { state.track_pair_fresh(obj, frame, GC_NO_OWNER) };
+        // As in `track_new_object_impl`: no owner, so neither is tracked.
         return;
     };
+    let state = gc_state();
     // SAFETY: as in `current_owner`.
     let gc = unsafe { gc.as_ref() };
     unsafe { state.track_pair_fresh(obj, frame, gc.owner) };
     state.maybe_collect(gc);
+}
+
+#[cfg(test)]
+impl GcState {
+    /// Call `f` on every tracked object, whoever owns it. `f` runs under a list
+    /// lock, so it must not allocate or drop a tracked object.
+    pub(crate) fn for_each_tracked(&self, mut f: impl FnMut(&PyObject)) {
+        for list in self.generation_lists.iter().chain([&self.permanent_list]) {
+            list.read().iter().for_each(&mut f);
+        }
+    }
 }
 
 /// Get a reference to the GC state.
@@ -1539,7 +1579,7 @@ mod tests {
     use super::*;
 
     fn interpreter_state() -> GcInterpreterState {
-        GcInterpreterState::new(crate::vm::Context::genesis())
+        GcInterpreterState::new()
     }
 
     #[test]

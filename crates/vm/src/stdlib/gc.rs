@@ -59,7 +59,7 @@ mod gc {
                 {
                     let mut state_garbage = gc.garbage.lock();
                     if !state_garbage.is_empty() {
-                        let mut garbage_vec = gc.py_garbage.borrow_vec_mut();
+                        let mut garbage_vec = gc.py_garbage().borrow_vec_mut();
                         for obj in state_garbage.drain(..) {
                             garbage_vec.push(obj);
                         }
@@ -330,13 +330,13 @@ mod gc {
     // gc.garbage - list of uncollectable objects
     #[pyattr]
     fn garbage(vm: &VirtualMachine) -> PyListRef {
-        vm.state.gc.py_garbage.clone()
+        vm.state.gc.py_garbage().clone()
     }
 
     // gc.callbacks - list of callbacks to be invoked
     #[pyattr]
     fn callbacks(vm: &VirtualMachine) -> PyListRef {
-        vm.state.gc.py_callbacks.clone()
+        vm.state.gc.py_callbacks().clone()
     }
 
     /// Helper function to invoke GC callbacks
@@ -346,7 +346,7 @@ mod gc {
         generation: usize,
         result: &gc_state::CollectResult,
     ) {
-        let callbacks_list = &vm.state.gc.py_callbacks;
+        let callbacks_list = vm.state.gc.py_callbacks();
         if callbacks_list.borrow_vec().is_empty() {
             return;
         }

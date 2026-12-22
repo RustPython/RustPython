@@ -372,9 +372,9 @@ pub(crate) const GC_PERMANENT: u8 = 3;
 /// collectable by every interpreter, which is how they behaved before tagging.
 pub(crate) type GcOwner = u16;
 
-/// `gc_owner` of an object that belongs to no single interpreter: everything
-/// the shared context allocates, and anything allocated with no interpreter
-/// current. Every interpreter collects these.
+/// `gc_owner` of an object that belongs to no single interpreter: one that was
+/// never tracked, and so is on no list, or one that outlived its interpreter.
+/// Every interpreter collects the latter.
 pub(crate) const GC_NO_OWNER: GcOwner = 0;
 
 /// `gc_refs` of an object a running collection has proved reachable. One past
@@ -2422,6 +2422,15 @@ impl PyObject {
         unsafe { &*ptr }
     }
 
+    /// `PyObject_GC_UnTrack`: take this object off the GC lists. No-op if it is
+    /// not tracked.
+    pub fn gc_untrack(&self) {
+        if self.is_gc_tracked() {
+            // SAFETY: `self` is alive, so its GC links are valid.
+            unsafe { crate::gc_state::gc_state().untrack_object(NonNull::from(self)) };
+        }
+    }
+
     /// _PyObject_GC_IS_TRACKED
     pub fn is_gc_tracked(&self) -> bool {
         GcBits::from_bits_retain(self.0.gc_bits.load(Ordering::Relaxed)).contains(GcBits::TRACKED)
@@ -3091,7 +3100,21 @@ impl<T: PyPayload> PyRef<T> {
 impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
     #[inline(always)]
     pub fn new_ref(payload: T, typ: crate::builtins::PyTypeRef, dict: Option<PyDictRef>) -> Self {
-        Self::new_ref_impl(payload, typ, dict, true)
+        Self::new_ref_impl(payload, typ, dict, true, true)
+    }
+
+    /// Allocate without putting the object on a GC list.
+    ///
+    /// For objects every interpreter shares, such as static types and the tuples
+    /// they own, and for objects allocated before the interpreter that will own
+    /// them is current.
+    #[inline(always)]
+    pub(crate) fn new_ref_untracked(
+        payload: T,
+        typ: crate::builtins::PyTypeRef,
+        dict: Option<PyDictRef>,
+    ) -> Self {
+        Self::new_ref_impl(payload, typ, dict, false, false)
     }
 
     /// Allocate and track internal storage without running collection during
@@ -3111,7 +3134,7 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
     ) -> Self {
-        Self::new_ref_impl(payload, typ, dict, false)
+        Self::new_ref_impl(payload, typ, dict, false, true)
     }
 
     #[inline(always)]
@@ -3120,10 +3143,12 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
         allow_collection: bool,
+        allow_tracking: bool,
     ) -> Self {
         let has_dict = dict.is_some();
         let is_heaptype = typ.heaptype_ext.is_some();
-        let track = !T::NEW_REF_UNTRACKED
+        let track = allow_tracking
+            && !T::NEW_REF_UNTRACKED
             && (has_dict || is_heaptype || (T::HAS_TRAVERSE && payload.needs_gc(&typ)));
 
         // Try to reuse from freelist (no dict, no heaptype)
@@ -3542,12 +3567,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
     register_static(&tuple_type);
 
     let weakref_bases =
-        PyTuple::new_ref_typed_with_type(vec![object_type.clone()], tuple_type.clone());
-    unsafe {
-        crate::gc_state::gc_state()
-            .untrack_object(NonNull::from(weakref_bases.as_untyped().as_object()));
-    }
-    weakref_bases.as_untyped().as_object().clear_gc_tracked();
+        PyTuple::new_ref_typed_untracked(vec![object_type.clone()], tuple_type.clone());
     let weakref_payload = PyType {
         base: Some(object_type.clone()).into(),
         bases: PyRwLock::new(weakref_bases),
@@ -3560,13 +3580,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
-    let weakref_type = PyRef::new_ref(weakref_payload, type_type.clone(), None);
-    // Static type: untrack from GC (was tracked by new_ref because PyType has HAS_TRAVERSE)
-    unsafe {
-        crate::gc_state::gc_state()
-            .untrack_object(core::ptr::NonNull::from(weakref_type.as_object()));
-    }
-    weakref_type.as_object().clear_gc_tracked();
+    let weakref_type = PyRef::new_ref_untracked(weakref_payload, type_type.clone(), None);
     // weakref's mro is [weakref, object]
     weakref_type.mro.write().insert(0, weakref_type.clone());
     register_static(&weakref_type);
@@ -3700,7 +3714,7 @@ mod tests {
             let mut elements = Vec::with_capacity(4);
             elements.push(item.clone());
             let tuple = if explicit_type {
-                PyTuple::new_ref_typed_with_type(elements, ctx.types.tuple_type.to_owned())
+                PyTuple::new_ref_typed_untracked(elements, ctx.types.tuple_type.to_owned())
             } else {
                 PyTuple::new_ref_typed(elements, ctx)
             };

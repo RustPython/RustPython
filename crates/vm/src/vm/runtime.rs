@@ -362,8 +362,8 @@ pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
             Ordering::Relaxed,
         );
     }
-    // A subinterpreter is registered by a thread that is running its parent, so
-    // detach for the whole insert rather than only for the wait.
+    // The registering thread is running the new interpreter, so detach for the
+    // whole insert rather than only for the wait.
     let detached = crate::vm::thread::try_with_current_vm(|vm| {
         vm.allow_threads(|| insert_registry_entry(state))
     });

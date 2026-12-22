@@ -607,6 +607,11 @@ impl Context {
         .unwrap()
     }
 
+    /// Create an exception type that lives in a process-wide cell, such as the
+    /// value of a `#[pyattr(once)]`. Every interpreter shares it, so it is not a
+    /// collection candidate for any of them. Use
+    /// [`new_heap_exception_type`](Self::new_heap_exception_type) for a type
+    /// that belongs to one interpreter.
     pub fn new_exception_type(
         &self,
         module: &str,
@@ -618,6 +623,20 @@ impl Context {
 
     /// Like `new_exception_type`, with `doc` as the new type's `__doc__`.
     pub fn new_exception_type_with_doc(
+        &self,
+        module: &str,
+        name: &str,
+        bases: Option<Vec<PyTypeRef>>,
+        doc: ItemDoc,
+    ) -> PyTypeRef {
+        let typ = self.new_heap_exception_type(module, name, bases, doc);
+        typ.untrack_shared();
+        typ
+    }
+
+    /// Create an exception type owned by the interpreter running now, which
+    /// collects it once it is unreachable.
+    pub fn new_heap_exception_type(
         &self,
         module: &str,
         name: &str,

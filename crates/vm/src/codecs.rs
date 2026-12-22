@@ -187,7 +187,19 @@ impl CodecsRegistry {
         unsafe { crate::common::lock::reinit_rwlock_after_fork(&self.inner) };
     }
 
-    pub(crate) fn new(ctx: &Context) -> Self {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: PyRwLock::new(RegistryInner {
+                search_path: Vec::new(),
+                search_cache: HashMap::new(),
+                errors: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Register the builtin error handlers. Runs once the interpreter that owns
+    /// this registry is current, so that it owns the handlers too.
+    pub(crate) fn init(&self, ctx: &Context) {
         ::rustpython_vm::common::static_cell! {
             static METHODS: Box<[PyMethodDef]>;
         }
@@ -239,15 +251,7 @@ impl CodecsRegistry {
         .map(|(name, f)| (name.to_owned(), f.into()))
         .collect();
 
-        let inner = RegistryInner {
-            search_path: Vec::new(),
-            search_cache: HashMap::new(),
-            errors,
-        };
-
-        Self {
-            inner: PyRwLock::new(inner),
-        }
+        self.inner.write().errors = errors;
     }
 
     fn check_text_encoding_errors(

@@ -966,6 +966,12 @@ impl PyType {
         table[i].typ = Some(typ);
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_each_managed_static(f: impl FnMut(&'static Py<Self>)) {
+        let table = managed_static_runtime().types.lock();
+        table.iter().filter_map(|record| record.typ).for_each(f);
+    }
+
     // Entries are exact, callback-free weakrefs; checking death must not
     // upgrade a referent and release its last strong reference under the lock.
     fn push_subclass(subclasses: &mut Vec<PyRef<PyWeak>>, weak: PyRef<PyWeak>) {
@@ -1614,36 +1620,31 @@ impl PyType {
         }
 
         let bases =
-            PyTuple::new_ref_typed_with_type(vec![base.clone()], PyTuple::static_type().to_owned());
+            PyTuple::new_ref_typed_untracked(vec![base.clone()], PyTuple::static_type().to_owned());
         let mro = base.mro_map_collect(|x| x.to_owned());
 
-        let new_type = PyRef::new_ref(
-            Self {
-                base: Some(base).into(),
-                bases: PyRwLock::new(bases),
-                mro: PyRwLock::new(mro),
-                subclasses: PyRwLock::default(),
-                attributes: attrs.into(),
-                slots,
-                heaptype_ext: None,
-                static_type_index: AtomicU32::new(Self::alloc_static_type_index()),
-                tp_version_tag: AtomicU32::new(0),
-                tp_versions_used: AtomicU16::new(0),
-            },
-            metaclass,
-            None,
-        );
-
-        // Static types are not tracked by GC.
-        // They are immortal and never participate in collectable cycles.
-        // Heap types from PyType_FromSpec stay tracked.
-        if !new_type.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
-            unsafe {
-                crate::gc_state::gc_state()
-                    .untrack_object(core::ptr::NonNull::from(new_type.as_object()));
-            }
-            new_type.as_object().clear_gc_tracked();
-        }
+        let payload = Self {
+            base: Some(base).into(),
+            bases: PyRwLock::new(bases),
+            mro: PyRwLock::new(mro),
+            subclasses: PyRwLock::default(),
+            attributes: attrs.into(),
+            slots,
+            heaptype_ext: None,
+            static_type_index: AtomicU32::new(Self::alloc_static_type_index()),
+            tp_version_tag: AtomicU32::new(0),
+            tp_versions_used: AtomicU16::new(0),
+        };
+        // Static types, and every `bases` tuple built here, are shared by all
+        // interpreters, so they are not collection candidates for any of them.
+        // Types from PyType_FromSpec report as tracked; they are immortal and
+        // keep their mutable state per interpreter, so being on the list of the
+        // interpreter that created them never collects or changes them.
+        let new_type = if payload.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
+            PyRef::new_ref(payload, metaclass, None)
+        } else {
+            PyRef::new_ref_untracked(payload, metaclass, None)
+        };
 
         new_type.mro.write().insert(0, new_type.clone());
 
@@ -2291,6 +2292,17 @@ impl PyType {
 }
 
 impl Py<PyType> {
+    /// Take a heap type kept in a process-wide cell off the GC lists, together
+    /// with the containers it owns. Every interpreter shares them, so none may
+    /// treat them as collection candidates.
+    pub(crate) fn untrack_shared(&self) {
+        self.as_object().gc_untrack();
+        self.bases.read().as_untyped().as_object().gc_untrack();
+        if let Some(dict) = self.attributes.as_dict() {
+            dict.as_object().gc_untrack();
+        }
+    }
+
     #[inline]
     pub fn slots(&self) -> &PyTypeSlots {
         &self.payload().slots
@@ -2915,7 +2927,7 @@ impl Constructor for PyType {
             if !typ.attributes.contains(__dict__) && !has_inherited_dict {
                 typ.attributes.set(
                     __dict__,
-                    vm.state.common_type_descriptors.dict.clone().into(),
+                    vm.state.common_type_descriptors().dict.clone().into(),
                 );
             }
         }
@@ -2932,7 +2944,7 @@ impl Constructor for PyType {
             if !typ.attributes.contains(__weakref__) && !has_inherited_weakref {
                 typ.attributes.set(
                     __weakref__,
-                    vm.state.common_type_descriptors.weakref.clone().into(),
+                    vm.state.common_type_descriptors().weakref.clone().into(),
                 );
             }
         }

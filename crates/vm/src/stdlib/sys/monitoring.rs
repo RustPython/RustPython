@@ -1401,7 +1401,7 @@ pub(super) mod sys_monitoring {
         super::get_missing(vm)
     }
 
-    #[pyattr(once)]
+    #[pyattr]
     fn events(vm: &VirtualMachine) -> PyRef<PyNamespace> {
         let events = PyNamespace::default().into_ref(&vm.ctx);
         for (event_id, event_name) in EVENT_NAMES.iter().enumerate() {

@@ -66,6 +66,27 @@ struct InitializeVmOpts<'a> {
     interp_config: runtime::InterpreterConfig,
 }
 
+/// Allocate the Python objects one interpreter's state holds. Its VM must be
+/// current, so that the interpreter owns them.
+fn init_state_objects(vm: &VirtualMachine) {
+    use crate::builtins::type_::CommonTypeDescriptors;
+
+    let state = &vm.state;
+    // A collection could run finalizers that read what is not allocated yet.
+    state.gc.disable();
+    state.gc.init(&vm.ctx);
+    state.codec_registry.init(&vm.ctx);
+    state.lazy_imports.init(&vm.ctx);
+    state
+        .warnings
+        .get_or_init(|| crate::warn::WarningsState::init_state(&vm.ctx));
+    state
+        .common_type_descriptors
+        .get_or_init(|| CommonTypeDescriptors::new(&vm.ctx));
+    vm.init_core_modules();
+    state.gc.enable();
+}
+
 /// Shared constructor for main and sub-interpreters.
 fn initialize_vm<F>(opts: InitializeVmOpts<'_>, init: F) -> (VirtualMachine, PyRc<PyGlobalState>)
 where
@@ -86,7 +107,6 @@ where
     } = opts;
     use crate::codecs::CodecsRegistry;
     use crate::common::lock::PyMutex;
-    use crate::warn::WarningsState;
     #[cfg(feature = "rustpython-compiler")]
     use core::sync::atomic::AtomicUsize;
     use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
@@ -148,9 +168,9 @@ where
     };
 
     // Per-interpreter ephemeral state (must not be shared across interpreters).
-    let codec_registry = CodecsRegistry::new(&ctx);
-    let warnings = WarningsState::init_state(&ctx);
-    let lazy_imports = crate::lazy_import::LazyImportsState::new(&ctx);
+    // The Python objects in it are allocated once the new VM is current.
+    let codec_registry = CodecsRegistry::new();
+    let lazy_imports = crate::lazy_import::LazyImportsState::new();
 
     let interpreter_id = runtime::alloc_interpreter_id();
     let runtime_root_id = parent_state.map_or(interpreter_id, |parent| parent.runtime_root_id);
@@ -168,7 +188,7 @@ where
     let global_state = PyRc::new(PyGlobalState {
         #[cfg(native_host_io)]
         host_io,
-        gc: crate::gc_state::GcInterpreterState::new(&ctx),
+        gc: crate::gc_state::GcInterpreterState::new(),
         interpreter_id,
         runtime_root_id,
         whence,
@@ -205,10 +225,11 @@ where
         ))]
         ctypes_buffer_views: Default::default(),
         functools_placeholder: Default::default(),
+        pycodecs: Default::default(),
         finalizing: AtomicBool::new(false),
         #[cfg(feature = "threading")]
         finalizing_thread_ident: AtomicCell::new(0),
-        warnings,
+        warnings: Default::default(),
         override_frozen_modules: AtomicCell::new(0),
         before_forkers: PyMutex::default(),
         after_forkers_child: PyMutex::default(),
@@ -218,7 +239,7 @@ where
         global_trace_func: PyMutex::default(),
         global_profile_func: PyMutex::default(),
         type_mutex: PyMutex::default(),
-        common_type_descriptors: crate::builtins::type_::CommonTypeDescriptors::new(&ctx),
+        common_type_descriptors: Default::default(),
         #[cfg(feature = "threading")]
         main_thread_ident,
         #[cfg(feature = "threading")]
@@ -245,27 +266,32 @@ where
     // Note: Don't clone here - init_hooks need exclusive access to mutate state
     let mut vm = VirtualMachine::new(ctx, global_state);
 
-    // Execute initialization hooks (can mutate vm.state)
-    for hook in init_hooks {
-        hook(&mut vm);
-    }
-
-    // Call custom init function (can mutate vm.state)
-    init(&mut vm);
-
-    // Register before `initialize()` runs any Python: it allocates GC-tracked
-    // objects, so a collection on another thread has to be able to stop this
-    // interpreter while that happens. It cannot be registered earlier — the
-    // hooks above take `PyRc::get_mut` on the state, which fails once the
-    // registry holds a weak reference to it.
-    runtime::register_interpreter(&vm.state);
-
     // `initialize()` runs Python bytecode directly (e.g. importing `codecs`
     // and `encodings`) before any `enter_vm` scope exists, so attach this
     // thread for the duration so type cache reads see it as ATTACHED.
-    // Weak references to static types created below must also belong to this interpreter.
+    // Weak references to static types created below must also belong to this
+    // interpreter, and so must every GC-tracked object: `init_state_objects`
+    // allocates the ones the state holds, before a hook can read them.
     {
         let _vm_guard = thread::VmBootstrapGuard::new(&vm);
+
+        init_state_objects(&vm);
+
+        // Execute initialization hooks (can mutate vm.state)
+        for hook in init_hooks {
+            hook(&mut vm);
+        }
+
+        // Call custom init function (can mutate vm.state)
+        init(&mut vm);
+
+        // Register before `initialize()` runs any Python, so that a collection
+        // on another thread can stop this interpreter while that happens. It
+        // cannot be registered earlier — the hooks above take `PyRc::get_mut`
+        // on the state, which fails once the registry holds a weak reference
+        // to it.
+        runtime::register_interpreter(&vm.state);
+
         crate::builtins::PyType::init_static_types_for_interpreter(&vm);
         if whence != InterpreterWhence::Unknown {
             vm.initialize();
@@ -1774,6 +1800,89 @@ mod tests {
         sub.enter(|vm| assert_eq!(live_nodes(vm), 2));
 
         sub.enter(|_| drop(sub_scope));
+    }
+
+    /// Every tracked object has an owner, and no static type is tracked, even
+    /// one a subinterpreter was the first to create.
+    ///
+    /// Runs in a child process: the objects that interpreters dropped by other
+    /// tests left behind have no owner, and which interpreter is first to import
+    /// a module depends on those tests too.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the child is this test binary, not something Python launches"
+    )]
+    #[test]
+    fn tracked_objects_have_an_owner() {
+        const CHILD: &str = "RUSTPYTHON_TEST_TRACKED_OBJECTS_CHILD";
+        const NAME: &str = "vm::interpreter::tests::tracked_objects_have_an_owner";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_tracked_objects();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn check_tracked_objects() {
+        use crate::builtins::PyType;
+        use crate::types::PyTypeFlags;
+        use alloc::collections::BTreeMap;
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        for interpreter in [&sub, &main] {
+            interpreter.enter(|vm| {
+                for name in ["_collections", "_functools", "_io", "_sre", "itertools"] {
+                    if let Err(err) = vm.import(name, 0) {
+                        panic!("importing {name}: {}", err.class().name());
+                    }
+                }
+            });
+        }
+
+        let mut unowned = BTreeMap::<String, usize>::new();
+        crate::gc_state::gc_state().for_each_tracked(|obj| {
+            if obj.gc_owner() == crate::object::GC_NO_OWNER {
+                *unowned.entry(obj.class().name().to_string()).or_default() += 1;
+            }
+        });
+        let mut shared = BTreeMap::<String, usize>::new();
+        PyType::for_each_managed_static(|typ| {
+            if !typ.slots.flags.has_feature(PyTypeFlags::HEAPTYPE)
+                && typ.as_object().is_gc_tracked()
+            {
+                *shared.entry(format!("type {}", typ.name())).or_default() += 1;
+            }
+            if typ.bases.read().as_untyped().as_object().is_gc_tracked() {
+                *shared
+                    .entry(format!("{}.__bases__", typ.name()))
+                    .or_default() += 1;
+            }
+        });
+        for typ in [
+            crate::exception_group::exception_group(),
+            main.enter(crate::buffer::struct_error_type),
+        ] {
+            if typ.as_object().is_gc_tracked() {
+                *shared.entry(format!("type {}", typ.name())).or_default() += 1;
+            }
+        }
+        assert!(
+            unowned.is_empty() && shared.is_empty(),
+            "tracked objects with no owner, by type: {unowned:#?}\n\
+             tracked objects every interpreter shares: {shared:#?}"
+        );
     }
 
     /// And it is not the parent's to enumerate either.

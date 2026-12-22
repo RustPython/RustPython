@@ -3783,11 +3783,11 @@ mod escape_warnings {
                 &vm.ctx,
             );
             vm.state
-                .warnings
+                .warnings()
                 .filters
                 .borrow_vec_mut()
                 .insert(0, error_filter.into());
-            vm.state.warnings.filters_mutated();
+            vm.state.warnings().filters_mutated();
         }
 
         fn first_compiler_warning(source: &str) -> String {

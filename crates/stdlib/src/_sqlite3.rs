@@ -1145,8 +1145,14 @@ mod _sqlite3 {
 
         setup_module_exceptions(module.as_object(), vm);
 
-        let _ = CONVERTERS.set(vm.ctx.new_dict());
-        let _ = ADAPTERS.set(vm.ctx.new_dict());
+        for cell in [&CONVERTERS, &ADAPTERS] {
+            cell.get_or_init(|| {
+                let dict = vm.ctx.new_dict();
+                // Every interpreter shares it.
+                dict.as_object().gc_untrack();
+                dict
+            });
+        }
         let _ = USER_FUNCTION_EXCEPTION.set(PyAtomicRef::from(None));
         let _ = ENABLE_TRACEBACK.set(Radium::new(false));
 

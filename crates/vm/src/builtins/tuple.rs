@@ -479,7 +479,8 @@ impl Py<PyTuple> {
 }
 
 impl<T> PyTuple<PyRef<T>> {
-    pub(crate) fn new_ref_typed_with_type(
+    /// Build a tuple that no interpreter tracks, for the `bases` of a static type.
+    pub(crate) fn new_ref_typed_untracked(
         elements: Vec<PyRef<T>>,
         tuple_type: PyTypeRef,
     ) -> PyRef<Self> {
@@ -493,7 +494,7 @@ impl<T> PyTuple<PyRef<T>> {
                 elements.len(),
                 elements.capacity(),
             );
-            let tuple = PyRef::new_ref(
+            let tuple = PyRef::new_ref_untracked(
                 PyTuple::new_unchecked(elements.into_boxed_slice()),
                 tuple_type,
                 None,

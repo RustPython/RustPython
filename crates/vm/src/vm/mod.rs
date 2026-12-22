@@ -928,11 +928,14 @@ pub struct PyGlobalState {
     pub(crate) ctypes_buffer_views: alloc::sync::Arc<stdlib::_ctypes::BufferViewRegistry>,
     /// Placeholder identity shared by all threads and fresh imports in this interpreter.
     pub(crate) functools_placeholder: crate::common::lock::OnceCell<PyObjectRef>,
+    /// The `_pycodecs` module the `_codecs` functions delegate to.
+    pub(crate) pycodecs: crate::common::lock::OnceCell<PyObjectRef>,
     pub finalizing: AtomicBool,
     /// The thread performing finalization, which need not be the process main thread.
     #[cfg(feature = "threading")]
     pub(crate) finalizing_thread_ident: AtomicCell<u64>,
-    pub warnings: WarningsState,
+    /// Set once this interpreter is current, so that it owns the objects inside.
+    warnings: crate::common::lock::OnceCell<WarningsState>,
     pub override_frozen_modules: AtomicCell<isize>,
     pub before_forkers: PyMutex<Vec<PyObjectRef>>,
     pub after_forkers_child: PyMutex<Vec<PyObjectRef>>,
@@ -946,7 +949,8 @@ pub struct PyGlobalState {
     /// Global type mutation/versioning mutex for CPython-style FT type operations.
     pub type_mutex: PyMutex<()>,
     /// Object-owned descriptors shared by heap types in this interpreter.
-    pub(crate) common_type_descriptors: builtins::type_::CommonTypeDescriptors,
+    /// Set once this interpreter is current, so that it owns them.
+    common_type_descriptors: crate::common::lock::OnceCell<builtins::type_::CommonTypeDescriptors>,
     /// Main thread identifier (pthread_self on Unix)
     #[cfg(feature = "threading")]
     pub main_thread_ident: AtomicCell<u64>,
@@ -991,6 +995,20 @@ pub struct PyGlobalState {
 }
 
 impl PyGlobalState {
+    #[inline]
+    pub fn warnings(&self) -> &WarningsState {
+        self.warnings
+            .get()
+            .expect("the warnings state is set once the interpreter is current")
+    }
+
+    #[inline]
+    pub(crate) fn common_type_descriptors(&self) -> &builtins::type_::CommonTypeDescriptors {
+        self.common_type_descriptors
+            .get()
+            .expect("the common descriptors are set once the interpreter is current")
+    }
+
     #[inline]
     #[must_use]
     pub fn is_main_interpreter(&self) -> bool {
@@ -1392,12 +1410,15 @@ impl VirtualMachine {
         flame_guard!("new VirtualMachine");
 
         // make a new module without access to the vm; doesn't
-        // set __spec__, __loader__, etc. attributes
+        // set __spec__, __loader__, etc. attributes. No interpreter owns it
+        // until `init_core_modules` tracks it.
         let new_module = |def| {
-            PyRef::new_ref(
+            let dict =
+                PyRef::new_ref_untracked(PyDict::default(), ctx.types.dict_type.to_owned(), None);
+            PyRef::new_ref_untracked(
                 PyModule::from_def(def),
                 ctx.types.module_type.to_owned(),
-                Some(ctx.new_dict()),
+                Some(dict),
             )
         };
 
@@ -1410,7 +1431,7 @@ impl VirtualMachine {
         let profile_func = RefCell::new(ctx.none());
         let trace_func = RefCell::new(ctx.none());
 
-        let vm = Self {
+        Self {
             builtins,
             sys_module,
             ctx,
@@ -1450,26 +1471,40 @@ impl VirtualMachine {
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
             async_exception: async_exception::PendingAsyncException::default(),
-        };
+        }
+    }
 
-        vm.builtins
+    /// Track `builtins` and `sys` under this interpreter, which must be current,
+    /// and fill in their dictionaries.
+    pub(crate) fn init_core_modules(&self) {
+        for module in [&self.builtins, &self.sys_module] {
+            for obj in [module.dict().as_object(), module.as_object()] {
+                // SAFETY: `new` allocated both untracked, and no other thread
+                // can reach them yet.
+                unsafe {
+                    crate::gc_state::gc_state().track_object(
+                        core::ptr::NonNull::from(obj),
+                        crate::gc_state::current_owner(),
+                    );
+                }
+            }
+        }
+        self.builtins
             .init_dict(
-                vm.ctx.intern_str("builtins"),
+                self.ctx.intern_str("builtins"),
                 crate::function::plain_doc(stdlib::builtins::DOC)
-                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
-                &vm,
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
             )
             .expect("Failed to initialize the fresh builtins dictionary");
-        vm.sys_module
+        self.sys_module
             .init_dict(
-                vm.ctx.intern_str("sys"),
+                self.ctx.intern_str("sys"),
                 crate::function::plain_doc(stdlib::sys::DOC)
-                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
-                &vm,
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
             )
             .expect("Failed to initialize the fresh sys dictionary");
-        // let name = vm.sys_module.get_attr("__name__", &vm).unwrap();
-        vm
     }
 
     /// set up the encodings search function
