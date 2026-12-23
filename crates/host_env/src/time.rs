@@ -93,7 +93,7 @@ pub type TimeT = libc::time_t;
 #[cfg(windows)]
 pub type TimeT = libc::time64_t;
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessTimes {
     pub user: f64,
@@ -289,7 +289,7 @@ pub enum WaitStatusError {
     InvalidStatus(i32),
 }
 
-#[cfg(any(unix, all(target_arch = "wasm32", target_os = "emscripten")))]
+#[cfg(any(unix, target_os = "wasi"))]
 pub fn process_times() -> std::io::Result<ProcessTimes> {
     let mut t = libc::tms {
         tms_utime: 0,
@@ -303,6 +303,8 @@ pub fn process_times() -> std::io::Result<ProcessTimes> {
         return Err(std::io::Error::last_os_error());
     }
     let tick_for_second = tick_for_second as f64;
+    // CPython also calls wasi-libc's emulated times() and divides by _SC_CLK_TCK.
+    // WASI uses a monotonic clock here, not native per-process CPU accounting.
     let c = unsafe { libc::times(&mut t as *mut _) };
     if c == (-1i8) as libc::clock_t {
         return Err(std::io::Error::last_os_error());
