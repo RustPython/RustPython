@@ -2336,10 +2336,14 @@ impl<'warnings> Compiler<'warnings> {
         code
     }
 
-    fn expose_annotation_format_parameter(code: &mut CodeObject) {
+    fn expose_annotation_format_parameter(code: CodeObject) -> CodeObject {
+        let mut code = code.into_unverified();
         if let Some(first) = code.varnames.first_mut() {
             *first = String::from("format");
         }
+        // SAFETY: the compiler emits valid bytecode, and only the text of a
+        // name has changed since.
+        unsafe { code.unchecked_verified() }
     }
 
     fn configure_annotation_format_parameter(&mut self) {
@@ -2357,12 +2361,11 @@ impl<'warnings> Compiler<'warnings> {
         let nested = self
             .save_nested_seqs
             .then(|| stack_top.instr_sequence.clone());
-        let mut code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
+        let code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
         if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
             parent.instr_sequence.add_nested(nested);
         }
-        Self::expose_annotation_format_parameter(&mut code);
-        code
+        Self::expose_annotation_format_parameter(code)
     }
 
     /// Enter a function signature annotation scope.
@@ -5504,11 +5507,11 @@ impl<'warnings> Compiler<'warnings> {
         self.ctx = saved_ctx;
         // Exit code scope
         let pop = self.code_stack.pop();
-        let mut annotate_code = unwrap_internal(
+        let annotate_code = unwrap_internal(
             self,
             compiler_unwrap_option(self, pop).finalize_code(&self.opts),
         );
-        Self::expose_annotation_format_parameter(&mut annotate_code);
+        let annotate_code = Self::expose_annotation_format_parameter(annotate_code);
 
         // Make a closure from the code object
         self.restore_source_span(loc);

@@ -1711,6 +1711,7 @@ impl InterpreterThreadRoots {
             trace_func,
             use_tracing: Cell::new(use_tracing),
             what_event: Cell::new(None),
+            what_event_frame: Cell::new(0),
             tracing_depth: Cell::new(0),
             recursion_limit: Cell::new(recursion_limit),
             signal_rx: None,

@@ -268,7 +268,7 @@ fn vectorcall_native_function(
         return Err(native_no_keywords_error(zelf, vm)?);
     }
 
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     (zelf.value.func)(
         vm,
         zelf.zelf.as_deref(),

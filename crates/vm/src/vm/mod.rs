@@ -112,6 +112,8 @@ pub struct VirtualMachine {
     /// Event currently being monitored (`tstate->what_event`).
     /// `None` when not in a monitoring callback.
     pub(crate) what_event: Cell<Option<crate::stdlib::sys::monitoring::MonitoringEvent>>,
+    /// Address of the `InterpreterFrame` that fired `what_event`.
+    pub(crate) what_event_frame: Cell<usize>,
     tracing_depth: Cell<usize>,
     pub recursion_limit: Cell<usize>,
     pub(crate) signal_rx: Option<signal::UserSignalReceiver>,
@@ -1424,6 +1426,7 @@ impl VirtualMachine {
             trace_func,
             use_tracing: Cell::new(false),
             what_event: Cell::new(None),
+            what_event_frame: Cell::new(0),
             tracing_depth: Cell::new(0),
             #[cfg(feature = "threading")]
             thread_factory: None,
@@ -3418,6 +3421,21 @@ impl VirtualMachine {
             ret_result?;
         }
 
+        result
+    }
+
+    /// Run the callback `f` for an `event` that the current frame fires.
+    pub(crate) fn with_what_event<R>(
+        &self,
+        event: crate::stdlib::sys::monitoring::MonitoringEvent,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let frame = crate::vm::thread::get_current_frame() as usize;
+        let old_event = self.what_event.replace(Some(event));
+        let old_frame = self.what_event_frame.replace(frame);
+        let result = f();
+        self.what_event_frame.set(old_frame);
+        self.what_event.set(old_event);
         result
     }
 
