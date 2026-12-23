@@ -276,7 +276,11 @@ mod decl {
         struct PollRegisterArgs {
             #[pyarg(positional)]
             fd: PyObjectRef,
-            #[pyarg(positional, optional)]
+            #[pyarg(
+                positional,
+                optional,
+                py_default = "select.POLLIN | select.POLLPRI | select.POLLOUT"
+            )]
             eventmask: OptionalArg<PyObjectRef>,
         }
 
@@ -337,7 +341,7 @@ mod decl {
                     .ok_or_else(|| vm.new_key_error(vm.ctx.new_int(fd).into()))
             }
 
-            #[pymethod]
+            #[pymethod(text_signature = "($self, timeout=None, /)")]
             fn poll(
                 zelf: &Py<Self>,
                 timeout: OptionalArg<PyObjectRef>,
