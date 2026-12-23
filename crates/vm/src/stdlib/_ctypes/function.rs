@@ -5,7 +5,7 @@ use crate::object::{Traverse, TraverseFn};
 use super::{
     _ctypes::CArgObject,
     PyCArray, PyCData, PyCPointer, StgInfo,
-    base::{CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags},
+    base::{CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags, str_to_wchar_bytes},
     simple::PyCSimple,
 };
 use crate::{
@@ -427,14 +427,31 @@ fn extract_ptr_from_arg(arg: &PyObject, vm: &VirtualMachine) -> PyResult<usize> 
     if let Some(bytes) = arg.downcast_ref::<PyBytes>() {
         return Ok(bytes.as_bytes().as_ptr() as usize);
     }
-    // Try as integer
-    if let Ok(int_val) = arg.try_int(vm) {
+    // Only an int is an address
+    if let Some(int_val) = arg.downcast_ref::<PyInt>() {
         return Ok(int_val.as_bigint().to_usize().unwrap_or(0));
     }
-    Err(vm.new_type_error(format!(
-        "cannot convert '{}' to pointer",
-        arg.class().name()
-    )))
+    Err(void_p_argument_error(arg, vm))
+}
+
+/// The error for a first argument that `c_void_p.from_param` rejects.
+#[cold]
+fn void_p_argument_error(arg: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
+    let error_type = vm
+        .import("_ctypes", 0)
+        .and_then(|module| module.get_attr("ArgumentError", vm))
+        .and_then(|error_type| error_type.try_into_value::<PyTypeRef>(vm));
+    match error_type {
+        Ok(error_type) => vm.new_exception_msg(
+            error_type,
+            format!(
+                "argument 1: TypeError: '{}' object cannot be interpreted as ctypes.c_void_p",
+                arg.class().name()
+            )
+            .into(),
+        ),
+        Err(error) => error,
+    }
 }
 
 /// string_at implementation - read bytes from memory at ptr
@@ -545,20 +562,23 @@ pub(super) fn cast_impl(
     }
 
     // 2. Extract pointer value - matches c_void_p_from_param_impl order
+    let mut wchar_buffer = None;
     let ptr_value: usize = if vm.is_none(obj) {
         // None → NULL pointer
         0
     } else if let Some(address) = carg_pointer(obj) {
         address
-    } else if let Ok(int_val) = obj.try_int(vm) {
-        // int/long → direct pointer value
+    } else if let Some(int_val) = obj.downcast_ref::<PyInt>() {
+        // int → direct pointer value. No other number is an address.
         int_val.as_bigint().to_usize().unwrap_or(0)
     } else if let Some(bytes) = obj.downcast_ref::<PyBytes>() {
         // bytes → buffer address (c_void_p_from_param: PyBytes_Check)
         bytes.as_bytes().as_ptr() as usize
     } else if let Some(s) = obj.downcast_ref::<PyStr>() {
-        // unicode/str → buffer address (c_void_p_from_param: PyUnicode_Check)
-        s.as_bytes().as_ptr() as usize
+        // str → null-terminated wchar_t buffer (c_void_p_from_param: PyUnicode_Check)
+        let (holder, address) = str_to_wchar_bytes(s.as_wtf8(), vm);
+        wchar_buffer = Some(holder);
+        address
     } else if let Some(ptr) = obj.downcast_ref::<PyCPointer>() {
         // Pointer instance → contained pointer value
         ptr.get_ptr_value()
@@ -573,10 +593,7 @@ pub(super) fn cast_impl(
         // Array, Structure, Union → buffer address (b_ptr)
         cdata.buffer.read().as_ptr() as usize
     } else {
-        return Err(vm.new_type_error(format!(
-            "cast() argument 1 must be a ctypes instance, not {}",
-            obj.class().name()
-        )));
+        return Err(void_p_argument_error(obj, vm));
     };
 
     // 3. Create result instance
@@ -623,11 +640,16 @@ pub(super) fn cast_impl(
         }
     }
 
-    if obj.downcast_ref::<CArgObject>().is_some()
+    // Preserve provenance privately: byref and str casts have no public _objects.
+    let private_owner = wchar_buffer.or_else(|| {
+        obj.downcast_ref::<CArgObject>()
+            .is_some()
+            .then(|| obj.to_owned())
+    });
+    if let Some(owner) = private_owner
         && let Some(cdata) = result.downcast_ref::<PyCData>()
     {
-        // Preserve provenance privately: byref casts have no public _objects.
-        cdata.keep_cast_owner(obj.to_owned());
+        cdata.keep_cast_owner(owner);
     }
 
     // 5. Store pointer value

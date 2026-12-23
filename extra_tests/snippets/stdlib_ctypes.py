@@ -462,6 +462,24 @@ except MemoryError:
 else:
     raise AssertionError("an unallocatable array was created")
 
+# Text made of digits is a pointer to the text, and only an int is an address.
+digits = b"123"
+digits_pointer = ctypes.cast(digits, ctypes.POINTER(ctypes.c_char))
+assert digits_pointer[:3] == b"123"
+assert ctypes.cast(123, ctypes.c_void_p).value == 123
+assert ctypes.string_at(digits, 3) == b"123"
+for not_an_address in (3.7, bytearray(b"123"), object()):
+    for convert in (
+        lambda value: ctypes.cast(value, ctypes.c_void_p),
+        lambda value: ctypes.string_at(value, 1),
+    ):
+        try:
+            convert(not_an_address)
+        except ctypes.ArgumentError as e:
+            assert str(e).startswith("argument 1: TypeError: "), e
+        else:
+            assert False, not_an_address
+
 # A function-pointer cast retains the callback and its executable address.
 Unary = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 callback = Unary(lambda value: value + 1)
