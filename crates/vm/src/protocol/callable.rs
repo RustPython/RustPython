@@ -246,7 +246,7 @@ impl<'a> PyCallable<'a> {
                 .invoke_vectorcall_func(vc, args, nargs, kwnames, vm)
         } else {
             // Fallback: convert owned Vec to FuncArgs (move, no clone)
-            let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+            let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
             self.invoke(func_args, vm)
         }
     }

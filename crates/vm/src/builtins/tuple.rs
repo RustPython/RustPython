@@ -878,7 +878,7 @@ fn vectorcall_tuple(
     vm: &VirtualMachine,
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     // Use the type's own slot_new rather than calling PyTuple::slot_new directly,
     // so Rust-level subclasses (e.g. struct sequences) get their custom slot_new called.
     (zelf.slots.new.load().unwrap())(zelf.to_owned(), func_args, vm)

@@ -1312,7 +1312,7 @@ fn vectorcall_list(
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyList::default().into_ref_with_type(vm, zelf.to_owned())?;
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PyList::slot_init(obj.as_object(), func_args, vm)?;
     Ok(obj.into())
 }

@@ -4132,7 +4132,7 @@ fn vectorcall_type(
     }
 
     // Fallback: construct FuncArgs and use standard call
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PyType::call(zelf, func_args, vm)
 }
 

@@ -1,29 +1,55 @@
-//! Static control-flow stack-depth validation for untrusted bytecode.
+//! Verification of untrusted bytecode.
+//!
+//! The interpreter does not check most of what it assumes about a code object.
+//! It takes for granted that operands are on the stack and not NULL, that some
+//! of them have a certain type, that borrowed stack entries outlive the local
+//! they were loaded from, and that indices are in range. [`verify`] proves all
+//! of that by running the bytecode on abstract stacks until nothing changes.
 
-use super::{CodeUnit, ExceptionTableEntry, OpArg, Opcode, StackEffect};
+use super::{
+    CO_FAST_CELL, CO_FAST_FREE, CO_FAST_LOCAL, CodeFlags, CodeUnit, Constant, ExceptionTableEntry,
+    OpArg, Opcode, StackEffect, UnverifiedCodeObject,
+    oparg::{ImportName, LoadAttr, LoadGlobal, LoadSuperAttr, UnpackExArgs, VarNums},
+};
 use crate::varint::{read_varint, read_varint_with_start};
-use alloc::{vec, vec::Vec};
-use core::{fmt, mem};
+use alloc::{boxed::Box, collections::BinaryHeap, vec, vec::Vec};
+use core::{cmp::Reverse, fmt, mem};
+use stack::{Borrow, Kind, Slot, State};
 
-/// Error returned when a code object's bytecode, exception table, or
-/// `co_stacksize` fails static stack-depth validation.
+mod stack;
+
+/// Error returned when a code object fails verification.
 ///
 /// Positions are code unit indices; messages show them as byte offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BytecodeValidationError {
     EmptyBytecode,
     InvalidStackSize,
+    FrameTooLarge,
+    InvalidArgumentCount,
+    InvalidLocalKinds,
+    InvalidLocations,
     InvalidExceptionTable,
+    TooComplex,
     InvalidOpcode(usize),
     TruncatedExtendedArg(usize),
     TooManyExtendedArgs(usize),
     OpargOutOfRange(usize),
     TruncatedCache(usize),
+    InvalidCache(usize),
+    InvalidConstIndex(usize),
+    InvalidNameIndex(usize),
+    InvalidLocalIndex(usize),
+    InvalidFreeVarCount(usize),
+    YieldOutsideGenerator(usize),
     InvalidJumpTarget(usize),
     InvalidExceptionHandler(usize),
     StackUnderflow(usize),
     StackOverflow(usize),
     InconsistentStackDepth(usize),
+    NullOperand(usize),
+    WrongOperandKind(usize),
+    BorrowedLocalReleased(usize),
     FallthroughPastEnd(usize),
 }
 
@@ -32,7 +58,18 @@ impl fmt::Display for BytecodeValidationError {
         let (what, unit) = match *self {
             Self::EmptyBytecode => return f.write_str("empty instruction stream"),
             Self::InvalidStackSize => return f.write_str("co_stacksize out of range"),
+            Self::FrameTooLarge => return f.write_str("too many locals and stack slots"),
+            Self::InvalidArgumentCount => {
+                return f.write_str("argument counts do not match the local variables");
+            }
+            Self::InvalidLocalKinds => {
+                return f.write_str("local variable kinds do not match the variable names");
+            }
+            Self::InvalidLocations => {
+                return f.write_str("number of locations does not match the instructions");
+            }
             Self::InvalidExceptionTable => return f.write_str("malformed exception table"),
+            Self::TooComplex => return f.write_str("control flow too complex to verify"),
             Self::InvalidOpcode(pc) => ("invalid or non-base opcode at", pc),
             Self::TruncatedExtendedArg(pc) => {
                 ("EXTENDED_ARG without a following instruction at", pc)
@@ -40,11 +77,22 @@ impl fmt::Display for BytecodeValidationError {
             Self::TooManyExtendedArgs(pc) => ("too many EXTENDED_ARG prefixes at", pc),
             Self::OpargOutOfRange(pc) => ("oparg out of range at", pc),
             Self::TruncatedCache(pc) => ("truncated inline cache at", pc),
+            Self::InvalidCache(pc) => ("inline cache holds an instruction at", pc),
+            Self::InvalidConstIndex(pc) => ("constant index out of range at", pc),
+            Self::InvalidNameIndex(pc) => ("name index out of range at", pc),
+            Self::InvalidLocalIndex(pc) => ("local variable index out of range at", pc),
+            Self::InvalidFreeVarCount(pc) => ("free variable count out of range at", pc),
+            Self::YieldOutsideGenerator(pc) => ("yield without a generator flag at", pc),
             Self::InvalidJumpTarget(pc) => ("invalid jump target at", pc),
             Self::InvalidExceptionHandler(pc) => ("invalid exception handler for", pc),
             Self::StackUnderflow(pc) => ("stack underflow at", pc),
             Self::StackOverflow(pc) => ("stack overflow at", pc),
             Self::InconsistentStackDepth(pc) => ("inconsistent stack depth at", pc),
+            Self::NullOperand(pc) => ("operand may be NULL at", pc),
+            Self::WrongOperandKind(pc) => ("operand type cannot be proved at", pc),
+            Self::BorrowedLocalReleased(pc) => {
+                ("local variable released while borrowed by the stack at", pc)
+            }
             Self::FallthroughPastEnd(pc) => ("execution falls off end of bytecode after", pc),
         };
         write!(f, "{what} offset {}", unit * mem::size_of::<CodeUnit>())
@@ -53,10 +101,24 @@ impl fmt::Display for BytecodeValidationError {
 
 impl core::error::Error for BytecodeValidationError {}
 
+type Result<T, E = BytecodeValidationError> = core::result::Result<T, E>;
+
 const MAX_EXTENDED_ARGS: usize = 3;
 // Keep `stack_effect_info`'s internal `i32` arithmetic (e.g. `oparg * 2`,
 // `5 + (oparg - 1)`) well clear of overflow.
 const MAX_SAFE_OPARG: u32 = (i32::MAX as u32) / 4;
+/// Largest cached small integer, which is what `LOAD_SMALL_INT` can push.
+const MAX_SMALL_INT: u32 = 256;
+/// Limit on locals plus stack slots, so that the size of a frame cannot
+/// overflow and stays within what an allocator can be expected to serve.
+const MAX_FRAME_SLOTS: usize = 1 << 24;
+/// Each code unit may cost this many stack slot visits, on top of
+/// [`BASE_WORK`]. Compiled code stays far below; the limit bounds the time and
+/// memory that crafted code can take.
+const WORK_PER_UNIT: usize = 64;
+const BASE_WORK: usize = 1 << 24;
+/// Visits to one target after which its slack is widened to the maximum.
+const SLACK_WIDEN_AFTER: u8 = 4;
 
 fn requires_nonzero_oparg(op: Opcode) -> bool {
     matches!(
@@ -163,129 +225,297 @@ fn handlers_by_unit(
     by_unit
 }
 
-/// Validate that every reachable instruction in `instructions` stays within
-/// `0..=stacksize`, never underflows the value stack, lands only on valid
-/// instruction boundaries, and arrives at join points with a consistent depth.
-///
-/// Exception-table handlers covering reachable instructions are checked with
-/// the same entry depth calculation used by frame unwinding:
-/// `entry.depth + usize::from(entry.push_lasti) + 1`.
-pub(super) fn validate_stack_bounds(
-    instructions: &[CodeUnit],
-    exceptiontable: &[u8],
+/// The parts of a code object that verification reads.
+#[derive(Clone, Copy)]
+struct CodeView<'a> {
+    instructions: &'a [CodeUnit],
+    exceptiontable: &'a [u8],
     stacksize: u32,
-) -> Result<(), BytecodeValidationError> {
-    if instructions.is_empty() {
-        return Err(BytecodeValidationError::EmptyBytecode);
-    }
-    if stacksize > i32::MAX as u32 {
-        return Err(BytecodeValidationError::InvalidStackSize);
-    }
+    flags: CodeFlags,
+    posonlyarg_count: u32,
+    arg_count: u32,
+    kwonlyarg_count: u32,
+    constants: usize,
+    names: usize,
+    varnames: usize,
+    cellvars: usize,
+    freevars: usize,
+    localspluskinds: &'a [u8],
+}
 
-    let len = instructions.len();
-    let mut is_instr_start = vec![false; len];
-    let mut pc = 0;
-    while pc < len {
-        is_instr_start[pc] = true;
-        let op = instructions[pc].op.as_opcode();
-        let step = 1usize.saturating_add(op.cache_entries());
-        match pc.checked_add(step) {
-            Some(next) => pc = next,
-            None => break,
-        }
-    }
-
-    let handlers = decode_exception_table_strict(exceptiontable)
-        .ok_or(BytecodeValidationError::InvalidExceptionTable)?;
-    let handler_at = handlers_by_unit(&handlers, len);
-    let mut nom_depths = vec![-1i32; len];
-    let mut slacks = vec![0u32; len];
-    let mut revisits = vec![0u8; len];
-    let mut worklist = Vec::new();
-
-    #[allow(clippy::too_many_arguments)]
-    let push_state = |target: usize,
-                      nom: u32,
-                      mut slack: u32,
-                      widen_cap: Option<u32>,
-                      nom_depths: &mut [i32],
-                      slacks: &mut [u32],
-                      revisits: &mut [u8],
-                      worklist: &mut Vec<usize>|
-     -> Result<(), BytecodeValidationError> {
-        if target >= len || !is_instr_start[target] {
-            return Err(BytecodeValidationError::InvalidJumpTarget(target));
-        }
-        if nom > stacksize {
-            return Err(BytecodeValidationError::StackOverflow(target));
-        }
-        let existing = nom_depths[target];
-        let nom_i32 = nom as i32;
-        if existing < 0 {
-            nom_depths[target] = nom_i32;
-            slacks[target] = slack;
-            worklist.push(target);
-            Ok(())
-        } else if existing == nom_i32 {
-            if slack > slacks[target] {
-                revisits[target] = revisits[target].saturating_add(1);
-                if revisits[target] >= 4 {
-                    slack = slack.max(widen_cap.unwrap_or(nom));
-                }
-                if slack > slacks[target] {
-                    slacks[target] = slack;
-                    worklist.push(target);
-                }
-            }
-            Ok(())
-        } else {
-            Err(BytecodeValidationError::InconsistentStackDepth(target))
+macro_rules! code_view {
+    ($code:expr, $instructions:expr) => {
+        CodeView {
+            instructions: $instructions,
+            exceptiontable: &$code.exceptiontable,
+            stacksize: $code.max_stackdepth,
+            flags: $code.flags,
+            posonlyarg_count: $code.posonlyarg_count,
+            arg_count: $code.arg_count,
+            kwonlyarg_count: $code.kwonlyarg_count,
+            constants: $code.constants.len(),
+            names: $code.names.len(),
+            varnames: $code.varnames.len(),
+            cellvars: $code.cellvars.len(),
+            freevars: $code.freevars.len(),
+            localspluskinds: &$code.localspluskinds,
         }
     };
+}
 
-    push_state(
-        0,
-        0,
-        0,
-        None,
-        &mut nom_depths,
-        &mut slacks,
-        &mut revisits,
-        &mut worklist,
-    )?;
+impl CodeView<'_> {
+    /// Number of locals that hold an argument when a frame starts.
+    fn total_args(&self) -> u64 {
+        u64::from(self.arg_count)
+            + u64::from(self.kwonlyarg_count)
+            + u64::from(self.flags.contains(CodeFlags::VARARGS))
+            + u64::from(self.flags.contains(CodeFlags::VARKEYWORDS))
+    }
 
-    while let Some(start_pc) = worklist.pop() {
-        let nom = nom_depths[start_pc] as u32;
-        let slack = slacks[start_pc];
-        let min_depth = nom - slack;
+    /// Check the parts of the code object that do not depend on instructions.
+    fn check_frame_layout(&self) -> Result<()> {
+        if self.stacksize > i32::MAX as u32 {
+            return Err(BytecodeValidationError::InvalidStackSize);
+        }
+        let nlocalsplus = self.localspluskinds.len();
+        if nlocalsplus.saturating_add(self.stacksize as usize) > MAX_FRAME_SLOTS {
+            return Err(BytecodeValidationError::FrameTooLarge);
+        }
+        if self.posonlyarg_count > self.arg_count || self.total_args() > self.varnames as u64 {
+            return Err(BytecodeValidationError::InvalidArgumentCount);
+        }
+        // Locals come first, then the cells that are not locals, then the free
+        // variables.
+        let cells = nlocalsplus
+            .checked_sub(self.varnames)
+            .and_then(|rest| rest.checked_sub(self.freevars))
+            .filter(|&cells| cells <= self.cellvars)
+            .ok_or(BytecodeValidationError::InvalidLocalKinds)?;
+        let (locals, rest) = self.localspluskinds.split_at(self.varnames);
+        let (cells, frees) = rest.split_at(cells);
+        let all = CO_FAST_LOCAL | CO_FAST_CELL | CO_FAST_FREE;
+        for (kinds, mask, expected) in [
+            // A local may be a cell too.
+            (locals, all & !CO_FAST_CELL, CO_FAST_LOCAL),
+            (cells, all, CO_FAST_CELL),
+            (frees, all, CO_FAST_FREE),
+        ] {
+            if kinds.iter().any(|kind| kind & mask != expected) {
+                return Err(BytecodeValidationError::InvalidLocalKinds);
+            }
+        }
+        Ok(())
+    }
+}
 
-        // Decode EXTENDED_ARG prefix chain.
+/// What a code unit is part of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitRole {
+    /// First unit of an instruction, which is an `EXTENDED_ARG` if it has any.
+    Start,
+    /// A unit that follows an `EXTENDED_ARG` prefix.
+    Prefixed,
+    Cache,
+}
+
+/// An instruction with its prefixes and inline caches.
+#[derive(Clone, Copy, Debug)]
+struct Decoded {
+    op: Opcode,
+    oparg: u32,
+    /// Unit of the opcode, after all prefixes.
+    pc: usize,
+    /// Unit after the inline caches.
+    next_pc: usize,
+}
+
+impl Decoded {
+    /// Decode the instruction starting at `start`.
+    fn read(instructions: &[CodeUnit], start: usize) -> Result<Self> {
         let mut oparg = 0u32;
-        let mut ext_count = 0usize;
-        let mut cur_pc = start_pc;
-        let (final_pc, op) = loop {
-            if cur_pc >= len || !is_instr_start[cur_pc] {
-                return Err(BytecodeValidationError::TruncatedExtendedArg(start_pc));
-            }
-            let unit = &instructions[cur_pc];
-            let op = unit.op.as_opcode();
+        let mut pc = start;
+        let op = loop {
+            let unit = instructions
+                .get(pc)
+                .ok_or(BytecodeValidationError::TruncatedExtendedArg(start))?;
             oparg = (oparg << 8) | u32::from(u8::from(unit.arg));
-            if matches!(op, Opcode::ExtendedArg) {
-                ext_count += 1;
-                if ext_count > MAX_EXTENDED_ARGS {
-                    return Err(BytecodeValidationError::TooManyExtendedArgs(start_pc));
-                }
-                cur_pc = cur_pc
-                    .checked_add(1)
-                    .ok_or(BytecodeValidationError::TruncatedExtendedArg(start_pc))?;
-                if cur_pc >= len {
-                    return Err(BytecodeValidationError::TruncatedExtendedArg(start_pc));
-                }
-                continue;
+            let op = unit.op.as_opcode();
+            if !matches!(op, Opcode::ExtendedArg) {
+                break op;
             }
-            break (cur_pc, op);
+            pc += 1;
+            if pc - start > MAX_EXTENDED_ARGS {
+                return Err(BytecodeValidationError::TooManyExtendedArgs(start));
+            }
         };
+        Ok(Self {
+            op,
+            oparg,
+            pc,
+            next_pc: pc + 1 + op.cache_entries(),
+        })
+    }
 
+    /// Unit the jump of this instruction leads to.
+    fn jump_target(&self) -> Option<usize> {
+        let distance = self.oparg as usize;
+        match self.op {
+            // The operand of `END_ASYNC_FOR` leads back to the `SEND` it finishes.
+            Opcode::JumpBackward | Opcode::JumpBackwardNoInterrupt | Opcode::EndAsyncFor => {
+                self.next_pc.checked_sub(distance)
+            }
+            _ => self.next_pc.checked_add(distance),
+        }
+    }
+}
+
+/// Locals an instruction names. Both are the same if there is only one.
+fn local_operands(op: Opcode, oparg: u32) -> Option<(usize, usize)> {
+    match op {
+        Opcode::DeleteDeref
+        | Opcode::DeleteFast
+        | Opcode::LoadDeref
+        | Opcode::LoadFast
+        | Opcode::LoadFastAndClear
+        | Opcode::LoadFastBorrow
+        | Opcode::LoadFastCheck
+        | Opcode::LoadFromDictOrDeref
+        | Opcode::MakeCell
+        | Opcode::StoreDeref
+        | Opcode::StoreFast => Some((oparg as usize, oparg as usize)),
+        Opcode::LoadFastBorrowLoadFastBorrow
+        | Opcode::LoadFastLoadFast
+        | Opcode::StoreFastLoadFast
+        | Opcode::StoreFastStoreFast => {
+            let (first, second) = VarNums::from_u32(oparg).indexes();
+            Some((first.as_usize(), second.as_usize()))
+        }
+        _ => None,
+    }
+}
+
+fn name_operand(op: Opcode, oparg: u32) -> Option<usize> {
+    let name = match op {
+        Opcode::LoadAttr => LoadAttr::from_u32(oparg).name_idx(),
+        Opcode::LoadSuperAttr => LoadSuperAttr::from_u32(oparg).name_idx(),
+        Opcode::LoadGlobal => LoadGlobal::from_u32(oparg).name_idx(),
+        Opcode::ImportName => ImportName::from_u32(oparg).name_idx(),
+        _ if op.has_name() => oparg.into(),
+        _ => return None,
+    };
+    Some(name.as_usize())
+}
+
+/// Bytecode in which every instruction is well-formed on its own.
+struct Verifier<'a> {
+    code: CodeView<'a>,
+    handler_at: Vec<Option<&'a ExceptionTableEntry>>,
+    roles: Vec<UnitRole>,
+    /// Units that more than one predecessor may lead to.
+    is_target: Vec<bool>,
+    targets: Vec<Option<Box<Target>>>,
+    /// Targets whose state changed since they were last interpreted, in
+    /// bytecode order so that most predecessors come first.
+    worklist: BinaryHeap<Reverse<usize>>,
+    scratch: Vec<Slot>,
+    /// Locals that some instruction pushes without checking them. Nothing
+    /// depends on whether the others are bound.
+    pushed_unchecked: u16,
+    work_left: usize,
+}
+
+/// Join of the states that lead to a jump target or exception handler.
+struct Target {
+    slots: Vec<Slot>,
+    slack: u32,
+    bound: u16,
+    slack_changes: u8,
+    queued: bool,
+}
+
+impl<'a> Verifier<'a> {
+    /// Check each instruction on its own, reachable or not, and the targets of
+    /// all exception handlers.
+    fn new(code: CodeView<'a>, handlers: &'a [ExceptionTableEntry]) -> Result<Self> {
+        let len = code.instructions.len();
+        let mut this = Self {
+            code,
+            handler_at: handlers_by_unit(handlers, len),
+            roles: vec![UnitRole::Cache; len],
+            is_target: vec![false; len],
+            targets: Vec::new(),
+            worklist: BinaryHeap::new(),
+            scratch: Vec::new(),
+            pushed_unchecked: 0,
+            work_left: len.saturating_mul(WORK_PER_UNIT).saturating_add(BASE_WORK),
+        };
+        this.targets.resize_with(len, || None);
+
+        let mut start = 0;
+        while start < len {
+            let instr = Decoded::read(code.instructions, start)?;
+            this.check_instruction(&instr)?;
+            if matches!(instr.op, Opcode::StoreFastLoadFast) {
+                let (_, loaded) = VarNums::from_u32(instr.oparg).indexes();
+                this.pushed_unchecked |= stack::bound_bit(loaded.as_usize());
+            }
+            this.roles[start] = UnitRole::Start;
+            this.roles[start + 1..=instr.pc].fill(UnitRole::Prefixed);
+            start = instr.next_pc;
+        }
+
+        // Targets can be checked only now that all roles are known.
+        let mut start = 0;
+        while start < len {
+            let instr = Decoded::read(code.instructions, start)?;
+            if instr.op.has_jump() {
+                let target = instr
+                    .jump_target()
+                    .filter(|&target| this.is_start(target))
+                    .ok_or(BytecodeValidationError::InvalidJumpTarget(instr.pc))?;
+                this.is_target[target] = true;
+                if matches!(instr.op, Opcode::ForIter) {
+                    let target = this.for_iter_exit(target);
+                    if !this.is_start(target) {
+                        return Err(BytecodeValidationError::InvalidJumpTarget(instr.pc));
+                    }
+                    this.is_target[target] = true;
+                }
+            }
+            start = instr.next_pc;
+        }
+        for entry in handlers {
+            let target = entry.target as usize;
+            if !this.is_start(target) {
+                return Err(BytecodeValidationError::InvalidExceptionHandler(
+                    entry.start as usize,
+                ));
+            }
+            this.is_target[target] = true;
+        }
+        Ok(this)
+    }
+
+    fn is_start(&self, unit: usize) -> bool {
+        self.roles.get(unit) == Some(&UnitRole::Start)
+    }
+
+    /// An exhausted `FOR_ITER` skips an `END_FOR` at its target.
+    fn for_iter_exit(&self, target: usize) -> usize {
+        let skipped = matches!(
+            self.code.instructions[target].op.as_opcode(),
+            Opcode::EndFor
+        );
+        target + usize::from(skipped)
+    }
+
+    fn check_instruction(&self, instr: &Decoded) -> Result<()> {
+        let &Decoded {
+            op,
+            oparg,
+            pc,
+            next_pc,
+        } = instr;
         if op.deopt().is_some()
             || op.is_instrumented()
             || matches!(
@@ -297,647 +527,612 @@ pub(super) fn validate_stack_bounds(
                     | Opcode::InterpreterExit
             )
         {
-            return Err(BytecodeValidationError::InvalidOpcode(final_pc));
+            return Err(BytecodeValidationError::InvalidOpcode(pc));
         }
 
-        let next_pc = final_pc
-            .checked_add(1)
-            .and_then(|v| v.checked_add(op.cache_entries()))
-            .filter(|&v| v <= len)
-            .ok_or(BytecodeValidationError::TruncatedCache(final_pc))?;
+        let caches = self
+            .code
+            .instructions
+            .get(pc + 1..next_pc)
+            .ok_or(BytecodeValidationError::TruncatedCache(pc))?;
+        // Some passes over the code look at every unit.
+        if let Some(bad) = caches
+            .iter()
+            .position(|unit| !matches!(unit.op.as_opcode(), Opcode::Cache))
+        {
+            return Err(BytecodeValidationError::InvalidCache(pc + 1 + bad));
+        }
 
         if oparg > MAX_SAFE_OPARG
             || (requires_nonzero_oparg(op) && oparg == 0)
+            || (matches!(op, Opcode::LoadSmallInt) && oparg > MAX_SMALL_INT)
             || !op.as_instruction().accepts_oparg(OpArg::new(oparg))
         {
-            return Err(BytecodeValidationError::OpargOutOfRange(final_pc));
+            return Err(BytecodeValidationError::OpargOutOfRange(pc));
         }
+        if op.has_const() && oparg as usize >= self.code.constants {
+            return Err(BytecodeValidationError::InvalidConstIndex(pc));
+        }
+        if name_operand(op, oparg).is_some_and(|name| name >= self.code.names) {
+            return Err(BytecodeValidationError::InvalidNameIndex(pc));
+        }
+        let nlocalsplus = self.code.localspluskinds.len();
+        match local_operands(op, oparg) {
+            Some((first, second)) => {
+                if first.max(second) >= nlocalsplus {
+                    return Err(BytecodeValidationError::InvalidLocalIndex(pc));
+                }
+            }
+            // The effect on locals must be known.
+            None if op.has_local() || op.has_free() => {
+                return Err(BytecodeValidationError::InvalidOpcode(pc));
+            }
+            None => {}
+        }
+        if matches!(op, Opcode::CopyFreeVars) && oparg as usize > self.code.freevars {
+            return Err(BytecodeValidationError::InvalidFreeVarCount(pc));
+        }
+        if matches!(op, Opcode::YieldValue)
+            && !self.code.flags.intersects(
+                CodeFlags::GENERATOR | CodeFlags::COROUTINE | CodeFlags::ASYNC_GENERATOR,
+            )
+        {
+            return Err(BytecodeValidationError::YieldOutsideGenerator(pc));
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, work: usize) -> Result<()> {
+        self.work_left = self
+            .work_left
+            .checked_sub(work)
+            .ok_or(BytecodeValidationError::TooComplex)?;
+        Ok(())
+    }
+
+    /// Interpret everything reachable until no state changes.
+    fn run(&mut self) -> Result<()> {
+        self.is_target[0] = true;
+        let entry = State::entry(self.code.total_args());
+        self.flow_to(0, &entry.slots, 0, entry.bound, None)?;
+        while let Some(Reverse(start)) = self.worklist.pop() {
+            let Some(target) = &mut self.targets[start] else {
+                continue;
+            };
+            target.queued = false;
+            let depth = target.slots.len();
+            let mut state = State::new(target.slots.clone(), target.slack, target.bound);
+            self.charge(depth)?;
+            let mut pc = start;
+            while let Some(next_pc) = self.interpret(pc, &mut state)? {
+                if self.is_target[next_pc] {
+                    self.flow_to(next_pc, &state.slots, state.slack, state.bound, None)?;
+                    break;
+                }
+                pc = next_pc;
+            }
+        }
+        Ok(())
+    }
+
+    /// Join a state into the one recorded for `target`.
+    ///
+    /// `slack` that keeps growing is set to `widen_to`, or to the whole depth.
+    fn flow_to(
+        &mut self,
+        target: usize,
+        slots: &[Slot],
+        slack: u32,
+        bound: u16,
+        widen_to: Option<u32>,
+    ) -> Result<()> {
+        self.charge(slots.len())?;
+        let bound = bound & self.pushed_unchecked;
+        let changed = match &mut self.targets[target] {
+            Some(known) => {
+                if known.slots.len() != slots.len() {
+                    return Err(BytecodeValidationError::InconsistentStackDepth(target));
+                }
+                let mut changed = false;
+                for (known, slot) in known.slots.iter_mut().zip(slots) {
+                    let joined = known.join(*slot);
+                    changed |= joined != *known;
+                    *known = joined;
+                }
+                changed |= known.bound & !bound != 0;
+                known.bound &= bound;
+                if slack > known.slack {
+                    changed = true;
+                    known.slack_changes = known.slack_changes.saturating_add(1);
+                    known.slack = if known.slack_changes >= SLACK_WIDEN_AFTER {
+                        slack.max(widen_to.unwrap_or(slots.len() as u32))
+                    } else {
+                        slack
+                    };
+                }
+                changed && !mem::replace(&mut known.queued, true)
+            }
+            unseen => {
+                *unseen = Some(Box::new(Target {
+                    slots: slots.to_vec(),
+                    slack,
+                    bound,
+                    slack_changes: 0,
+                    queued: true,
+                }));
+                true
+            }
+        };
+        if changed {
+            self.worklist.push(Reverse(target));
+        }
+        Ok(())
+    }
+
+    /// Record the state in which the handler of `unit` starts when an exception
+    /// is raised with at least `live` of the entries in `state` left.
+    fn raise_at(&mut self, unit: usize, instr: &Decoded, state: &State, live: usize) -> Result<()> {
+        let Some(entry) = self.handler_at[unit] else {
+            return Ok(());
+        };
+        let target = entry.target as usize;
+        let depth = usize::from(entry.depth);
+        if depth + usize::from(entry.push_lasti) + 1 > self.code.stacksize as usize {
+            return Err(BytecodeValidationError::StackOverflow(target));
+        }
+
+        let mut slots = mem::take(&mut self.scratch);
+        slots.clear();
+        // Unwinding pops down to the recorded depth. If the stack is lower than
+        // that already, nothing is popped and positions are not known.
+        let known = state.slack == 0 && depth <= live;
+        if known {
+            slots.extend_from_slice(&state.slots[..depth]);
+            // `throw()` replaces the yielded value by `None`.
+            if matches!(instr.op, Opcode::YieldValue)
+                && depth == state.slots.len()
+                && let Some(top) = slots.last_mut()
+            {
+                *top = top.join(Slot::VALUE);
+            }
+        } else {
+            self.charge(state.slots.len())?;
+            let mut any = state.join_all();
+            // The first local is on the stack when loading the second one fails.
+            if let Some((first, _)) = local_operands(instr.op, instr.oparg)
+                && matches!(instr.op, Opcode::LoadFastBorrowLoadFastBorrow)
+            {
+                any = any.join(Slot::borrowing(Borrow::Local(first as u32)));
+            }
+            slots.resize(depth, any);
+        }
+        // Anything may have run by the time the handler starts.
+        if let Some(top) = slots.last_mut()
+            && top.kind == Kind::Function
+        {
+            top.kind = Kind::Unknown;
+        }
+        // The index of the raising instruction, then the exception.
+        slots.resize(depth + usize::from(entry.push_lasti) + 1, Slot::VALUE);
+
+        let slack = depth.saturating_sub(live) as u32;
+        let result = self.flow_to(target, &slots, slack, state.bound, Some(depth as u32));
+        self.scratch = slots;
+        result
+    }
+
+    /// Apply the instruction at `start` to `state` and record the states it
+    /// jumps or raises with. Returns where execution continues, if it does.
+    fn interpret(&mut self, start: usize, state: &mut State) -> Result<Option<usize>> {
+        let instr = Decoded::read(self.code.instructions, start)?;
+        let Decoded {
+            op,
+            oparg,
+            pc,
+            next_pc,
+        } = instr;
 
         let effect = op.stack_effect_info(oparg);
-        if min_depth < effect.popped() {
-            return Err(BytecodeValidationError::StackUnderflow(final_pc));
+        if state.min_depth() < effect.popped() as usize {
+            return Err(BytecodeValidationError::StackUnderflow(pc));
         }
-        let new_nom = (nom - effect.popped())
-            .checked_add(effect.pushed())
-            .ok_or(BytecodeValidationError::StackOverflow(final_pc))?;
-        if new_nom > stacksize {
-            return Err(BytecodeValidationError::StackOverflow(final_pc));
+        let new_depth = state.slots.len() - effect.popped() as usize + effect.pushed() as usize;
+        if new_depth > self.code.stacksize as usize {
+            return Err(BytecodeValidationError::StackOverflow(pc));
         }
+        self.charge(1 + effect.pushed() as usize + state.release_cost())?;
 
-        // Track any shortfall between `entry.depth` and the minimum live depth
-        // at raise time so handlers like `<genexpr>`'s `StopIterationError`
-        // cleanup pass while handlers that pop below what unwinding left fail.
-        //
         // An exception coming back from an inlined call is looked up at the last
         // cache unit. The eval breaker can raise at an `EXTENDED_ARG` prefix,
         // before the instruction has popped anything.
-        let min_at_raise = min_depth - popped_before_raise(op, effect);
+        let live = state.min_depth() - popped_before_raise(op, effect) as usize;
         let mut checked = None;
-        for pc in (final_pc..next_pc).chain(start_pc..final_pc) {
-            let Some(entry) = handler_at[pc] else {
-                continue;
-            };
-            if checked == Some(entry) {
+        for unit in (pc..next_pc).chain(start..pc) {
+            let entry = self.handler_at[unit];
+            if entry.is_none() || checked == entry {
                 continue;
             }
-            checked = Some(entry);
-            let unwind_depth = u32::from(entry.depth);
-            let handler_nom = unwind_depth + u32::from(entry.push_lasti) + 1;
-            let target = entry.target as usize;
-            if target >= len || !is_instr_start[target] {
-                return Err(BytecodeValidationError::InvalidExceptionHandler(pc));
-            }
-            if handler_nom > stacksize {
-                return Err(BytecodeValidationError::StackOverflow(target));
-            }
-            let live = if pc < final_pc {
-                min_depth
-            } else {
-                min_at_raise
-            };
-            push_state(
-                target,
-                handler_nom,
-                unwind_depth.saturating_sub(live),
-                Some(unwind_depth),
-                &mut nom_depths,
-                &mut slacks,
-                &mut revisits,
-                &mut worklist,
-            )?;
+            checked = entry;
+            let live = if unit < pc { state.min_depth() } else { live };
+            self.raise_at(unit, &instr, state, live)?;
         }
 
+        self.apply(&instr, state)?;
+        debug_assert_eq!(state.slots.len(), new_depth, "{op:?} {oparg}");
+
+        // `END_ASYNC_FOR` only names its `SEND`.
         if op.has_jump() && !matches!(op, Opcode::EndAsyncFor) {
-            let target = match op {
-                Opcode::JumpBackward | Opcode::JumpBackwardNoInterrupt => next_pc
-                    .checked_sub(oparg as usize)
-                    .ok_or(BytecodeValidationError::InvalidJumpTarget(final_pc))?,
-                _ => next_pc
-                    .checked_add(oparg as usize)
-                    .ok_or(BytecodeValidationError::InvalidJumpTarget(final_pc))?,
-            };
-            if target >= len || !is_instr_start[target] {
-                return Err(BytecodeValidationError::InvalidJumpTarget(final_pc));
-            }
+            let target = instr
+                .jump_target()
+                .ok_or(BytecodeValidationError::InvalidJumpTarget(pc))?;
             if matches!(op, Opcode::ForIter) {
-                // `frame.rs::for_iter_jump_target` skips an END_FOR at target without pushing.
-                let adjusted = if matches!(instructions[target].op.as_opcode(), Opcode::EndFor) {
-                    target
-                        .checked_add(1)
-                        .filter(|&v| v < len && is_instr_start[v])
-                        .ok_or(BytecodeValidationError::InvalidJumpTarget(final_pc))?
-                } else {
-                    target
-                };
-                push_state(
-                    adjusted,
-                    nom,
-                    slack,
-                    None,
-                    &mut nom_depths,
-                    &mut slacks,
-                    &mut revisits,
-                    &mut worklist,
-                )?;
+                // The value is pushed only if the loop goes on.
+                let exit = self.for_iter_exit(target);
+                let depth = state.slots.len() - 1;
+                self.flow_to(exit, &state.slots[..depth], state.slack, state.bound, None)?;
             } else {
-                let jump_delta = i64::from(op.stack_effect_jump(oparg));
-                if i64::from(min_depth) + jump_delta < 0 {
-                    return Err(BytecodeValidationError::StackUnderflow(final_pc));
-                }
-                let jump_nom = i64::from(nom) + jump_delta;
-                if jump_nom > i64::from(stacksize) {
-                    return Err(BytecodeValidationError::StackOverflow(final_pc));
-                }
-                push_state(
-                    target,
-                    jump_nom as u32,
-                    slack,
-                    None,
-                    &mut nom_depths,
-                    &mut slacks,
-                    &mut revisits,
-                    &mut worklist,
-                )?;
+                self.flow_to(target, &state.slots, state.slack, state.bound, None)?;
             }
+        }
+        if matches!(op, Opcode::YieldValue) {
+            self.finish_delegation(&instr, state)?;
         }
 
-        if !op.is_no_fallthrough() {
-            if next_pc >= len {
-                return Err(BytecodeValidationError::FallthroughPastEnd(final_pc));
-            }
-            push_state(
-                next_pc,
-                new_nom,
-                slack,
-                None,
-                &mut nom_depths,
-                &mut slacks,
-                &mut revisits,
-                &mut worklist,
-            )?;
+        if op.is_no_fallthrough() {
+            return Ok(None);
         }
+        if next_pc >= self.code.instructions.len() {
+            return Err(BytecodeValidationError::FallthroughPastEnd(pc));
+        }
+        Ok(Some(next_pc))
     }
 
-    Ok(())
+    /// A frame suspended at the `YIELD_VALUE` of a `SEND` loop may have its
+    /// delegate resumed without running the frame. When the delegate returns,
+    /// the frame continues at the exit of the `SEND`; when it raises, the
+    /// exception is looked up at the `SEND`.
+    ///
+    /// `state` is the one after the yield.
+    fn finish_delegation(&mut self, instr: &Decoded, state: &State) -> Result<()> {
+        let instructions = self.code.instructions;
+        let send_size = 1 + Opcode::Send.cache_entries();
+        let delegates = u8::from(instructions[instr.pc].arg) >= 1
+            && matches!(
+                instructions
+                    .get(instr.next_pc)
+                    .map(|unit| unit.op.as_opcode()),
+                Some(Opcode::Resume)
+            );
+        let Some(send) = instr
+            .pc
+            .checked_sub(send_size)
+            .filter(|&send| delegates && self.is_start(send))
+        else {
+            return Ok(());
+        };
+        let send = Decoded::read(instructions, send)?;
+        if !matches!(send.op, Opcode::Send) {
+            return Ok(());
+        }
+        let exit = send
+            .jump_target()
+            .ok_or(BytecodeValidationError::InvalidJumpTarget(send.pc))?;
+        self.flow_to(exit, &state.slots, state.slack, state.bound, None)?;
+        // The value `state` has on top is not there when the delegate raises.
+        self.raise_at(instr.pc - 1, &send, state, state.min_depth() - 1)
+    }
+
+    /// Effect of an instruction on the stack and the locals.
+    fn apply(&self, instr: &Decoded, state: &mut State) -> Result<()> {
+        let &Decoded { op, oparg, pc, .. } = instr;
+        let n = oparg as usize;
+        if !matches!(op, Opcode::SetFunctionAttribute) {
+            state.share_top_function();
+        }
+        match op {
+            Opcode::PushNull => state.push(Slot::NULL),
+            Opcode::PopTop => {
+                state.pop_any(pc)?;
+            }
+            Opcode::PopIter => {
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+            }
+            Opcode::EndFor => {
+                // The instrumented form reads the iterator.
+                state.peek(2, pc)?;
+                state.pop(pc)?;
+            }
+            Opcode::EndSend => {
+                state.pop(pc)?;
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::GetIter => {
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+                state.push(Slot::NULL);
+            }
+            Opcode::ForIter => {
+                state.peek(1, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::Send => {
+                state.pop(pc)?;
+                state.peek(1, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::CleanupThrow => {
+                state.pop(pc)?;
+                state.pop(pc)?;
+                let index_or_null = state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+                state.push(index_or_null);
+                state.push(Slot::VALUE);
+            }
+            Opcode::GetAnext
+            | Opcode::GetLen
+            | Opcode::ImportFrom
+            | Opcode::MatchMapping
+            | Opcode::MatchSequence => {
+                state.peek(0, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::MatchKeys => {
+                state.peek(0, pc)?;
+                state.peek(1, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::WithExceptStart => {
+                state.peek(4, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::CheckExcMatch => {
+                state.pop(pc)?;
+                state.peek(0, pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::Reraise => {
+                state.pop(pc)?;
+            }
+            // The operand may stay where it is.
+            Opcode::FormatSimple | Opcode::ToBool => {
+                let value = state.pop(pc)?;
+                state.push(Slot::borrowing(value.borrow));
+            }
+            Opcode::Copy => {
+                let copied = state.peek_any(n - 1, pc)?;
+                state.push(Slot {
+                    borrow: Borrow::None,
+                    ..copied
+                });
+            }
+            Opcode::Swap => state.swap_top(n - 1, pc)?,
+
+            Opcode::LoadGlobal => {
+                state.push(Slot::VALUE);
+                if LoadGlobal::from_u32(oparg).push_null() {
+                    state.push(Slot::NULL);
+                }
+            }
+            Opcode::LoadAttr => {
+                let owner = state.pop(pc)?;
+                state.push(Slot::VALUE);
+                if LoadAttr::from_u32(oparg).is_method() {
+                    state.push(Slot {
+                        borrow: owner.borrow,
+                        ..Slot::MAYBE_NULL
+                    });
+                }
+            }
+            Opcode::LoadSuperAttr => {
+                state.pop_values(3, pc)?;
+                state.push(Slot::VALUE);
+                if LoadSuperAttr::from_u32(oparg).is_load_method() {
+                    state.push(Slot::MAYBE_NULL);
+                }
+            }
+            Opcode::LoadSpecial => {
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+                state.push(Slot::MAYBE_NULL);
+            }
+            Opcode::Call => {
+                state.pop_values(n, pc)?;
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::CallKw => {
+                state.pop_values(n + 1, pc)?;
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::CallFunctionEx => {
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.pop_any(pc)?;
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+            }
+
+            Opcode::BuildList => {
+                state.pop_values(n, pc)?;
+                state.push(Slot::of_kind(Kind::List));
+            }
+            Opcode::BuildSet => {
+                state.pop_values(n, pc)?;
+                state.push(Slot::of_kind(Kind::Set));
+            }
+            Opcode::BuildMap => {
+                state.pop_values(2 * n, pc)?;
+                state.push(Slot::of_kind(Kind::Dict));
+            }
+            Opcode::UnpackEx => {
+                state.pop(pc)?;
+                let UnpackExArgs { before, after } = UnpackExArgs::from(oparg);
+                state.push_values(after as usize);
+                state.push(Slot::of_kind(Kind::List));
+                state.push_values(usize::from(before));
+            }
+            Opcode::ListAppend | Opcode::ListExtend => {
+                state.pop(pc)?;
+                state.peek_kind(n - 1, Kind::List, pc)?;
+            }
+            Opcode::SetUpdate => {
+                state.pop(pc)?;
+                state.peek_kind(n - 1, Kind::Set, pc)?;
+            }
+            Opcode::SetAdd | Opcode::DictUpdate => {
+                state.pop(pc)?;
+                state.peek(n - 1, pc)?;
+            }
+            Opcode::DictMerge => {
+                state.pop(pc)?;
+                state.peek_kind(n - 1, Kind::Dict, pc)?;
+                // Error messages name the callable.
+                state.peek(n + 2, pc)?;
+            }
+            Opcode::MapAdd => {
+                state.pop_values(2, pc)?;
+                state.peek_kind(n - 1, Kind::Dict, pc)?;
+            }
+            Opcode::MakeFunction => {
+                state.pop(pc)?;
+                state.push(Slot::of_kind(Kind::Function));
+            }
+            Opcode::SetFunctionAttribute => {
+                state.peek_kind(0, Kind::Function, pc)?;
+                state.pop_values(2, pc)?;
+                state.push(Slot::of_kind(Kind::Function));
+            }
+
+            Opcode::YieldValue => {
+                state.pop(pc)?;
+                state.promote();
+                state.push(Slot::VALUE);
+            }
+            // The frame outlives this run, with whatever is on its stack.
+            Opcode::ReturnGenerator => {
+                state.release_locals(0..self.code.localspluskinds.len(), pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::CopyFreeVars => {
+                let nlocalsplus = self.code.localspluskinds.len();
+                state.release_locals(nlocalsplus - n..nlocalsplus, pc)?;
+                for local in nlocalsplus - n..nlocalsplus {
+                    state.set_bound(local, true);
+                }
+            }
+
+            _ => {
+                if let Some((first, second)) = local_operands(op, oparg) {
+                    return Self::apply_to_locals(op, first, second, state, pc);
+                }
+                let effect = op.stack_effect_info(oparg);
+                state.pop_values(effect.popped() as usize, pc)?;
+                state.push_values(effect.pushed() as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_to_locals(
+        op: Opcode,
+        first: usize,
+        second: usize,
+        state: &mut State,
+        pc: usize,
+    ) -> Result<()> {
+        match op {
+            Opcode::LoadFast | Opcode::LoadFastCheck => {
+                state.push(Slot::VALUE);
+                state.set_bound(first, true);
+            }
+            Opcode::LoadFastLoadFast => {
+                state.push_values(2);
+                state.set_bound(first, true);
+                state.set_bound(second, true);
+            }
+            Opcode::LoadFastBorrow => {
+                state.push(Slot::borrowing(Borrow::Local(first as u32)));
+                state.set_bound(first, true);
+            }
+            Opcode::LoadFastBorrowLoadFastBorrow => {
+                for local in [first, second] {
+                    state.push(Slot::borrowing(Borrow::Local(local as u32)));
+                    state.set_bound(local, true);
+                }
+            }
+            Opcode::LoadFastAndClear => {
+                state.release_locals(first..first + 1, pc)?;
+                state.set_bound(first, false);
+                state.push(Slot::MAYBE_NULL);
+            }
+            Opcode::StoreFast => {
+                let value = state.pop_any(pc)?;
+                state.store_local(first, value, pc)?;
+            }
+            Opcode::StoreFastLoadFast => {
+                let value = state.pop_any(pc)?;
+                state.store_local(first, value, pc)?;
+                state.push(if state.is_bound(second) {
+                    Slot::VALUE
+                } else {
+                    Slot::MAYBE_NULL
+                });
+            }
+            Opcode::StoreFastStoreFast => {
+                for local in [first, second] {
+                    let value = state.pop_any(pc)?;
+                    state.store_local(local, value, pc)?;
+                }
+            }
+            Opcode::DeleteFast => {
+                state.release_locals(first..first + 1, pc)?;
+                state.set_bound(first, false);
+            }
+            Opcode::MakeCell => {
+                state.release_locals(first..first + 1, pc)?;
+                state.set_bound(first, true);
+            }
+            // These use the cell in the local and leave the local alone.
+            Opcode::DeleteDeref => {}
+            Opcode::LoadDeref => state.push(Slot::VALUE),
+            Opcode::LoadFromDictOrDeref => {
+                state.pop(pc)?;
+                state.push(Slot::VALUE);
+            }
+            Opcode::StoreDeref => {
+                state.pop(pc)?;
+            }
+            _ => return Err(BytecodeValidationError::InvalidOpcode(pc)),
+        }
+        Ok(())
+    }
+}
+
+/// Check that running `code` cannot break an assumption of the interpreter.
+fn verify_view(code: CodeView<'_>) -> Result<()> {
+    if code.instructions.is_empty() {
+        return Err(BytecodeValidationError::EmptyBytecode);
+    }
+    code.check_frame_layout()?;
+    let handlers = decode_exception_table_strict(code.exceptiontable)
+        .ok_or(BytecodeValidationError::InvalidExceptionTable)?;
+    Verifier::new(code, &handlers)?.run()
+}
+
+/// Check that running `code` cannot break an assumption of the interpreter.
+pub(super) fn verify<C: Constant>(code: &UnverifiedCodeObject<C>) -> Result<()> {
+    if code.locations.len() != code.instructions.len() {
+        return Err(BytecodeValidationError::InvalidLocations);
+    }
+    verify_view(code_view!(code, &code.instructions))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        bytecode::{Arg, Instruction, encode_exception_table, find_exception_handler},
-        varint::{write_varint_be, write_varint_with_start},
-    };
-    use alloc::string::ToString;
-
-    fn unit(op: Instruction, arg: u8) -> CodeUnit {
-        CodeUnit {
-            op,
-            arg: arg.into(),
-        }
-    }
-
-    #[test]
-    fn rejects_empty_and_accepts_simple_return() {
-        assert_eq!(
-            validate_stack_bounds(&[], &[], 0),
-            Err(BytecodeValidationError::EmptyBytecode)
-        );
-        let code = [
-            unit(
-                Instruction::Resume {
-                    context: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::Cache, 0),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(validate_stack_bounds(&code, &[], 1), Ok(()));
-        assert_eq!(
-            validate_stack_bounds(&code, &[], 0),
-            Err(BytecodeValidationError::StackOverflow(2))
-        );
-    }
-
-    #[test]
-    fn rejects_copy_swap_call_underflow_and_zero_oparg() {
-        let copy_oob = [
-            unit(Instruction::Copy { i: Arg::marker() }, 100),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&copy_oob, &[], 4),
-            Err(BytecodeValidationError::StackUnderflow(0))
-        );
-
-        let copy_zero = [
-            unit(Instruction::Copy { i: Arg::marker() }, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&copy_zero, &[], 4),
-            Err(BytecodeValidationError::OpargOutOfRange(0))
-        );
-
-        let swap_zero = [
-            unit(Instruction::Swap { i: Arg::marker() }, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&swap_zero, &[], 4),
-            Err(BytecodeValidationError::OpargOutOfRange(0))
-        );
-
-        let swap_oob = [
-            unit(Instruction::Swap { i: Arg::marker() }, 2),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&swap_oob, &[], 4),
-            Err(BytecodeValidationError::StackUnderflow(0))
-        );
-
-        let call_oob = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::Call {
-                    argc: Arg::marker(),
-                },
-                2,
-            ),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&call_oob, &[], 4),
-            Err(BytecodeValidationError::StackUnderflow(1))
-        );
-    }
-
-    #[test]
-    fn rejects_opcode_the_eval_loop_does_not_execute() {
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::InterpreterExit, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&code, &[], 1),
-            Err(BytecodeValidationError::InvalidOpcode(1))
-        );
-    }
-
-    #[test]
-    fn rejects_inconsistent_join_and_bad_jump_target() {
-        let join = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::PopJumpIfFalse {
-                    delta: Arg::marker(),
-                },
-                1,
-            ),
-            unit(Instruction::Cache, 0),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&join, &[], 2),
-            Err(BytecodeValidationError::InconsistentStackDepth(4))
-        );
-
-        let into_cache = [
-            unit(
-                Instruction::JumpForward {
-                    delta: Arg::marker(),
-                },
-                2,
-            ),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::PopJumpIfFalse {
-                    delta: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        assert_eq!(
-            validate_stack_bounds(&into_cache, &[], 2),
-            Err(BytecodeValidationError::InvalidJumpTarget(0))
-        );
-    }
-
-    #[test]
-    fn accepts_exception_handler_depth_above_the_running_depth() {
-        // Unwinding pops the stack down to the handler's recorded depth, so a
-        // recorded depth above the depth reached at the covered instruction is
-        // not an error: the pop loop just does not run. The compiler emits this
-        // for `try` bodies, so rejecting it would refuse ordinary code.
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(0, 1, 2, 2, false)]);
-        assert_eq!(validate_stack_bounds(&code, &table, 4), Ok(()));
-    }
-
-    #[test]
-    fn rejects_exception_handler_target_past_the_bytecode() {
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(0, 1, 99, 0, false)]);
-        assert_eq!(
-            validate_stack_bounds(&code, &table, 4),
-            Err(BytecodeValidationError::InvalidExceptionHandler(0))
-        );
-    }
-
-    #[test]
-    fn rejects_exception_handler_depth_past_the_declared_stack_size() {
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(0, 1, 2, 9, false)]);
-        assert_eq!(
-            validate_stack_bounds(&code, &table, 4),
-            Err(BytecodeValidationError::StackOverflow(2))
-        );
-    }
-
-    #[test]
-    fn rejects_bad_exception_handler_depth() {
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-            unit(Instruction::Copy { i: Arg::marker() }, 2),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(0, 1, 2, 2, false)]);
-        assert_eq!(
-            validate_stack_bounds(&code, &table, 4),
-            Err(BytecodeValidationError::StackUnderflow(2))
-        );
-
-        let binop_code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::BinaryOp { op: Arg::marker() }, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::ReturnValue, 0),
-            unit(Instruction::Copy { i: Arg::marker() }, 3),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let binop_table = encode_exception_table(&[ExceptionTableEntry::new(3, 4, 10, 2, false)]);
-        assert_eq!(
-            validate_stack_bounds(&binop_code, &binop_table, 4),
-            Err(BytecodeValidationError::StackUnderflow(10))
-        );
-    }
-
-    #[test]
-    fn accepts_genexpr_stopiteration_handler_shortfall() {
-        let code = [
-            unit(
-                Instruction::Resume {
-                    context: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::Cache, 0),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::ReturnValue, 0),
-            unit(
-                Instruction::CallIntrinsic1 {
-                    func: Arg::marker(),
-                },
-                3,
-            ),
-            unit(
-                Instruction::Reraise {
-                    depth: Arg::marker(),
-                },
-                1,
-            ),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(2, 3, 4, 2, true)]);
-        assert_eq!(validate_stack_bounds(&code, &table, 4), Ok(()));
-    }
-
-    #[test]
-    fn accepts_yield_value_cleanup_throw_handler() {
-        let code = [
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(
-                Instruction::LoadConst {
-                    consti: Arg::marker(),
-                },
-                0,
-            ),
-            unit(Instruction::YieldValue { arg: Arg::marker() }, 1),
-            unit(Instruction::ReturnValue, 0),
-            unit(Instruction::CleanupThrow, 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let table = encode_exception_table(&[ExceptionTableEntry::new(3, 4, 5, 3, false)]);
-        assert_eq!(validate_stack_bounds(&code, &table, 4), Ok(()));
-    }
-
-    #[test]
-    fn rejects_opargs_outside_the_argument_type() {
-        for (op, bad) in [
-            (Opcode::BinaryOp, 99),
-            (Opcode::BuildSlice, 0),
-            (Opcode::BuildSlice, 1),
-            (Opcode::CallIntrinsic1, 0),
-            (Opcode::CallIntrinsic1, 99),
-            (Opcode::CallIntrinsic2, 0),
-            (Opcode::CallIntrinsic2, 99),
-            (Opcode::CompareOp, 0xff),
-            (Opcode::ContainsOp, 2),
-            (Opcode::ConvertValue, 99),
-            (Opcode::IsOp, 2),
-            (Opcode::LoadCommonConstant, 99),
-            (Opcode::LoadSpecial, 99),
-            (Opcode::RaiseVarargs, 5),
-            (Opcode::SetFunctionAttribute, 99),
-        ] {
-            let mut code = vec![unit(op.as_instruction(), bad)];
-            code.resize(1 + op.cache_entries(), unit(Instruction::Cache, 0));
-            code.push(unit(Instruction::ReturnValue, 0));
-            assert_eq!(
-                validate_stack_bounds(&code, &[], 4),
-                Err(BytecodeValidationError::OpargOutOfRange(0)),
-                "{op:?} {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_malformed_exception_table() {
-        let code = [
-            unit(Opcode::LoadConst.as_instruction(), 0),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let entry = |start, size, depth_lasti| {
-            let mut table = Vec::new();
-            write_varint_with_start(&mut table, start);
-            for field in [size, 0, depth_lasti] {
-                write_varint_be(&mut table, field);
-            }
-            table
-        };
-
-        // The entry after the overflowing one is still used at run time.
-        let mut overflow = entry(1, u32::MAX, 0);
-        overflow.extend(encode_exception_table(&[ExceptionTableEntry::new(
-            0, 1, 99, 0, false,
-        )]));
-        let mut missing_field = entry(0, 1, 0);
-        missing_field.pop();
-        let mut cut_varint = entry(0, 1, 64);
-        cut_varint.pop();
-        let mut missing_start_marker = entry(0, 1, 0);
-        missing_start_marker[0] &= 0x7f;
-        let deep = entry(0, 1, (u32::from(u16::MAX) + 1) << 1);
-
-        for table in [
-            overflow,
-            missing_field,
-            cut_varint,
-            missing_start_marker,
-            deep,
-        ] {
-            assert_eq!(
-                validate_stack_bounds(&code, &table, 4),
-                Err(BytecodeValidationError::InvalidExceptionTable),
-                "{table:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn first_covering_exception_entry_wins() {
-        let entries = [
-            ExceptionTableEntry::new(3, 5, 0, 0, false),
-            ExceptionTableEntry::new(1, 7, 1, 0, false),
-            ExceptionTableEntry::new(0, 4, 2, 0, false),
-            ExceptionTableEntry::new(6, 40, 3, 0, false),
-        ];
-        let table = encode_exception_table(&entries);
-        for (pc, entry) in handlers_by_unit(&entries, 10).into_iter().enumerate() {
-            assert_eq!(entry.copied(), find_exception_handler(&table, pc as u32));
-        }
-    }
-
-    #[test]
-    fn checks_handler_covering_only_a_cache_unit() {
-        let code = [
-            unit(Opcode::LoadConst.as_instruction(), 0),
-            unit(Instruction::ToBool, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::Cache, 0),
-            unit(Instruction::ReturnValue, 0),
-            unit(Opcode::Copy.as_instruction(), 2),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        // The operand is popped when the exception is raised, so the handler
-        // finds only the exception on the stack.
-        let table = encode_exception_table(&[ExceptionTableEntry::new(4, 5, 6, 1, false)]);
-        assert_eq!(
-            validate_stack_bounds(&code, &table, 4),
-            Err(BytecodeValidationError::StackUnderflow(6))
-        );
-    }
-
-    #[test]
-    fn checks_handler_covering_only_an_extended_arg_prefix() {
-        let code = [
-            unit(Instruction::ExtendedArg, 0),
-            unit(Opcode::LoadConst.as_instruction(), 0),
-            unit(Instruction::ExtendedArg, 0),
-            unit(Instruction::ReturnValue, 0),
-            unit(Opcode::Copy.as_instruction(), 2),
-            unit(Instruction::ReturnValue, 0),
-        ];
-        let validate = |covered| {
-            let table = encode_exception_table(&[ExceptionTableEntry::new(
-                covered,
-                covered + 1,
-                4,
-                1,
-                false,
-            )]);
-            validate_stack_bounds(&code, &table, 4)
-        };
-        // Nothing is on the stack at the first prefix.
-        assert_eq!(validate(0), Err(BytecodeValidationError::StackUnderflow(4)));
-        // `RETURN_VALUE` has not popped its operand at its prefix.
-        assert_eq!(validate(2), Ok(()));
-        assert_eq!(validate(3), Err(BytecodeValidationError::StackUnderflow(4)));
-    }
-
-    #[test]
-    fn messages_use_byte_offsets() {
-        assert_eq!(
-            BytecodeValidationError::StackUnderflow(3).to_string(),
-            "stack underflow at offset 6"
-        );
-    }
-}
+mod tests;

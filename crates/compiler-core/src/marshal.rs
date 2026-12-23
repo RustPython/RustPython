@@ -1,5 +1,5 @@
 use crate::{OneIndexed, SourceLocation, bytecode::*};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::convert::Infallible;
 use num_complex::Complex64;
 use rustpython_bigint::{BigInt, Sign};
@@ -1659,7 +1659,12 @@ pub struct LocalsPlusResult<S> {
     pub deref_map: Vec<u32>,
 }
 
-pub fn split_localplus<S: Clone>(
+/// Split `co_localsplusnames` into the names of locals, cells and free
+/// variables according to `co_localspluskinds`.
+///
+/// Fails if joining the parts again, which drops the cells that are locals
+/// too, would not give one name for each entry.
+pub fn split_localplus<S: Clone + Ord>(
     names: &[S],
     kinds: &[u8],
     arg_count: u32,
@@ -1701,6 +1706,15 @@ pub fn split_localplus<S: Clone>(
                 arg_cell_positions.push((cell_idx, i));
             }
         }
+    }
+
+    let joined_len = {
+        let locals = varnames.iter().collect::<BTreeSet<_>>();
+        let cells = cellvars.iter().filter(|name| !locals.contains(name));
+        varnames.len() + cells.count() + freevars.len()
+    };
+    if joined_len != names.len() {
+        return Err(MarshalError::InvalidBytecode);
     }
 
     let total_args = {
@@ -2196,5 +2210,36 @@ mod tests {
             Ok(_) => panic!("nested COPY 100 must fail verification"),
         };
         assert!(matches!(err, MarshalError::CodeVerify(_)), "{err:?}");
+    }
+
+    #[test]
+    fn split_localplus_needs_a_name_for_each_entry() {
+        use crate::bytecode::{CO_FAST_CELL, CO_FAST_FREE, CO_FAST_LOCAL};
+        const LOCAL_CELL: u8 = CO_FAST_LOCAL | CO_FAST_CELL;
+
+        let split = |entries: &[(&'static str, u8)]| {
+            let (names, kinds): (Vec<_>, Vec<_>) = entries.iter().copied().unzip();
+            split_localplus(&names, &kinds, 0, 0, CodeFlags::empty()).is_ok()
+        };
+
+        assert!(split(&[
+            ("a", CO_FAST_LOCAL),
+            ("b", LOCAL_CELL),
+            ("c", CO_FAST_CELL),
+            ("d", CO_FAST_FREE),
+        ]));
+        // Names may repeat where the entries stay apart.
+        assert!(split(&[("a", CO_FAST_LOCAL), ("a", CO_FAST_LOCAL)]));
+        assert!(split(&[("a", CO_FAST_CELL), ("a", CO_FAST_CELL)]));
+        assert!(split(&[("a", CO_FAST_CELL), ("a", CO_FAST_FREE)]));
+        assert!(split(&[("a", CO_FAST_LOCAL), ("a", CO_FAST_FREE)]));
+        assert!(split(&[("a", CO_FAST_LOCAL), ("a", LOCAL_CELL)]));
+
+        // The cell would be merged into the local.
+        assert!(!split(&[("a", CO_FAST_LOCAL), ("a", CO_FAST_CELL)]));
+        assert!(!split(&[("a", LOCAL_CELL), ("a", CO_FAST_CELL)]));
+        // An entry that is not of exactly one kind.
+        assert!(!split(&[("a", 0)]));
+        assert!(!split(&[("a", CO_FAST_LOCAL | CO_FAST_FREE)]));
     }
 }

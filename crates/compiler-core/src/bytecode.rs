@@ -579,8 +579,8 @@ impl<C: Constant> Deref for CodeObject<C> {
     }
 }
 
-/// A [`CodeObject`] that has not yet been checked for stack-depth and
-/// jump-target safety. All fields may hold any value.
+/// A [`CodeObject`] that has not yet been verified. All fields may hold any
+/// value.
 ///
 /// A [`CodeObject`] is obtained only through [`Self::verify`] or the unsafe
 /// [`Self::unchecked_verified`].
@@ -1591,13 +1591,14 @@ impl<C: Constant> CodeObject<C> {
 }
 
 impl<C: Constant> UnverifiedCodeObject<C> {
-    /// Check stack depths and jump targets, then return a [`CodeObject`].
+    /// Prove what the interpreter assumes about the bytecode without checking
+    /// it, then return a [`CodeObject`].
+    ///
+    /// This covers stack depths, NULL and typed operands, borrowed references,
+    /// indices, jump targets, exception handlers and the frame layout. There
+    /// must be one location for each instruction.
     pub fn verify(self) -> Result<CodeObject<C>, BytecodeValidationError> {
-        validate::validate_stack_bounds(
-            &self.instructions,
-            &self.exceptiontable,
-            self.max_stackdepth,
-        )?;
+        validate::verify(&self)?;
         Ok(CodeObject(self))
     }
 

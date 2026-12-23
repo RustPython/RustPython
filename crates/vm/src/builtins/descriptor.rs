@@ -1663,7 +1663,7 @@ fn vectorcall_method_descriptor(
         return Err(method_descr_no_keywords_error(zelf, vm));
     }
     let receiver = args.remove(0);
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
     (zelf.method.func)(
         vm,
         Some(&receiver),
@@ -1698,7 +1698,7 @@ fn vectorcall_wrapper(
             obj.class().name()
         )));
     }
-    let rest = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames);
+    let rest = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
     zelf.wrapped.call(obj, rest, vm)
 }
 

@@ -228,3 +228,96 @@ else:
     );
     run_snippet(&interpreter, &source);
 }
+
+#[test]
+fn unproved_operands_are_rejected() {
+    let interpreter = Interpreter::without_stdlib(Default::default());
+    let source = format!(
+        r#"
+def f(x):
+    return x
+
+def reject(*instrs):
+    raw = bytes(byte for instr in instrs for byte in instr)
+    try:
+        f.__code__.replace(co_code=raw, co_stacksize=8, co_consts=(1,))
+    except ValueError:
+        return
+    raise AssertionError("accepted %r" % (instrs,))
+
+ONE = ({load_const}, 0)
+END = ({ret}, 0)
+
+# NULL operand
+reject(({push_null}, 0), END)
+# A list, set or dict that is not proved to be one
+reject(ONE, ONE, ({list_append}, 1), END)
+reject(ONE, ONE, ({set_update}, 1), END)
+reject(ONE, ONE, ONE, ({map_add}, 1), END)
+# A local released while the stack borrows from it
+reject(({load_borrow}, 0), ONE, ({store}, 0), END)
+# Indices out of range
+reject(({load_const}, 1), END)
+reject(({load_fast}, 1), END)
+# A plain function cannot yield
+reject(ONE, ({yield_value}, 0), END)
+"#,
+        load_const = Opcode::LoadConst.as_u8(),
+        ret = Opcode::ReturnValue.as_u8(),
+        push_null = Opcode::PushNull.as_u8(),
+        list_append = Opcode::ListAppend.as_u8(),
+        set_update = Opcode::SetUpdate.as_u8(),
+        map_add = Opcode::MapAdd.as_u8(),
+        load_borrow = Opcode::LoadFastBorrow.as_u8(),
+        load_fast = Opcode::LoadFast.as_u8(),
+        store = Opcode::StoreFast.as_u8(),
+        yield_value = Opcode::YieldValue.as_u8(),
+    );
+    run_snippet(&interpreter, &source);
+}
+
+#[test]
+fn unexpected_operand_types_raise() {
+    let interpreter = Interpreter::without_stdlib(Default::default());
+    let source = format!(
+        r#"
+def f(x):
+    return x
+
+def fail(*instrs):
+    raw = bytes(byte for instr in instrs for byte in instr)
+    code = f.__code__.replace(co_code=raw, co_stacksize=8, co_consts=(1, (1,)))
+    try:
+        type(f)(code, globals())(2)
+    except SystemError:
+        return
+    raise AssertionError("no SystemError for %r" % (instrs,))
+
+ONE = ({load_const}, 0)
+TUPLE = ({load_const}, 1)
+NULL = ({push_null}, 0)
+END = ({ret}, 0)
+
+fail(ONE, ({make_function}, 0), END)
+fail(ONE, ({build_string}, 1), END)
+fail(ONE, ONE, ({dict_update}, 1), END)
+fail(ONE, ONE, ({format_with_spec}, 0), END)
+fail(ONE, ONE, ONE, ({match_class}, 0), END)
+fail(({load_deref}, 0), END)
+fail(ONE, NULL, ONE, ({call_kw}, 0), *[({cache}, 0)] * 3, END)
+fail(ONE, NULL, TUPLE, ({call_kw}, 0), *[({cache}, 0)] * 3, END)
+"#,
+        load_const = Opcode::LoadConst.as_u8(),
+        push_null = Opcode::PushNull.as_u8(),
+        ret = Opcode::ReturnValue.as_u8(),
+        make_function = Opcode::MakeFunction.as_u8(),
+        build_string = Opcode::BuildString.as_u8(),
+        dict_update = Opcode::DictUpdate.as_u8(),
+        format_with_spec = Opcode::FormatWithSpec.as_u8(),
+        match_class = Opcode::MatchClass.as_u8(),
+        load_deref = Opcode::LoadDeref.as_u8(),
+        call_kw = Opcode::CallKw.as_u8(),
+        cache = Opcode::Cache.as_u8(),
+    );
+    run_snippet(&interpreter, &source);
+}

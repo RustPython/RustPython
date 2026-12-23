@@ -28,6 +28,32 @@ def _reject(co_code, match=None, **changes):
     raise AssertionError("expected ValueError")
 
 
+def _code(*instrs):
+    """Assemble opcode names and (name, arg) pairs, with inline caches."""
+    units = b""
+    for instr in instrs:
+        opname, arg = instr if isinstance(instr, tuple) else (instr, 0)
+        units += _instr(opname, arg) + _caches(opname)
+    return units
+
+
+def _run(*instrs, **changes):
+    """Run bytecode that is accepted although it cannot work."""
+    code = f.__code__.replace(co_code=_code(*instrs), **changes)
+    return types.FunctionType(code, globals())()
+
+
+def _system_error(*instrs, match="invalid bytecode", **changes):
+    changes.setdefault("co_stacksize", 10)
+    changes.setdefault("co_consts", (1, "a"))
+    try:
+        _run(*instrs, **changes)
+    except SystemError as exc:
+        assert match in str(exc), exc
+        return
+    raise AssertionError("expected SystemError")
+
+
 # Only RustPython verifies bytecode when a code object is created
 if sys.implementation.name == "rustpython":
     # Issue #10014: COPY 100 on an empty stack
@@ -63,6 +89,117 @@ if sys.implementation.name == "rustpython":
         co_exceptiontable=bytes([0x81, 0x43, *[0x7F] * 4, 0x3F, 0, 0])
         + bytes([0x80, 1, 0x41, 0x23, 0]),
     )
+
+    ONE = ("LOAD_CONST", 0)
+    STR = ("LOAD_CONST", 1)
+    END = "RETURN_VALUE"
+    ROOM = {"co_stacksize": 10, "co_consts": (1, "a")}
+    LOCALS = {**ROOM, "co_varnames": ("x", "y"), "co_nlocals": 2}
+
+    # Operands that may be NULL
+    _reject(_code("PUSH_NULL", END), match="operand may be NULL at offset 2", **ROOM)
+    _reject(_code("PUSH_NULL", ("BUILD_LIST", 1), END), match="NULL", **ROOM)
+    _reject(_code("PUSH_NULL", ONE, ONE, ("CALL", 1), END), match="NULL", **ROOM)
+    _reject(_code(ONE, ("STORE_FAST_LOAD_FAST", 0x01), END), match="NULL", **LOCALS)
+    _reject(_code(("LOAD_FAST_AND_CLEAR", 0), END), match="NULL", **LOCALS)
+
+    # Collections that are updated without a type check
+    for opname, operands in (
+        ("LIST_APPEND", 1),
+        ("LIST_EXTEND", 1),
+        ("SET_UPDATE", 1),
+        ("MAP_ADD", 2),
+    ):
+        _reject(
+            _code(ONE, *[ONE] * operands, (opname, 1), END),
+            match="operand type cannot be proved",
+            **ROOM,
+        )
+    _reject(
+        _code(ONE, "PUSH_NULL", ONE, ONE, ONE, ("DICT_MERGE", 1), END),
+        match="operand type cannot be proved",
+        **ROOM,
+    )
+    _reject(
+        _code(ONE, ONE, ("SET_FUNCTION_ATTRIBUTE", 1), END),
+        match="operand type cannot be proved",
+        **ROOM,
+    )
+
+    # Locals that a stack entry borrows from
+    STORE = (ONE, ("STORE_FAST", 0))
+    BORROW = ("LOAD_FAST_BORROW", 0)
+    for release in (STORE, [("DELETE_FAST", 0)], [("MAKE_CELL", 0)]):
+        _reject(
+            _code(*STORE, BORROW, *release, END),
+            match="released while borrowed",
+            **LOCALS,
+        )
+
+    # Indices and counts
+    _reject(_code(("LOAD_CONST", 2), END), match="constant index", **ROOM)
+    _reject(_code(("LOAD_NAME", 0), END), match="name index", **ROOM)
+    _reject(_code(("LOAD_FAST", 2), END), match="local variable index", **LOCALS)
+    _reject(_code(("LOAD_DEREF", 2), END), match="local variable index", **LOCALS)
+    _reject(_code(("COPY_FREE_VARS", 1), ONE, END), match="free variable", **ROOM)
+    _reject(_code(ONE, END), match="co_varnames", **{**LOCALS, "co_argcount": 3})
+    _reject(_code(ONE, END), match="too many", **{**ROOM, "co_stacksize": 1 << 28})
+
+    # A frame that is not a generator cannot yield
+    _reject(_code(ONE, ("YIELD_VALUE", 0), END), match="yield", **ROOM)
+
+    # An inline cache that holds an instruction
+    _reject(
+        _instr("LOAD_CONST") + _instr("TO_BOOL") + _instr("NOP") * 3 + _instr(END),
+        match="inline cache",
+        **ROOM,
+    )
+
+    # Operand types that are known only at run time
+    _system_error(ONE, ("BUILD_STRING", 1), END)
+    _system_error(ONE, ONE, ONE, ("DICT_UPDATE", 1), END)
+    _system_error(ONE, ONE, "FORMAT_WITH_SPEC", END)
+    _system_error(ONE, ONE, ("END_ASYNC_FOR", 3), ONE, END)
+    _system_error(ONE, ONE, ONE, ("MATCH_CLASS", 0), END)
+    _system_error(("BUILD_MAP", 0), ONE, "MATCH_KEYS", END)
+    _system_error(ONE, "MAKE_FUNCTION", END)
+    _system_error(STR, "PUSH_NULL", ONE, ("CALL_KW", 0), END)
+    _system_error(
+        STR,
+        "PUSH_NULL",
+        ("LOAD_CONST", 2),
+        ("CALL_KW", 0),
+        END,
+        co_consts=(1, "a", ("b",)),
+    )
+    # Keyword names that are not strings
+    for func in (dict, lambda **kwargs: kwargs):
+        _system_error(
+            ("LOAD_CONST", 0),
+            "PUSH_NULL",
+            ("LOAD_CONST", 0),
+            ("LOAD_CONST", 1),
+            ("CALL_KW", 1),
+            END,
+            match="keyword names",
+            co_consts=(func, (1,)),
+        )
+    for instrs in (
+        [("LOAD_DEREF", 0), END],
+        [ONE, ("STORE_DEREF", 0), ONE, END],
+        [("DELETE_DEREF", 0), ONE, END],
+        [("BUILD_MAP", 0), ("LOAD_FROM_DICT_OR_DEREF", 0), END],
+    ):
+        # The local is unbound, then it holds something other than a cell
+        _system_error(*instrs, **LOCALS)
+        _system_error(ONE, ("STORE_FAST", 0), *instrs, **LOCALS)
+
+    # A function may get more defaults than it has parameters
+    def three_defaults(x):
+        return x
+
+    three_defaults.__defaults__ = (1, 2, 3)
+    assert three_defaults() == 3
 
 # Unchanged replace still works
 g = types.FunctionType(f.__code__.replace(), f.__globals__)
