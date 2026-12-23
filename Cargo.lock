@@ -5408,8 +5408,7 @@ checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 [[package]]
 name = "xz"
 version = "0.4.6-rc.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7af8851c229f574c5e4f4e9b6d90ca06c43974a563f7f42de4b88d651bf8f19c"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
 dependencies = [
  "xz-core",
 ]
@@ -5417,8 +5416,7 @@ dependencies = [
 [[package]]
 name = "xz-core"
 version = "0.1.0-rc.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef4d12cf9c122b2523cce22d6ab3083f4eb56d1221e5d30ddcc70fbaac553589"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
 dependencies = [
  "libc",
  "memchr",
@@ -5428,8 +5426,7 @@ dependencies = [
 [[package]]
 name = "xz-sys"
 version = "0.4.6-rc.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "114e3a14e5bb2d46513305741650595041b7e7e1677aa5c9715a09b7a8da08fd"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
 dependencies = [
  "libc",
  "xz-core",
