@@ -2194,7 +2194,10 @@ impl CTypeLayout {
                 let element = element.to_ffi_type()?;
                 // SAFETY: `element` owns a live `ffi_type`.
                 let align = unsafe { (*element.as_raw_ptr()).alignment };
-                let elements = core::iter::repeat_n(element, *length);
+                // Each level of nested arrays copies its elements, so leave out
+                // those that take no space.
+                let length = if *size == 0 { 0 } else { *length };
+                let elements = core::iter::repeat_n(element, length);
                 Ok(ffi_aggregate_type(elements, *size, align.into()))
             }
             Self::Opaque { size } => Ok(ffi_byte_struct(*size)),
@@ -4051,7 +4054,12 @@ mod tests {
             check::<U<f64, f32>>(union(vec![simple('d'), simple('f')], 8, 8));
             // Empty arrays take no space, however deep they are nested.
             let empty = (0..16).fold(array(simple('c'), 0), |element, _| array(element, 16));
-            check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty], 8, 8));
+            check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty.clone()], 8, 8));
+            assert!(
+                union(vec![simple('g'), empty], 16, 16)
+                    .to_ffi_type()
+                    .is_ok()
+            );
             // The union starts in the middle of a register.
             check::<S<i32, U<[f32; 2], i32>>>(structure(
                 vec![
