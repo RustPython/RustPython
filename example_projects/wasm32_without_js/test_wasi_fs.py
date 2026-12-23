@@ -155,6 +155,70 @@ assert errno.EAGAIN == errno.EWOULDBLOCK
                 dirs=[(directory, "/")],
             )
 
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "lent file").touch()
+            self.run_snippet(
+                """
+import os
+from pathlib import Path
+
+for path in ('lent file', b'lent file', Path('lent file')):
+    assert os.access(path, os.F_OK)
+    assert os.access(path, os.R_OK)
+assert not os.access('missing', os.F_OK)
+assert not os.access('lent file', -1)
+assert not os.access('lent file', os.F_OK, dir_fd=-1)
+assert os.access('lent file', os.F_OK, effective_ids=True)
+assert not os.access('lent file', os.F_OK, follow_symlinks=False)
+assert os.access in os.supports_dir_fd
+assert os.access in os.supports_effective_ids
+assert os.access in os.supports_follow_symlinks
+
+fd = os.open('.', os.O_RDONLY)
+try:
+    assert os.access('lent file', os.F_OK, dir_fd=fd)
+
+    calls = []
+
+    class Index:
+        def __index__(self):
+            calls.append('dir_fd')
+            return fd
+
+    class Flag:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+
+        def __bool__(self):
+            calls.append(self.name)
+            return self.value
+
+    effective_ids = Flag('effective_ids', False)
+    follow_symlinks = Flag('follow_symlinks', True)
+    assert os.access('lent file', os.F_OK, dir_fd=Index(),
+                     effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+    assert calls == ['dir_fd', 'effective_ids', 'follow_symlinks'], calls
+
+    calls.clear()
+    try:
+        os.access('lent file', os.F_OK, dir_fd=object(),
+                  effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('invalid dir_fd accepted')
+    assert calls == [], calls
+finally:
+    os.close(fd)
+""",
+                dirs=[(directory, "/")],
+            )
+
     def test_read_write_seek_truncate_and_buffering(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lent file"
