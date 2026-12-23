@@ -55,6 +55,22 @@ def read_blocklist(path, names):
     return blocked
 
 
+def check_required_suites(path, names, blocked):
+    required = {
+        entry
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if (entry := line.partition("#")[0].strip())
+    }
+    if not required:
+        raise ValueError("empty WASI baseline")
+    missing = required.difference(names)
+    if missing:
+        raise ValueError(f"missing WASI baseline suites: {', '.join(sorted(missing))}")
+    excluded = required.intersection(blocked)
+    if excluded:
+        raise ValueError(f"blocked WASI baseline suites: {', '.join(sorted(excluded))}")
+
+
 def run_suite(name, root, timeout):
     with tempfile.TemporaryDirectory(dir=root) as work:
         try:
@@ -113,6 +129,7 @@ def main():
 
     names = discover()
     blocked = read_blocklist(args.blocklist, set(names))
+    check_required_suites(ROOT / "extra_tests/wasi_lib_required.txt", names, blocked)
     for name, reason in sorted(blocked.items()):
         print(f"Blocked {name}: {reason}")
     selected = [name for name in names if name not in blocked]

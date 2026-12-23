@@ -49,6 +49,35 @@ def test_blocklist_is_exact(tmp_path):
     }
 
 
+def write_required_suites(root, suites):
+    (root / "extra_tests").mkdir()
+    (root / "extra_tests/wasi_lib_required.txt").write_text(
+        "# Retained suites\n" + suites, encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    ("names", "blocked", "message"),
+    [
+        ({"test_old", "test_new"}, {}, None),
+        ({"test_new"}, {}, "missing WASI baseline suites: test_old"),
+        (
+            {"test_old"},
+            {"test_old": "unsupported"},
+            "blocked WASI baseline suites: test_old",
+        ),
+    ],
+)
+def test_discovery_keeps_required_baseline(tmp_path, names, blocked, message):
+    write_required_suites(tmp_path, "test_old\n")
+    path = tmp_path / "extra_tests/wasi_lib_required.txt"
+    if message:
+        with pytest.raises(ValueError, match=message):
+            runner.check_required_suites(path, names, blocked)
+    else:
+        runner.check_required_suites(path, names, blocked)
+
+
 def test_dotted_blocklist_uses_full_name(tmp_path):
     blocklist = tmp_path / "blocklist.txt"
     blocklist.write_text(
@@ -171,6 +200,7 @@ def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
     blocklist = tmp_path / "blocklist.txt"
     blocklist.write_text("test_blocked # known hang\n", encoding="utf-8")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
+    write_required_suites(tmp_path, "test_new\n")
     monkeypatch.setattr(sys, "argv", ["runner", "--blocklist", str(blocklist)])
     monkeypatch.setattr(
         runner,
@@ -203,6 +233,7 @@ def test_parallel_timeout_is_retried_after_other_suites(
     blocklist = tmp_path / "blocklist.txt"
     blocklist.write_text("", encoding="utf-8")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
+    write_required_suites(tmp_path, "test_normal\n")
     monkeypatch.setattr(
         sys, "argv", ["runner", "--blocklist", str(blocklist), "--jobs", "2"]
     )

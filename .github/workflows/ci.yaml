@@ -100,6 +100,7 @@ jobs:
             ':extra_tests/run_wasi_lib_tests.py' \
             ':extra_tests/test_wasi_lib_selection.py' \
             ':extra_tests/wasi_lib_exclude.txt' \
+            ':extra_tests/wasi_lib_required.txt' \
             ':extra_tests/wasi_regrtest_report.py' \
           ; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
