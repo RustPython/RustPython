@@ -1,11 +1,13 @@
 """Discover Lib/test suites in the WASI guest and run them in isolation."""
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,10 +24,52 @@ SUITE_NAME = re.compile(r"(?:test\.)?test_[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
 TEST_TOTALS = re.compile(r"^Total tests: run=[0-9,]+(?:\s|$)", re.M)
 
 
-def discover():
+def isolated_command(sources, work, *arguments):
+    # Only the suite's work directory is writable. The host launches the
+    # module and the guest receives neither the checkout nor other work dirs.
+    return [
+        "wasmer",
+        "run",
+        "--volume",
+        str(sources),
+        "--volume",
+        str(work),
+        "--env",
+        f"PWD={work}",
+        "--env",
+        f"RUSTPYTHONPATH={sources / 'Lib'}",
+        str(ROOT / "target/wasm32-wasip1/wasm-release/rustpython.wasm"),
+        "--",
+        "-X",
+        "frozen_modules=off",
+        *arguments,
+    ]
+
+
+def require_readonly_sources(sources):
+    if not os.statvfs(sources).f_flag & os.ST_RDONLY:
+        raise ValueError("WASI suite sources must be on a read-only mount")
+    if (
+        not (sources / "Lib/test").is_dir()
+        or not (sources / "wasi_regrtest_report.py").is_file()
+    ):
+        raise ValueError("WASI source snapshot is incomplete")
+
+
+def discover(sources=None):
+    if sources is None:
+        return discover_with([*REGRTEST, "--list-tests"])
+    with tempfile.TemporaryDirectory(prefix="wasi-discovery-") as work:
+        return discover_with(
+            isolated_command(sources, work, "-m", "test", "-u", "none", "--list-tests"),
+            cwd=work,
+        )
+
+
+def discover_with(command, cwd=None):
     result = subprocess.run(
-        [*REGRTEST, "--list-tests"],
-        cwd=ROOT,
+        command,
+        cwd=ROOT if cwd is None else cwd,
         check=True,
         stdout=subprocess.PIPE,
         text=True,
@@ -71,12 +115,31 @@ def check_required_suites(path, names, blocked):
         raise ValueError(f"blocked WASI baseline suites: {', '.join(sorted(excluded))}")
 
 
-def run_suite(name, root, timeout):
+def run_suite(name, root, timeout, *, sources=None, fixture=None):
     with tempfile.TemporaryDirectory(dir=root) as work:
+        extra_args = []
+        if fixture is not None:
+            filename = Path(work) / f"{name}.py"
+            filename.write_text(fixture, encoding="utf-8")
+            extra_args.extend(["--testdir", work])
+        if sources is None:
+            command = [*RUN_REGRTEST, *extra_args, "--tempdir", work, name]
+        else:
+            command = isolated_command(
+                sources,
+                work,
+                str(sources / "wasi_regrtest_report.py"),
+                "-u",
+                "none",
+                *extra_args,
+                "--tempdir",
+                work,
+                name,
+            )
         try:
             result = subprocess.run(
-                [*RUN_REGRTEST, "--tempdir", work, name],
-                cwd=ROOT,
+                command,
+                cwd=ROOT if sources is None else work,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",
@@ -121,13 +184,22 @@ def main():
         type=Path,
         default=ROOT / "extra_tests/wasi_lib_exclude.txt",
     )
+    parser.add_argument("--readonly-sources", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=120, help="seconds per suite")
     args = parser.parse_args()
     if args.jobs < 1 or args.timeout < 1:
         parser.error("--jobs and --timeout must be positive")
 
-    names = discover()
+    sources = args.readonly_sources
+    run = run_suite
+    if sources is None:
+        names = discover()
+    else:
+        sources = sources.resolve(strict=True)
+        require_readonly_sources(sources)
+        names = discover(sources)
+        run = partial(run_suite, sources=sources)
     blocked = read_blocklist(args.blocklist, set(names))
     check_required_suites(ROOT / "extra_tests/wasi_lib_required.txt", names, blocked)
     for name, reason in sorted(blocked.items()):
@@ -160,20 +232,21 @@ def main():
         else:
             failures.append((name, state))
 
-    # Wasmer mounts the checkout, so suite work directories must be in it.
-    # These directories separate test state, not privileges; only use trusted tests.
-    with tempfile.TemporaryDirectory(dir=ROOT, prefix=".wasi-test-") as work:
+    # The local legacy launcher only sees the checkout. CI mounts the
+    # read-only source snapshot and each attempt's own temporary directory.
+    with tempfile.TemporaryDirectory(
+        dir=ROOT if sources is None else None, prefix=".wasi-test-"
+    ) as work:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
-                pool.submit(run_suite, name, work, args.timeout): name
-                for name in selected
+                pool.submit(run, name, work, args.timeout): name for name in selected
             }
             for future in as_completed(futures):
                 report(futures[future], *future.result())
         # Distinguish slow work on a loaded host from a reproducible hang.
         # Do not retry failed tests or traps.
         for name in sorted(timeouts):
-            state, output = run_suite(name, work, 2 * args.timeout)
+            state, output = run(name, work, 2 * args.timeout)
             if state == "no tests ran":
                 state = "timeout (retry ran no tests)"
             report(name, state, output, retry=True)

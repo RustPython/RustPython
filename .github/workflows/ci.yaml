@@ -1218,18 +1218,29 @@ jobs:
         run: python -m pip install -r extra_tests/requirements.txt
 
       - name: run snippets
-        if: env.RUN_WASM_WASI == 'true'
+        if: needs.determine_changes.outputs.rust_code == 'true' || github.ref == 'refs/heads/main'
         working-directory: extra_tests
         env:
           RUSTPYTHON: ${{ github.workspace }}/extra_tests/rustpython_wasi.sh
           RUSTPYTHON_SNIPPET_EXCLUDE: ${{ env.WASM_WASI_SNIPPET_EXCLUDE }}
         run: pytest -v test_snippets.py -k test_rustpython_
-      - name: test WASI suite selection
-        if: env.RUN_WASM_WASI == 'true'
-        run: pytest -q extra_tests/test_wasi_lib_selection.py
       - name: run cpython unittest
         if: env.RUN_WASM_WASI == 'true'
-        run: python extra_tests/run_wasi_lib_tests.py --jobs 4
+        run: |
+          sources=$(mktemp -d)
+          cleanup() {
+            if mountpoint -q -- "$sources"; then
+              sudo umount -- "$sources" || return
+            fi
+            rm -rf -- "$sources"
+          }
+          trap cleanup EXIT
+          cp -a -- Lib "$sources/"
+          cp -- extra_tests/wasi_regrtest_report.py "$sources/"
+          sudo mount --bind "$sources" "$sources"
+          sudo mount -o remount,bind,ro "$sources"
+          WASI_READONLY_TEST_SOURCES="$sources" pytest -q extra_tests/test_wasi_lib_selection.py
+          python extra_tests/run_wasi_lib_tests.py --jobs 4 --readonly-sources "$sources"
 
   cargo_doc:
     needs:

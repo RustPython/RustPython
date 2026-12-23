@@ -1,7 +1,7 @@
+import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -182,15 +182,15 @@ def test_real_subprocess_result(tmp_path, script, timeout, expected):
     ],
 )
 def test_actual_regrtest_execution_report(source, expected):
-    with tempfile.TemporaryDirectory(dir=runner.ROOT) as root:
-        Path(root, "test_outcomes.py").write_text(
-            "import atexit\nimport unittest\n"
-            "atexit.register(print, 'shutdown output')\n" + source,
-            encoding="utf-8",
-        )
-        regrtest = [*runner.RUN_REGRTEST, "--testdir", root]
-        with patch.object(runner, "RUN_REGRTEST", regrtest):
-            state, output = runner.run_suite("test_outcomes", root, 60)
+    sources = os.environ.get("WASI_READONLY_TEST_SOURCES")
+    state, output = runner.run_suite(
+        "test_outcomes",
+        None if sources else runner.ROOT,
+        60,
+        sources=Path(sources) if sources else None,
+        fixture="import atexit\nimport unittest\n"
+        "atexit.register(print, 'shutdown output')\n" + source,
+    )
     assert "Total tests: run=1 skipped=1" in runner.ANSI_COLOR.sub("", output)
     assert output.index("WASI_LIB_TEST_EXECUTED=") < output.index("shutdown output")
     assert state == expected
@@ -257,3 +257,18 @@ def test_parallel_timeout_is_retried_after_other_suites(
         assert "timeout (retry ran no tests): test_slow" in output
     else:
         assert "Serial timeout retries: 1/1 passed" in output
+
+
+def test_isolated_command_mounts_only_sources_and_own_scratch(tmp_path):
+    sources = tmp_path / "sources"
+    work = tmp_path / "work"
+    command = runner.isolated_command(sources, work, "-m", "test")
+    mounts = [command[i + 1] for i, value in enumerate(command) if value == "--volume"]
+    assert mounts == [str(sources), str(work)]
+    assert f"PWD={work}" in command
+    assert f"RUSTPYTHONPATH={sources / 'Lib'}" in command
+
+
+def test_isolated_runner_rejects_writable_sources(tmp_path):
+    with pytest.raises(ValueError, match="read-only mount"):
+        runner.require_readonly_sources(tmp_path)
