@@ -569,11 +569,9 @@ pub fn abort() -> ! {
     unsafe { abort() }
 }
 
-/// Read `size` cryptographically random bytes from the OS.
-pub fn urandom(size: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; size];
-    getrandom::fill(&mut buf).map_err(io::Error::from)?;
-    Ok(buf)
+/// Fill `buf` with cryptographically random bytes from the OS.
+pub fn urandom(buf: &mut [u8]) -> io::Result<()> {
+    getrandom::fill(buf).map_err(io::Error::from)
 }
 
 #[cfg(any(unix, windows, target_os = "wasi"))]

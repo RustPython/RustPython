@@ -1847,7 +1847,9 @@ pub(super) mod _os {
         if size < 0 {
             return Err(vm.new_value_error("negative argument not allowed"));
         }
-        crate::host_env::os::urandom(size as usize).map_err(|e| e.into_pyexception(vm))
+        let mut buf = vm.new_zeroed_bytes(size as usize)?;
+        crate::host_env::os::urandom(&mut buf).map_err(|e| e.into_pyexception(vm))?;
+        Ok(buf)
     }
 
     #[pyfunction]

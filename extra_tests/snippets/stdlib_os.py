@@ -1365,3 +1365,8 @@ def test_scandir_warning_preserves_source():
 
 
 test_scandir_warning_preserves_source()
+
+# A size that cannot be allocated raises instead of aborting the process.
+if sys.maxsize >= 2**62:
+    with assert_raises(MemoryError):
+        os.urandom(2**62)
