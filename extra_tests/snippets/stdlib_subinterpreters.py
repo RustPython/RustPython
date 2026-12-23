@@ -1018,6 +1018,46 @@ finally:
     _interpreters.destroy(interp)
 
 
+# Once that interpreter is gone, nobody does: its code must not run in another one.
+reader, writer = os.pipe()
+try:
+    channel = _interpchannels.create(1)
+    interp = _interpreters.create()
+    try:
+        res = _interpreters.exec(
+            interp,
+            f"""
+import _interpchannels
+import os
+
+class Exporter:
+    def __buffer__(self, flags):
+        return memoryview(b"data")
+
+    def __release_buffer__(self, view, write=os.write):
+        write({writer}, b"released")
+
+    def __del__(self, write=os.write):
+        write({writer}, b"deleted")
+
+_interpchannels.send_buffer({int(channel)}, Exporter(), blocking=False)
+""",
+        )
+        assert res is None, res
+        view, _ = _interpchannels.recv(channel)
+        assert bytes(view) == b"data"
+    finally:
+        _interpreters.destroy(interp)
+    del view
+    os.write(writer, b".")
+    data = os.read(reader, 100)
+    assert data == b".", data
+    _interpchannels.destroy(channel)
+finally:
+    os.close(reader)
+    os.close(writer)
+
+
 # A finalizer that runs when `sys` is cleared can still use every codec function.
 reader, writer = os.pipe()
 try:

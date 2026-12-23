@@ -1402,9 +1402,9 @@ pub struct GcInterpreterState {
     #[cfg(feature = "threading")]
     scheduled: AtomicU8,
     /// Buffers of this interpreter's objects that another interpreter is done
-    /// with, for [`RELEASE`].
+    /// with, for [`RELEASE`]. `None` once it no longer releases any.
     #[cfg(feature = "threading")]
-    releases: PyMutex<Vec<PyBuffer>>,
+    releases: PyMutex<Option<Vec<PyBuffer>>>,
     /// Debug flags
     debug: AtomicU32,
     /// Uncollectable objects saved by this interpreter's collections, drained
@@ -1441,7 +1441,7 @@ impl GcInterpreterState {
             #[cfg(feature = "threading")]
             scheduled: AtomicU8::new(0),
             #[cfg(feature = "threading")]
-            releases: PyMutex::new(Vec::new()),
+            releases: PyMutex::new(Some(Vec::new())),
             debug: AtomicU32::new(0),
             garbage: PyMutex::new(Vec::new()),
             py_garbage: OnceCell::new(),
@@ -1518,18 +1518,32 @@ impl GcInterpreterState {
     ///
     /// Releasing it may drop the exporter, and with it change this interpreter's
     /// objects or run their finalizers. Only its own threads may do that, since
-    /// a collection stops no others.
+    /// a collection stops no others. Give the buffer back if this interpreter
+    /// is past the point where it can do so.
     #[cfg(feature = "threading")]
-    pub(crate) fn schedule_release(&self, buffer: PyBuffer) {
-        self.releases.lock().push(buffer);
+    pub(crate) fn schedule_release(&self, buffer: PyBuffer) -> Result<(), PyBuffer> {
+        let mut releases = self.releases.lock();
+        let Some(releases) = &mut *releases else {
+            return Err(buffer);
+        };
+        releases.push(buffer);
         self.scheduled.fetch_or(RELEASE, Ordering::Release);
+        Ok(())
     }
 
     #[cfg(feature = "threading")]
     pub(crate) fn release_buffers(&self) {
         self.scheduled.fetch_and(!RELEASE, Ordering::Acquire);
         // Drop them once the lock is released, since that can run Python.
-        let buffers = core::mem::take(&mut *self.releases.lock());
+        let buffers = self.releases.lock().as_mut().map(core::mem::take);
+        drop(buffers);
+    }
+
+    /// Release the scheduled buffers and accept no more.
+    #[cfg(feature = "threading")]
+    pub(crate) fn finish_releases(&self) {
+        self.scheduled.fetch_and(!RELEASE, Ordering::Acquire);
+        let buffers = self.releases.lock().take();
         drop(buffers);
     }
 
@@ -1667,8 +1681,10 @@ impl Drop for GcInterpreterState {
     /// after this is untracked already.
     fn drop(&mut self) {
         self.garbage.get_mut().clear();
+        // Only an interpreter that was not finalized has any left. This can be
+        // running in another one, where releasing them would run their hooks.
         #[cfg(feature = "threading")]
-        self.releases.get_mut().clear();
+        core::mem::forget(self.releases.get_mut().take());
         self.py_garbage.take();
         self.py_callbacks.take();
 

@@ -199,11 +199,14 @@ impl Drop for SharedBuffer {
             let is_own = crate::vm::thread::try_with_current_vm(|vm| {
                 vm.state.interpreter_id == self.interpreter_id
             });
-            // Once the interpreter is gone, nothing else uses its objects.
-            if is_own != Some(true)
-                && let Some(state) = super::runtime::lookup_interpreter(self.interpreter_id)
-            {
-                state.gc.schedule_release(buffer);
+            if is_own != Some(true) {
+                let unreleased = match super::runtime::lookup_interpreter(self.interpreter_id) {
+                    Some(state) => state.gc.schedule_release(buffer),
+                    None => Err(buffer),
+                };
+                // The interpreter is no longer alive. Leak the buffer: releasing
+                // it here would run the exporter's hooks in this interpreter.
+                core::mem::forget(unreleased);
                 return;
             }
         }

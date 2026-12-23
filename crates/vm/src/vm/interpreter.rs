@@ -1083,7 +1083,7 @@ impl VirtualMachine {
         clear(&state.after_forkers_child);
         clear(&state.atexit_funcs);
         #[cfg(feature = "threading")]
-        state.gc.release_buffers();
+        state.gc.finish_releases();
         state.gc.clear_garbage_and_callbacks();
 
         // Last garbage collection on this interpreter. It calls no
