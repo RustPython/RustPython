@@ -2073,21 +2073,23 @@ impl CTypeLayout {
     /// integer register if any member has an integer there. libffi reads the
     /// members of a struct one after another, so it would only see the first.
     ///
-    /// `None` if the union is empty or passed in memory.
+    /// `None` if the union is empty or passed in memory, which includes a long
+    /// double without an integer in both of its eightbytes.
     #[cfg(all(target_arch = "x86_64", not(windows)))]
     fn merged_union_type(&self) -> Option<Type> {
         /// Set the flag of each byte that holds something other than a float,
-        /// and move `end` past the last byte that is not padding. Returns
-        /// whether the layout is supported.
+        /// and move `end` past the last byte that is not padding. Set
+        /// `long_double` if there is one.
         fn mark(
             layout: &CTypeLayout,
             offset: usize,
             integer: &mut [bool],
             end: &mut usize,
-        ) -> bool {
+            long_double: &mut bool,
+        ) {
             // An array type can nest any number of empty arrays.
             if layout.size() == 0 {
-                return true;
+                return;
             }
             if matches!(
                 layout,
@@ -2096,32 +2098,36 @@ impl CTypeLayout {
                 *end = (*end).max(offset + layout.size());
             }
             match layout {
-                CTypeLayout::Simple('f' | 'd') => true,
-                CTypeLayout::Simple('g') => false,
+                CTypeLayout::Simple('f' | 'd') => {}
+                CTypeLayout::Simple('g') => *long_double = true,
                 CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. } => {
                     integer
                         .iter_mut()
                         .skip(offset)
                         .take(layout.size())
                         .for_each(|byte| *byte = true);
-                    true
                 }
                 CTypeLayout::Struct { fields, .. } => {
                     let mut next = offset;
-                    fields.iter().all(|field| {
+                    for field in fields {
                         let start = next.next_multiple_of(field.align().max(1));
                         next = start + field.size();
-                        mark(field, start, integer, end)
-                    })
+                        mark(field, start, integer, end, long_double);
+                    }
                 }
                 CTypeLayout::Union { fields, .. } => {
-                    fields.iter().all(|field| mark(field, offset, integer, end))
+                    for field in fields {
+                        mark(field, offset, integer, end, long_double);
+                    }
                 }
                 CTypeLayout::Array {
                     element, length, ..
                 } => {
                     let count = (*length).min(integer.len());
-                    (0..count).all(|i| mark(element, offset + i * element.size(), integer, end))
+                    for i in 0..count {
+                        let start = offset + i * element.size();
+                        mark(element, start, integer, end, long_double);
+                    }
                 }
             }
         }
@@ -2132,7 +2138,14 @@ impl CTypeLayout {
         }
         let mut integer = [false; MAX_STRUCT_SIZE];
         let mut end = 0;
-        if !mark(self, 0, &mut integer, &mut end) || end == 0 {
+        let mut long_double = false;
+        mark(self, 0, &mut integer, &mut end, &mut long_double);
+        if end == 0 {
+            return None;
+        }
+        // A long double makes the union pass in memory unless the other members
+        // put an integer in both of its eightbytes.
+        if long_double && !integer.chunks(8).all(|eightbyte| eightbyte.contains(&true)) {
             return None;
         }
         // An eightbyte of padding takes no register, so leave it out.
@@ -4060,6 +4073,13 @@ mod tests {
                     .to_ffi_type()
                     .is_ok()
             );
+            // Integers in both eightbytes take a long double out of memory.
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union LongDoubleBytes {
+                a: [u8; 16],
+            }
+            check::<LongDoubleBytes>(union(vec![simple('g'), array(simple('B'), 16)], 16, 16));
             // The union starts in the middle of a register.
             check::<S<i32, U<[f32; 2], i32>>>(structure(
                 vec![
