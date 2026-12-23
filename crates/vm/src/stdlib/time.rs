@@ -241,10 +241,7 @@ mod decl {
         host_time::get_tz_info()
     }
 
-    /// Initialize, or reinitialize, the local timezone to the value stored in
-    /// `os.environ["TZ"]`.
     #[cfg(unix)]
-    #[cfg(not(target_os = "freebsd"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyfunction]
     fn tzset(vm: &VirtualMachine) -> PyResult<()> {
@@ -299,7 +296,6 @@ mod decl {
         (info.bias + info.standard_bias) * 60
     }
 
-    #[cfg(not(target_os = "freebsd"))]
     #[cfg(not(target_env = "msvc"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]

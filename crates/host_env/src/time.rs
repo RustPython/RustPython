@@ -22,18 +22,9 @@ pub const NS_TO_US: i64 = 1000;
 /// `_get_tzname`-style helpers) or on `wasm32` (no libc tz state).
 #[cfg(all(not(target_env = "msvc"), not(target_arch = "wasm32")))]
 pub mod tz {
+    use alloc::string::String;
+
     unsafe extern "C" {
-        #[cfg(not(target_os = "freebsd"))]
-        #[link_name = "daylight"]
-        static c_daylight: core::ffi::c_int;
-        #[link_name = "timezone"]
-        static c_timezone: core::ffi::c_long;
-        // Set by `build.rs` when `time.h` exposes `altzone` (CPython `HAVE_ALTZONE`).
-        #[cfg(has_altzone)]
-        #[link_name = "altzone"]
-        static c_altzone: core::ffi::c_long;
-        #[link_name = "tzname"]
-        static c_tzname: [*const core::ffi::c_char; 2];
         #[link_name = "tzset"]
         fn c_tzset();
     }
@@ -42,61 +33,23 @@ pub mod tz {
         unsafe { c_tzset() }
     }
 
-    #[must_use]
-    pub fn timezone() -> core::ffi::c_long {
-        unsafe { c_timezone }
-    }
-
-    /// DST offset west of UTC in seconds, matching CPython's `time.altzone`.
-    ///
-    /// Uses the C `altzone` global when available; otherwise falls back to
-    /// `timezone - 3600` (same as CPython without `HAVE_ALTZONE`).
-    #[must_use]
-    pub fn altzone() -> core::ffi::c_long {
-        #[cfg(has_altzone)]
-        {
-            unsafe { c_altzone }
-        }
-        #[cfg(not(has_altzone))]
-        {
-            timezone() - 3600
-        }
-    }
-
-    #[cfg(not(target_os = "freebsd"))]
-    #[must_use]
-    pub fn daylight() -> core::ffi::c_int {
-        unsafe { c_daylight }
-    }
-
     /// Timezone values shared by `time` module initialization and `time.tzset()`.
     #[derive(Clone, Debug)]
     pub struct TzInfo {
         pub timezone: core::ffi::c_long,
         pub altzone: core::ffi::c_long,
-        #[cfg(not(target_os = "freebsd"))]
         pub daylight: core::ffi::c_int,
         pub tzname: (String, String),
     }
 
-    /// Read the timezone values from the C globals (CPython's non-glibc path).
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    #[must_use]
-    pub fn tz_info() -> TzInfo {
-        TzInfo {
-            timezone: timezone(),
-            altzone: altzone(),
-            #[cfg(not(target_os = "freebsd"))]
-            daylight: daylight(),
-            tzname: tzname_strings(),
-        }
-    }
-
     /// Derive the timezone values from the January and July `localtime`
-    /// results, as CPython's `init_timezone()` does on glibc. glibc has no
-    /// `altzone`, and its `timezone` global cannot describe a DST shift that
-    /// is not exactly one hour (e.g. `Australia/Lord_Howe`).
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    /// results, as CPython's `init_timezone()` does where `struct tm` has
+    /// `tm_zone`. The C globals cannot describe a DST shift that is not exactly
+    /// one hour (e.g. `Australia/Lord_Howe`) where libc has no `altzone`.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "solaris", target_os = "illumos", target_os = "aix"))
+    ))]
     #[must_use]
     pub fn tz_info() -> TzInfo {
         const YEAR: super::TimeT = (365 * 24 + 6) * 3600;
@@ -104,7 +57,7 @@ pub mod tz {
         fn offset_and_name(when: super::TimeT) -> Option<(core::ffi::c_long, String)> {
             let tm = super::localtime_from_timestamp(when)?;
             let name = if tm.tm_zone.is_null() {
-                "   ".to_owned()
+                String::from("   ")
             } else {
                 unsafe { core::ffi::CStr::from_ptr(tm.tm_zone) }
                     .to_string_lossy()
@@ -114,19 +67,14 @@ pub mod tz {
         }
 
         let year_start = (super::current_time_t() / YEAR) * YEAR;
+        let (jan_zone, jan_name) =
+            offset_and_name(year_start).unwrap_or_else(|| (0, String::from("UTC")));
         // `checked_add`: with a 32-bit `time_t`, the July sample can overflow.
-        let july_start = year_start.checked_add(YEAR / 2);
-        let (Some((jan_zone, jan_name)), Some((july_zone, july_name))) = (
-            offset_and_name(year_start),
-            july_start.and_then(offset_and_name),
-        ) else {
-            return TzInfo {
-                timezone: timezone(),
-                altzone: altzone(),
-                daylight: daylight(),
-                tzname: tzname_strings(),
-            };
-        };
+        let (july_zone, july_name) = year_start
+            .checked_add(YEAR / 2)
+            .and_then(offset_and_name)
+            .unwrap_or_else(|| (jan_zone, jan_name.clone()));
+
         let daylight = core::ffi::c_int::from(jan_zone != july_zone);
         if jan_zone < july_zone {
             // DST is reversed in the southern hemisphere.
@@ -146,17 +94,46 @@ pub mod tz {
         }
     }
 
-    /// Snapshot of `tzname[0]` / `tzname[1]` as owned `String`s.
-    /// Reads the C globals once and copies the bytes out so callers don't
-    /// have to handle the raw pointers themselves.
+    /// Read the timezone values from the C globals, for the targets whose
+    /// `struct tm` has no `tm_zone`.
+    #[cfg(not(all(
+        unix,
+        not(any(target_os = "solaris", target_os = "illumos", target_os = "aix"))
+    )))]
     #[must_use]
-    pub fn tzname_strings() -> (String, String) {
+    pub fn tz_info() -> TzInfo {
+        unsafe extern "C" {
+            #[link_name = "daylight"]
+            static c_daylight: core::ffi::c_int;
+            #[link_name = "timezone"]
+            static c_timezone: core::ffi::c_long;
+            // Set by `build.rs` when `time.h` exposes `altzone` (CPython `HAVE_ALTZONE`).
+            #[cfg(has_altzone)]
+            #[link_name = "altzone"]
+            static c_altzone: core::ffi::c_long;
+            #[link_name = "tzname"]
+            static c_tzname: [*const core::ffi::c_char; 2];
+        }
+
         unsafe fn to_str(s: *const core::ffi::c_char) -> String {
             unsafe { core::ffi::CStr::from_ptr(s) }
                 .to_string_lossy()
                 .into_owned()
         }
-        unsafe { (to_str(c_tzname[0]), to_str(c_tzname[1])) }
+
+        let timezone = unsafe { c_timezone };
+        #[cfg(has_altzone)]
+        let altzone = unsafe { c_altzone };
+        // Same fallback as CPython without `HAVE_ALTZONE`.
+        #[cfg(not(has_altzone))]
+        let altzone = timezone - 3600;
+
+        TzInfo {
+            timezone,
+            altzone,
+            daylight: unsafe { c_daylight },
+            tzname: unsafe { (to_str(c_tzname[0]), to_str(c_tzname[1])) },
+        }
     }
 }
 
