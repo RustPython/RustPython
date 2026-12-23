@@ -808,3 +808,4 @@ else:
     assert str(inspect.signature(_thread.start_new_thread)) == (
         "(function, args, kwargs={}, /)"
     )
+    assert_raises(TypeError, _thread.start_new_thread, function=lambda: None, args=())
