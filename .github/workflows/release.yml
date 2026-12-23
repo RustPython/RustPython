@@ -28,8 +28,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          # The binary can need any glibc up to the version on the runner, so pin
+          # an older Ubuntu than ubuntu-latest. ubuntu-22.04 is being retired.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            glibc: "2.39"
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: windows-2025
@@ -76,6 +79,16 @@ jobs:
 
       - name: Build RustPython
         run: cargo build --release --target=${{ matrix.target }} --verbose --no-default-features --features malachite-bigint,stdlib,stdio,importlib,encodings,sqlite,host_env,ssl-rustls-aws-lc,threading,jit,doc
+
+      - name: Check required glibc version
+        if: matrix.glibc
+        run: |
+          required=$(objdump -T "target/$TARGET/release/rustpython" | grep -oP 'GLIBC_\K[0-9.]+' | sort -V | tail -n 1)
+          echo "Requires glibc $required, the baseline is $BASELINE"
+          printf '%s\n' "$required" "$BASELINE" | sort -V -C
+        env:
+          TARGET: ${{ matrix.target }}
+          BASELINE: ${{ matrix.glibc }}
 
       - name: Rename Binary
         run: cp target/${{ matrix.target }}/release/rustpython target/rustpython-release-${{ runner.os }}-${{ matrix.target }}

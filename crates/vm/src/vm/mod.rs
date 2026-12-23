@@ -2557,7 +2557,7 @@ impl VirtualMachine {
         }
     }
 
-    pub fn run_frame(&self, frame: FrameObjectRef) -> PyResult {
+    pub fn run_frame(&self, frame: &Py<FrameObject>) -> PyResult {
         // Only ordinary (datastack) call frames reach `run_frame`; generator
         // and coroutine frames are resumed through `resume_gen_frame`. A
         // datastack frame is created untracked and is tracked lazily only when
@@ -2992,7 +2992,7 @@ impl VirtualMachine {
 
     pub fn with_frame<R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.with_frame_impl::<true, R, F>(frame, f)
@@ -3003,7 +3003,7 @@ impl VirtualMachine {
     /// `previous = NULL`.
     pub(crate) fn with_generator_frame<R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.with_frame_impl::<false, R, F>(frame, f)
@@ -3011,7 +3011,7 @@ impl VirtualMachine {
 
     fn with_frame_impl<const RETAIN_BACK: bool, R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.check_recursive_call("")?;
@@ -3033,7 +3033,7 @@ impl VirtualMachine {
         });
 
         #[cfg(all(not(unix), feature = "threading"))]
-        crate::vm::thread::push_thread_frame(FramePtr(NonNull::from(&*frame)));
+        crate::vm::thread::push_thread_frame(FramePtr(NonNull::from(frame)));
         let iframe = frame.iframe() as *const crate::frame::InterpreterFrame;
         let old_chain = crate::vm::thread::set_current_frame(iframe);
         {
@@ -3055,27 +3055,29 @@ impl VirtualMachine {
             core::sync::atomic::Ordering::AcqRel,
         );
 
-        let result = self.dispatch_traced_frame(&frame, |frame| f(frame.to_owned()));
+        let result = self.dispatch_traced_frame(frame, |frame| f(frame.to_owned()));
 
         // Capture f_back before clearing previous so code holding a
         // reference to this FrameObject can walk the chain after return.
         if RETAIN_BACK && !old_chain.is_null() {
+            // `frame` is borrowed from the caller, so its own reference is
+            // the only one unless the frame escaped.
             let strong = frame.as_object().strong_count();
-            // Only set retained_back if someone else holds a reference (escaped)
-            // AND the caller already has a FrameObject. Materializing the caller
-            // here would add refcounts on its local variables, preventing timely
-            // __del__ / ResourceWarning on dealloc. If the caller hasn't been
-            // materialized, f_back will resolve via the TLS chain while the
-            // caller is still executing, or return None after it returns.
+            // Only set retained_back if someone else holds a reference (escaped).
+            // Materialize the caller so f_back is the same FrameObject
+            // sys._getframe() would return in that caller. When that caller
+            // later returns, its own escaped-frame block fills the next link.
             if strong > 1 {
-                let mut guard = frame.iframe().cold().retained_back.lock();
-                if guard.is_none() {
+                let needs_back = frame.iframe().cold().retained_back.lock().is_none();
+                if needs_back {
                     // SAFETY: old_chain remains live until this synchronous entry exits.
                     let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
-                    if let Some(prev_iframe) = unsafe { visible.as_ref() }
-                        && let Some(fo) = prev_iframe.frame_obj()
-                    {
-                        *guard = Some(fo.to_owned());
+                    if let Some(prev_iframe) = unsafe { visible.as_ref() } {
+                        let back_fo = prev_iframe.materialize(self).to_owned();
+                        let mut guard = frame.iframe().cold().retained_back.lock();
+                        if guard.is_none() {
+                            *guard = Some(back_fo);
+                        }
                     }
                 }
             }
@@ -3200,11 +3202,15 @@ impl VirtualMachine {
                 // The slots above are the last write this thread makes into
                 // the frame object, so it is now readable from anywhere.
                 fo.iframe().detach();
-                // SAFETY: old_chain belongs to this still-active thread chain.
-                let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
-                if let Some(prev_iframe) = unsafe { visible.as_ref() } {
-                    let back_fo = prev_iframe.materialize_chain(self);
-                    *fo.iframe().cold().retained_back.lock() = Some(back_fo);
+                // `temporary_refs` holds one reference; any other means the
+                // frame object outlives this frame and needs its caller.
+                if fo.as_object().strong_count() > 1 {
+                    // SAFETY: old_chain belongs to this still-active thread chain.
+                    let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
+                    if let Some(prev_iframe) = unsafe { visible.as_ref() } {
+                        let back_fo = prev_iframe.materialize(self).to_owned();
+                        *fo.iframe().cold().retained_back.lock() = Some(back_fo);
+                    }
                 }
                 fo.iframe().owner.store(
                     crate::frame::FrameOwner::FrameObject as i8,

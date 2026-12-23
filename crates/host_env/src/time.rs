@@ -3,7 +3,7 @@ use alloc::ffi::CString;
 use core::time::Duration;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
-#[cfg(target_env = "msvc")]
+#[cfg(any(target_env = "msvc", target_os = "wasi"))]
 use alloc::string::String;
 
 pub const SEC_TO_MS: i64 = 1000;
@@ -87,7 +87,7 @@ pub fn duration_since_system_now() -> Result<Duration, SystemTimeError> {
     SystemTime::now().duration_since(UNIX_EPOCH)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 pub type TimeT = libc::time_t;
 
 #[cfg(windows)]
@@ -103,7 +103,7 @@ pub struct ProcessTimes {
     pub elapsed: f64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 #[cfg_attr(target_env = "musl", allow(deprecated))]
 pub fn current_time_t() -> TimeT {
     unsafe { libc::time(core::ptr::null_mut()) }
@@ -117,12 +117,59 @@ pub fn gmtime_from_timestamp(when: TimeT) -> Option<libc::tm> {
     (!ret.is_null()).then(|| unsafe { out.assume_init() })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 #[cfg_attr(target_env = "musl", allow(deprecated))]
 pub fn localtime_from_timestamp(when: TimeT) -> Option<libc::tm> {
     let mut out = core::mem::MaybeUninit::<libc::tm>::uninit();
     let ret = unsafe { libc::localtime_r(&when, out.as_mut_ptr()) };
     (!ret.is_null()).then(|| unsafe { out.assume_init() })
+}
+
+#[cfg(target_os = "wasi")]
+pub struct WasiTimeZoneInfo {
+    pub timezone: i32,
+    pub altzone: i32,
+    pub daylight: i32,
+    pub tzname: (String, String),
+}
+
+/// CPython's `init_timezone` fallback for platforms without `tzname`.
+#[cfg(target_os = "wasi")]
+pub fn wasi_timezone_info() -> Option<WasiTimeZoneInfo> {
+    const YEAR: TimeT = (365 * 24 + 6) * 3600;
+    const MAX_TIMEZONE: i32 = 48 * 3600;
+
+    fn sample(when: TimeT) -> Option<(i32, String)> {
+        let tm = localtime_from_timestamp(when)?;
+        // tm_gmtoff counts seconds east of UTC; the module attributes count west.
+        let offset = tm.__tm_gmtoff.checked_neg()?;
+        if !(-MAX_TIMEZONE..=MAX_TIMEZONE).contains(&offset) {
+            return None;
+        }
+        let zone = if tm.__tm_zone.is_null() {
+            b"   ".as_slice()
+        } else {
+            // localtime_r returns a pointer to a NUL-terminated libc zone name.
+            unsafe { core::ffi::CStr::from_ptr(tm.__tm_zone) }.to_bytes()
+        };
+        let zone = String::from_utf8(zone[..zone.len().min(9)].to_vec()).ok()?;
+        Some((offset, zone))
+    }
+
+    let start = (current_time_t() / YEAR) * YEAR;
+    let jan = sample(start)?;
+    let july = sample(start + YEAR / 2)?;
+    let (standard, alternate) = if jan.0 < july.0 {
+        (july, jan)
+    } else {
+        (jan, july)
+    };
+    Some(WasiTimeZoneInfo {
+        timezone: standard.0,
+        altzone: alternate.0,
+        daylight: i32::from(standard.0 != alternate.0),
+        tzname: (standard.1, alternate.1),
+    })
 }
 
 #[cfg(unix)]

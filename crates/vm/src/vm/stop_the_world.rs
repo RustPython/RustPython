@@ -108,7 +108,7 @@ impl Drop for StopTheWorldGroup {
 
 /// Fork owns the same barrier as GC, with child-only repair and deferred drops.
 #[cfg(all(unix, feature = "host_env"))]
-pub(crate) struct ForkStopTheWorld {
+pub struct ForkStopTheWorld {
     // ThreadSlot owns Python exception/trace/profile references. Keep removed
     // slots alive until repair has finished and the transaction is released.
     retained_slots: Vec<crate::vm::thread::CurrentFrameSlot>,

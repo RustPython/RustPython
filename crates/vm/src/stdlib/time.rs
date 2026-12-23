@@ -833,7 +833,10 @@ mod decl {
     #[allow(unused_imports)]
     use super::platform::*;
 
-    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    #[cfg_attr(
+        not(target_os = "wasi"),
+        expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")
+    )]
     pub(crate) fn module_exec(
         vm: &VirtualMachine,
         module: &Py<crate::builtins::PyModule>,
@@ -843,6 +846,18 @@ mod decl {
         crate::host_env::time::tz::tzset();
 
         __module_exec(vm, module);
+        #[cfg(target_os = "wasi")]
+        {
+            use crate::builtins::tuple::IntoPyTuple;
+            let info = host_time::wasi_timezone_info()
+                .ok_or_else(|| vm.new_runtime_error("invalid WASI timezone"))?;
+            module.set_attr("timezone", vm.ctx.new_int(info.timezone), vm)?;
+            module.set_attr("altzone", vm.ctx.new_int(info.altzone), vm)?;
+            module.set_attr("daylight", vm.ctx.new_int(info.daylight), vm)?;
+            let (standard, alternate) = info.tzname;
+            let tzname = (standard.as_str(), alternate.as_str()).into_pytuple(vm);
+            module.set_attr("tzname", tzname, vm)?;
+        }
         Ok(())
     }
 }

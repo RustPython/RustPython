@@ -1314,21 +1314,6 @@ impl InterpreterFrame {
         top
     }
 
-    /// Create a lightweight FrameObject with empty localsplus, suitable for
-    /// f_back chain building (retained_back). Unlike `materialize`, this does
-    /// NOT store into `temporary_refs` or set the `materialized` pointer, so
-    /// the returned FrameObject is only kept alive by the caller's `PyRef`.
-    /// This prevents non-GC-tracked `temporary_refs` on a stack-allocated
-    /// iframe from defeating cycle collection.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn materialize_chain(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        if let Some(fo) = self.frame_obj() {
-            return fo.to_owned();
-        }
-        self.materialize_slow_chain(vm)
-    }
-
     #[cold]
     fn materialize_slow(&self, vm: &VirtualMachine) -> &Py<FrameObject> {
         // Create a full FrameObject with its own InterpreterFrame copy.
@@ -1422,61 +1407,6 @@ impl InterpreterFrame {
         // SAFETY: the pointer we stored above remains valid because
         // temporary_refs holds a strong reference.
         unsafe { &*(fo_ptr as *const Py<FrameObject>) }
-    }
-
-    /// Like `materialize_slow` but with empty localsplus to avoid extra
-    /// refcounts on local variables. Only suitable for f_back chain building.
-    /// Returns an owned `PyRef` without storing into `temporary_refs` or
-    /// setting the `materialized` pointer, so GC can still detect cycles.
-    #[cold]
-    fn materialize_slow_chain(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        let code: PyRef<PyCode> = self.code().to_owned();
-        let globals = self.globals().to_owned();
-        let builtins: PyObjectRef = self.builtins().to_owned();
-        let func_obj: Option<PyObjectRef> = self.func_obj().map(|o| o.to_owned());
-
-        // Empty localsplus — reads go through find_live_source_iframe.
-        let nlocalsplus = code.localspluskinds.len() as u32;
-        let localsplus = LocalsPlus {
-            data: LocalsPlusData::Heap(vec![0usize; nlocalsplus as usize].into_boxed_slice()),
-            nlocalsplus,
-            stack_top: 0,
-        };
-
-        let locals = match self.locals.get() {
-            Some(mapping) => FrameLocals::with_locals(mapping.clone()),
-            None => FrameLocals::lazy(),
-        };
-
-        let inner_iframe = Self {
-            code: core::ptr::null(),
-            func_obj: core::ptr::null(),
-            globals: core::ptr::null(),
-            builtins: core::ptr::null(),
-            localsplus,
-            locals,
-            lasti: Radium::new(self.lasti.load(Relaxed)),
-            prev_line: core::cell::Cell::new(self.prev_line.get()),
-            generator: PyAtomicBorrow::new(),
-            previous: Radium::new(0),
-            owner: atomic::AtomicI8::new(FrameOwner::FrameObject as i8),
-            datastack_base: core::ptr::null_mut(),
-            materialized: Radium::new(0),
-            cold: OnceCell::new(),
-        };
-
-        let frame_obj = FrameObject {
-            f_trace_lines: core::sync::atomic::AtomicBool::new(self.trace_lines_flag()),
-            owned_code: Some(code),
-            owned_globals: Some(globals),
-            owned_builtins: Some(builtins),
-            owned_func_obj: func_obj,
-            iframe: FrameUnsafeCell::new(Some(inner_iframe)),
-        };
-        let frame_ref = frame_obj.into_ref(&vm.ctx);
-        FrameObject::init_iframe_ptrs(&frame_ref);
-
-        frame_ref
     }
 
     /// Borrowed code object.
