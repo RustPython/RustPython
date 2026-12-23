@@ -1143,6 +1143,7 @@ jobs:
         test_dict
         test_exceptions
         test_copy
+        test_structseq
         test_isinstance
         test_dynamic
         test_dictviews
