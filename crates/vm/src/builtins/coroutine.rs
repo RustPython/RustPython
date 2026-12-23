@@ -7,7 +7,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, Representable, SelfIter},
+    types::{Destructor, IterNext, Iterable, SelfIter},
 };
 use crossbeam_utils::atomic::AtomicCell;
 
@@ -63,9 +63,18 @@ impl PyCoroutine {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Py, Representable, Destructor)
+    with(Py , Destructor)
 )]
-impl PyCoroutine {}
+impl PyCoroutine {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 #[pyclass]
 impl Py<PyCoroutine> {
@@ -119,8 +128,8 @@ impl Py<PyCoroutine> {
         self.inner.set_qualname(qualname)
     }
 
-    #[pymethod(name = "__await__")]
-    fn r#await(zelf: PyRef<PyCoroutine>) -> PyCoroutineWrapper {
+    #[pymethod]
+    fn __await__(zelf: PyRef<PyCoroutine>) -> PyCoroutineWrapper {
         PyCoroutineWrapper {
             coro: zelf,
             closed: AtomicCell::new(false),
@@ -129,7 +138,7 @@ impl Py<PyCoroutine> {
 
     #[pygetset]
     fn cr_await(&self, _vm: &VirtualMachine) -> Option<PyObjectRef> {
-        self.inner.frame_opt().and_then(|f| f.yield_from_target())
+        self.inner.yield_from_target()
     }
     #[pygetset]
     fn cr_frame(&self, _vm: &VirtualMachine) -> Option<FrameObjectRef> {
@@ -148,6 +157,15 @@ impl Py<PyCoroutine> {
         self.inner.code()
     }
     #[pygetset]
+    fn cr_state(&self) -> &'static str {
+        self.inner.state_name([
+            "CORO_CREATED",
+            "CORO_RUNNING",
+            "CORO_SUSPENDED",
+            "CORO_CLOSED",
+        ])
+    }
+    #[pygetset]
     fn cr_suspended(&self, _vm: &VirtualMachine) -> bool {
         self.inner.suspended()
     }
@@ -162,10 +180,10 @@ impl Py<PyCoroutine> {
     }
 }
 
-impl Representable for PyCoroutine {
+impl PyCoroutine {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 
@@ -174,7 +192,7 @@ impl Destructor for PyCoroutine {
         if zelf.inner.closed() || zelf.inner.running() {
             return Ok(());
         }
-        if zelf.inner.frame_opt().is_none_or(|f| f.lasti() == 0) {
+        if !zelf.inner.started() {
             crate::warn::warn_unawaited_coroutine(zelf.as_object(), &zelf.inner.qualname(), vm);
             zelf.inner.closed.store(true);
             return Ok(());

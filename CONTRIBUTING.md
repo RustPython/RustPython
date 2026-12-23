@@ -49,7 +49,7 @@ RustPython requires the following:
       stable version: `rustup update stable`
     - If you do not have Rust installed, use [rustup](https://rustup.rs/) to
       do so.
-- CPython version 3.14 or higher
+- CPython version 3.15 or higher
     - CPython can be installed by your operating system's package manager,
       from the [Python website](https://www.python.org/downloads/), or
       using a third-party distribution, such as 
@@ -99,6 +99,8 @@ separate `cargo` config that only applies there:
 $ cd crates/capi
 $ cargo test
 ```
+
+Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default; enabling both explicitly is an error.
 
 Python unit tests can be run by compiling RustPython and running the test module:
 

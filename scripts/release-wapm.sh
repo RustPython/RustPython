@@ -3,7 +3,7 @@ set -e
 
 cd "$(dirname "$(dirname "$0")")"
 
-FEATURES_FOR_WAPM=(stdlib zlib)
+FEATURES_FOR_WAPM=(malachite-bigint stdlib zlib)
 
 export BUILDTIME_RUSTPYTHONPATH="/lib/rustpython"
 

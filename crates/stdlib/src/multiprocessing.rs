@@ -43,29 +43,22 @@ impl crate::vm::builtins::descriptor::MemberLayout for SemHandleWord {
 #[cfg(any(unix, windows))]
 fn semlock_name(
     name: Option<String>,
-) -> (
-    Option<alloc::ffi::CString>,
-    crate::vm::builtins::descriptor::CStrMember,
-) {
+) -> Result<
+    (
+        Option<alloc::ffi::CString>,
+        crate::vm::builtins::descriptor::CStrMember,
+    ),
+    alloc::ffi::NulError,
+> {
     let Some(name) = name else {
-        return (
+        return Ok((
             None,
             crate::vm::builtins::descriptor::CStrMember::new(core::ptr::null()),
-        );
+        ));
     };
-    let owner = match alloc::ffi::CString::new(name) {
-        Ok(owner) => owner,
-        Err(err) => {
-            let bytes: Vec<u8> = err
-                .into_vec()
-                .into_iter()
-                .filter(|byte| *byte != 0)
-                .collect();
-            alloc::ffi::CString::new(bytes).unwrap_or_default()
-        }
-    };
+    let owner = alloc::ffi::CString::new(name)?;
     let member = crate::vm::builtins::descriptor::CStrMember::new(owner.as_ptr());
-    (Some(owner), member)
+    Ok((Some(owner), member))
 }
 
 #[cfg(windows)]
@@ -115,15 +108,15 @@ mod _multiprocessing {
 
     #[derive(FromArgs)]
     struct SemLockNewArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         kind: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         value: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         maxvalue: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         name: String,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         unlink: bool,
     }
 
@@ -266,8 +259,8 @@ mod _multiprocessing {
             Ok(())
         }
 
-        #[pymethod(name = "__enter__")]
-        fn enter(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
+        #[pymethod]
+        fn __enter__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
             Self::acquire(
                 zelf,
                 AcquireArgs {
@@ -283,8 +276,8 @@ mod _multiprocessing {
             Self::release(zelf, vm)
         }
 
-        #[pyclassmethod(name = "_rebuild")]
-        fn rebuild(
+        #[pyclassmethod]
+        fn _rebuild(
             cls: PyTypeRef,
             handle: isize,
             kind: i32,
@@ -293,7 +286,8 @@ mod _multiprocessing {
             vm: &VirtualMachine,
         ) -> PyResult {
             // On Windows, _rebuild receives the handle directly (no sem_open)
-            let (name_owner, name_member) = super::semlock_name(name);
+            let (name_owner, name_member) =
+                super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle: super::SemHandleWord(SemHandle::from_raw(
                     handle as host_multiprocessing::RawHandle,
@@ -375,7 +369,8 @@ mod _multiprocessing {
                 SemHandle::create(args.value, args.maxvalue).map_err(|e| e.to_pyexception(vm))?,
             );
             let (name_owner, name) =
-                super::semlock_name(if args.unlink { None } else { Some(args.name) });
+                super::semlock_name(if args.unlink { None } else { Some(args.name) })
+                    .map_err(|e| e.to_pyexception(vm))?;
 
             Ok(Self {
                 handle,
@@ -401,23 +396,29 @@ mod _multiprocessing {
     }
 
     #[pyfunction]
-    fn closesocket(socket: usize, vm: &VirtualMachine) -> PyResult<()> {
-        host_multiprocessing::close_socket(socket as host_multiprocessing::RawSocket)
+    fn closesocket(handle: usize, vm: &VirtualMachine) -> PyResult<()> {
+        host_multiprocessing::close_socket(handle as host_multiprocessing::RawSocket)
             .map_err(|_| vm.new_last_os_error())
     }
 
     #[pyfunction]
-    fn recv(socket: usize, size: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        host_multiprocessing::recv_socket(socket as host_multiprocessing::RawSocket, size)
-            .map_err(|_| vm.new_last_os_error())
+    fn recv(handle: usize, size: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let mut buf = vm
+            .allow_threads(|| {
+                host_multiprocessing::recv_socket(handle as host_multiprocessing::RawSocket, size)
+            })
+            .map_err(|error| error.to_pyexception(vm))?;
+        buf.shrink_to_fit();
+        Ok(buf)
     }
 
     #[pyfunction]
-    fn send(socket: usize, buf: ArgBytesLike, vm: &VirtualMachine) -> PyResult<core::ffi::c_int> {
-        buf.with_ref(|b| {
-            host_multiprocessing::send_socket(socket as host_multiprocessing::RawSocket, b)
+    fn send(handle: usize, buf: ArgBytesLike, vm: &VirtualMachine) -> PyResult<core::ffi::c_int> {
+        let buf = buf.borrow_buf_unlocked(vm)?;
+        vm.allow_threads(|| {
+            host_multiprocessing::send_socket(handle as host_multiprocessing::RawSocket, &buf)
         })
-        .map_err(|_| vm.new_last_os_error())
+        .map_err(|error| error.to_pyexception(vm))
     }
 }
 
@@ -509,15 +510,15 @@ mod _multiprocessing {
 
     #[derive(FromArgs)]
     struct SemLockNewArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         kind: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         value: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         maxvalue: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         name: String,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         unlink: bool,
     }
 
@@ -719,8 +720,8 @@ mod _multiprocessing {
         }
 
         // _multiprocessing_SemLock___enter___impl
-        #[pymethod(name = "__enter__")]
-        fn enter(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
+        #[pymethod]
+        fn __enter__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
             // return _multiprocessing_SemLock_acquire_impl(self, 1, Py_None);
             Self::acquire(
                 zelf,
@@ -740,8 +741,8 @@ mod _multiprocessing {
 
         // Rebuild a SemLock from pickled state.
         // _multiprocessing_SemLock__rebuild_impl
-        #[pyclassmethod(name = "_rebuild")]
-        fn rebuild(
+        #[pyclassmethod]
+        fn _rebuild(
             cls: PyTypeRef,
             _handle: isize,
             kind: i32,
@@ -756,7 +757,7 @@ mod _multiprocessing {
                 SemHandle::open_existing(name_str).map_err(|err| os_error(vm, err))?,
             );
             // return newsemlockobject(type, handle, kind, maxvalue, name_copy);
-            let (name_owner, name) = super::semlock_name(name);
+            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle,
                 kind,
@@ -885,7 +886,7 @@ mod _multiprocessing {
                 })?;
 
             // return newsemlockobject(type, handle, kind, maxvalue, name_copy);
-            let (name_owner, name) = super::semlock_name(name);
+            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
             Ok(Self {
                 handle: super::SemHandleWord(handle),
                 kind: args.kind,

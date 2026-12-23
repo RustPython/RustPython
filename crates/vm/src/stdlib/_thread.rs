@@ -23,15 +23,16 @@ pub(crate) mod _thread {
         builtins::{
             PyBaseExceptionRef, PyDictRef, PyIntRef, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef,
         },
-        common::{lock::PyMutex, wtf8::Wtf8Buf},
+        common::{lock::PyMutex, rc::PyRc, wtf8::Wtf8Buf},
         convert::ToPyException,
         frame::FrameObjectRef,
         function::{
-            ArgCallable, ArgumentError, DefaultRepr, FromArgs, FuncArgs, KwArgs, NameExcInfo,
-            OptionalArg, Param, ParamKind, PosArgs, PySetterValue, TimeoutSeconds,
+            ArgCallable, ArgIndex, ArgumentError, DefaultRepr, FromArgs, FuncArgs, KwArgs,
+            OptionalArg, Param, ParamKind, PySetterValue,
         },
         object::{Traverse, TraverseFn},
-        types::{Constructor, GetAttr, PyStructSequence, Representable, SetAttr},
+        stdlib::time::pytime,
+        types::{Constructor, GetAttr, PyStructSequence, SetAttr},
     };
 
     use alloc::sync::{Arc, Weak};
@@ -51,12 +52,6 @@ pub(crate) mod _thread {
         unix => Some("pthread"),
         any(target_os = "solaris", target_os = "illumos") => Some("solaris"),
         _ => None,
-    };
-
-    const TIMEOUT_MAX_IN_MICROSECONDS: i64 = if cfg!(target_os = "windows") {
-        0xffffffff * 1_000
-    } else {
-        i64::MAX / 1_000
     };
 
     /// [CPython `SYSTEM_PAGE_SIZE`](https://github.com/python/cpython/blob/v3.14.5/Include/internal/pycore_obmalloc.h#L170)
@@ -81,52 +76,115 @@ pub(crate) mod _thread {
 
     // this is a value in seconds
     #[pyattr]
-    const TIMEOUT_MAX: f64 = (TIMEOUT_MAX_IN_MICROSECONDS / 1_000_000) as f64;
+    const TIMEOUT_MAX: f64 = pytime::THREAD_TIMEOUT_MAX_SECONDS as f64;
 
     #[pyattr]
     fn error(vm: &VirtualMachine) -> PyTypeRef {
         vm.ctx.exceptions.runtime_error.to_owned()
     }
 
-    #[derive(FromArgs)]
+    #[derive(Debug, FromArgs)]
     struct AcquireArgs {
-        #[pyarg(any, default = true)]
-        blocking: bool,
-        // No timeout; blocks until the lock is acquired.
-        #[pyarg(any, default = TimeoutSeconds::new(-1.0), py_default = "-1")]
-        timeout: TimeoutSeconds,
+        // Finish binding before truthiness or timeout conversion can run callbacks.
+        #[pyarg(any, optional, py_default = "True")]
+        blocking: OptionalArg<PyObjectRef>,
+        // No timeout; blocks until the lock is acquired. Explicit None is invalid.
+        #[pyarg(any, optional, py_default = "-1")]
+        timeout: OptionalArg<PyObjectRef>,
     }
 
     fn default_acquire_args() -> AcquireArgs {
         AcquireArgs {
-            blocking: true,
-            timeout: TimeoutSeconds::new(-1.0),
+            blocking: OptionalArg::Missing,
+            timeout: OptionalArg::Missing,
         }
     }
 
-    macro_rules! acquire_lock_impl {
-        ($mu:expr, $args:expr, $vm:expr) => {{
-            let (mu, args, vm) = ($mu, $args, $vm);
-            let timeout = args.timeout.to_secs_f64();
-            match args.blocking {
-                true if timeout == -1.0 => {
-                    vm.allow_threads(|| mu.lock());
-                    Ok(true)
-                }
-                true if timeout < 0.0 => {
-                    Err(vm.new_value_error("timeout value must be a non-negative number"))
-                }
-                true => {
-                    if timeout > TIMEOUT_MAX {
-                        return Err(vm.new_overflow_error("timeout value is too large"));
-                    }
+    fn validate_acquire_args(
+        args: &AcquireArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<(bool, Option<Duration>)> {
+        let blocking = match &args.blocking {
+            OptionalArg::Present(value) => value.try_to_bool(vm)?,
+            OptionalArg::Missing => true,
+        };
+        let unset_timeout = pytime::from_seconds(-1);
+        let timeout = match &args.timeout {
+            OptionalArg::Present(value) => {
+                pytime::from_seconds_object(value, pytime::Round::Up, vm)?
+            }
+            OptionalArg::Missing => unset_timeout,
+        };
+        // CPython converts and rounds before checking the indefinite-wait sentinel.
+        if !blocking && timeout != unset_timeout {
+            return Err(vm.new_value_error("can't specify a timeout for a non-blocking call"));
+        }
+        if timeout < 0 && timeout != unset_timeout {
+            return Err(vm.new_value_error("timeout value must be a non-negative number"));
+        }
+        let duration = if timeout == unset_timeout {
+            None
+        } else {
+            pytime::check_thread_timeout(timeout, vm)?;
+            Some(Duration::from_nanos(timeout as u64))
+        };
+        Ok((blocking, duration))
+    }
 
-                    Ok(vm.allow_threads(|| mu.try_lock_for(Duration::from_secs_f64(timeout))))
+    macro_rules! acquire_lock_impl {
+        ($mu:expr, $blocking:expr, $timeout:expr, $vm:expr) => {{ acquire_lock_impl!($mu, $blocking, $timeout, $vm, false) }};
+        ($mu:expr, $blocking:expr, $timeout:expr, $vm:expr, $owned:expr) => {{
+            let (mu, blocking, timeout, vm) = ($mu, $blocking, $timeout, $vm);
+            let started = std::time::Instant::now();
+            let mut remaining = timeout;
+            loop {
+                // Ownership gained in a signal handler does not make an
+                // already pending acquisition recursive.
+                let owned = $owned;
+                if !owned && mu.try_lock() {
+                    break Ok(true);
                 }
-                false if timeout != -1.0 => {
-                    Err(vm.new_value_error("can't specify a timeout for a non-blocking call"))
+                if !blocking || remaining.is_some_and(|remaining| remaining.is_zero()) {
+                    break Ok(false);
                 }
-                false => Ok(mu.try_lock()),
+                if vm
+                    .state
+                    .finalizing
+                    .load(core::sync::atomic::Ordering::Acquire)
+                {
+                    // Other Python threads cannot release the lock once
+                    // finalization begins. Uncontested calls still work.
+                    break Err(vm.new_python_finalization_error(
+                        "cannot acquire lock at interpreter finalization",
+                    ));
+                }
+                let interval = Duration::from_millis(50);
+                let wait = match timeout {
+                    Some(timeout) => match timeout.checked_sub(started.elapsed()) {
+                        Some(remaining) if !remaining.is_zero() => remaining.min(interval),
+                        _ => break Ok(false),
+                    },
+                    None => interval,
+                };
+                // parking_lot waits are not interrupted by OS signals. Poll
+                // without restarting the deadline or acquiring a lock before
+                // running callbacks. A handler may itself retain an RLock.
+                let acquired = vm.allow_threads(|| {
+                    if owned {
+                        thread::sleep(wait);
+                        false
+                    } else {
+                        mu.try_lock_for(wait)
+                    }
+                });
+                if acquired {
+                    break Ok(true);
+                }
+                if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+                    break Ok(false);
+                }
+                vm.check_signals()?;
+                remaining = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
             }
         }};
     }
@@ -161,12 +219,22 @@ pub(crate) mod _thread {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(HAS_WEAKREF))]
     impl Py<Lock> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Lock>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Lock::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         #[pymethod(name = "acquire_lock")]
         fn acquire(&self, args: AcquireArgs, vm: &VirtualMachine) -> PyResult<bool> {
-            acquire_lock_impl!(&self.mu, args, vm)
+            let (blocking, timeout) = validate_acquire_args(&args, vm)?;
+            acquire_lock_impl!(&self.mu, blocking, timeout, vm)
         }
 
         #[pymethod]
@@ -195,7 +263,9 @@ pub(crate) mod _thread {
         #[pymethod]
         fn __exit__(
             &self,
-            _args: PosArgs<crate::PyObjectRef, NameExcInfo>,
+            _exc_type: crate::PyObjectRef,
+            _exc_value: crate::PyObjectRef,
+            _exc_tb: crate::PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             self.release(vm)
@@ -215,7 +285,7 @@ pub(crate) mod _thread {
         }
     }
 
-    impl Representable for Lock {
+    impl Lock {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             repr_lock_impl!(zelf)
@@ -237,10 +307,30 @@ pub(crate) mod _thread {
         }
     }
 
-    #[pyclass(with(Representable), flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl Py<RLock> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<RLock>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(RLock::repr_str(zelf, vm)))
+        }
+
         #[pyslot]
-        fn slot_new(cls: PyTypeRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let rlock_type = RLock::class(&vm.ctx);
+            let cls_init = cls.slots.init.load().map(crate::types::fn_addr);
+            let rlock_init = rlock_type.slots.init.load().map(crate::types::fn_addr);
+            if cls.is(rlock_type) || cls_init == rlock_init {
+                if !args.args.is_empty() {
+                    return Err(vm.new_type_error("RLock() takes no positional arguments"));
+                }
+                if !args.kwargs.is_empty() {
+                    return Err(vm.new_type_error("RLock() takes no keyword arguments"));
+                }
+            }
             RLock {
                 mu: RawRMutex::INIT,
                 count: core::sync::atomic::AtomicUsize::new(0),
@@ -252,6 +342,7 @@ pub(crate) mod _thread {
         #[pymethod]
         #[pymethod(name = "acquire_lock")]
         fn acquire(&self, args: AcquireArgs, vm: &VirtualMachine) -> PyResult<bool> {
+            let (blocking, timeout) = validate_acquire_args(&args, vm)?;
             if self.mu.is_owned_by_current_thread() {
                 // Re-entrant acquisition: just increment our count.
                 // parking_lot stays at 1 level; we track recursion ourselves.
@@ -259,7 +350,13 @@ pub(crate) mod _thread {
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return Ok(true);
             }
-            let result = acquire_lock_impl!(&self.mu, args, vm)?;
+            let result = acquire_lock_impl!(
+                &self.mu,
+                blocking,
+                timeout,
+                vm,
+                self.mu.is_owned_by_current_thread()
+            )?;
             if result {
                 self.count.store(1, core::sync::atomic::Ordering::Relaxed);
             }
@@ -347,29 +444,31 @@ pub(crate) mod _thread {
         #[pymethod]
         fn __exit__(
             &self,
-            _args: PosArgs<crate::PyObjectRef, NameExcInfo>,
+            _exc_type: crate::PyObjectRef,
+            _exc_value: crate::PyObjectRef,
+            _exc_tb: crate::PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             self.release(vm)
         }
     }
 
-    impl Representable for RLock {
+    impl RLock {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let count = zelf.count.load(core::sync::atomic::Ordering::Relaxed);
             let status = if zelf.mu.is_locked() {
                 "locked"
             } else {
                 "unlocked"
             };
-            Ok(format!(
+            format!(
                 "<{} {} object count={} at {:#x}>",
                 status,
                 zelf.class().name(),
                 count,
                 zelf.get_id()
-            ))
+            )
         }
     }
 
@@ -506,15 +605,20 @@ pub(crate) mod _thread {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let os_name = vm.fsencode(&name)?;
-            host_thread::set_current_thread_name_bytes(os_name.as_encoded_bytes());
+            let os_name = vm.state.codec_registry.encode_text(
+                name,
+                "utf-8",
+                Some(vm.ctx.new_utf8_str("replace")),
+                vm,
+            )?;
+            host_thread::set_current_thread_name_bytes(os_name.as_bytes());
         }
         Ok(())
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    #[pyfunction(name = "_get_name")]
-    fn get_name(vm: &VirtualMachine) -> PyResult {
+    #[pyfunction]
+    fn _get_name(vm: &VirtualMachine) -> PyResult {
         #[cfg(windows)]
         {
             let units =
@@ -527,7 +631,7 @@ pub(crate) mod _thread {
                 host_thread::current_thread_name(host_thread::NAME_MAXLEN.saturating_add(1))
                     .map_err(|e| e.to_pyexception(vm))?;
             let os = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(bytes) };
-            Ok(vm.fsdecode(os).into())
+            Ok(vm.fsdecode(os)?.into())
         }
     }
 
@@ -614,21 +718,8 @@ pub(crate) mod _thread {
         ]);
 
         fn from_args(vm: &VirtualMachine, f_args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            if !f_args.kwargs.is_empty() {
-                return Err(vm
-                    .new_type_error("start_new_thread() takes no keyword arguments")
-                    .into());
-            }
-
-            let given = f_args.args.len();
-            if !(2..=3).contains(&given) {
-                return Err(vm
-                    .new_arity_type_error("start_new_thread", 2..=3, given)
-                    .into());
-            }
-
-            let func_obj = f_args.take_positional().unwrap();
-            let args_obj = f_args.take_positional().unwrap();
+            let func_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
+            let args_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
             let kwargs_obj = f_args.take_positional();
 
             if func_obj.to_callable().is_none() {
@@ -728,12 +819,12 @@ pub(crate) mod _thread {
         func: &ArgCallable,
         vm: &VirtualMachine,
     ) {
-        let msg = func
-            .as_ref()
-            .repr(vm)
-            .ok()
-            .map(|repr| format!("Exception ignored in thread started by {}", repr.as_wtf8()));
-        vm.run_unraisable(exc, msg, vm.ctx.none());
+        let msg = func.as_ref().repr(vm).ok().map(|repr| {
+            let mut message = Wtf8Buf::from("Exception ignored in thread started by ");
+            message.push_wtf8(repr.as_wtf8());
+            vm.ctx.new_str(message)
+        });
+        vm.run_unraisable_with_message(exc, msg, vm.ctx.none());
     }
 
     fn run_thread(func: ArgCallable, args: FuncArgs, vm: &VirtualMachine) {
@@ -753,6 +844,13 @@ pub(crate) mod _thread {
                 report_unraisable_thread_exception(exc, &func, vm);
             }
         }
+        // Match CPython: the callable is released before the count changes,
+        // but thread-state finalizers observe that the worker has stopped.
+        vm.state.thread_count.fetch_sub(1);
+        cleanup_worker_state(vm);
+    }
+
+    fn cleanup_worker_state(vm: &VirtualMachine) {
         for lock in SENTINELS.take() {
             if lock.mu.is_locked() {
                 unsafe { lock.mu.unlock() };
@@ -761,9 +859,13 @@ pub(crate) mod _thread {
         // Clean up thread-local storage while VM context is still active
         // This ensures __del__ methods are called properly
         cleanup_thread_local_data();
+        vm.clear_async_exception();
+        // Release ContextVar values on this attached worker, before its
+        // frame slot is torn down. Dropping the old stack can run Python
+        // finalizers that use contextvars again, so do not hold its borrow.
+        drop(vm.context_stack.take());
         // Clean up frame tracking
         crate::vm::thread::cleanup_current_thread_frames(vm);
-        vm.state.thread_count.fetch_sub(1);
     }
 
     /// Default stack size for Python threads in **debug builds only**, where
@@ -811,8 +913,7 @@ pub(crate) mod _thread {
     fn cleanup_thread_local_data() {
         // Move all guards out before dropping them. A local dict's __del__ may
         // re-enter thread-local access and borrow LOCAL_GUARDS again.
-        let guards = LOCAL_GUARDS.take();
-        drop(guards);
+        let _guards = LOCAL_GUARDS.take();
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "host_env"))]
@@ -847,23 +948,22 @@ pub(crate) mod _thread {
     #[derive(FromArgs)]
     struct StackSizeArgs {
         #[pyarg(positional, default = 0)]
-        size: PyIntRef,
+        size: ArgIndex,
     }
 
     #[pyfunction]
     fn stack_size(args: StackSizeArgs, vm: &VirtualMachine) -> PyResult<usize> {
-        const MIN_SIZE: usize = PY_OS_MIN_STACK_SIZE + SYSTEM_PAGE_SIZE;
+        const MIN_SIZE: isize = (PY_OS_MIN_STACK_SIZE + SYSTEM_PAGE_SIZE) as isize;
         let StackSizeArgs { size } = args;
 
-        let Ok(size) = size.try_to_primitive(vm) else {
-            return Err(vm.new_value_error(format!("size must be at least {MIN_SIZE} bytes")));
-        };
+        let size = isize::try_from(size.as_ref().as_bigint())
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C ssize_t"))?;
 
         if size != 0 && size < MIN_SIZE {
             return Err(vm.new_value_error(format!("size must be at least {MIN_SIZE} bytes")));
         }
 
-        Ok(vm.state.stacksize.swap(size))
+        Ok(vm.state.stacksize.swap(size as usize))
     }
 
     #[pyfunction]
@@ -883,7 +983,7 @@ pub(crate) mod _thread {
     );
 
     #[pyfunction]
-    fn _shutdown(vm: &VirtualMachine) {
+    pub(crate) fn _shutdown(vm: &VirtualMachine) {
         // Wait for all non-daemon threads to finish
         let current_ident = get_ident();
 
@@ -891,12 +991,10 @@ pub(crate) mod _thread {
             // Find a thread that's not finished and not the current thread
             let handle_to_join = {
                 let mut handles = vm.state.shutdown_handles.lock();
-                // Clean up finished entries
-                handles.retain(|(inner_weak, _): &ShutdownEntry| {
-                    inner_weak.upgrade().is_some_and(|inner| {
-                        let guard = inner.lock();
-                        guard.state != ThreadHandleState::Done && guard.ident != current_ident
-                    })
+                // Drop expired entries, but retain the current thread's entry:
+                // another thread may need to wait for its teardown.
+                handles.retain(|(inner_weak, done_event_weak): &ShutdownEntry| {
+                    inner_weak.upgrade().is_some() && done_event_weak.upgrade().is_some()
                 });
 
                 // Find first unfinished handle
@@ -906,16 +1004,24 @@ pub(crate) mod _thread {
                         let inner = inner_weak.upgrade()?;
                         let done_event = done_event_weak.upgrade()?;
                         let guard = inner.lock();
-                        if guard.state != ThreadHandleState::Done && guard.ident != current_ident {
-                            Some((inner.clone(), done_event))
-                        } else {
+                        if guard.ident == current_ident {
                             None
+                        } else {
+                            Some((inner.clone(), done_event))
                         }
                     })
             };
 
             match handle_to_join {
                 Some((inner, done_event)) => {
+                    // The starter publishes Running after the child reports its
+                    // identity. Let it finish instead of reporting an unraisable
+                    // "thread not started" during that window.
+                    let starting = inner.lock().state == ThreadHandleState::Starting;
+                    if starting {
+                        vm.allow_threads(std::thread::yield_now);
+                        continue;
+                    }
                     if let Err(exc) = ThreadHandle::join_internal(&inner, &done_event, None, vm) {
                         vm.run_unraisable(
                             exc,
@@ -933,6 +1039,20 @@ pub(crate) mod _thread {
         }
     }
 
+    // The caller stops the world before using this to decide finalization.
+    pub(crate) fn has_pending_shutdown_threads(vm: &VirtualMachine) -> bool {
+        let current_ident = get_ident();
+        vm.state
+            .shutdown_handles
+            .lock()
+            .iter()
+            .any(|(inner, event)| {
+                inner.upgrade().is_some_and(|inner| {
+                    event.upgrade().is_some() && inner.lock().ident != current_ident
+                })
+            })
+    }
+
     /// Add a non-daemon thread handle to the shutdown registry
     fn add_to_shutdown_handles(
         vm: &VirtualMachine,
@@ -948,7 +1068,15 @@ pub(crate) mod _thread {
         inner: &Arc<parking_lot::Mutex<ThreadHandleInner>>,
         done_event: &Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
     ) {
-        let mut handles = vm.state.shutdown_handles.lock();
+        remove_from_shutdown_handles_for_state(&vm.state, inner, done_event);
+    }
+
+    fn remove_from_shutdown_handles_for_state(
+        state: &crate::vm::PyGlobalState,
+        inner: &Arc<parking_lot::Mutex<ThreadHandleInner>>,
+        done_event: &Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    ) {
+        let mut handles = state.shutdown_handles.lock();
         handles.retain(|(inner_weak, done_event_weak): &ShutdownEntry| {
             let Some(registered_inner) = inner_weak.upgrade() else {
                 return false;
@@ -959,6 +1087,32 @@ pub(crate) mod _thread {
             !(Arc::ptr_eq(&registered_inner, inner)
                 && Arc::ptr_eq(&registered_done_event, done_event))
         });
+    }
+
+    // Keep the shutdown entry until the VM has detached and been dropped.
+    // This guard also signals joiners if the worker unwinds.
+    struct WorkerCompletion {
+        vm: Option<crate::vm::thread::ThreadedVirtualMachine>,
+        state: PyRc<crate::vm::PyGlobalState>,
+        inner: Arc<parking_lot::Mutex<ThreadHandleInner>>,
+        done_event: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    }
+
+    impl Drop for WorkerCompletion {
+        fn drop(&mut self) {
+            let state = self.state.clone();
+            let inner = self.inner.clone();
+            let done_event = self.done_event.clone();
+            // Publish completion even if dropping the VM unwinds.
+            let _publish = scopeguard::guard((), move |_| {
+                inner.lock().state = ThreadHandleState::Done;
+                remove_from_shutdown_handles_for_state(&state, &inner, &done_event);
+                let (lock, cvar) = &*done_event;
+                *lock.lock() = true;
+                cvar.notify_all();
+            });
+            drop(self.vm.take());
+        }
     }
 
     #[derive(FromArgs)]
@@ -1022,7 +1176,7 @@ pub(crate) mod _thread {
         fn extend_pyclass(ctx: &crate::vm::Context, class: &'static Py<crate::builtins::PyType>) {
             // (type, (sequence, dict)). Set before the trait installs its default.
             const EXCEPT_HOOK_ARGS_REDUCE: crate::function::PyMethodDef =
-                crate::function::PyMethodDef::new_const(
+                crate::function::PyMethodDef::new_method_const(
                     "__reduce__",
                     |zelf: crate::PyRef<crate::builtins::PyTuple>,
                      vm: &VirtualMachine|
@@ -1137,8 +1291,7 @@ pub(crate) mod _thread {
             if let Some(local_data) = self.local.upgrade() {
                 // Remove from map while holding the lock, but drop the value
                 // outside the lock to prevent deadlock if __del__ accesses _local
-                let removed = local_data.state.lock().dicts.remove(&self.thread_id);
-                drop(removed);
+                let _removed = local_data.state.lock().dicts.remove(&self.thread_id);
             }
         }
     }
@@ -1271,8 +1424,7 @@ pub(crate) mod _thread {
             if let Some(guard) = guard {
                 drop(guard);
             } else {
-                let removed = self.inner.state.lock().dicts.remove(&thread_id);
-                drop(removed);
+                let _removed = self.inner.state.lock().dicts.remove(&thread_id);
             }
         }
 
@@ -1294,8 +1446,8 @@ pub(crate) mod _thread {
             Ok(dict)
         }
 
-        #[pygetset(name = "__dict__")]
-        fn dict(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+        #[pygetset]
+        fn __dict__(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
             Self::l_dict(&zelf, vm)
         }
 
@@ -1356,6 +1508,14 @@ pub(crate) mod _thread {
                 )))
             } else {
                 let dict = Self::l_dict(zelf, vm)?;
+                // Data descriptors on the class (e.g. property setters) take
+                // precedence over the per-thread dict, as in generic setattr.
+                if let Some(attr_name) = vm.ctx.interned_str(attr)
+                    && let Some(descr) = zelf.as_object().get_class_attr(attr_name)
+                    && let Some(descr_set) = descr.class().slots().descr_set.load()
+                {
+                    return descr_set(&descr, zelf.as_object().to_owned(), value, vm);
+                }
                 if let PySetterValue::Assign(value) = value {
                     dict.set_item(attr, value, vm)?;
                 } else {
@@ -1375,6 +1535,26 @@ pub(crate) mod _thread {
 
     // Re-export type from vm::thread for PyGlobalState
     pub(crate) use crate::vm::thread::CurrentFrameSlot;
+
+    /// Materialize another thread's first complete frame and its `f_back`
+    /// chain. The world must already be stopped.
+    fn materialize_other_thread_frame(
+        iframe_ptr: *const crate::frame::InterpreterFrame,
+        owner_tid: u64,
+        vm: &VirtualMachine,
+    ) -> Option<FrameObjectRef> {
+        if iframe_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: caller holds the world stopped.
+        let iframe_ptr = unsafe { crate::frame::first_complete_iframe(iframe_ptr) };
+        if iframe_ptr.is_null() {
+            return None;
+        }
+        let iframe = unsafe { &*iframe_ptr };
+        // SAFETY: world stopped -> owning thread parked.
+        Some(unsafe { iframe.materialize_complete_detached_chain(vm, owner_tid) })
+    }
 
     /// Get all threads' current (top) frames. Used by sys._current_frames().
     pub(crate) fn get_all_current_frames(vm: &VirtualMachine) -> Vec<(u64, FrameObjectRef)> {
@@ -1399,28 +1579,21 @@ pub(crate) mod _thread {
                         // Current thread: materialize from TLS chain
                         crate::frame::current_thread_frame_materialize(vm).map(|frame| (*id, frame))
                     } else {
-                        // Other threads: try top_frame first (FrameObject),
-                        // fall back to top_iframe (may be a stack-allocated frame).
-                        let top = slot.top_frame.load(Ordering::Relaxed);
-                        if let Some(p) = core::ptr::NonNull::new(top) {
-                            // SAFETY: world stopped -> the owning thread is parked
-                            // with this frame on its chain, so it is alive.
-                            let py = unsafe { p.as_ref() };
-                            Some((*id, py.to_owned()))
-                        } else {
-                            // Stack-allocated frame: materialize from top_iframe.
-                            // SAFETY: world stopped -> owning thread is parked.
-                            let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
-                                as *const crate::frame::InterpreterFrame;
-                            if !iframe_ptr.is_null() {
-                                let iframe = unsafe { &*iframe_ptr };
-                                // SAFETY: world stopped -> owning thread parked.
-                                let fo = unsafe { iframe.materialize_detached_chain(vm) };
-                                Some((*id, fo))
-                            } else {
-                                None
-                            }
-                        }
+                        // Other threads: materialize from top_iframe so the
+                        // object is the same one the owner would get from
+                        // sys._getframe, including stack-allocated frames.
+                        let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
+                            as *const crate::frame::InterpreterFrame;
+                        materialize_other_thread_frame(iframe_ptr, *id, vm)
+                            .map(|frame| (*id, frame))
+                            .or_else(|| {
+                                let top = slot.top_frame.load(Ordering::Relaxed);
+                                core::ptr::NonNull::new(top).map(|p| {
+                                    // SAFETY: world stopped -> the owning thread is parked
+                                    // with this frame on its chain, so it is alive.
+                                    (*id, unsafe { p.as_ref() }.to_owned())
+                                })
+                            })
                     }
                 })
                 .collect()
@@ -1440,23 +1613,20 @@ pub(crate) mod _thread {
                         crate::frame::current_thread_frame_materialize(vm).map(|frame| (*id, frame))
                     } else {
                         // Other threads: use top_iframe to include
-                        // stack-allocated frames. Materialize the entire
+                        // stack-allocated frames. Materialize the complete
                         // chain and link retained_back so f_back works.
                         // SAFETY: world stopped -> owning thread is parked.
                         let iframe_ptr = slot.top_iframe.load(Ordering::Relaxed)
                             as *const crate::frame::InterpreterFrame;
-                        if !iframe_ptr.is_null() {
-                            let iframe = unsafe { &*iframe_ptr };
-                            // SAFETY: world stopped -> owning thread parked.
-                            let fo = unsafe { iframe.materialize_detached_chain(vm) };
-                            Some((*id, fo))
-                        } else {
-                            // Fall back to frames stack for FrameObject-only path
-                            let frames = slot.frames.lock();
-                            frames
-                                .last()
-                                .map(|fp| (*id, unsafe { fp.as_ref() }.to_owned()))
-                        }
+                        materialize_other_thread_frame(iframe_ptr, *id, vm)
+                            .map(|frame| (*id, frame))
+                            .or_else(|| {
+                                // Fall back to frames stack for FrameObject-only path
+                                let frames = slot.frames.lock();
+                                frames
+                                    .last()
+                                    .map(|fp| (*id, unsafe { fp.as_ref() }.to_owned()))
+                            })
                     }
                 })
                 .collect()
@@ -1492,37 +1662,15 @@ pub(crate) mod _thread {
                     return false;
                 };
 
-                // Reinit this per-handle lock in case a dead thread held it
-                reinit_parking_lot_mutex(&inner);
-                let mut inner_guard = inner.lock();
-
-                if inner_guard.ident == current_ident {
-                    return true;
-                }
-                if inner_guard.state == ThreadHandleState::NotStarted {
-                    return true;
-                }
-
-                inner_guard.state = ThreadHandleState::Done;
-                // The OS thread did not survive the fork. Dropping JoinHandle
-                // would pthread_detach a copied thread descriptor.
-                if let Some(handle) = inner_guard.join_handle.take() {
-                    core::mem::forget(handle);
-                }
-                drop(inner_guard);
-
-                // Reinit and set the done event. Do not notify: no other
-                // thread exists in the child, and notify_all would unpark
-                // waiters that did not survive the fork.
-                let (lock, cvar) = &*done_event;
-                reinit_parking_lot_mutex(lock);
-                reinit_parking_lot_condvar(cvar);
-                *lock.lock() = true;
+                // SAFETY: only the forking thread survives in the child.
+                unsafe { reinit_handle_after_fork(&inner, &done_event, current_ident) };
 
                 true
             });
         }
 
+        // Every shutdown entry comes from ThreadHandle::new and is also in
+        // thread_handles, so its completion event was already reset above.
         // Clean up shutdown_handles.
         {
             let mut handles = vm.state.shutdown_handles.lock();
@@ -1555,6 +1703,42 @@ pub(crate) mod _thread {
                 false
             });
         }
+    }
+
+    /// Repair a copied handle before any child thread cleanup or join.
+    ///
+    /// Unlike CPython's atomic completion event, ours includes a mutex that a
+    /// parent joiner can hold while detached. Even the surviving thread's
+    /// completion mutex and condvar must lose that dead owner's/waiter's state.
+    /// Its completion value remains unchanged until the thread really exits.
+    ///
+    /// # Safety
+    /// Only call in the single-threaded post-fork child, with no live guards or
+    /// waiters on these locks.
+    #[cfg(all(unix, feature = "host_env"))]
+    unsafe fn reinit_handle_after_fork(
+        inner: &parking_lot::Mutex<ThreadHandleInner>,
+        done_event: &(parking_lot::Mutex<bool>, parking_lot::Condvar),
+        current_ident: u64,
+    ) {
+        reinit_parking_lot_mutex(inner);
+        let (lock, cvar) = done_event;
+        reinit_parking_lot_mutex(lock);
+        reinit_parking_lot_condvar(cvar);
+        let mut inner_guard = inner.lock();
+        if inner_guard.ident == current_ident || inner_guard.state == ThreadHandleState::NotStarted
+        {
+            return;
+        }
+
+        inner_guard.state = ThreadHandleState::Done;
+        // The OS thread did not survive. Do not pthread_detach a copied handle.
+        if let Some(handle) = inner_guard.join_handle.take() {
+            core::mem::forget(handle);
+        }
+        drop(inner_guard);
+        // Do not notify waiters: none survived the fork.
+        *lock.lock() = true;
     }
 
     /// Take a thread handle's completion mutex, detaching first.
@@ -1645,6 +1829,12 @@ pub(crate) mod _thread {
             Self { inner, done_event }
         }
 
+        fn join_wait_slice(timeout: Duration, elapsed: Duration) -> Duration {
+            timeout.saturating_sub(elapsed).min(Duration::from_micros(
+                pytime::THREAD_TIMEOUT_MAX_MICROSECONDS as u64,
+            ))
+        }
+
         fn join_internal(
             inner: &Arc<parking_lot::Mutex<ThreadHandleInner>>,
             done_event: &Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
@@ -1653,8 +1843,7 @@ pub(crate) mod _thread {
         ) -> PyResult<()> {
             Self::check_started(inner, vm)?;
 
-            let deadline =
-                timeout_duration.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+            let started = std::time::Instant::now();
 
             // Wait for thread completion using Condvar (supports timeout)
             // Loop to handle spurious wakeups
@@ -1687,17 +1876,13 @@ pub(crate) mod _thread {
 
             while !*done {
                 if let Some(timeout) = timeout_duration {
-                    let remaining = deadline.map_or(timeout, |deadline| {
-                        deadline.saturating_duration_since(std::time::Instant::now())
-                    });
-                    if remaining.is_zero() {
+                    let wait = Self::join_wait_slice(timeout, started.elapsed());
+                    if wait.is_zero() {
                         return Ok(());
                     }
-                    let result = vm.allow_threads(|| cvar.wait_for(&mut done, remaining));
-                    if result.timed_out() && !*done {
-                        // Timeout occurred and done is still false
-                        return Ok(());
-                    }
+                    // Keep each Windows wait below INFINITE and retain the
+                    // original timeout budget after a slice or spurious wakeup.
+                    vm.allow_threads(|| cvar.wait_for(&mut done, wait));
                 } else {
                     // Infinite wait
                     vm.allow_threads(|| cvar.wait(&mut done));
@@ -1790,49 +1975,25 @@ pub(crate) mod _thread {
             timeout_obj: Option<crate::PyObjectRef>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Duration>> {
-            const JOIN_TIMEOUT_MAX_SECONDS: i64 = TIMEOUT_MAX_IN_MICROSECONDS / 1_000_000;
             let Some(timeout_obj) = timeout_obj else {
                 return Ok(None);
             };
-
-            if let Some(t) = timeout_obj.try_index_opt(vm) {
-                let t: i64 = t?.try_to_primitive(vm).map_err(|_| {
-                    vm.new_overflow_error("timestamp too large to convert to C PyTime_t")
-                })?;
-                if !(-JOIN_TIMEOUT_MAX_SECONDS..=JOIN_TIMEOUT_MAX_SECONDS).contains(&t) {
-                    return Err(
-                        vm.new_overflow_error("timestamp too large to convert to C PyTime_t")
-                    );
-                }
-                if t < 0 {
-                    return Ok(None);
-                }
-                return Ok(Some(Duration::from_secs(t as u64)));
-            }
-
-            if let Some(t) = timeout_obj.try_float_opt(vm) {
-                let t = t?.to_f64();
-                if t.is_nan() {
-                    return Err(vm.new_value_error("Invalid value NaN (not a number)"));
-                }
-                if !t.is_finite() || !(-TIMEOUT_MAX..=TIMEOUT_MAX).contains(&t) {
-                    return Err(vm.new_overflow_error("timestamp out of range for platform time_t"));
-                }
-                if t < 0.0 {
-                    return Ok(None);
-                }
-                return Ok(Some(Duration::from_secs_f64(t)));
-            }
-
-            Err(vm.new_type_error(format!(
-                "'{}' object cannot be interpreted as an integer or float",
-                timeout_obj.class().name()
-            )))
+            let nanoseconds = pytime::from_seconds_object(&timeout_obj, pytime::Round::Up, vm)?;
+            Ok((nanoseconds >= 0).then(|| Duration::from_nanos(nanoseconds as u64)))
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass(with())]
     impl Py<ThreadHandle> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ThreadHandle>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ThreadHandle::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn ident(&self) -> u64 {
             self.inner.lock().ident
@@ -1882,13 +2043,10 @@ pub(crate) mod _thread {
         }
     }
 
-    impl Representable for ThreadHandle {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    impl ThreadHandle {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let ident = zelf.inner.lock().ident;
-            Ok(format!(
-                "<{} object: ident={ident}>",
-                zelf.class().slot_name()
-            ))
+            format!("<{} object: ident={ident}>", zelf.class().slot_name())
         }
     }
 
@@ -1900,6 +2058,9 @@ pub(crate) mod _thread {
     }
 
     impl FromArgs for StartJoinableThreadArgs {
+        // PyArg_ParseTupleAndKeywords converts daemon before checking unknown names.
+        const BINDING_PARAMS: Option<&'static [Param]> = None;
+
         const PARAMS: Option<&'static [Param]> = Some(&[
             Param::positional_or_keyword("function"),
             Param {
@@ -2035,7 +2196,7 @@ pub(crate) mod _thread {
         vm.audit("_thread.start_joinable_thread", || {
             (
                 function_obj,
-                daemon,
+                i32::from(daemon),
                 handle
                     .as_ref()
                     .map_or_else(|| vm.ctx.none(), |h| h.clone().into()),
@@ -2101,91 +2262,73 @@ pub(crate) mod _thread {
         let handle_ready_event_clone = Arc::clone(&handle_ready_event);
 
         let thread_builder = apply_thread_stack_size(thread::Builder::new(), vm);
+        let worker_vm = vm.new_thread();
+        let worker_state = vm.state.clone();
 
         let join_handle = thread_builder
-            .spawn(vm.new_thread().make_spawn_func(move |vm| {
-                // Publish ident for the parent starter thread.
-                {
-                    inner_clone.lock().ident = get_ident();
-                }
-                {
-                    let (started_lock, started_cvar) = &*started_event_clone;
-                    *started_lock.lock().unwrap() = true;
-                    started_cvar.notify_all();
-                }
-                // Don't execute the target function until parent marks the
-                // handle as running. Detach while blocked so a concurrent
-                // stop-the-world (e.g. a GC on another thread) can park this
-                // thread instead of stalling waiting for it to reach a
-                // safepoint it will not reach until released.
-                {
-                    let (ready_lock, ready_cvar) = &*handle_ready_event_clone;
-                    vm.allow_threads(|| {
-                        let mut ready = ready_lock.lock().unwrap();
-                        while !*ready {
-                            // Short timeout so we stay responsive to STW requests.
-                            let (guard, _) = ready_cvar
-                                .wait_timeout(ready, core::time::Duration::from_millis(1))
-                                .unwrap();
-                            ready = guard;
-                        }
-                    });
-                }
-
-                // Ensure cleanup happens even if the function panics
-                let inner_for_cleanup = inner_clone.clone();
-                let done_event_for_cleanup = done_event_clone.clone();
-                let vm_state = vm.state.clone();
-                scopeguard::defer! {
-                    // Mark as done
-                    inner_for_cleanup.lock().state = ThreadHandleState::Done;
-
-                    // Handle sentinels
-                    for lock in SENTINELS.take() {
-                        if lock.mu.is_locked() {
-                            unsafe { lock.mu.unlock() };
-                        }
-                    }
-
-                    // Clean up thread-local data while VM context is still active
-                    cleanup_thread_local_data();
-
-                    // Clean up frame tracking
-                    crate::vm::thread::cleanup_current_thread_frames(vm);
-
-                    vm_state.thread_count.fetch_sub(1);
-
-                    // The runtime no longer needs to wait for this thread.
-                    remove_from_shutdown_handles(vm, &inner_for_cleanup, &done_event_for_cleanup);
-
-                    // Signal waiting threads that this thread is done
-                    // This must be LAST to ensure all cleanup is complete before join() returns
+            .spawn(move || {
+                let completion = WorkerCompletion {
+                    vm: Some(worker_vm),
+                    state: worker_state,
+                    inner: inner_clone.clone(),
+                    done_event: done_event_clone,
+                };
+                completion.vm.as_ref().unwrap().run(move |vm| {
+                    // Publish ident for the parent starter thread.
                     {
-                        let (lock, cvar) = &*done_event_for_cleanup;
-                        *lock_done(lock, vm) = true;
-                        cvar.notify_all();
+                        inner_clone.lock().ident = get_ident();
                     }
-                }
-
-                // Increment thread count when thread actually starts executing
-                vm_state.thread_count.fetch_add(1);
-
-                // Inner scope: drop `func` (and its Python refs) before the
-                // outer scopeguard::defer tears down the thread slot. As a
-                // `move` closure capture, `func` would otherwise drop after
-                // all locals (including the scopeguard `_guard`), and a
-                // weakref callback fired during that drop would panic in
-                // push_thread_frame.
-                {
-                    let func = func;
-                    // Run the function
-                    if let Err(exc) = func.invoke((), vm)
-                        && !exc.fast_isinstance(vm.ctx.exceptions.system_exit)
                     {
-                        report_unraisable_thread_exception(exc, &func, vm);
+                        let (started_lock, started_cvar) = &*started_event_clone;
+                        *started_lock.lock().unwrap() = true;
+                        started_cvar.notify_all();
                     }
-                }
-            }))
+                    // Don't execute the target function until parent marks the
+                    // handle as running. Detach while blocked so a concurrent
+                    // stop-the-world (e.g. a GC on another thread) can park this
+                    // thread instead of stalling waiting for it to reach a
+                    // safepoint it will not reach until released.
+                    {
+                        let (ready_lock, ready_cvar) = &*handle_ready_event_clone;
+                        vm.allow_threads(|| {
+                            let mut ready = ready_lock.lock().unwrap();
+                            while !*ready {
+                                // Short timeout so we stay responsive to STW requests.
+                                let (guard, _) = ready_cvar
+                                    .wait_timeout(ready, core::time::Duration::from_millis(1))
+                                    .unwrap();
+                                ready = guard;
+                            }
+                        });
+                    }
+
+                    // Ensure cleanup happens even if the function panics.
+                    let vm_state = vm.state.clone();
+                    scopeguard::defer! {
+                        vm_state.thread_count.fetch_sub(1);
+                        cleanup_worker_state(vm);
+                    }
+
+                    // Increment thread count when thread actually starts executing
+                    vm_state.thread_count.fetch_add(1);
+
+                    // Inner scope: drop `func` (and its Python refs) before the
+                    // outer scopeguard::defer tears down the thread slot. As a
+                    // `move` closure capture, `func` would otherwise drop after
+                    // all locals (including the scopeguard `_guard`), and a
+                    // weakref callback fired during that drop would panic in
+                    // push_thread_frame.
+                    {
+                        let func = func;
+                        // Run the function
+                        if let Err(exc) = func.invoke((), vm)
+                            && !exc.fast_isinstance(vm.ctx.exceptions.system_exit)
+                        {
+                            report_unraisable_thread_exception(exc, &func, vm);
+                        }
+                    }
+                });
+            })
             .map_err(|_err| {
                 // force_done + remove_from_shutdown_handles on start failure.
                 {
@@ -2244,10 +2387,333 @@ pub(crate) mod _thread {
 
     #[cfg(test)]
     mod tests {
-        #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
         use super::*;
-        #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
-        use crate::Interpreter;
+        use crate::{Interpreter, class::PyClassImpl, protocol::PyNumberMethods, types::AsNumber};
+
+        #[test]
+        fn join_wait_slices_preserve_the_timeout_budget() {
+            let limit = Duration::from_micros(pytime::THREAD_TIMEOUT_MAX_MICROSECONDS as u64);
+            let tail = Duration::from_nanos(1);
+            let timeout = limit + tail;
+            assert_eq!(
+                ThreadHandle::join_wait_slice(timeout, Duration::ZERO),
+                limit
+            );
+            assert_eq!(ThreadHandle::join_wait_slice(timeout, limit), tail);
+            assert_eq!(
+                ThreadHandle::join_wait_slice(timeout, timeout),
+                Duration::ZERO
+            );
+            assert_eq!(
+                ThreadHandle::join_wait_slice(timeout, timeout + tail),
+                Duration::ZERO
+            );
+            #[cfg(windows)]
+            assert!(limit.as_millis() < u128::from(u32::MAX));
+        }
+
+        #[pyclass(name = "AcquireConversion", module = false)]
+        #[derive(Debug, PyPayload)]
+        struct AcquireConversion {
+            calls: Arc<PyMutex<Vec<&'static str>>>,
+            fail_truth: bool,
+        }
+
+        #[pyclass(with(AsNumber))]
+        impl AcquireConversion {}
+
+        impl AsNumber for AcquireConversion {
+            fn as_number() -> &'static PyNumberMethods {
+                static METHODS: PyNumberMethods = PyNumberMethods {
+                    boolean: Some(|number, vm| {
+                        let value = number.obj.downcast_ref::<AcquireConversion>().unwrap();
+                        value.calls.lock().push("bool");
+                        if value.fail_truth {
+                            Err(vm.new_value_error("truth conversion failed"))
+                        } else {
+                            Ok(true)
+                        }
+                    }),
+                    index: Some(|number, vm| {
+                        let value = number.obj.downcast_ref::<AcquireConversion>().unwrap();
+                        value.calls.lock().push("index");
+                        Ok(vm.ctx.new_int(0).into())
+                    }),
+                    float: Some(|number, vm| {
+                        let value = number.obj.downcast_ref::<AcquireConversion>().unwrap();
+                        value.calls.lock().push("float");
+                        Err(vm.new_value_error("index must take precedence"))
+                    }),
+                    ..PyNumberMethods::NOT_IMPLEMENTED
+                };
+                &METHODS
+            }
+        }
+
+        #[test]
+        fn acquire_defaults_preserve_signature_and_missing_values() {
+            let params = AcquireArgs::PARAMS.unwrap();
+            assert_eq!(params.len(), 2);
+            for (param, name, default) in [
+                (&params[0], "blocking", "True"),
+                (&params[1], "timeout", "-1"),
+            ] {
+                assert_eq!(param.name, name);
+                assert!(matches!(param.kind, ParamKind::PositionalOrKeyword));
+                assert!(matches!(param.default, Some(DefaultRepr::Raw(value)) if value == default));
+            }
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let args = FuncArgs::default().bind::<AcquireArgs>(vm).unwrap();
+                assert!(args.blocking.is_missing());
+                assert!(args.timeout.is_missing());
+                assert_eq!(validate_acquire_args(&args, vm).unwrap(), (true, None));
+                let args = AcquireArgs {
+                    timeout: OptionalArg::Present(vm.ctx.none()),
+                    ..default_acquire_args()
+                };
+                let error = validate_acquire_args(&args, vm).unwrap_err();
+                assert!(error.fast_isinstance(vm.ctx.exceptions.type_error));
+            });
+        }
+
+        #[test]
+        fn acquire_blocking_accepts_general_truthiness() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                for (value, expected) in [
+                    (vm.ctx.none(), false),
+                    (vm.ctx.new_list(vec![]).into(), false),
+                    (vm.ctx.new_list(vec![vm.ctx.none()]).into(), true),
+                    (vm.ctx.new_str("").into(), false),
+                    (vm.ctx.new_str("blocking").into(), true),
+                ] {
+                    let args = FuncArgs::from(vec![value]).bind::<AcquireArgs>(vm).unwrap();
+                    assert_eq!(validate_acquire_args(&args, vm).unwrap(), (expected, None));
+                }
+            });
+        }
+
+        #[test]
+        fn acquire_converts_once_in_parameter_order() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let _class = AcquireConversion::make_static_type();
+                for fail_truth in [false, true] {
+                    let calls = Arc::new(PyMutex::new(Vec::new()));
+                    let value: PyObjectRef = AcquireConversion {
+                        calls: calls.clone(),
+                        fail_truth,
+                    }
+                    .into_ref(&vm.ctx)
+                    .into();
+                    let args = FuncArgs::new(
+                        vec![],
+                        [("timeout", value.clone()), ("blocking", value)]
+                            .into_iter()
+                            .collect::<KwArgs>(),
+                    )
+                    .bind::<AcquireArgs>(vm)
+                    .unwrap();
+                    assert!(calls.lock().is_empty());
+                    let result = validate_acquire_args(&args, vm);
+                    if fail_truth {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .fast_isinstance(vm.ctx.exceptions.value_error)
+                        );
+                        assert_eq!(&*calls.lock(), &["bool"]);
+                    } else {
+                        assert_eq!(result.unwrap(), (true, Some(Duration::ZERO)));
+                        assert_eq!(&*calls.lock(), &["bool", "index"]);
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn acquire_binding_errors_do_not_run_converters() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let _class = AcquireConversion::make_static_type();
+                let calls = Arc::new(PyMutex::new(Vec::new()));
+                let value: PyObjectRef = AcquireConversion {
+                    calls: calls.clone(),
+                    fail_truth: false,
+                }
+                .into_ref(&vm.ctx)
+                .into();
+                for args in [
+                    FuncArgs::from(vec![value.clone(); 3]),
+                    FuncArgs::new(
+                        vec![value.clone()],
+                        core::iter::once(("blocking", value.clone())).collect::<KwArgs>(),
+                    ),
+                    FuncArgs::new(
+                        vec![value.clone()],
+                        core::iter::once(("unexpected", value)).collect::<KwArgs>(),
+                    ),
+                ] {
+                    let error = args.bind::<AcquireArgs>(vm).unwrap_err();
+                    assert!(error.fast_isinstance(vm.ctx.exceptions.type_error));
+                    assert!(calls.lock().is_empty());
+                }
+            });
+        }
+
+        #[test]
+        fn acquire_timeout_uses_rounded_signed_nanoseconds() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                for (seconds, expected) in [
+                    (-1.0, None),
+                    (-1.0 + f64::EPSILON / 2.0, None),
+                    (0.0, Some(Duration::ZERO)),
+                    (-0.0, Some(Duration::ZERO)),
+                    (1e-300, Some(Duration::from_nanos(1))),
+                    (
+                        TIMEOUT_MAX + 0.1,
+                        Some(Duration::from_nanos(
+                            ((TIMEOUT_MAX + 0.1) * 1_000_000_000.0).ceil() as u64,
+                        )),
+                    ),
+                ] {
+                    let args = AcquireArgs {
+                        timeout: OptionalArg::Present(vm.ctx.new_float(seconds).into()),
+                        ..default_acquire_args()
+                    };
+                    assert_eq!(validate_acquire_args(&args, vm).unwrap(), (true, expected));
+                }
+                for seconds in [-1.0, -1.0 + f64::EPSILON / 2.0] {
+                    let args = AcquireArgs {
+                        blocking: OptionalArg::Present(vm.ctx.none()),
+                        timeout: OptionalArg::Present(vm.ctx.new_float(seconds).into()),
+                    };
+                    assert_eq!(validate_acquire_args(&args, vm).unwrap(), (false, None));
+                }
+                let args = AcquireArgs {
+                    blocking: OptionalArg::Present(vm.ctx.none()),
+                    timeout: OptionalArg::Present(vm.ctx.new_int(0).into()),
+                };
+                let error = validate_acquire_args(&args, vm).unwrap_err();
+                assert!(error.fast_isinstance(vm.ctx.exceptions.value_error));
+            });
+        }
+
+        #[test]
+        fn acquire_timeout_errors_precede_nonblocking_restriction() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                for (timeout, expected) in [
+                    (vm.ctx.none(), vm.ctx.exceptions.type_error),
+                    (
+                        vm.ctx.new_float(f64::NAN).into(),
+                        vm.ctx.exceptions.value_error,
+                    ),
+                    (
+                        vm.ctx.new_float(f64::INFINITY).into(),
+                        vm.ctx.exceptions.overflow_error,
+                    ),
+                    (
+                        vm.ctx.new_int(i128::MAX).into(),
+                        vm.ctx.exceptions.overflow_error,
+                    ),
+                ] {
+                    let args = AcquireArgs {
+                        blocking: OptionalArg::Present(vm.ctx.none()),
+                        timeout: OptionalArg::Present(timeout),
+                    };
+                    let error = validate_acquire_args(&args, vm).unwrap_err();
+                    assert!(error.fast_isinstance(expected));
+                    if error.fast_isinstance(vm.ctx.exceptions.value_error) {
+                        let message = error.get_arg(0).unwrap();
+                        assert_eq!(
+                            message.downcast_ref::<PyStr>().unwrap().as_wtf8().as_str(),
+                            Ok("Invalid value NaN (not a number)"),
+                        );
+                    }
+                }
+                for blocking in [false, true] {
+                    for seconds in [-1e-300, -2.0] {
+                        let args = AcquireArgs {
+                            blocking: OptionalArg::Present(vm.ctx.new_bool(blocking).into()),
+                            timeout: OptionalArg::Present(vm.ctx.new_float(seconds).into()),
+                        };
+                        let error = validate_acquire_args(&args, vm).unwrap_err();
+                        assert!(error.fast_isinstance(vm.ctx.exceptions.value_error));
+                        let message = error.get_arg(0).unwrap();
+                        assert_eq!(
+                            message.downcast_ref::<PyStr>().unwrap().as_wtf8().as_str(),
+                            Ok(if blocking {
+                                "timeout value must be a non-negative number"
+                            } else {
+                                "can't specify a timeout for a non-blocking call"
+                            }),
+                        );
+                    }
+                }
+            });
+        }
+
+        /// Exercise only the native completion-state invariant, without Python
+        /// execution or actual fork in the multithreaded Rust test harness.
+        #[test]
+        #[cfg(all(unix, feature = "host_env"))]
+        fn fork_reinitializes_surviving_handle_completion_lock() {
+            for (ident, state, completed, expected_state, expected_completed) in [
+                (
+                    7,
+                    ThreadHandleState::Running,
+                    false,
+                    ThreadHandleState::Running,
+                    false,
+                ),
+                (
+                    0,
+                    ThreadHandleState::NotStarted,
+                    false,
+                    ThreadHandleState::NotStarted,
+                    false,
+                ),
+                (
+                    8,
+                    ThreadHandleState::Running,
+                    false,
+                    ThreadHandleState::Done,
+                    true,
+                ),
+                (
+                    8,
+                    ThreadHandleState::Done,
+                    true,
+                    ThreadHandleState::Done,
+                    true,
+                ),
+            ] {
+                let inner = parking_lot::Mutex::new(ThreadHandleInner {
+                    state,
+                    ident,
+                    join_handle: None,
+                    joining: false,
+                    joined: false,
+                });
+                let done_event = (
+                    parking_lot::Mutex::new(completed),
+                    parking_lot::Condvar::new(),
+                );
+                // Model the bytes inherited from a parent joiner that held the
+                // mutex at fork. No guard remains live and no other thread can
+                // access these exclusively owned fixtures.
+                core::mem::forget(done_event.0.lock());
+                assert!(done_event.0.try_lock().is_none());
+                // SAFETY: these private fixtures have no live guards/waiters,
+                // exactly as in a child after its parent lock owner vanished.
+                unsafe { reinit_handle_after_fork(&inner, &done_event, 7) };
+                let completed = done_event
+                    .0
+                    .try_lock()
+                    .expect("copied completion lock must be unlocked");
+                assert_eq!(*completed, expected_completed);
+                let inner = inner.lock();
+                assert_eq!(inner.state, expected_state);
+                assert_eq!(inner.ident, ident);
+            }
+        }
 
         /// Regression test for #7941: a Python thread started without an
         /// explicit `threading.stack_size()` must not run on Rust's 2 MiB

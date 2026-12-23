@@ -7,24 +7,21 @@ pub(crate) mod ordered_dict {
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
         VirtualMachine, atomic_func,
         builtins::{
-            PyDict, PyGenericAlias, PyMappingProxy, PyTuple, PyTypeRef,
-            dict::{
-                PyDictItems, set_inner_number_or, set_inner_number_subtract, set_inner_number_xor,
-                set_item_view_number_xor, set_view_number_and,
-            },
+            PyAnyDict, PyDict, PyGenericAlias, PyTypeRef,
+            dict::{PyDictItems, PyDictKeys, PyDictValues},
             iter::builtins_iter,
         },
         class::StaticType,
         common::{hash::PyHash, lock::PyMutex},
         convert::ToPyObject,
         dict_inner::DictKey,
-        function::{ArgIterable, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
+        function::{KwArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
         object::{Traverse, TraverseFn},
         protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
         recursion::ReprGuard,
         types::{
             AsMapping, AsNumber, AsSequence, Comparable, Constructor, DefaultConstructor,
-            Initializer, IterNext, Iterable, PyComparisonOp, Representable, SelfIter,
+            Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
         },
     };
     use std::collections::HashMap;
@@ -137,7 +134,7 @@ pub(crate) mod ordered_dict {
         traverse = "manual"
     )]
     #[derive(Debug)]
-    struct PyOrderedDict {
+    pub(crate) struct PyOrderedDict {
         dict: PyDict,
         links: PyMutex<ODictLinks>,
     }
@@ -353,20 +350,46 @@ pub(crate) mod ordered_dict {
             Comparable,
             Constructor,
             Initializer,
-            Iterable,
-            Representable
+            Iterable
         ),
         flags(BASETYPE, MAPPING, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<PyOrderedDict> {
         #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyOrderedDict>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyOrderedDict::repr_str(zelf, vm)?))
+        }
+
+        #[pymethod]
         fn clear(&self) {
             self.dict.clear();
-            let mut links = self.links.lock();
-            *links = ODictLinks {
-                state: links.state.wrapping_add(1),
-                ..ODictLinks::default()
+            let mut detached = {
+                let mut links = self.links.lock();
+                let replacement = ODictLinks {
+                    state: links.state,
+                    ..ODictLinks::default()
+                };
+                core::mem::replace(&mut *links, replacement)
             };
+            // Publish empty links before finalizers run, then release keys in
+            // linked order, which may differ from allocation/recycled slots.
+            let mut current = detached.first;
+            while let Some(idx) = current {
+                let Some(node) = detached.nodes.get_mut(idx).and_then(Option::take) else {
+                    break;
+                };
+                current = node.next;
+            }
+            drop(detached);
+            let mut links = self.links.lock();
+            links.state = links.state.wrapping_add(1);
         }
 
         #[pymethod]
@@ -406,17 +429,16 @@ pub(crate) mod ordered_dict {
         }
 
         #[pymethod]
-        fn update(zelf: PyRef<PyOrderedDict>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            if args.args.len() > 1 {
-                return Err(vm.new_type_error(format!(
-                    "update expected at most 1 argument, got {}",
-                    args.args.len()
-                )));
+        fn update(
+            zelf: PyRef<PyOrderedDict>,
+            other: OptionalArg<PyObjectRef>,
+            kwargs: KwArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            if let OptionalArg::Present(other) = other {
+                odict_update_arg(zelf.as_object(), other, vm)?;
             }
-            if let Some(arg) = args.args.first() {
-                odict_update_arg(zelf.as_object(), arg.clone(), vm)?;
-            }
-            for (key, value) in args.kwargs {
+            for (key, value) in kwargs {
                 zelf.as_object().set_item(&key, value, vm)?;
             }
             Ok(())
@@ -488,6 +510,17 @@ pub(crate) mod ordered_dict {
         fn move_to_end(&self, args: ODictMoveToEndArgs, vm: &VirtualMachine) -> PyResult<()> {
             let key = args.key;
             let last = args.last;
+            {
+                let links = self.links.lock();
+                let endpoint = if last { links.last } else { links.first };
+                let Some(node) = endpoint.and_then(|idx| links.nodes.get(idx)?.as_ref()) else {
+                    drop(links);
+                    return Err(vm.new_key_error(key));
+                };
+                if node.key.is(&key) {
+                    return Ok(());
+                }
+            }
             let hash = key.key_hash(vm)?;
             let Some(idx) = self.find_node(&key, hash, vm)? else {
                 return Err(vm.new_key_error(key));
@@ -530,17 +563,17 @@ pub(crate) mod ordered_dict {
 
         #[pymethod]
         fn keys(zelf: PyRef<PyOrderedDict>, vm: &VirtualMachine) -> PyObjectRef {
-            PyODictKeys { od: zelf }.to_pyobject(vm)
+            PyODictKeys::new(zelf).to_pyobject(vm)
         }
 
         #[pymethod]
         fn values(zelf: PyRef<PyOrderedDict>, vm: &VirtualMachine) -> PyObjectRef {
-            PyODictValues { od: zelf }.to_pyobject(vm)
+            PyODictValues::new(zelf).to_pyobject(vm)
         }
 
         #[pymethod]
         fn items(zelf: PyRef<PyOrderedDict>, vm: &VirtualMachine) -> PyObjectRef {
-            PyOrderedDictItems { od: zelf }.to_pyobject(vm)
+            PyOrderedDictItems::new(zelf).to_pyobject(vm)
         }
 
         #[pymethod]
@@ -550,13 +583,11 @@ pub(crate) mod ordered_dict {
 
         #[pymethod]
         fn __reduce__(zelf: PyRef<PyOrderedDict>, vm: &VirtualMachine) -> PyResult {
+            // State hooks run before items(), and their result is preserved even
+            // when a subclass deliberately returns an empty dictionary.
+            let state = vm.call_method(zelf.as_object(), "__getstate__", ())?;
             let items = zelf.as_object().get_attr("items", vm)?.call((), vm)?;
             let items_iter = PyIter::try_from_object(vm, items)?;
-            let state = vm.call_method(zelf.as_object(), "__getstate__", ())?;
-            let state = match state.downcast_ref::<PyDict>() {
-                Some(d) if d.__len__() == 0 => vm.ctx.none(),
-                _ => state,
-            };
             Ok(vm
                 .ctx
                 .new_tuple(vec![
@@ -600,20 +631,14 @@ pub(crate) mod ordered_dict {
     impl DefaultConstructor for PyOrderedDict {}
 
     impl Initializer for PyOrderedDict {
-        type Args = FuncArgs;
+        type Args = (OptionalArg<PyObjectRef>, KwArgs);
 
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            if args.args.len() > 1 {
-                return Err(vm.new_type_error(format!(
-                    "OrderedDict expected at most 1 argument, got {}",
-                    args.args.len()
-                )));
-            }
-            Py::<Self>::update(zelf.to_owned(), args, vm)
+        fn init(zelf: &Py<Self>, (other, kwargs): Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+            Py::<Self>::update(zelf.to_owned(), other, kwargs, vm)
         }
     }
 
-    impl Representable for PyOrderedDict {
+    impl PyOrderedDict {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             if zelf.dict.__len__() == 0 {
                 return Ok(format!("{}()", zelf.class().name()));
@@ -687,9 +712,7 @@ pub(crate) mod ordered_dict {
         fn as_number() -> &'static PyNumberMethods {
             static AS_NUMBER: PyNumberMethods = PyNumberMethods {
                 or: Some(|a, b, vm| {
-                    if !a.fast_isinstance(vm.ctx.types.dict_type)
-                        || !b.fast_isinstance(vm.ctx.types.dict_type)
-                    {
+                    if PyAnyDict::from_object(a).is_none() || PyAnyDict::from_object(b).is_none() {
                         return Ok(vm.ctx.not_implemented());
                     }
                     let cls = if let Some(od) = a.downcast_ref::<PyOrderedDict>() {
@@ -764,32 +787,78 @@ pub(crate) mod ordered_dict {
     }
 
     fn odict_update_arg(zelf: &PyObject, arg: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        if let Some(dict) = arg.downcast_ref_if_exact::<PyDict>(vm) {
-            for (key, value) in dict {
+        if (arg.class().is(vm.ctx.types.dict_type) || arg.class().is(vm.ctx.types.frozendict_type))
+            && let Some(dict) = PyAnyDict::from_object(&arg)
+        {
+            // A destination's __setitem__ can mutate the source. CPython takes
+            // an items snapshot before calling any of those overrides.
+            let items = dict.items_vec();
+            let result = items
+                .iter()
+                .try_for_each(|(key, value)| zelf.set_item(&**key, value.clone(), vm));
+            // The snapshot is a list of tuples in CPython: release entries
+            // backwards, and each value before its key, after all callbacks.
+            for (_key, _value) in items.into_iter().rev() {}
+            return result;
+        }
+        if let Some(keys_fn) = vm.get_attribute_opt(&arg, "keys")? {
+            let keys = keys_fn.call((), vm)?;
+            let iter = PyIter::try_from_object(vm, keys)?;
+            for key in iter.iter::<PyObjectRef>(vm)? {
+                let key = key?;
+                let value = arg.get_item(&*key, vm)?;
                 zelf.set_item(&*key, value, vm)?;
             }
             return Ok(());
         }
-        match arg.get_attr("keys", vm) {
-            Ok(keys_fn) => {
-                let keys = keys_fn.call((), vm)?;
-                let iter = PyIter::try_from_object(vm, keys)?;
-                for key in iter.iter::<PyObjectRef>(vm)? {
-                    let key = key?;
-                    let value = arg.get_item(&*key, vm)?;
-                    zelf.set_item(&*key, value, vm)?;
-                }
-                return Ok(());
+        let pairs = match vm.get_attribute_opt(&arg, "items")? {
+            Some(items_fn) => items_fn.call((), vm)?,
+            None => arg,
+        };
+        odict_add_pairs(zelf, pairs, vm)
+    }
+
+    fn odict_add_pairs(zelf: &PyObject, pairs: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        // An iterator need not retain its iterable. Keep the container alive
+        // until all pair callbacks and the outer iterator have finished.
+        (|| {
+            let iter = PyIter::try_from_object(vm, pairs.clone())?;
+            for pair in iter.iter::<PyObjectRef>(vm)? {
+                let pair = pair?;
+                let mut pair_iter = None;
+                let mut key = None;
+                let mut value = None;
+                let result = (|| {
+                    let iterator = pair_iter.insert(PyIter::try_from_object(vm, pair.clone())?);
+                    // Unlike dict.update(), OrderedDict unpacks at most three
+                    // values and never consults a pair's length hint.
+                    let key = key.insert(match iterator.next(vm)? {
+                        PyIterReturn::Return(key) => key,
+                        PyIterReturn::StopIteration(_) => {
+                            return Err(vm.new_value_error("need more than 0 values to unpack"));
+                        }
+                    });
+                    let value = value.insert(match iterator.next(vm)? {
+                        PyIterReturn::Return(value) => value,
+                        PyIterReturn::StopIteration(_) => {
+                            return Err(vm.new_value_error("need more than 1 value to unpack"));
+                        }
+                    });
+                    if let PyIterReturn::Return(unexpected) = iterator.next(vm)? {
+                        drop(unexpected);
+                        return Err(vm.new_value_error("too many values to unpack (expected 2)"));
+                    }
+                    zelf.set_item(&**key, value.clone(), vm)
+                })();
+                // Finalizers may call back into the destination. Match the pair,
+                // iterator, key, value release order on both success and failure.
+                drop(pair);
+                drop(pair_iter);
+                drop(key);
+                result?;
             }
-            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
-            Err(e) => return Err(e),
-        }
-        let iter = PyIter::try_from_object(vm, arg)?;
-        for (index, element) in iter.iter::<PyObjectRef>(vm)?.enumerate() {
-            let (key, value) = PyDict::update_sequence_pair(element?, index, vm)?;
-            zelf.set_item(&*key, value, vm)?;
-        }
-        Ok(())
+            Ok(())
+        })()
     }
 
     #[pyattr]
@@ -886,15 +955,20 @@ pub(crate) mod ordered_dict {
 
     impl PyODictIter {
         fn collect_remaining(&self, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
-            let Some(od) = self.od() else {
-                return Ok(Vec::new());
-            };
+            // Reduction consumes a copy through the normal iterator path so
+            // mutation checks and value lookup callbacks match next(). The
+            // original iterator must retain its position, including on error.
+            let copy = Self {
+                od: self.od.clone(),
+                kind: self.kind,
+                size: self.size,
+                state: self.state,
+                current: PyMutex::new(self.current.lock().clone()),
+            }
+            .into_ref(&vm.ctx);
             let mut out = Vec::new();
-            let mut current = self.current.lock().clone();
-            let reversed = self.kind & ODICT_ITER_REVERSED != 0;
-            while let Some(key) = current {
-                out.push(self.project(key.clone(), vm)?);
-                current = od.links.lock().next_after(&key, reversed);
+            while let PyIterReturn::Return(value) = Self::next(&copy, vm)? {
+                out.push(value);
             }
             Ok(out)
         }
@@ -927,312 +1001,129 @@ pub(crate) mod ordered_dict {
         }
     }
 
-    fn odict_view_eq(
-        od: &PyRef<PyOrderedDict>,
-        kind: u8,
-        other: &PyObject,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        if kind == ODICT_ITER_VALUES {
-            return Ok(PyArithmeticValue::NotImplemented);
-        }
-        let set_like = other.fast_isinstance(vm.ctx.types.set_type)
-            || other.fast_isinstance(vm.ctx.types.frozenset_type)
-            || other.class().is(vm.ctx.types.dict_keys_type)
-            || other.class().is(vm.ctx.types.dict_items_type)
-            || other.downcast_ref::<PyODictKeys>().is_some()
-            || other.downcast_ref::<PyOrderedDictItems>().is_some();
-        if !set_like {
-            return Ok(PyArithmeticValue::NotImplemented);
-        }
-        let Ok(other_len) = other.length(vm) else {
-            return Ok(PyArithmeticValue::NotImplemented);
-        };
-        if od.dict.__len__() != other_len {
-            return Ok(PyArithmeticValue::Implemented(false));
-        }
-        let iter_obj = PyODictIter::new(od.clone(), kind).to_pyobject(vm);
-        let a_iter = PyIter::try_from_object(vm, iter_obj)?;
-        for item in a_iter.iter::<PyObjectRef>(vm)? {
-            let item = item?;
-            if !other.sequence_unchecked().contains(&item, vm)? {
-                return Ok(PyArithmeticValue::Implemented(false));
+    #[pyattr]
+    #[pyclass(name = "odict_keys", module = false, base = PyDictKeys, traverse)]
+    #[derive(Debug)]
+    struct PyODictKeys {
+        view: PyDictKeys,
+    }
+
+    impl PyODictKeys {
+        fn new(od: PyRef<PyOrderedDict>) -> Self {
+            let dict = PyAnyDict::from_object(od.as_object())
+                .expect("OrderedDict has a dict payload")
+                .to_owned();
+            Self {
+                view: PyDictKeys::new(dict),
             }
         }
-        Ok(PyArithmeticValue::Implemented(true))
+
+        fn od(&self) -> &Py<PyOrderedDict> {
+            self.view
+                .dict
+                .as_object()
+                .downcast_ref::<PyOrderedDict>()
+                .expect("ordered dict views own an OrderedDict")
+        }
     }
 
-    fn ordered_view_number_and(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
-        let a_is_view = a.downcast_ref::<PyODictKeys>().is_some()
-            || a.downcast_ref::<PyOrderedDictItems>().is_some();
-        let (view, other) = if a_is_view { (a, b) } else { (b, a) };
-        set_view_number_and(view, other, vm)
-    }
-
-    fn ordered_item_view_number_xor(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
-        let is_item_view = |obj: &PyObject| {
-            obj.downcast_ref::<PyOrderedDictItems>().is_some()
-                || obj.downcast_ref::<PyDictItems>().is_some()
-        };
-        set_item_view_number_xor(a, b, is_item_view(a) && is_item_view(b), vm)
-    }
-
-    #[pyattr]
-    #[pyclass(name = "odict_keys", module = "builtins", unhashable = true, traverse)]
-    #[derive(Debug, PyPayload)]
-    struct PyODictKeys {
-        od: PyRef<PyOrderedDict>,
-    }
-
-    #[pyclass(with(Iterable, Comparable, AsMapping, AsSequence, AsNumber))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Iterable))]
     impl Py<PyODictKeys> {
         #[pymethod]
         fn __reversed__(&self, vm: &VirtualMachine) -> PyObjectRef {
-            PyODictIter::new(self.od.clone(), ODICT_ITER_KEYS | ODICT_ITER_REVERSED).to_pyobject(vm)
-        }
-
-        #[pygetset]
-        fn mapping(&self, vm: &VirtualMachine) -> PyResult<PyMappingProxy> {
-            PyMappingProxy::from_object(self.od.as_object().to_owned(), vm)
-        }
-
-        #[pymethod]
-        fn isdisjoint(&self, other: ArgIterable, vm: &VirtualMachine) -> PyResult<bool> {
-            for item in other.iter(vm)? {
-                if self.od.dict.inner_getitem_opt(&*item?, vm)?.is_some() {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-    }
-
-    impl AsMapping for PyODictKeys {
-        fn as_mapping() -> &'static PyMappingMethods {
-            static AS_MAPPING: PyMappingMethods = PyMappingMethods {
-                length: atomic_func!(|mapping, _vm| Ok(PyODictKeys::mapping_downcast(mapping)
-                    .od
-                    .dict
-                    .__len__())),
-                ..PyMappingMethods::NOT_IMPLEMENTED
-            };
-            &AS_MAPPING
-        }
-    }
-
-    impl AsSequence for PyODictKeys {
-        fn as_sequence() -> &'static PySequenceMethods {
-            static AS_SEQUENCE: PySequenceMethods = PySequenceMethods {
-                length: atomic_func!(|seq, _vm| Ok(PyODictKeys::sequence_downcast(seq)
-                    .od
-                    .dict
-                    .__len__())),
-                contains: atomic_func!(|seq, target, vm| {
-                    PyODictKeys::sequence_downcast(seq)
-                        .od
-                        .dict
-                        .inner_getitem_opt(target, vm)
-                        .map(|v| v.is_some())
-                }),
-                ..PySequenceMethods::NOT_IMPLEMENTED
-            };
-            &AS_SEQUENCE
+            PyODictIter::new(self.od().to_owned(), ODICT_ITER_KEYS | ODICT_ITER_REVERSED)
+                .to_pyobject(vm)
         }
     }
 
     impl Iterable for PyODictKeys {
         fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
-            Ok(PyODictIter::new(zelf.od.clone(), ODICT_ITER_KEYS).to_pyobject(vm))
-        }
-    }
-
-    impl Comparable for PyODictKeys {
-        fn cmp(
-            zelf: &Py<Self>,
-            other: &PyObject,
-            op: PyComparisonOp,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyComparisonValue> {
-            op.eq_only(|| odict_view_eq(&zelf.od, ODICT_ITER_KEYS, other, vm))
-        }
-    }
-
-    impl AsNumber for PyODictKeys {
-        fn as_number() -> &'static PyNumberMethods {
-            static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-                subtract: Some(set_inner_number_subtract),
-                and: Some(ordered_view_number_and),
-                xor: Some(set_inner_number_xor),
-                or: Some(set_inner_number_or),
-                ..PyNumberMethods::NOT_IMPLEMENTED
-            };
-            &AS_NUMBER
+            Ok(PyODictIter::new(zelf.od().to_owned(), ODICT_ITER_KEYS).to_pyobject(vm))
         }
     }
 
     #[pyattr]
-    #[pyclass(name = "odict_values", module = "builtins", traverse)]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "odict_values", module = false, base = PyDictValues, traverse)]
+    #[derive(Debug)]
     struct PyODictValues {
-        od: PyRef<PyOrderedDict>,
+        view: PyDictValues,
     }
 
-    #[pyclass(with(Iterable, Comparable, AsMapping))]
+    impl PyODictValues {
+        fn new(od: PyRef<PyOrderedDict>) -> Self {
+            let dict = PyAnyDict::from_object(od.as_object())
+                .expect("OrderedDict has a dict payload")
+                .to_owned();
+            Self {
+                view: PyDictValues::new(dict),
+            }
+        }
+
+        fn od(&self) -> &Py<PyOrderedDict> {
+            self.view
+                .dict
+                .as_object()
+                .downcast_ref::<PyOrderedDict>()
+                .expect("ordered dict views own an OrderedDict")
+        }
+    }
+
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Iterable))]
     impl Py<PyODictValues> {
         #[pymethod]
         fn __reversed__(&self, vm: &VirtualMachine) -> PyObjectRef {
-            PyODictIter::new(self.od.clone(), ODICT_ITER_VALUES | ODICT_ITER_REVERSED)
-                .to_pyobject(vm)
-        }
-
-        #[pygetset]
-        fn mapping(&self, vm: &VirtualMachine) -> PyResult<PyMappingProxy> {
-            PyMappingProxy::from_object(self.od.as_object().to_owned(), vm)
-        }
-    }
-
-    impl AsMapping for PyODictValues {
-        fn as_mapping() -> &'static PyMappingMethods {
-            static AS_MAPPING: PyMappingMethods = PyMappingMethods {
-                length: atomic_func!(|mapping, _vm| Ok(PyODictValues::mapping_downcast(mapping)
-                    .od
-                    .dict
-                    .__len__())),
-                ..PyMappingMethods::NOT_IMPLEMENTED
-            };
-            &AS_MAPPING
+            PyODictIter::new(
+                self.od().to_owned(),
+                ODICT_ITER_VALUES | ODICT_ITER_REVERSED,
+            )
+            .to_pyobject(vm)
         }
     }
 
     impl Iterable for PyODictValues {
         fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
-            Ok(PyODictIter::new(zelf.od.clone(), ODICT_ITER_VALUES).to_pyobject(vm))
-        }
-    }
-
-    impl Comparable for PyODictValues {
-        fn cmp(
-            zelf: &Py<Self>,
-            other: &PyObject,
-            op: PyComparisonOp,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyComparisonValue> {
-            op.eq_only(|| odict_view_eq(&zelf.od, ODICT_ITER_VALUES, other, vm))
+            Ok(PyODictIter::new(zelf.od().to_owned(), ODICT_ITER_VALUES).to_pyobject(vm))
         }
     }
 
     #[pyattr]
-    #[pyclass(name = "odict_items", module = "builtins", unhashable = true, traverse)]
-    #[derive(Debug, PyPayload)]
-    pub(crate) struct PyOrderedDictItems {
-        od: PyRef<PyOrderedDict>,
+    #[pyclass(name = "odict_items", module = false, base = PyDictItems, traverse)]
+    #[derive(Debug)]
+    struct PyOrderedDictItems {
+        view: PyDictItems,
     }
 
-    #[pyclass(with(Iterable, Comparable, AsMapping, AsSequence, AsNumber))]
+    impl PyOrderedDictItems {
+        fn new(od: PyRef<PyOrderedDict>) -> Self {
+            let dict = PyAnyDict::from_object(od.as_object())
+                .expect("OrderedDict has a dict payload")
+                .to_owned();
+            Self {
+                view: PyDictItems::new(dict),
+            }
+        }
+
+        fn od(&self) -> &Py<PyOrderedDict> {
+            self.view
+                .dict
+                .as_object()
+                .downcast_ref::<PyOrderedDict>()
+                .expect("ordered dict views own an OrderedDict")
+        }
+    }
+
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Iterable))]
     impl Py<PyOrderedDictItems> {
         #[pymethod]
         fn __reversed__(&self, vm: &VirtualMachine) -> PyObjectRef {
-            PyODictIter::new(self.od.clone(), ODICT_ITER_ITEMS | ODICT_ITER_REVERSED)
+            PyODictIter::new(self.od().to_owned(), ODICT_ITER_ITEMS | ODICT_ITER_REVERSED)
                 .to_pyobject(vm)
-        }
-
-        #[pygetset]
-        fn mapping(&self, vm: &VirtualMachine) -> PyResult<PyMappingProxy> {
-            PyMappingProxy::from_object(self.od.as_object().to_owned(), vm)
-        }
-
-        #[pymethod]
-        fn isdisjoint(&self, other: ArgIterable, vm: &VirtualMachine) -> PyResult<bool> {
-            for item in other.iter(vm)? {
-                let item = item?;
-                let Some(needle) = item.downcast_ref::<PyTuple>() else {
-                    continue;
-                };
-                if needle.as_slice().len() != 2 {
-                    continue;
-                }
-                let Some(found) = self.od.dict.inner_getitem_opt(&*needle.as_slice()[0], vm)?
-                else {
-                    continue;
-                };
-                if vm.identical_or_equal(&found, &needle.as_slice()[1])? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-    }
-
-    impl AsMapping for PyOrderedDictItems {
-        fn as_mapping() -> &'static PyMappingMethods {
-            static AS_MAPPING: PyMappingMethods = PyMappingMethods {
-                length: atomic_func!(|mapping, _vm| Ok(PyOrderedDictItems::mapping_downcast(
-                    mapping
-                )
-                .od
-                .dict
-                .__len__())),
-                ..PyMappingMethods::NOT_IMPLEMENTED
-            };
-            &AS_MAPPING
-        }
-    }
-
-    impl AsSequence for PyOrderedDictItems {
-        fn as_sequence() -> &'static PySequenceMethods {
-            static AS_SEQUENCE: PySequenceMethods = PySequenceMethods {
-                length: atomic_func!(|seq, _vm| Ok(PyOrderedDictItems::sequence_downcast(seq)
-                    .od
-                    .dict
-                    .__len__())),
-                contains: atomic_func!(|seq, target, vm| {
-                    let needle: &Py<PyTuple> = match target.downcast_ref() {
-                        Some(needle) => needle,
-                        None => return Ok(false),
-                    };
-                    if needle.as_slice().len() != 2 {
-                        return Ok(false);
-                    }
-                    let zelf = PyOrderedDictItems::sequence_downcast(seq);
-                    let key = &needle.as_slice()[0];
-                    let Some(found) = zelf.od.dict.inner_getitem_opt(&**key, vm)? else {
-                        return Ok(false);
-                    };
-                    vm.identical_or_equal(&found, &needle.as_slice()[1])
-                }),
-                ..PySequenceMethods::NOT_IMPLEMENTED
-            };
-            &AS_SEQUENCE
         }
     }
 
     impl Iterable for PyOrderedDictItems {
         fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
-            Ok(PyODictIter::new(zelf.od.clone(), ODICT_ITER_ITEMS).to_pyobject(vm))
-        }
-    }
-
-    impl Comparable for PyOrderedDictItems {
-        fn cmp(
-            zelf: &Py<Self>,
-            other: &PyObject,
-            op: PyComparisonOp,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyComparisonValue> {
-            op.eq_only(|| odict_view_eq(&zelf.od, ODICT_ITER_ITEMS, other, vm))
-        }
-    }
-
-    impl AsNumber for PyOrderedDictItems {
-        fn as_number() -> &'static PyNumberMethods {
-            static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-                subtract: Some(set_inner_number_subtract),
-                and: Some(ordered_view_number_and),
-                xor: Some(ordered_item_view_number_xor),
-                or: Some(set_inner_number_or),
-                ..PyNumberMethods::NOT_IMPLEMENTED
-            };
-            &AS_NUMBER
+            Ok(PyODictIter::new(zelf.od().to_owned(), ODICT_ITER_ITEMS).to_pyobject(vm))
         }
     }
 }

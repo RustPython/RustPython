@@ -9,6 +9,8 @@ pub(crate) use _datetime::{PyTzInfo, datetime_type, module_def, timedelta_from_s
 
 #[pymodule]
 mod _datetime {
+    #[cfg(windows)]
+    use crate::vm::convert::ToPyException;
     use crate::vm::{
         AsObject, Py, PyObject, PyObjectCell, PyObjectRef, PyPayload, PyRef, PyResult,
         VirtualMachine,
@@ -18,13 +20,15 @@ mod _datetime {
             hash::PyHash,
             wtf8::{CodePoint, Wtf8Buf},
         },
-        function::{ArgumentError, FromArgs, FuncArgs, OptionalArg, Param, PyComparisonValue},
+        function::{
+            ArgCInt, ArgumentError, FromArgs, FuncArgs, OptionalArg, Param, PyComparisonValue,
+        },
         protocol::{PyNumber, PyNumberMethods},
-        types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+        types::{AsNumber, Comparable, Constructor, PyComparisonOp},
     };
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::{BigInt, ToBigInt};
     use num_traits::{Signed, ToPrimitive, Zero};
+    use rustpython_bigint::{BigInt, ToBigInt};
 
     #[pyattr]
     const MINYEAR: i32 = 1;
@@ -562,19 +566,19 @@ mod _datetime {
 
     #[derive(FromArgs)]
     pub(super) struct DeltaArgs {
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         days: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         seconds: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         microseconds: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         milliseconds: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         minutes: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         hours: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "0")]
         weeks: OptionalArg<PyObjectRef>,
     }
 
@@ -850,8 +854,8 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyDelta {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
+    impl PyDelta {
+        fn hash_delta(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
             let cached = zelf.hashcode.load();
             if cached != -1 {
                 return Ok(cached);
@@ -862,8 +866,8 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyDelta {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    impl PyDelta {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let mut args = Vec::new();
             if zelf.days != 0 {
                 args.push(format!("days={}", zelf.days));
@@ -879,15 +883,29 @@ mod _datetime {
             } else {
                 args.join(", ")
             };
-            Ok(format!("{}({args})", type_name(zelf.as_object())))
+            format!("{}({args})", type_name(zelf.as_object()))
         }
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDelta {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Self::hash_delta(zelf, vm)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn total_seconds(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
             let us = vm.ctx.new_bigint(&zelf.to_microseconds_big());
@@ -1129,9 +1147,7 @@ mod _datetime {
         arg: &PyObject,
         vm: &VirtualMachine,
     ) -> PyResult<String> {
-        Ok(call_utcoffset(tzinfo, arg, vm)?
-            .map(|offset| format_offset(&offset, sep))
-            .unwrap_or_default())
+        Ok(call_utcoffset(tzinfo, arg, vm)?.map_or_default(|offset| format_offset(&offset, sep)))
     }
 
     fn append_keyword_tzinfo(
@@ -1525,7 +1541,8 @@ mod _datetime {
         vals: &mut [i32; 4],
         tzoffset: &mut i32,
         tzmicrosecond: &mut i32,
-    ) -> i32 {
+        vm: &VirtualMachine,
+    ) -> PyResult<i32> {
         let p_end = start + len;
         let mut tzinfo_pos = start;
         loop {
@@ -1540,18 +1557,18 @@ mod _datetime {
         }
         let rv = parse_hh_mm_ss_ff(s, start, tzinfo_pos, vals);
         if rv < 0 {
-            return rv;
+            return Ok(rv);
         } else if tzinfo_pos == p_end {
-            return if rv == 1 { -5 } else { 0 };
+            return Ok(if rv == 1 { -5 } else { 0 });
         }
         if byte_at(s, tzinfo_pos) == b'Z' {
             *tzoffset = 0;
             *tzmicrosecond = 0;
-            return if byte_at(s, tzinfo_pos + 1) != 0 {
+            return Ok(if byte_at(s, tzinfo_pos + 1) != 0 {
                 -5
             } else {
                 1
-            };
+            });
         }
         let tzsign = if byte_at(s, tzinfo_pos) == b'-' {
             -1
@@ -1560,9 +1577,10 @@ mod _datetime {
         };
         let mut tz = [0; 4];
         let rv = parse_hh_mm_ss_ff(s, tzinfo_pos + 1, p_end, &mut tz);
+        check_time_args(tz[0], tz[1], tz[2], tz[3], 0, vm)?;
         *tzoffset = tzsign * (tz[0] * 3600 + tz[1] * 60 + tz[2]);
         *tzmicrosecond = tzsign * tz[3];
-        if rv != 0 { -5 } else { 1 }
+        Ok(if rv != 0 { -5 } else { 1 })
     }
 
     fn tzinfo_from_isoformat_results(
@@ -1720,25 +1738,36 @@ mod _datetime {
     }
 
     #[derive(FromArgs)]
-    struct DateArgs {
+    pub(super) struct DateArgs {
         #[pyarg(any)]
-        year: i32,
+        year: ArgCInt,
         #[pyarg(any)]
-        month: i32,
+        month: ArgCInt,
         #[pyarg(any)]
-        day: i32,
+        day: ArgCInt,
     }
 
     impl Constructor for PyDate {
-        type Args = FuncArgs;
+        type Args = DateArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             if args.args.len() == 1
                 && let Some(state) = pickle_state(&args.args[0], 4, 2, month_is_sane, "date", vm)?
             {
-                return Ok(Self::from_state(&state));
+                let payload = Self::from_state(&state);
+                drop(args);
+                return payload.into_ref_with_type(vm, cls).map(Into::into);
             }
-            let DateArgs { year, month, day } = args.bind(vm)?;
+            let args = args.bind_for(vm, "date")?;
+            Self::py_new(&cls, args, vm)?
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+            let year = args.year.into_primitive();
+            let month = args.month.into_primitive();
+            let day = args.day.into_primitive();
             check_date_args(year, month, day, vm)?;
             Ok(Self::new(year, month, day))
         }
@@ -1746,18 +1775,15 @@ mod _datetime {
 
     /// `_PyTime_ObjectToTime_t` with floor rounding.
     fn object_to_time_t(obj: &PyObject, vm: &VirtualMachine) -> PyResult<i64> {
-        if let Some(float) = obj.downcast_ref::<PyFloat>() {
-            let d = float.to_f64();
-            if d.is_nan() {
-                return Err(vm.new_value_error("Invalid value NaN (not a number)"));
-            }
-            let d = d.floor();
-            if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&d) {
-                return Err(time_t_overflow(vm));
-            }
-            return Ok(d as i64);
+        if obj.number().is_index() {
+            return long_to_time_t(obj, vm);
         }
-        long_to_time_t(obj, vm)
+        let d = timestamp_as_double(obj, vm)?;
+        let d = d.floor();
+        if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&d) {
+            return Err(time_t_overflow(vm));
+        }
+        Ok(d as i64)
     }
 
     fn time_t_overflow(vm: &VirtualMachine) -> crate::vm::builtins::PyBaseExceptionRef {
@@ -1770,29 +1796,37 @@ mod _datetime {
         int.as_bigint().to_i64().ok_or_else(|| time_t_overflow(vm))
     }
 
+    fn timestamp_as_double(obj: &PyObject, vm: &VirtualMachine) -> PyResult<f64> {
+        let d = match obj.downcast_ref::<PyFloat>() {
+            Some(float) => float.to_f64(),
+            None => obj.try_float(vm)?.to_f64(),
+        };
+        if d.is_nan() {
+            return Err(vm.new_value_error("Invalid value NaN (not a number)"));
+        }
+        Ok(d)
+    }
+
     /// `_PyTime_ObjectToTimeval` with half-even rounding: whole seconds and microseconds.
     fn object_to_timeval(obj: &PyObject, vm: &VirtualMachine) -> PyResult<(i64, i32)> {
-        if let Some(float) = obj.downcast_ref::<PyFloat>() {
-            let d = float.to_f64();
-            if d.is_nan() {
-                return Err(vm.new_value_error("Invalid value NaN (not a number)"));
-            }
-            let mut intpart = d.trunc();
-            let mut floatpart = (d - intpart) * 1e6;
-            floatpart = round_half_even(floatpart);
-            if floatpart >= 1e6 {
-                floatpart -= 1e6;
-                intpart += 1.0;
-            } else if floatpart < 0.0 {
-                floatpart += 1e6;
-                intpart -= 1.0;
-            }
-            if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&intpart) {
-                return Err(time_t_overflow(vm));
-            }
-            return Ok((intpart as i64, floatpart as i32));
+        if obj.number().is_index() {
+            return Ok((long_to_time_t(obj, vm)?, 0));
         }
-        Ok((long_to_time_t(obj, vm)?, 0))
+        let d = timestamp_as_double(obj, vm)?;
+        let mut intpart = d.trunc();
+        let mut floatpart = (d - intpart) * 1e6;
+        floatpart = round_half_even(floatpart);
+        if floatpart >= 1e6 {
+            floatpart -= 1e6;
+            intpart += 1.0;
+        } else if floatpart < 0.0 {
+            floatpart += 1e6;
+            intpart -= 1.0;
+        }
+        if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&intpart) {
+            return Err(time_t_overflow(vm));
+        }
+        Ok((intpart as i64, floatpart as i32))
     }
 
     fn round_half_even(x: f64) -> f64 {
@@ -1819,12 +1853,16 @@ mod _datetime {
     fn platform_time(t: i64, local: bool, vm: &VirtualMachine) -> PyResult<Tm> {
         #[cfg(any(unix, windows))]
         {
-            let t_c = libc::time_t::try_from(t).map_err(|_| time_t_overflow(vm))?;
+            let t_c =
+                rustpython_host_env::time::TimeT::try_from(t).map_err(|_| time_t_overflow(vm))?;
             let tm = if local {
                 rustpython_host_env::time::localtime_from_timestamp(t_c)
             } else {
                 rustpython_host_env::time::gmtime_from_timestamp(t_c)
             };
+            #[cfg(windows)]
+            let tm = tm.map_err(|error| error.to_pyexception(vm))?;
+            #[cfg(unix)]
             let Some(tm) = tm else {
                 return Err(vm.new_last_errno_error());
             };
@@ -1928,11 +1966,35 @@ mod _datetime {
         Ok(if fold { u1.min(u2) } else { u1.max(u2) })
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDate {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            let hash = vm
+                .ctx
+                .new_bytes(zelf.state_bytes().to_vec())
+                .as_object()
+                .hash(vm)?;
+            zelf.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pyclassmethod]
         fn fromtimestamp(cls: PyTypeRef, timestamp: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             let t = object_to_time_t(&timestamp, vm)?;
@@ -1947,7 +2009,8 @@ mod _datetime {
         }
 
         #[pyclassmethod]
-        fn fromordinal(cls: PyTypeRef, ordinal: i32, vm: &VirtualMachine) -> PyResult {
+        fn fromordinal(cls: PyTypeRef, ordinal: ArgCInt, vm: &VirtualMachine) -> PyResult {
+            let ordinal = ordinal.into_primitive();
             if ordinal < 1 {
                 return Err(vm.new_value_error("ordinal must be >= 1"));
             }
@@ -1956,8 +2019,8 @@ mod _datetime {
         }
 
         #[pyclassmethod]
-        fn fromisoformat(cls: PyTypeRef, object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            let dtstr = object;
+        fn fromisoformat(cls: PyTypeRef, string: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            let dtstr = string;
             let Some(s) = dtstr.downcast_ref::<PyStr>() else {
                 return Err(vm.new_type_error("fromisoformat: argument must be str"));
             };
@@ -1979,16 +2042,9 @@ mod _datetime {
 
         #[pyclassmethod]
         fn fromisocalendar(cls: PyTypeRef, args: IsoCalendarArgs, vm: &VirtualMachine) -> PyResult {
-            let to_i32 = |obj: PyObjectRef| -> PyResult<i32> {
-                obj.try_into_value::<i32>(vm).map_err(|err| {
-                    if err.fast_isinstance(vm.ctx.exceptions.overflow_error) {
-                        vm.new_value_error("ISO calendar component out of range")
-                    } else {
-                        err
-                    }
-                })
-            };
-            let (year, week, day) = (to_i32(args.year)?, to_i32(args.week)?, to_i32(args.day)?);
+            let year = args.year.into_primitive();
+            let week = args.week.into_primitive();
+            let day = args.day.into_primitive();
             match iso_to_ymd(year, week, day) {
                 Ok((y, m, d)) => new_date_subclass(y, m, d, &cls, vm),
                 Err(-4) => Err(
@@ -2024,8 +2080,8 @@ mod _datetime {
         }
 
         #[pymethod]
-        fn __format__(zelf: PyObjectRef, spec: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            object_format(&zelf, spec, vm)
+        fn __format__(zelf: PyObjectRef, format: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            object_format(&zelf, format, vm)
         }
 
         #[pymethod]
@@ -2080,9 +2136,9 @@ mod _datetime {
         #[pymethod]
         fn replace(zelf: &Py<Self>, args: DateReplaceArgs, vm: &VirtualMachine) -> PyResult {
             new_date_subclass(
-                args.year.unwrap_or_else(|| zelf.y()),
-                args.month.unwrap_or_else(|| zelf.m()),
-                args.day.unwrap_or_else(|| zelf.d()),
+                replacement_int(args.year, zelf.y()),
+                replacement_int(args.month, zelf.m()),
+                replacement_int(args.day, zelf.d()),
                 zelf.class(),
                 vm,
             )
@@ -2127,11 +2183,11 @@ mod _datetime {
     #[derive(FromArgs)]
     struct IsoCalendarArgs {
         #[pyarg(any)]
-        year: PyObjectRef,
+        year: ArgCInt,
         #[pyarg(any)]
-        week: PyObjectRef,
+        week: ArgCInt,
         #[pyarg(any)]
-        day: PyObjectRef,
+        day: ArgCInt,
     }
 
     /// `**changes` in the text signature. Binding still accepts the same
@@ -2141,6 +2197,9 @@ mod _datetime {
     }
 
     impl FromArgs for ReplaceChanges {
+        // Forward every argument to replace(), which owns validation and diagnostics.
+        const BINDING_PARAMS: Option<&'static [Param]> = FuncArgs::BINDING_PARAMS;
+
         const PARAMS: Option<&'static [Param]> = Some(&[Param::var_keyword("changes")]);
 
         fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
@@ -2150,14 +2209,18 @@ mod _datetime {
         }
     }
 
+    fn replacement_int(arg: OptionalArg<ArgCInt>, old: i32) -> i32 {
+        arg.into_option().map_or(old, ArgCInt::into_primitive)
+    }
+
     #[derive(FromArgs)]
     struct DateReplaceArgs {
         #[pyarg(any, optional, py_default = "unchanged")]
-        year: OptionalArg<i32>,
+        year: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        month: OptionalArg<i32>,
+        month: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        day: OptionalArg<i32>,
+        day: OptionalArg<ArgCInt>,
     }
 
     impl PyDate {
@@ -2234,31 +2297,15 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyDate {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            let hash = vm
-                .ctx
-                .new_bytes(zelf.state_bytes().to_vec())
-                .as_object()
-                .hash(vm)?;
-            zelf.hashcode.store(hash);
-            Ok(hash)
-        }
-    }
-
-    impl Representable for PyDate {
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+    impl PyDate {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "{}({}, {}, {})",
                 type_name(zelf.as_object()),
                 zelf.year,
                 zelf.month,
                 zelf.day
-            ))
+            )
         }
     }
 
@@ -2298,7 +2345,7 @@ mod _datetime {
         }
     }
 
-    impl Representable for PyIsoCalendarDate {
+    impl PyIsoCalendarDate {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!(
                 "{}(year={}, week={}, weekday={})",
@@ -2310,8 +2357,17 @@ mod _datetime {
         }
     }
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl PyIsoCalendarDate {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn year(zelf: &Py<Self>) -> PyObjectRef {
             zelf.item(0)
@@ -2537,13 +2593,7 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyTimeZone {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            <PyDelta as Hashable>::hash(&zelf.offset, vm)
-        }
-    }
-
-    impl Representable for PyTimeZone {
+    impl PyTimeZone {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             if zelf.is(utc()) {
@@ -2557,8 +2607,25 @@ mod _datetime {
         }
     }
 
-    #[pyclass(with(Constructor, Comparable, Hashable, Representable))]
+    #[pyclass(with(Constructor, Comparable), flags(IMMUTABLETYPE))]
     impl PyTimeZone {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            PyDelta::hash_delta(&zelf.offset, vm)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn tzname(zelf: &Py<Self>, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let dt = object;
@@ -2769,19 +2836,19 @@ mod _datetime {
     }
 
     #[derive(FromArgs)]
-    struct TimeArgs {
+    pub(super) struct TimeArgs {
         #[pyarg(any, default = 0)]
-        hour: i32,
+        hour: ArgCInt,
         #[pyarg(any, default = 0)]
-        minute: i32,
+        minute: ArgCInt,
         #[pyarg(any, default = 0)]
-        second: i32,
+        second: ArgCInt,
         #[pyarg(any, default = 0)]
-        microsecond: i32,
-        #[pyarg(any, optional)]
-        tzinfo: OptionalArg<PyObjectRef>,
+        microsecond: ArgCInt,
+        #[pyarg(any, default = None)]
+        tzinfo: Option<PyObjectRef>,
         #[pyarg(named, default = 0)]
-        fold: i32,
+        fold: ArgCInt,
     }
 
     fn pickle_tzinfo(
@@ -2800,9 +2867,9 @@ mod _datetime {
     }
 
     impl Constructor for PyTime {
-        type Args = FuncArgs;
+        type Args = TimeArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             if (1..=2).contains(&args.args.len())
                 && let Some(state) =
                     pickle_state(&args.args[0], 6, 0, |hour| (hour & 0x7f) < 24, "time", vm)?
@@ -2810,51 +2877,57 @@ mod _datetime {
                 let tzinfo = pickle_tzinfo(args.args.get(1), vm)?;
                 let fold = (state[0] & 0x80) != 0;
                 let us = i32::from(state[3]) << 16 | i32::from(state[4]) << 8 | i32::from(state[5]);
-                return Ok(Self::new(
+                let payload = Self::new(
                     i32::from(state[0] & 0x7f),
                     i32::from(state[1]),
                     i32::from(state[2]),
                     us,
                     tzinfo,
                     i32::from(fold),
-                ));
+                );
+                drop(args);
+                return payload.into_ref_with_type(vm, cls).map(Into::into);
             }
-            let a: TimeArgs = args.bind(vm)?;
-            let tzinfo = a.tzinfo.into_option().and_then(|tz| tzinfo_arg(tz, vm));
-            check_time_args(a.hour, a.minute, a.second, a.microsecond, a.fold, vm)?;
+            let args = args.bind(vm)?;
+            Self::py_new(&cls, args, vm)?
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
+        fn py_new(_cls: &Py<PyType>, a: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+            let tzinfo = a.tzinfo.and_then(|tz| tzinfo_arg(tz, vm));
+            let hour = a.hour.into_primitive();
+            let minute = a.minute.into_primitive();
+            let second = a.second.into_primitive();
+            let microsecond = a.microsecond.into_primitive();
+            let fold = a.fold.into_primitive();
+            check_time_args(hour, minute, second, microsecond, fold, vm)?;
             if let Some(tz) = &tzinfo {
                 check_tzinfo_subclass(tz, vm)?;
             }
-            Ok(Self::new(
-                a.hour,
-                a.minute,
-                a.second,
-                a.microsecond,
-                tzinfo,
-                a.fold,
-            ))
+            Ok(Self::new(hour, minute, second, microsecond, tzinfo, fold))
         }
     }
 
     #[derive(FromArgs)]
     struct TimeReplaceArgs {
         #[pyarg(any, optional, py_default = "unchanged")]
-        hour: OptionalArg<i32>,
+        hour: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        minute: OptionalArg<i32>,
+        minute: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        second: OptionalArg<i32>,
+        second: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        microsecond: OptionalArg<i32>,
+        microsecond: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
         tzinfo: OptionalArg<PyObjectRef>,
         #[pyarg(named, optional, py_default = "unchanged")]
-        fold: OptionalArg<i32>,
+        fold: OptionalArg<ArgCInt>,
     }
 
     #[derive(FromArgs)]
     struct TimeIsoformatArgs {
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "'auto'")]
         timespec: OptionalArg<PyStrRef>,
     }
 
@@ -2886,11 +2959,52 @@ mod _datetime {
         })
     }
 
-    #[pyclass(
-        with(Constructor, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, Comparable), flags(BASETYPE))]
     impl PyTime {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            // `time.utcoffset()` passes None to the tzinfo, so fold cannot change it.
+            let offset = call_utcoffset(zelf.tzinfo.as_ref(), &vm.ctx.none(), vm)?;
+            let hash = match offset {
+                None => vm
+                    .ctx
+                    .new_bytes(zelf.state_bytes(0).to_vec())
+                    .as_object()
+                    .hash(vm)?,
+                Some(offset) => {
+                    let seconds = i64::from(zelf.hour) * 3600
+                        + i64::from(zelf.minute) * 60
+                        + i64::from(zelf.second);
+                    let delta = PyDelta::new_ref(
+                        -i64::from(offset.days),
+                        seconds - i64::from(offset.seconds),
+                        i64::from(zelf.microsecond) - i64::from(offset.microseconds),
+                        true,
+                        vm,
+                    )?;
+                    PyDelta::hash_delta(&delta, vm)?
+                }
+            };
+            zelf.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pyclassmethod]
         fn strptime(
             cls: PyTypeRef,
@@ -2955,8 +3069,8 @@ mod _datetime {
         }
 
         #[pymethod]
-        fn __format__(zelf: PyObjectRef, spec: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            object_format(&zelf, spec, vm)
+        fn __format__(zelf: PyObjectRef, format: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            object_format(&zelf, format, vm)
         }
 
         #[pymethod]
@@ -2988,12 +3102,12 @@ mod _datetime {
                 OptionalArg::Missing => zelf.tzinfo.clone(),
             };
             new_time_subclass(
-                args.hour.unwrap_or_else(|| i32::from(zelf.hour)),
-                args.minute.unwrap_or_else(|| i32::from(zelf.minute)),
-                args.second.unwrap_or_else(|| i32::from(zelf.second)),
-                args.microsecond.unwrap_or(zelf.microsecond as i32),
+                replacement_int(args.hour, i32::from(zelf.hour)),
+                replacement_int(args.minute, i32::from(zelf.minute)),
+                replacement_int(args.second, i32::from(zelf.second)),
+                replacement_int(args.microsecond, zelf.microsecond as i32),
                 tzinfo,
-                args.fold.unwrap_or_else(|| i32::from(zelf.fold)),
+                replacement_int(args.fold, i32::from(zelf.fold)),
                 zelf.class(),
                 vm,
             )
@@ -3005,8 +3119,8 @@ mod _datetime {
         }
 
         #[pyclassmethod]
-        fn fromisoformat(cls: PyTypeRef, object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            let tstr = object;
+        fn fromisoformat(cls: PyTypeRef, string: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            let tstr = string;
             let Some(s) = tstr.downcast_ref::<PyStr>() else {
                 return Err(vm.new_type_error("fromisoformat: argument must be str"));
             };
@@ -3018,7 +3132,8 @@ mod _datetime {
             let len = bytes.len() - start;
             let mut vals = [0; 4];
             let (mut tzoffset, mut tzusec) = (0, 0);
-            let rv = parse_isoformat_time(bytes, start, len, &mut vals, &mut tzoffset, &mut tzusec);
+            let rv =
+                parse_isoformat_time(bytes, start, len, &mut vals, &mut tzoffset, &mut tzusec, vm)?;
             if rv < 0 {
                 return Err(invalid_isoformat(&tstr, vm)?);
             }
@@ -3123,40 +3238,7 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyTime {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            // `time.utcoffset()` passes None to the tzinfo, so fold cannot change it.
-            let offset = call_utcoffset(zelf.tzinfo.as_ref(), &vm.ctx.none(), vm)?;
-            let hash = match offset {
-                None => vm
-                    .ctx
-                    .new_bytes(zelf.state_bytes(0).to_vec())
-                    .as_object()
-                    .hash(vm)?,
-                Some(offset) => {
-                    let seconds = i64::from(zelf.hour) * 3600
-                        + i64::from(zelf.minute) * 60
-                        + i64::from(zelf.second);
-                    let delta = PyDelta::new_ref(
-                        -i64::from(offset.days),
-                        seconds - i64::from(offset.seconds),
-                        i64::from(zelf.microsecond) - i64::from(offset.microseconds),
-                        true,
-                        vm,
-                    )?;
-                    <PyDelta as Hashable>::hash(&delta, vm)?
-                }
-            };
-            zelf.hashcode.store(hash);
-            Ok(hash)
-        }
-    }
-
-    impl Representable for PyTime {
+    impl PyTime {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             let (h, m, s, us) = (zelf.hour, zelf.minute, zelf.second, zelf.microsecond);
@@ -3486,8 +3568,7 @@ mod _datetime {
         let tm = platform_time(timet, local_tm, vm)?;
         let second = tm.second.min(59);
         let mut fold = 0;
-        let skip_probe = cfg!(windows) && timet - MAX_FOLD_SECONDS <= 0;
-        if tzinfo.is_none() && local_tm && !skip_probe {
+        if tzinfo.is_none() && local_tm {
             let result_seconds =
                 utc_to_seconds(tm.year, tm.month, tm.day, tm.hour, tm.minute, second, vm)?;
             let probe_seconds = local(EPOCH_SECONDS + timet - MAX_FOLD_SECONDS, vm)?;
@@ -3549,31 +3630,31 @@ mod _datetime {
     }
 
     #[derive(FromArgs)]
-    struct DateTimeArgs {
+    pub(super) struct DateTimeArgs {
         #[pyarg(any)]
-        year: i32,
+        year: ArgCInt,
         #[pyarg(any)]
-        month: i32,
+        month: ArgCInt,
         #[pyarg(any)]
-        day: i32,
+        day: ArgCInt,
         #[pyarg(any, default = 0)]
-        hour: i32,
+        hour: ArgCInt,
         #[pyarg(any, default = 0)]
-        minute: i32,
+        minute: ArgCInt,
         #[pyarg(any, default = 0)]
-        second: i32,
+        second: ArgCInt,
         #[pyarg(any, default = 0)]
-        microsecond: i32,
-        #[pyarg(any, optional)]
-        tzinfo: OptionalArg<PyObjectRef>,
+        microsecond: ArgCInt,
+        #[pyarg(any, default = None)]
+        tzinfo: Option<PyObjectRef>,
         #[pyarg(named, default = 0)]
-        fold: i32,
+        fold: ArgCInt,
     }
 
     impl Constructor for PyDateTime {
-        type Args = FuncArgs;
+        type Args = DateTimeArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             if (1..=2).contains(&args.args.len())
                 && let Some(state) = pickle_state(
                     &args.args[0],
@@ -3588,7 +3669,7 @@ mod _datetime {
                 let fold = (state[2] & 0x80) != 0;
                 let date = PyDate::from_state(&[state[0], state[1], state[2] & 0x7f, state[3]]);
                 let us = i32::from(state[7]) << 16 | i32::from(state[8]) << 8 | i32::from(state[9]);
-                return Ok(Self::new(
+                let payload = Self::new(
                     date.y(),
                     date.m(),
                     date.d(),
@@ -3598,41 +3679,57 @@ mod _datetime {
                     us,
                     tzinfo,
                     i32::from(fold),
-                ));
+                );
+                drop(args);
+                return payload.into_ref_with_type(vm, cls).map(Into::into);
             }
-            let a: DateTimeArgs = args.bind(vm)?;
-            let tzinfo = a.tzinfo.into_option().and_then(|tz| tzinfo_arg(tz, vm));
-            check_date_args(a.year, a.month, a.day, vm)?;
-            check_time_args(a.hour, a.minute, a.second, a.microsecond, a.fold, vm)?;
+            let args = args.bind_for(vm, "datetime")?;
+            Self::py_new(&cls, args, vm)?
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
+        fn py_new(_cls: &Py<PyType>, a: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+            let tzinfo = a.tzinfo.and_then(|tz| tzinfo_arg(tz, vm));
+            let year = a.year.into_primitive();
+            let month = a.month.into_primitive();
+            let day = a.day.into_primitive();
+            let hour = a.hour.into_primitive();
+            let minute = a.minute.into_primitive();
+            let second = a.second.into_primitive();
+            let microsecond = a.microsecond.into_primitive();
+            let fold = a.fold.into_primitive();
+            check_date_args(year, month, day, vm)?;
+            check_time_args(hour, minute, second, microsecond, fold, vm)?;
             if let Some(tz) = &tzinfo {
                 check_tzinfo_subclass(tz, vm)?;
             }
             Ok(Self::new(
-                a.year,
-                a.month,
-                a.day,
-                a.hour,
-                a.minute,
-                a.second,
-                a.microsecond,
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                microsecond,
                 tzinfo,
-                a.fold,
+                fold,
             ))
         }
     }
 
     #[derive(FromArgs)]
     struct NowArgs {
-        #[pyarg(any, optional, py_default = "None")]
-        tz: OptionalArg<PyObjectRef>,
+        #[pyarg(any, default = None)]
+        tz: Option<PyObjectRef>,
     }
 
     #[derive(FromArgs)]
     struct FromTimestampArgs {
         #[pyarg(any)]
         timestamp: PyObjectRef,
-        #[pyarg(any, optional)]
-        tz: OptionalArg<PyObjectRef>,
+        #[pyarg(any, default = None)]
+        tz: Option<PyObjectRef>,
     }
 
     #[derive(FromArgs)]
@@ -3647,38 +3744,38 @@ mod _datetime {
 
     #[derive(FromArgs)]
     struct DateTimeIsoformatArgs {
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "'T'")]
         sep: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "'auto'")]
         timespec: OptionalArg<PyStrRef>,
     }
 
     #[derive(FromArgs)]
     struct DateTimeReplaceArgs {
         #[pyarg(any, optional, py_default = "unchanged")]
-        year: OptionalArg<i32>,
+        year: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        month: OptionalArg<i32>,
+        month: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        day: OptionalArg<i32>,
+        day: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        hour: OptionalArg<i32>,
+        hour: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        minute: OptionalArg<i32>,
+        minute: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        second: OptionalArg<i32>,
+        second: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
-        microsecond: OptionalArg<i32>,
+        microsecond: OptionalArg<ArgCInt>,
         #[pyarg(any, optional, py_default = "unchanged")]
         tzinfo: OptionalArg<PyObjectRef>,
         #[pyarg(named, optional, py_default = "unchanged")]
-        fold: OptionalArg<i32>,
+        fold: OptionalArg<ArgCInt>,
     }
 
     #[derive(FromArgs)]
     struct AstimezoneArgs {
-        #[pyarg(any, optional)]
-        tz: OptionalArg<PyObjectRef>,
+        #[pyarg(any, default = None)]
+        tz: Option<PyObjectRef>,
     }
 
     /// `_find_isoformat_datetime_separator`
@@ -3720,14 +3817,71 @@ mod _datetime {
         8
     }
 
-    #[pyclass(
-        with(Constructor, AsNumber, Comparable, Hashable, Representable),
-        flags(BASETYPE)
-    )]
+    #[pyclass(with(Constructor, AsNumber, Comparable), flags(BASETYPE))]
     impl PyDateTime {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let cached = zelf.date.hashcode.load();
+            if cached != -1 {
+                return Ok(cached);
+            }
+            let self0: PyRef<Self> = if zelf.fold != 0 {
+                let (y, mo, d, h, mi, s, us) = zelf.fields();
+                new_datetime(
+                    y,
+                    mo,
+                    d,
+                    h,
+                    mi,
+                    s,
+                    us,
+                    zelf.tzinfo.load_owned(),
+                    0,
+                    zelf.class(),
+                    vm,
+                )?
+            } else {
+                zelf.to_owned()
+            };
+            let hash = match Self::utcoffset_of(&self0, vm)? {
+                None => vm
+                    .ctx
+                    .new_bytes(zelf.state_bytes(0).to_vec())
+                    .as_object()
+                    .hash(vm)?,
+                Some(offset) => {
+                    let (_, _, _, h, mi, s, us) = zelf.fields();
+                    let days = i64::from(zelf.date.ordinal());
+                    let seconds = i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s);
+                    let delta = PyDelta::new_ref(
+                        days - i64::from(offset.days),
+                        seconds - i64::from(offset.seconds),
+                        i64::from(us) - i64::from(offset.microseconds),
+                        true,
+                        vm,
+                    )?;
+                    PyDelta::hash_delta(&delta, vm)?
+                }
+            };
+            zelf.date.hashcode.store(hash);
+            Ok(hash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         #[pyclassmethod]
         fn now(cls: PyTypeRef, args: NowArgs, vm: &VirtualMachine) -> PyResult {
-            let tz = args.tz.unwrap_or_none(vm);
+            let tz = args.tz.unwrap_or_else(|| vm.ctx.none());
             check_tzinfo_subclass(&tz, vm)?;
             let tzinfo = tzinfo_arg(tz, vm);
             let result = datetime_best_possible(&cls, tzinfo.is_none(), tzinfo.clone(), vm)?;
@@ -3757,7 +3911,7 @@ mod _datetime {
 
         #[pyclassmethod]
         fn fromtimestamp(cls: PyTypeRef, args: FromTimestampArgs, vm: &VirtualMachine) -> PyResult {
-            let tz = args.tz.unwrap_or_none(vm);
+            let tz = args.tz.unwrap_or_else(|| vm.ctx.none());
             check_tzinfo_subclass(&tz, vm)?;
             let tzinfo = tzinfo_arg(tz, vm);
             let (timet, us) = object_to_timeval(&args.timestamp, vm)?;
@@ -3835,8 +3989,8 @@ mod _datetime {
         }
 
         #[pyclassmethod]
-        fn fromisoformat(cls: PyTypeRef, object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            let dtstr = object;
+        fn fromisoformat(cls: PyTypeRef, string: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            let dtstr = string;
             let Some(s) = dtstr.downcast_ref::<PyStr>() else {
                 return Err(vm.new_type_error("fromisoformat: argument must be str"));
             };
@@ -3890,7 +4044,8 @@ mod _datetime {
                     }
                 };
                 len = len.saturating_sub(p);
-                rv = parse_isoformat_time(bytes, p, len, &mut vals, &mut tzoffset, &mut tzusec);
+                rv =
+                    parse_isoformat_time(bytes, p, len, &mut vals, &mut tzoffset, &mut tzusec, vm)?;
             }
             if rv < 0 {
                 return Err(invalid_isoformat(&dtstr, vm)?);
@@ -4108,15 +4263,15 @@ mod _datetime {
             };
             let (y, mo, d, h, mi, s, us) = zelf.fields();
             new_datetime_subclass(
-                args.year.unwrap_or(y),
-                args.month.unwrap_or(mo),
-                args.day.unwrap_or(d),
-                args.hour.unwrap_or(h),
-                args.minute.unwrap_or(mi),
-                args.second.unwrap_or(s),
-                args.microsecond.unwrap_or(us),
+                replacement_int(args.year, y),
+                replacement_int(args.month, mo),
+                replacement_int(args.day, d),
+                replacement_int(args.hour, h),
+                replacement_int(args.minute, mi),
+                replacement_int(args.second, s),
+                replacement_int(args.microsecond, us),
                 tzinfo,
-                args.fold.unwrap_or_else(|| i32::from(zelf.fold)),
+                replacement_int(args.fold, i32::from(zelf.fold)),
                 zelf.class(),
                 vm,
             )
@@ -4129,7 +4284,7 @@ mod _datetime {
 
         #[pymethod]
         fn astimezone(zelf: &Py<Self>, args: AstimezoneArgs, vm: &VirtualMachine) -> PyResult {
-            let tz = args.tz.unwrap_or_none(vm);
+            let tz = args.tz.unwrap_or_else(|| vm.ctx.none());
             check_tzinfo_subclass(&tz, vm)?;
             let target = tzinfo_arg(tz, vm);
             let local_zone = |vm: &VirtualMachine| -> PyResult<PyObjectRef> {
@@ -4306,56 +4461,7 @@ mod _datetime {
         }
     }
 
-    impl Hashable for PyDateTime {
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let cached = zelf.date.hashcode.load();
-            if cached != -1 {
-                return Ok(cached);
-            }
-            let self0: PyRef<Self> = if zelf.fold != 0 {
-                let (y, mo, d, h, mi, s, us) = zelf.fields();
-                new_datetime(
-                    y,
-                    mo,
-                    d,
-                    h,
-                    mi,
-                    s,
-                    us,
-                    zelf.tzinfo.load_owned(),
-                    0,
-                    zelf.class(),
-                    vm,
-                )?
-            } else {
-                zelf.to_owned()
-            };
-            let hash = match Self::utcoffset_of(&self0, vm)? {
-                None => vm
-                    .ctx
-                    .new_bytes(zelf.state_bytes(0).to_vec())
-                    .as_object()
-                    .hash(vm)?,
-                Some(offset) => {
-                    let (_, _, _, h, mi, s, us) = zelf.fields();
-                    let days = i64::from(zelf.date.ordinal());
-                    let seconds = i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s);
-                    let delta = PyDelta::new_ref(
-                        days - i64::from(offset.days),
-                        seconds - i64::from(offset.seconds),
-                        i64::from(us) - i64::from(offset.microseconds),
-                        true,
-                        vm,
-                    )?;
-                    <PyDelta as Hashable>::hash(&delta, vm)?
-                }
-            };
-            zelf.date.hashcode.store(hash);
-            Ok(hash)
-        }
-    }
-
-    impl Representable for PyDateTime {
+    impl PyDateTime {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let type_name = type_name(zelf.as_object());
             let (y, mo, d, h, mi, s, us) = zelf.fields();

@@ -60,6 +60,7 @@ pub mod convert;
 mod coroutine;
 pub mod datastack;
 mod dict_inner;
+mod unicode_names;
 
 #[cfg(feature = "rustpython-compiler")]
 pub mod eval;
@@ -68,11 +69,13 @@ mod exception_group;
 pub mod exceptions;
 pub mod format;
 pub mod frame;
+pub mod frozen_resources;
 pub mod function;
 pub mod getpath;
 pub mod import;
 mod intern;
 pub mod iter;
+pub(crate) mod lazy_import;
 pub mod object;
 
 #[cfg(feature = "host_env")]
@@ -129,3 +132,6 @@ pub use rustpython_literal as literal;
 pub mod __exports {
     pub use paste;
 }
+
+#[cfg(native_host_io)]
+mod native_host_io;

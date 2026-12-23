@@ -268,6 +268,20 @@ with assert_raises(KeyError) as cm:
     x.pop(obj)
 assert cm.exception.args[0] == obj
 
+
+class BadHash:
+    def __hash__(self):
+        raise RuntimeError("hashed")
+
+
+bad_key = BadHash()
+with assert_raises(KeyError) as cm:
+    {}.pop(bad_key)
+assert cm.exception.args[0] is bad_key
+assert {}.pop(bad_key, "default") == "default"
+with assert_raises(KeyError):
+    {}.pop([])
+
 x = {1: "a", "1": None}
 assert x.pop(1) == "a"
 assert x.pop("1") is None
@@ -377,6 +391,25 @@ next(it)
 assert it.__length_hint__() == 0
 assert_raises(StopIteration, next, it)
 assert it.__length_hint__() == 0
+
+# Reverse hints count live entries, including when storage has deleted slots.
+for reverse_iter in (
+    reversed,
+    lambda d: reversed(d.keys()),
+    lambda d: reversed(d.values()),
+    lambda d: reversed(d.items()),
+):
+    d = {0: 0, 1: 1, 2: 2, 3: 3}
+    del d[1]
+    it = reverse_iter(d)
+    for remaining in (3, 2, 1):
+        assert it.__length_hint__() == remaining
+        next(it)
+    assert it.__length_hint__() == 0
+    # Exhaustion is observed by next(), rather than the final successful yield.
+    d[4] = 4
+    assert_raises(RuntimeError, next, it)
+    assert it.__length_hint__() == 0
 
 # Test dictionary unpacking with non-mapping objects
 # This should raise TypeError for non-mapping objects
@@ -745,3 +778,406 @@ with assert_raises(TypeError):
     hash(od.keys())
 with assert_raises(TypeError):
     hash(od.items())
+
+
+# A TypeError raised while *comparing* keys (e.g. from a colliding key's
+# __eq__) must propagate unchanged, not be rewritten as an unhashable-key
+# error. Only genuine hashing failures get the dict-specific "unhashable"
+# wording.
+class BadEq:
+    def __hash__(self):
+        return 42  # fixed hash forces a collision
+
+    def __eq__(self, other):
+        raise TypeError("nope")
+
+
+bad = {}
+bad[BadEq()] = 1
+with assert_raises(TypeError) as cm:
+    bad[BadEq()]  # hashes fine (42), then compares against the colliding key
+assert "nope" in str(cm.exception), str(cm.exception)
+assert "dict key" not in str(cm.exception), (
+    f"comparison error mislabeled as unhashable: {cm.exception}"
+)
+
+# A genuinely unhashable key still reports the dict-specific message.
+with assert_raises(TypeError) as cm:
+    {}[[]]
+assert "as a dict key" in str(cm.exception), str(cm.exception)
+
+# The message reaches every insertion path, not just __setitem__: the
+# constructor, update() and |= all go through the same wrapping.
+for make in (
+    lambda: dict([([], 1)]),
+    lambda: {}.update([([], 1)]),
+    lambda: {}.__ior__([([], 1)]),
+):
+    with assert_raises(TypeError) as cm:
+        make()
+    assert "as a dict key" in str(cm.exception), str(cm.exception)
+
+
+# The key is hashed once up front, so a __hash__ that fails only on its first
+# call is still reported (a re-hash on the error path would let it escape).
+class FlakyHash:
+    _calls = 0
+
+    def __hash__(self):
+        FlakyHash._calls += 1
+        if FlakyHash._calls == 1:
+            raise TypeError("first call fails")
+        return 0
+
+
+with assert_raises(TypeError) as cm:
+    {}[FlakyHash()]
+assert "as a dict key" in str(cm.exception), str(cm.exception)
+
+
+# The type name is the fully qualified one, like CPython's %T.
+def _make_nested():
+    class Nested:
+        __hash__ = None
+
+    return Nested
+
+
+with assert_raises(TypeError) as cm:
+    {}[_make_nested()()]
+assert "_make_nested.<locals>.Nested" in str(cm.exception), str(cm.exception)
+
+
+# A __hash__ raising a *subclass* of TypeError is left unchanged (CPython
+# checks the exact type), so `except MySubclass` still catches it.
+class MyTypeError(TypeError):
+    pass
+
+
+class SubclassHash:
+    def __hash__(self):
+        raise MyTypeError("custom")
+
+
+with assert_raises(MyTypeError) as cm:
+    {}[SubclassHash()]
+assert "as a dict key" not in str(cm.exception), str(cm.exception)
+
+
+# Every operation hashes the key exactly once (the hash is threaded into the
+# inner map), so a __hash__ that would fail on a second call is never called
+# twice. setdefault() and pop() went through their own lookup before.
+class CountingHash:
+    calls = 0
+
+    def __hash__(self):
+        CountingHash.calls += 1
+        if CountingHash.calls >= 2:
+            raise TypeError("must not hash twice")
+        return 7
+
+
+CountingHash.calls = 0
+{}.setdefault(CountingHash(), 1)
+assert CountingHash.calls == 1, CountingHash.calls
+
+CountingHash.calls = 0
+with assert_raises(KeyError):
+    # A non-empty dict so the lookup must hash the key (CPython skips hashing
+    # entirely when popping from an empty dict).
+    {1: 1}.pop(CountingHash())
+assert CountingHash.calls == 1, CountingHash.calls
+
+
+# frozendict as a namespace, beyond what CPython's own tests cover.
+import builtins
+import gc
+import sys
+import types
+import unittest
+
+
+class FrozenDictDescriptorTests(unittest.TestCase):
+    def test_unrelated_descriptors_cannot_mutate_or_access(self):
+        frozen = frozendict(protected=23)
+        for method, args in (
+            (dict.__init__, ({"replacement": 8},)),
+            (dict.__setitem__, ("protected", 99)),
+            (dict.__delitem__, ("protected",)),
+            (dict.update, ({"replacement": 8},)),
+            (dict.clear, ()),
+            (dict.get, ("protected",)),
+        ):
+            with self.subTest(method=method), self.assertRaises(TypeError):
+                method(frozen, *args)
+        with self.assertRaises(TypeError):
+            frozendict.get({"protected": 23}, "protected")
+        self.assertEqual(frozen, {"protected": 23})
+        for name in (
+            "clear",
+            "update",
+            "pop",
+            "popitem",
+            "setdefault",
+            "__setitem__",
+            "__delitem__",
+            "__ior__",
+        ):
+            self.assertFalse(hasattr(frozen, name), name)
+
+
+class FrozenGlobalsTests(unittest.TestCase):
+    def setUp(self):
+        self.ns = frozendict(
+            __builtins__=builtins.__dict__,
+            __name__="frozen_test",
+            answer=42,
+            sys=sys,
+        )
+
+    def test_eval_and_implicit_scope(self):
+        self.assertIs(eval("globals()", self.ns), self.ns)
+        self.assertIs(eval("locals()", self.ns), self.ns)
+        self.assertEqual(eval("eval('answer')", self.ns), 42)
+        self.assertEqual(eval("(lambda: answer)()", self.ns), 42)
+
+    def test_function_and_materialized_frame(self):
+        local = {}
+        exec("def f():\n return sys._getframe(), globals(), answer\n", self.ns, local)
+        f = local["f"]
+        self.assertIs(f.__globals__, self.ns)
+        self.assertEqual(f.__module__, "frozen_test")
+        for _ in range(300):
+            frame, ns, answer = f()
+            self.assertIs(frame.f_globals, self.ns)
+            self.assertIs(ns, self.ns)
+            self.assertEqual(answer, 42)
+        gc.collect()
+        self.assertIs(frame.f_globals, self.ns)
+
+    def test_generator_frames(self):
+        local = {}
+        exec(
+            "def gen():\n yield sys._getframe(), globals(), answer\n yield answer\n",
+            self.ns,
+            local,
+        )
+        gen = local["gen"]()
+        self.assertIs(gen.gi_frame.f_globals, self.ns)
+        frame, ns, answer = next(gen)
+        self.assertIs(frame.f_globals, self.ns)
+        self.assertIs(ns, self.ns)
+        self.assertEqual(answer, 42)
+        self.assertEqual(next(gen), 42)
+        with self.assertRaises(StopIteration):
+            next(gen)
+        gc.collect()
+        self.assertIs(frame.f_globals, self.ns)
+
+    def test_coroutine_frames(self):
+        local = {}
+        exec(
+            "async def coro():\n return sys._getframe(), globals(), answer\n",
+            self.ns,
+            local,
+        )
+        coro = local["coro"]()
+        self.assertIs(coro.cr_frame.f_globals, self.ns)
+        with self.assertRaises(StopIteration) as stopped:
+            coro.send(None)
+        frame, ns, answer = stopped.exception.value
+        self.assertIs(frame.f_globals, self.ns)
+        self.assertIs(ns, self.ns)
+        self.assertEqual(answer, 42)
+
+    def test_async_generator_frames(self):
+        local = {}
+        exec(
+            "async def agen():\n yield sys._getframe(), globals(), answer\n",
+            self.ns,
+            local,
+        )
+        agen = local["agen"]()
+        self.assertIs(agen.ag_frame.f_globals, self.ns)
+        with self.assertRaises(StopIteration) as stopped:
+            agen.asend(None).send(None)
+        frame, ns, answer = stopped.exception.value
+        self.assertIs(frame.f_globals, self.ns)
+        self.assertIs(ns, self.ns)
+        self.assertEqual(answer, 42)
+        with self.assertRaises(StopIteration):
+            agen.aclose().send(None)
+
+    def test_local_namespace_and_imports(self):
+        local = {}
+        exec(
+            "import math\nclass C:\n value = answer\ndef f():\n import math\n return math.sqrt(answer)\n",
+            self.ns,
+            local,
+        )
+        self.assertEqual(local["C"].value, 42)
+        self.assertEqual(local["C"].__module__, "frozen_test")
+        self.assertEqual(local["f"](), local["math"].sqrt(42))
+        self.assertNotIn("math", self.ns)
+
+    def test_missing_builtins(self):
+        for func, source in [(eval, ""), (exec, "")]:
+            with self.assertRaises(TypeError) as caught:
+                func(source, frozendict())
+            self.assertEqual(
+                str(caught.exception),
+                "cannot assign __builtins__ to frozendict globals",
+            )
+
+    def test_writes_and_deletes(self):
+        for source, error in [
+            ("answer = 0", "'frozendict' object does not support item assignment"),
+            (
+                "global answer; answer = 0",
+                "frozendict object does not support item assignment",
+            ),
+            (
+                "global answer; del answer",
+                "frozendict object does not support item deletion",
+            ),
+            (
+                "global missing; del missing",
+                "frozendict object does not support item deletion",
+            ),
+        ]:
+            with self.assertRaises(TypeError) as caught:
+                exec(source, self.ns)
+            self.assertEqual(str(caught.exception), error)
+        self.assertEqual(self.ns["answer"], 42)
+        with self.assertRaises(NameError):
+            exec("del answer", self.ns)
+
+    def test_explicit_function_constructor_stays_dict_only(self):
+        with self.assertRaises(TypeError):
+            types.FunctionType((lambda: 42).__code__, self.ns)
+
+    def test_subclass_name_and_global_lookup(self):
+        class F(frozendict):
+            def __getitem__(self, key):
+                if key == "answer":
+                    return 81
+                return super().__getitem__(key)
+
+        ns = F(self.ns)
+        self.assertEqual(eval("answer", ns), 81)
+        self.assertEqual(eval("(lambda: answer)()", ns), 81)
+        self.assertEqual(eval("answer", ns, {}), 42)
+
+    def test_subclass_function_metadata_reads_storage(self):
+        class F(frozendict):
+            def __getitem__(self, key):
+                if key == "__name__":
+                    return "wrong_name"
+                if key == "__builtins__":
+                    return {"len": lambda x: 99}
+                return super().__getitem__(key)
+
+        ns = F(self.ns)
+        f = eval("lambda: len([])", ns)
+        self.assertEqual(f.__module__, "frozen_test")
+        self.assertIs(f.__globals__, ns)
+        self.assertEqual(f(), 0)
+
+    def test_subclass_builtins_assignment_hook(self):
+        calls = []
+
+        class F(frozendict):
+            def __setitem__(self, key, value):
+                calls.append((key, value))
+
+        for operation, source, mode, expected in (
+            (eval, "1", "eval", 1),
+            (exec, "pass", "exec", None),
+        ):
+            namespace = F()
+            calls.clear()
+            self.assertEqual(
+                operation(compile(source, "<frozen-globals>", mode), namespace),
+                expected,
+            )
+            self.assertEqual(calls, [("__builtins__", builtins.__dict__)])
+            self.assertNotIn("__builtins__", namespace)
+            calls.clear()
+            with self.assertRaisesRegex(
+                TypeError, "frozendict object does not support item assignment"
+            ):
+                operation(source, namespace)
+            self.assertEqual(calls, [("__builtins__", builtins.__dict__)])
+
+    def test_implicit_frozen_builtins_namespace_counts(self):
+        import _testinternalcapi
+
+        function = eval(
+            "lambda: len(())",
+            frozendict(__builtins__=frozendict(len=len)),
+        )
+        counts = _testinternalcapi.get_code_var_counts(function)
+        self.assertEqual(
+            counts["unbound"]["globals"],
+            {"total": 1, "numglobal": 0, "numbuiltin": 1, "numunknown": 0},
+        )
+        for argument in ("globalsns", "builtinsns"):
+            with self.assertRaises(TypeError):
+                _testinternalcapi.get_code_var_counts(
+                    function, **{argument: frozendict()}
+                )
+
+    def test_warning_context_reads_frozen_storage(self):
+        import warnings
+
+        class F(frozendict):
+            def __getitem__(self, key):
+                if key in ("__warningregistry__", "__name__"):
+                    raise AssertionError("warning context must read stored entries")
+                return super().__getitem__(key)
+
+        for has_registry in (False, True):
+            entries = dict(self.ns, warn=warnings.warn)
+            if has_registry:
+                entries["__warningregistry__"] = {}
+            function = eval("lambda: warn('probe')", F(entries))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                if has_registry:
+                    function()
+                    self.assertEqual(len(caught), 1)
+                    self.assertEqual(str(caught[0].message), "probe")
+                else:
+                    with self.assertRaisesRegex(
+                        TypeError,
+                        "frozendict object does not support item assignment",
+                    ):
+                        function()
+                    self.assertEqual(caught, [])
+
+    def test_frozen_builtins(self):
+        ns = frozendict(__builtins__=frozendict({"len": len}))
+        self.assertEqual(eval("(lambda: len([1, 2]))()", ns), 2)
+
+    def test_shared_code_does_not_keep_mutable_global_specialization(self):
+        code = compile("lambda: answer", "<globals-probe>", "eval")
+        mutable = {"__builtins__": builtins.__dict__, "answer": 19}
+        f = eval(code, mutable)
+        for _ in range(300):
+            self.assertEqual(f(), 19)
+        frozen_f = eval(code, self.ns)
+        for _ in range(300):
+            self.assertEqual(frozen_f(), 42)
+            self.assertEqual(f(), 19)
+        mutable["answer"] = 23
+        self.assertEqual(f(), 23)
+        self.assertEqual(frozen_f(), 42)
+
+
+frozen_suite = unittest.TestSuite(
+    unittest.defaultTestLoader.loadTestsFromTestCase(case)
+    for case in (FrozenDictDescriptorTests, FrozenGlobalsTests)
+)
+frozen_result = unittest.TextTestRunner(verbosity=2).run(frozen_suite)
+assert frozen_result.wasSuccessful()
+assert not frozen_result.skipped

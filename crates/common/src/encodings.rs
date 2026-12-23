@@ -72,6 +72,9 @@ pub trait DecodeContext: CodecContext {
 
     fn restart_from(&mut self, pos: usize) -> Result<(), Self::Error>;
 
+    /// Load the Unicode name database when a `\N` escape is reached.
+    fn load_unicode_names(&self) -> Result<(), Self::Error>;
+
     fn error_decoding(&self, byte_range: Range<usize>, reason: Option<&str>) -> Self::Error;
 
     fn handle_error<E>(
@@ -252,7 +255,7 @@ where
         let replace = ctx.handle_error(errors, range.clone(), Some(err_reason))?;
         match replace {
             EncodeReplace::Str(s) => {
-                if s.is_compatible_with(target_kind) {
+                if s.is_compatible_with(StrKind::Ascii) {
                     out.extend_from_slice(s.as_ref().as_bytes());
                 } else {
                     return Err(ctx.error_encoding(range, Some(err_reason)));
@@ -425,7 +428,7 @@ pub mod errors {
             let mut out = String::with_capacity(num_chars * 4);
             for c in err_str.code_points() {
                 let c_u32 = c.to_u32();
-                if let Some(c_name) = c.to_char().and_then(rustpython_unicode::character_name) {
+                if let Some(c_name) = rustpython_unicode::data::name_for_namereplace(c_u32) {
                     write!(out, "\\N{{{c_name}}}").unwrap();
                 } else if c_u32 >= 0x10000 {
                     write!(out, "\\U{c_u32:08x}").unwrap();
@@ -617,8 +620,8 @@ pub mod latin_1 {
         _errors: &E,
     ) -> Result<(Wtf8Buf, usize), Ctx::Error> {
         let out: String = ctx.remaining_data().iter().map(|c| *c as char).collect();
-        let out_len = out.len();
-        Ok((out.into(), out_len))
+        let consumed = ctx.full_data().len();
+        Ok((out.into(), consumed))
     }
 }
 

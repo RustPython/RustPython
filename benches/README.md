@@ -5,7 +5,7 @@ These are some files to determine performance of rustpython.
 ## Usage
 
 Running `cargo bench` from the root of the repository will start the benchmarks. Once done there will be a graphical
-report under `target/criterion/report/index.html` that you can use use to view the results.
+report under `target/criterion/report/index.html` that you can use to view the results.
 
 `cargo bench` supports name matching to run a subset of the benchmarks. To
 run only the sorted microbenchmark, you can run:
@@ -42,9 +42,9 @@ Two things differ when the benchmarks run under CodSpeed:
 - The CPython comparison benchmarks are skipped. They are useful to compare RustPython against
   CPython locally, but CodSpeed tracks the evolution of RustPython itself, and running them would
   double the duration of an already slow instrumented run.
-- The microbenchmarks using `ITERATIONS` run with a single value instead of five. The criterion
-  benchmark id does not include the iteration count, so all five sizes are reported under the same
-  name.
+- The microbenchmarks using `ITERATIONS` run with a single value of 1,000 instead of five sizes.
+  CodSpeed retains the existing benchmark names; local runs include the iteration count in each
+  benchmark id.
 
 ### Adding a benchmark
 
@@ -53,6 +53,15 @@ in two ways:
 
 1. The time to parse the file to AST
 2. The time it takes to execute the file
+
+Parsing stops at an AST in both implementations. The CPython reference uses
+`compile(..., flags=ast.PyCF_ONLY_AST)` without compiling bytecode.
+
+Execution includes compilation and runs each iteration with a fresh namespace whose `__name__`
+is `"__main__"`, so script entry points run in both RustPython and CPython.
+
+Both Rust harnesses load only `.py` files and run workloads in filename order.
+Other entries, such as `__pycache__` directories, are ignored.
 
 ### Adding a micro benchmark
 
@@ -73,7 +82,7 @@ len(a_list)
 ```
 
 Only `len(a_list)` will be timed. Setup or benchmarked code can optionally reference a variable called `ITERATIONS`. If
-present then the benchmark code will be invoked 5 times with `ITERATIONS` set to a value between 100 and 1,000. For
+present then the benchmark runs at five sizes: 100, 300, 500, 700 and 900 iterations locally. For
 example:
 
 ```python
@@ -81,6 +90,23 @@ obj = [i for i in range(ITERATIONS)]
 ```
 
 `ITERATIONS` can appear in both the setup code and the benchmark code.
+
+## Subprocess benchmarks with pytest
+
+The optional pytest driver measures whole interpreter processes, including startup.
+Install `pytest` and `pytest-benchmark`, build RustPython with `cargo build --release`,
+and run from the repository root:
+
+```shell
+python -m pytest benches/test_benchmarks.py
+```
+
+It uses the release executable in `target/release` by default. Set `RUSTPYTHON` to
+the executable path when using a different build directory. Relative `RUSTPYTHON`
+paths are resolved from the directory where pytest is launched; absolute paths
+can be used from any directory. Script paths are resolved relative to this
+checkout, so pytest can also be launched from another directory. A failed
+subprocess fails the benchmark instead of producing a timing.
 
 ## MacOS setup
 

@@ -16,11 +16,18 @@ use crate::{
 };
 
 pub(super) use array::PyCArray;
+pub(crate) use base::BufferViewRegistry;
 pub(super) use base::{CArgValue, PyCData, PyCField, StgInfo, StgInfoFlags};
 pub(super) use pointer::PyCPointer;
 pub(super) use simple::{PyCSimple, PyCSimpleType};
 pub(super) use structure::PyCStructure;
 pub(super) use union::PyCUnion;
+
+pub(super) fn is_borrowed_buffer(obj: &crate::PyObject) -> bool {
+    obj.downcast_ref::<PyCData>()
+        .is_some_and(|cdata| cdata.is_borrowed())
+        || obj.downcast_ref::<function::RawMemoryBuffer>().is_some()
+}
 
 /// Extension for PyType to get StgInfo
 /// PyStgInfo_FromType
@@ -40,8 +47,11 @@ impl Py<PyType> {
             .filter(|info| info.initialized)
     }
 
-    /// Get _type_ attribute as String (type code like "i", "d", etc.)
+    /// Get the scalar converter selected when the storage type was initialized.
     fn type_code(&self, vm: &VirtualMachine) -> Option<String> {
+        if let Some(info) = self.stg_info_opt() {
+            return info.scalar_code.map(|code| code.to_string());
+        }
         self.as_object()
             .get_attr("_type_", vm)
             .ok()
@@ -56,7 +66,7 @@ impl Py<PyType> {
             } else {
                 let mut stg = StgInfo::default();
                 stg.flags |= StgInfoFlags::DICTFLAG_FINAL;
-                let _ = base.init_type_data(stg);
+                let _ = base.init_traced_type_data(stg);
             }
         }
     }
@@ -92,24 +102,29 @@ pub(crate) use _ctypes::module_def;
 #[pymodule]
 pub(crate) mod _ctypes {
     use super::{PyCArray, PyCData, PyCPointer, PyCSimple, PyCStructure, PyCUnion};
-    use crate::builtins::{PyType, PyTypeRef};
+    use crate::builtins::{PyStr, PyType, PyTypeRef};
     use crate::class::StaticType;
     #[cfg(windows)]
     use crate::convert::ToPyException;
     use crate::convert::ToPyObject;
+    #[cfg(windows)]
+    use crate::function::PosArgs;
     use crate::function::{ArgStrictInt, Either, OptionalArg};
-    use crate::types::Representable;
+    #[cfg(windows)]
+    use crate::types::{Constructor, Initializer};
     use crate::{AsObject, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine};
     use num_traits::ToPrimitive;
 
     // CArgObject - returned by byref() and paramfunc
     // tagPyCArgObject
-    #[pyclass(name = "CArgObject", module = "_ctypes", no_attr)]
+    #[pyclass(name = "CArgObject", module = "_ctypes", no_attr, traverse)]
     #[derive(Debug, PyPayload)]
     pub(crate) struct CArgObject {
         /// Type tag ('P', 'V', 'i', 'd', etc.)
+        #[pytraverse(skip)]
         pub tag: u8,
         /// The actual foreign-call value (mirrors union value)
+        #[pytraverse(skip)]
         pub value: super::CArgValue,
         /// Reference to original object (for memory safety)
         pub obj: PyObjectRef,
@@ -118,8 +133,11 @@ pub(crate) mod _ctypes {
         pub keep: Option<PyObjectRef>,
         /// Size for struct/union ('V' tag)
         #[allow(dead_code)]
+        #[pytraverse(skip)]
         pub size: usize,
-        /// Offset for byref()
+        /// Offset for byref(), read by Windows CopyComPointer.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        #[pytraverse(skip)]
         pub offset: isize,
     }
 
@@ -128,9 +146,9 @@ pub(crate) mod _ctypes {
         c < 128 && c.is_ascii_graphic() && c != b'\\' && c != b'\''
     }
 
-    impl Representable for CArgObject {
+    impl CArgObject {
         // PyCArg_repr - use tag and value fields directly
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             use rustpython_host_env::ctypes::{FfiValue, ffi_value_from_type_code};
 
             let tag_char = zelf.tag as char;
@@ -159,7 +177,7 @@ pub(crate) mod _ctypes {
                         FfiValue::I64(v) => v,
                         _ => 0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({n})>"))
+                    format!("<cparam '{tag_char}' ({n})>")
                 }
                 b'B' | b'H' | b'I' | b'L' | b'Q' => {
                     // Unsigned integers
@@ -170,22 +188,24 @@ pub(crate) mod _ctypes {
                         FfiValue::U64(v) => v,
                         _ => 0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({n})>"))
+                    format!("<cparam '{tag_char}' ({n})>")
                 }
                 b'f' => {
                     let v = match ffi_val {
                         FfiValue::F32(v) => v as f64,
                         _ => 0.0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({v})>"))
+                    let v = crate::literal::float::to_string(v);
+                    format!("<cparam '{tag_char}' ({v})>")
                 }
-                b'd' | b'g' => {
+                b'd' => {
                     let v = match ffi_val {
                         FfiValue::F64(v) => v,
                         FfiValue::F32(v) => v as f64,
                         _ => 0.0,
                     };
-                    Ok(format!("<cparam '{tag_char}' ({v})>"))
+                    let v = crate::literal::float::to_string(v);
+                    format!("<cparam '{tag_char}' ({v})>")
                 }
                 b'c' => {
                     // c_char - single byte
@@ -195,9 +215,9 @@ pub(crate) mod _ctypes {
                         _ => 0,
                     };
                     if is_literal_char(byte) {
-                        Ok(format!("<cparam '{}' ('{}')>", tag_char, byte as char))
+                        format!("<cparam '{}' ('{}')>", tag_char, byte as char)
                     } else {
-                        Ok(format!("<cparam '{tag_char}' ('\\x{byte:02x}')>"))
+                        format!("<cparam '{tag_char}' ('\\x{byte:02x}')>")
                     }
                 }
                 b'z' | b'Z' | b'P' => {
@@ -207,34 +227,60 @@ pub(crate) mod _ctypes {
                         _ => 0,
                     };
                     if ptr == 0 {
-                        Ok(format!("<cparam '{tag_char}' (nil)>"))
+                        format!("<cparam '{tag_char}' (nil)>")
                     } else {
-                        Ok(format!("<cparam '{tag_char}' ({ptr:#x})>"))
+                        format!("<cparam '{tag_char}' ({ptr:#x})>")
                     }
                 }
                 _ => {
                     // Default fallback
                     let addr = zelf.get_id();
                     if is_literal_char(zelf.tag) {
-                        Ok(format!("<cparam '{tag_char}' at {addr:#x}>"))
+                        format!("<cparam '{tag_char}' at {addr:#x}>")
                     } else {
-                        Ok(format!("<cparam {:#04x} at {:#x}>", zelf.tag, addr))
+                        format!("<cparam {:#04x} at {:#x}>", zelf.tag, addr)
                     }
                 }
             }
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass(with())]
     impl Py<CArgObject> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &::rustpython_vm::PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<CArgObject>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(CArgObject::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn _obj(&self) -> PyObjectRef {
             self.obj.clone()
         }
     }
 
-    #[pyattr(name = "__version__")]
-    const __VERSION__: &str = "1.1.0";
+    #[pyfunction]
+    fn __getattr__(name: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        if name.downcast_ref::<PyStr>().and_then(|name| name.to_str()) == Some("__version__") {
+            crate::stdlib::_warnings::warn(
+                vm.ctx.exceptions.deprecation_warning,
+                "'__version__' is deprecated and slated for removal in Python 3.20".to_owned(),
+                1,
+                vm,
+            )?;
+            return Ok(vm.ctx.new_str("1.1.0").into());
+        }
+        Err(vm.new_attribute_error(format!(
+            "module '_ctypes' has no attribute {}",
+            name.repr(vm)?
+        )))
+    }
 
     // TODO: get properly
     #[pyattr]
@@ -263,76 +309,49 @@ pub(crate) mod _ctypes {
         )
     }
 
-    #[cfg(target_os = "windows")]
-    #[pyattr(name = "COMError", once)]
-    fn com_error(vm: &VirtualMachine) -> PyTypeRef {
-        use crate::PyObject;
-        use crate::builtins::type_::PyAttributes;
-        use crate::function::FuncArgs;
-        use crate::types::{PyTypeFlags, PyTypeSlots};
+    /// Raised when a COM method call failed.
+    #[cfg(windows)]
+    #[pyattr]
+    #[pyexception(name = "COMError", module = "_ctypes", base = crate::builtins::PyException)]
+    #[derive(Debug)]
+    #[repr(transparent)]
+    struct PyComError(crate::builtins::PyException);
 
-        // Sets hresult, text, details as instance attributes in __init__
-        // This function has InitFunc signature for direct slots.init use
-        fn comerror_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let (hresult, text, details): (
-                Option<PyObjectRef>,
-                Option<PyObjectRef>,
-                Option<PyObjectRef>,
-            ) = args.bind(vm)?;
-            let hresult = hresult.unwrap_or_else(|| vm.ctx.none());
-            let text = text.unwrap_or_else(|| vm.ctx.none());
-            let details = details.unwrap_or_else(|| vm.ctx.none());
+    #[cfg(windows)]
+    #[pyexception(with(Initializer), flags(HEAPTYPE))]
+    impl PyComError {}
 
-            // Set instance attributes
+    #[cfg(windows)]
+    impl Initializer for PyComError {
+        type Args = crate::function::FuncArgs;
+
+        fn slot_init(
+            zelf: &crate::PyObject,
+            args: Self::Args,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let (hresult, text, details): (PyObjectRef, PyObjectRef, PyObjectRef) =
+                args.bind(vm)?;
+            let full_args = vec![hresult.clone(), text.clone(), details.clone()];
+            // Match the observable attribute assignments before restoring the
+            // base payload directly, without invoking an overriding descriptor.
+            let short_args: PyObjectRef =
+                vm.ctx.new_tuple(vec![text.clone(), details.clone()]).into();
+            zelf.set_attr("args", short_args, vm)?;
             zelf.set_attr("hresult", hresult, vm)?;
-            zelf.set_attr("text", text.clone(), vm)?;
-            zelf.set_attr("details", details.clone(), vm)?;
-
-            // self.args = args[1:] = (text, details)
-            // via: PyObject_SetAttrString(self, "args", PySequence_GetSlice(args, 1, size))
-            let args_tuple: PyObjectRef = vm.ctx.new_tuple(vec![text, details]).into();
-            zelf.set_attr("args", args_tuple, vm)?;
-
+            zelf.set_attr("text", text, vm)?;
+            zelf.set_attr("details", details, vm)?;
+            crate::builtins::PyBaseException::slot_init(
+                zelf,
+                crate::function::FuncArgs::from(full_args),
+                vm,
+            )?;
             Ok(())
         }
 
-        // Create exception type with IMMUTABLETYPE flag
-        let mut attrs = PyAttributes::default();
-        attrs.insert(
-            vm.ctx.intern_str("__module__"),
-            vm.ctx.new_str("_ctypes").into(),
-        );
-        attrs.insert(
-            vm.ctx.intern_str("__doc__"),
-            vm.ctx
-                .new_str("Raised when a COM method call failed.")
-                .into(),
-        );
-
-        // Create slots with IMMUTABLETYPE flag
-        let slots = PyTypeSlots {
-            name: "COMError",
-            flags: crate::types::AtomicPyTypeFlags::from_plain(
-                PyTypeFlags::HEAP_TYPE_DICT_IMMUTABLE,
-            ),
-            ..PyTypeSlots::default()
-        };
-
-        let exc_type = PyType::new_heap(
-            "COMError",
-            vec![vm.ctx.exceptions.exception_type.to_owned()],
-            attrs,
-            slots,
-            vm.ctx.types.type_type.to_owned(),
-            &vm.ctx,
-        )
-        .unwrap();
-
-        // Set our custom init after new_heap, which runs init_slots that would
-        // otherwise overwrite slots.init with init_wrapper (due to __init__ in MRO).
-        exc_type.slots.init.store(Some(comerror_init));
-
-        exc_type
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+            unreachable!("slot_init is defined")
+        }
     }
 
     #[pyfunction]
@@ -400,6 +419,15 @@ pub(crate) mod _ctypes {
         Err(vm.new_type_error("this type has no size"))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[pyfunction(signature_from_flags)]
+    fn dllist(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        rustpython_host_env::ctypes::dllist()
+            .into_iter()
+            .map(|name| vm.fsdecode(name).map(Into::into))
+            .collect()
+    }
+
     #[cfg(windows)]
     #[pyfunction(name = "LoadLibrary")]
     fn load_library_windows(
@@ -416,8 +444,8 @@ pub(crate) mod _ctypes {
     }
 
     #[cfg(not(windows))]
-    #[pyfunction(name = "dlopen")]
-    fn load_library_unix(
+    #[pyfunction]
+    fn dlopen(
         name: Option<crate::function::FsPath>,
         load_flags: OptionalArg<i32>,
         vm: &VirtualMachine,
@@ -568,13 +596,16 @@ pub(crate) mod _ctypes {
 
     #[cfg(target_os = "windows")]
     #[pyfunction(name = "_check_HRESULT")]
-    fn check_hresult(_self: PyObjectRef, hr: i32, _vm: &VirtualMachine) -> i32 {
-        // TODO: fixme
+    pub(super) fn check_hresult(hr: i32, vm: &VirtualMachine) -> PyResult<i32> {
         if hr < 0 {
-            // vm.ctx.new_windows_error(hr)
-            todo!();
+            let errno = crate::host_env::os::winerror_to_errno(hr);
+            let message = crate::host_env::uuid::format_error_message(hr);
+            let error = crate::exceptions::OSErrorBuilder::with_errno(errno, message, vm)
+                .winerror(hr.to_pyobject(vm))
+                .build(vm);
+            return Err(error.upcast());
         }
-        hr
+        Ok(hr)
     }
 
     #[pyfunction]
@@ -635,7 +666,7 @@ pub(crate) mod _ctypes {
         .to_pyobject(vm))
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn alignment(object: Either<PyTypeRef, PyObjectRef>, vm: &VirtualMachine) -> PyResult<usize> {
         use crate::builtins::PyType;
 
@@ -769,6 +800,9 @@ pub(crate) mod _ctypes {
         // 5. Resize the buffer
         let new_size = size as usize;
         let mut buffer = cdata.buffer.write();
+        if new_size == buffer.len() {
+            return Ok(());
+        }
         let old_data = buffer.to_vec();
         *buffer = Cow::Owned(rustpython_host_env::ctypes::resize_owned_bytes(
             &old_data, new_size,
@@ -777,7 +811,7 @@ pub(crate) mod _ctypes {
         Ok(())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn get_errno() -> i32 {
         rustpython_host_env::ctypes::get_errno()
     }
@@ -789,14 +823,26 @@ pub(crate) mod _ctypes {
 
     #[cfg(windows)]
     #[pyfunction]
-    fn get_last_error() -> u32 {
-        rustpython_host_env::ctypes::get_last_error()
+    fn get_last_error(vm: &VirtualMachine) -> PyResult<i32> {
+        vm.audit("ctypes.get_last_error", || ())?;
+        Ok(rustpython_host_env::ctypes::get_last_error() as i32)
     }
 
     #[cfg(windows)]
     #[pyfunction]
-    fn set_last_error(value: u32) -> u32 {
-        rustpython_host_env::ctypes::set_last_error(value)
+    fn set_last_error(args: PosArgs, vm: &VirtualMachine) -> PyResult<i32> {
+        let args = args.as_ref();
+        // CPython's legacy setter audits the original positional tuple
+        // before checking its length or converting the value.
+        vm.audit("ctypes.set_last_error", || PosArgs::new(args.to_vec()))?;
+        let [value] = args else {
+            return Err(vm.new_type_error(format!(
+                "function takes exactly 1 argument ({} given)",
+                args.len(),
+            )));
+        };
+        let value: i32 = value.try_to_value(vm)?;
+        Ok(rustpython_host_env::ctypes::set_last_error(value as u32) as i32)
     }
 
     #[pyattr]
@@ -845,7 +891,7 @@ pub(crate) mod _ctypes {
         super::function::cast_impl(&obj, obj.clone(), &typ, vm)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn buffer_info(object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         // Determine if object is a type or an instance
         let is_type = object
@@ -966,13 +1012,13 @@ pub(crate) mod _ctypes {
         }
     }
 
-    #[pyfunction(name = "Py_INCREF")]
+    #[pyfunction(name = "Py_INCREF", signature_from_flags)]
     fn py_incref(object: PyObjectRef, _vm: &VirtualMachine) -> PyObjectRef {
         // TODO:
         object
     }
 
-    #[pyfunction(name = "Py_DECREF")]
+    #[pyfunction(name = "Py_DECREF", signature_from_flags)]
     fn py_decref(object: PyObjectRef, _vm: &VirtualMachine) -> PyObjectRef {
         // TODO:
         object
@@ -996,9 +1042,11 @@ pub(crate) mod _ctypes {
 
     #[cfg(windows)]
     #[pyfunction(name = "FormatError")]
-    fn format_error_func(code: OptionalArg<u32>, _vm: &VirtualMachine) -> String {
-        rustpython_host_env::ctypes::format_error_message(code.into_option())
-            .unwrap_or_else(|| "<no description>".to_string())
+    fn format_error_func(code: OptionalArg<i32>, _vm: &VirtualMachine) -> String {
+        rustpython_host_env::ctypes::format_error_message(
+            code.into_option().map(|code| code as u32),
+        )
+        .unwrap_or_else(|| "<no description>".to_string())
     }
 
     #[cfg(windows)]

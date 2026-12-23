@@ -5,9 +5,9 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyModule, PySet},
     convert::{IntoPyException, ToPyException, ToPyObject},
-    function::{ArgumentError, FromArgs, FuncArgs, Param},
+    function::{ArgCInt, ArgIntoBool, ArgumentError, FromArgs, FuncArgs, Param},
     host_env::{crt_fd, posix::RawMode},
-    ospath::OsPath,
+    ospath::{OsPath, PathConverter},
 };
 use core::marker::PhantomData;
 use std::{io, path::Path};
@@ -21,13 +21,6 @@ pub(crate) fn fs_metadata<P: AsRef<Path>>(
     } else {
         crate::host_env::fs::symlink_metadata(path.as_ref())
     }
-}
-
-#[allow(dead_code)]
-#[derive(FromArgs, Default)]
-pub struct TargetIsDirectory {
-    #[pyarg(any, default)]
-    pub(crate) target_is_directory: bool,
 }
 
 use crate::host_env::os::AT_FDCWD;
@@ -97,6 +90,10 @@ impl<'fd, KW: DirFdKeyword> DirFd<'fd, 1, KW> {
 impl<const AVAILABLE: usize, KW: DirFdKeyword> FromArgs for DirFd<'_, AVAILABLE, KW> {
     const PARAMS: Option<&'static [Param]> = Some(KW::PARAMS);
 
+    fn arity() -> core::ops::RangeInclusive<usize> {
+        0..=0
+    }
+
     fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
         let fd = match args.take_keyword(KW::NAME) {
             Some(o) if vm.is_none(&o) => Ok(DEFAULT_DIR_FD),
@@ -127,9 +124,9 @@ impl<const AVAILABLE: usize, KW: DirFdKeyword> FromArgs for DirFd<'_, AVAILABLE,
 pub(crate) struct SymlinkArgs<'fd> {
     pub src: OsPath,
     pub dst: OsPath,
-    #[cfg_attr(any(unix, target_os = "wasi"), expect(unused))]
-    #[pyarg(flatten)]
-    pub target_is_directory: TargetIsDirectory,
+    #[cfg_attr(not(windows), expect(unused))]
+    #[pyarg(any, default = ArgIntoBool::FALSE)]
+    pub target_is_directory: ArgIntoBool,
     #[cfg_attr(not(unix), expect(unused))]
     #[pyarg(flatten)]
     pub dir_fd: DirFd<'fd, { _os::SYMLINK_DIR_FD as usize }>,
@@ -139,6 +136,31 @@ pub(crate) struct SymlinkArgs<'fd> {
 pub(super) struct FollowSymlinks(
     #[pyarg(named, name = "follow_symlinks", default = true)] pub bool,
 );
+
+pub(super) struct AccessPath(pub(super) OsPath);
+
+impl TryFromObject for AccessPath {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        PathConverter::new()
+            .function("access")
+            .try_path_inner(obj, false, vm)
+            .map(Self)
+    }
+}
+
+#[derive(FromArgs)]
+pub(super) struct AccessArgs<'fd> {
+    #[pyarg(any)]
+    pub(super) path: AccessPath,
+    #[pyarg(any)]
+    pub(super) mode: ArgCInt,
+    #[pyarg(flatten)]
+    pub(super) dir_fd: DirFd<'fd, { _os::ACCESS_DIR_FD as usize }>,
+    #[pyarg(named, default = ArgIntoBool::FALSE)]
+    pub(super) effective_ids: ArgIntoBool,
+    #[pyarg(named, default = ArgIntoBool::TRUE)]
+    pub(super) follow_symlinks: ArgIntoBool,
+}
 
 #[cfg(not(windows))]
 fn bytes_as_os_str<'a>(b: &'a [u8], vm: &VirtualMachine) -> PyResult<&'a std::ffi::OsStr> {
@@ -199,37 +221,40 @@ impl ToPyObject for crt_fd::Borrowed<'_> {
 
 #[pymodule(sub, name = "posix")]
 pub(super) mod _os {
-    use super::{DirFd, DstDirFd, FollowSymlinks, RawMode, SrcDirFd, SupportFunc};
+    use super::{
+        AT_FDCWD, DefaultDirFd, DirFd, DirFdKeyword, DstDirFd, FollowSymlinks, RawMode, SrcDirFd,
+        SupportFunc, warn_if_bool_fd,
+    };
     #[cfg(not(windows))]
     use crate::exceptions;
     use crate::host_env::fileutils::StatStruct;
-    #[cfg(any(unix, windows))]
-    use crate::utils::ToCString;
     use crate::{
-        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         builtins::{
-            PyBytesRef, PyGenericAlias, PyIntRef, PyStrRef, PyTuple, PyTupleRef, PyTypeRef,
+            PyBytes, PyBytesRef, PyFloat, PyGenericAlias, PyIntRef, PyStr, PyStrRef, PyTuple,
+            PyTypeRef,
         },
         class::PyClassDef,
         common::lock::{OnceCell, PyRwLock},
-        convert::{IntoPyException, ToPyObject},
-        exceptions::{OSErrorBuilder, ToOSErrorBuilder},
-        function::{ArgBytesLike, ArgMemoryBuffer, FsPath, FuncArgs},
+        convert::{IntoPyException, ToPyException, ToPyObject},
+        exceptions::OSErrorBuilder,
+        function::{
+            ArgBytesLike, ArgCInt, ArgIntoBool, ArgMemoryBuffer, ArgumentError, Either, FromArgs,
+            FsPath, FuncArgs, OptionalArg, Param,
+        },
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
         protocol::PyIterReturn,
         recursion::ReprGuard,
-        types::{
-            Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, Representable,
-            SelfIter,
-        },
+        types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
+    use core::hint::cold_path;
     #[cfg(not(windows))]
     use core::marker::PhantomData;
-    use core::{hint::cold_path, time::Duration};
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_common::wtf8::Wtf8Buf;
+    use rustpython_host_env::os::{FileTime, FileTimeSeconds};
     #[cfg(windows)]
     use rustpython_host_env::{nt as host_nt, windows::ToWideString};
 
@@ -237,11 +262,20 @@ pub(super) mod _os {
     use rustpython_host_env::posix as host_posix;
     use std::{fs, io, path::PathBuf, time::SystemTime};
 
+    pub(crate) const ACCESS_DIR_FD: bool = cfg!(all(
+        any(unix, target_os = "wasi"),
+        not(any(
+            target_os = "android",
+            target_os = "espidf",
+            target_os = "horizon",
+            target_os = "vita",
+        ))
+    ));
     const OPEN_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
     pub(crate) const MKDIR_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const STAT_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
     const UTIME_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
-    pub(crate) const SYMLINK_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
+    pub(crate) const SYMLINK_DIR_FD: bool = cfg!(not(windows));
     pub(crate) const UNLINK_DIR_FD: bool = cfg!(not(windows));
     const LINK_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const RENAME_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
@@ -271,28 +305,65 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn closerange(fd_low: i32, fd_high: i32) {
-        for fileno in fd_low..fd_high {
-            if let Ok(fd) = unsafe { crt_fd::Owned::try_from_raw(fileno) } {
-                drop(fd);
+    fn closerange(fd_low: ArgCInt, fd_high: ArgCInt) {
+        crt_fd::closerange(fd_low.into_primitive(), fd_high.into_primitive());
+    }
+
+    // Signal callbacks can close this descriptor between open attempts.
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    struct OpenDirFd(crt_fd::Raw);
+
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    impl FromArgs for OpenDirFd {
+        const PARAMS: Option<&'static [Param]> = Some(DefaultDirFd::PARAMS);
+
+        fn arity() -> core::ops::RangeInclusive<usize> {
+            0..=0
+        }
+
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            let fd = match args.take_keyword("dir_fd") {
+                Some(o) if vm.is_none(&o) => AT_FDCWD,
+                None => AT_FDCWD,
+                Some(o) => {
+                    warn_if_bool_fd(&o, vm).map_err(Into::<ArgumentError>::into)?;
+                    let fd = o.try_index_opt(vm).unwrap_or_else(|| {
+                        Err(vm.new_type_error(format!(
+                            "argument should be integer or None, not {}",
+                            o.class().name()
+                        )))
+                    })?;
+                    fd.try_to_primitive(vm)?
+                }
+            };
+            if fd == -1 {
+                return Err(io::Error::from_raw_os_error(libc::EBADF)
+                    .to_pyexception(vm)
+                    .into());
             }
+            if !OPEN_DIR_FD && fd != AT_FDCWD {
+                return Err(vm
+                    .new_not_implemented_error("dir_fd unavailable on this platform")
+                    .into());
+            }
+            Ok(Self(fd))
         }
     }
 
     #[cfg(any(unix, windows, target_os = "wasi"))]
     #[derive(FromArgs)]
-    struct OpenArgs<'fd> {
+    struct OpenArgs {
         path: OsPath,
         flags: i32,
         #[pyarg(any, default = 0o777)]
         mode: i32,
         #[pyarg(flatten)]
-        dir_fd: DirFd<'fd, { OPEN_DIR_FD as usize }>,
+        dir_fd: OpenDirFd,
     }
 
     #[pyfunction]
-    fn open(args: OpenArgs<'_>, vm: &VirtualMachine) -> PyResult<crt_fd::Owned> {
-        os_open(args.path, args.flags, args.mode, args.dir_fd, vm)
+    fn open(args: OpenArgs, vm: &VirtualMachine) -> PyResult<crt_fd::Owned> {
+        os_open(args.path, args.flags, args.mode, args.dir_fd.0, vm)
     }
 
     #[cfg(any(unix, windows, target_os = "wasi"))]
@@ -300,34 +371,50 @@ pub(super) mod _os {
         name: OsPath,
         flags: i32,
         mode: i32,
-        dir_fd: DirFd<'_, { OPEN_DIR_FD as usize }>,
+        dir_fd: crt_fd::Raw,
         vm: &VirtualMachine,
     ) -> PyResult<crt_fd::Owned> {
+        use crate::host_env::os::ErrorExt;
+
         #[cfg(windows)]
-        let fd = {
-            let [] = dir_fd.0;
-            let name = name.to_wide_cstring(vm)?;
-            let flags = flags | crate::host_env::os::O_NOINHERIT;
-            crt_fd::wopen(&name, flags, mode)
-        };
+        let raw_name = name.to_wide_cstring(vm)?;
         #[cfg(not(windows))]
-        let fd = {
-            let name = name.clone().into_cstring(vm)?;
-            #[cfg(not(target_os = "wasi"))]
-            let flags = flags | crate::host_env::os::O_CLOEXEC;
-            #[cfg(not(target_os = "redox"))]
-            if let Some(dir_fd) = dir_fd.get_opt() {
-                crt_fd::openat(dir_fd, &name, flags, mode)
-            } else {
-                crt_fd::open(&name, flags, mode)
+        let raw_name = name.clone().into_cstring(vm)?;
+        #[cfg(windows)]
+        let flags = flags | crate::host_env::os::O_NOINHERIT;
+        #[cfg(all(not(windows), not(target_os = "wasi")))]
+        let flags = flags | crate::host_env::os::O_CLOEXEC;
+
+        loop {
+            let fd = vm.allow_threads(|| {
+                #[cfg(windows)]
+                {
+                    let _ = dir_fd;
+                    crt_fd::wopen(&raw_name, flags, mode)
+                }
+                #[cfg(not(windows))]
+                {
+                    #[cfg(not(target_os = "redox"))]
+                    if dir_fd != AT_FDCWD {
+                        crt_fd::openat_raw(dir_fd, &raw_name, flags, mode)
+                    } else {
+                        crt_fd::open(&raw_name, flags, mode)
+                    }
+                    #[cfg(target_os = "redox")]
+                    {
+                        let _ = dir_fd;
+                        crt_fd::open(&raw_name, flags, mode)
+                    }
+                }
+            });
+            match fd {
+                Ok(fd) => return Ok(fd),
+                Err(err) if err.posix_errno() == libc::EINTR => vm.check_signals()?,
+                Err(err) => {
+                    return Err(OSErrorBuilder::with_filename_from_errno(&err, name, vm));
+                }
             }
-            #[cfg(target_os = "redox")]
-            {
-                let [] = dir_fd.0;
-                crt_fd::open(&name, flags, mode)
-            }
-        };
-        fd.map_err(|err| OSErrorBuilder::with_filename_from_errno(&err, name, vm))
+        }
     }
 
     #[derive(FromArgs)]
@@ -348,6 +435,7 @@ pub(super) mod _os {
             match vm.allow_threads(|| crt_fd::read(fd, &mut buffer)) {
                 Ok(n) => {
                     buffer.truncate(n);
+                    buffer.shrink_to_fit();
                     return Ok(vm.ctx.new_bytes(buffer));
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
@@ -404,9 +492,9 @@ pub(super) mod _os {
 
     #[pyfunction]
     fn write(fd: crt_fd::Borrowed<'_>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
-        let owned = data.with_ref(|b| b.to_vec());
+        let buffer = data.borrow_buf_unlocked(vm)?;
         loop {
-            match vm.allow_threads(|| crt_fd::write(fd, &owned)) {
+            match vm.allow_threads(|| crt_fd::write(fd, &buffer)) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
                     vm.check_signals()?;
@@ -483,19 +571,41 @@ pub(super) mod _os {
             .unwrap_or_else(|| OsPathOrFd::Path(OsPath::new_str(".")));
         let list = match path {
             OsPathOrFd::Path(path) => {
-                let dir_iter = match crate::host_env::fs::read_dir(&path) {
-                    Ok(iter) => iter,
-                    Err(err) => {
-                        return Err(OSErrorBuilder::with_filename(&err, path, vm));
+                #[cfg(windows)]
+                {
+                    let wide = path
+                        .path
+                        .to_wide_cstring()
+                        .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
+                    let mut dir = host_nt::scandir(&wide)
+                        .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
+                    let mut names = Vec::new();
+                    while let Some(entry) = dir
+                        .next_entry()
+                        .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?
+                    {
+                        if !entry.is_dot_or_dotdot() {
+                            names.push(path.mode().process_path(entry.name, vm)?);
+                        }
                     }
-                };
-                let mode = path.mode();
-                dir_iter
-                    .map(|entry| match entry {
-                        Ok(entry_path) => Ok(mode.process_path(entry_path.file_name(), vm)),
-                        Err(err) => Err(OSErrorBuilder::with_filename(&err, path.clone(), vm)),
-                    })
-                    .collect::<PyResult<_>>()?
+                    names
+                }
+                #[cfg(not(windows))]
+                {
+                    let dir_iter = match crate::host_env::fs::read_dir(&path) {
+                        Ok(iter) => iter,
+                        Err(err) => {
+                            return Err(OSErrorBuilder::with_filename(&err, path, vm));
+                        }
+                    };
+                    let mode = path.mode();
+                    dir_iter
+                        .map(|entry| match entry {
+                            Ok(entry_path) => mode.process_path(entry_path.file_name(), vm),
+                            Err(err) => Err(OSErrorBuilder::with_filename(&err, path.clone(), vm)),
+                        })
+                        .collect::<PyResult<_>>()?
+                }
             }
             OsPathOrFd::Fd(fno) => {
                 #[cfg(not(all(unix, not(target_os = "redox"))))]
@@ -516,7 +626,7 @@ pub(super) mod _os {
                                 rustpython_host_env::os::bytes_as_os_str(&entry.name)
                                     .expect("unix dir entry names are arbitrary bytes"),
                                 vm,
-                            ),
+                            )?,
                         );
                     }
                     list
@@ -659,7 +769,7 @@ pub(super) mod _os {
         let [] = args.dir_fd.0;
         let path =
             fs::read_link(&path).map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))?;
-        Ok(mode.process_path(path, vm))
+        mode.process_path(path, vm)
     }
 
     #[pyattr]
@@ -689,6 +799,12 @@ pub(super) mod _os {
         find: Option<host_nt::ScandirEntry>,
     }
 
+    #[derive(FromArgs)]
+    struct DirEntryFollowSymlinks {
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        follow_symlinks: ArgIntoBool,
+    }
+
     impl DirEntry {
         /// Build the DirFd to use for stat calls.
         /// If this entry was produced by fd-based scandir, use the stored dir_fd
@@ -705,7 +821,7 @@ pub(super) mod _os {
         }
 
         /// Stat-based mode test fallback. Uses fstatat when dir_fd is available.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         fn test_mode_via_stat(
             &self,
             follow_symlinks: bool,
@@ -800,47 +916,59 @@ pub(super) mod _os {
         }
     }
 
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Representable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION))]
     impl Py<DirEntry> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<DirEntry>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(DirEntry::repr_wtf8(zelf, vm)?))
+        }
+
         #[pygetset]
-        fn name(&self, vm: &VirtualMachine) -> PyObjectRef {
+        fn name(&self, vm: &VirtualMachine) -> PyResult {
             self.mode.process_path(&self.file_name, vm)
         }
 
         #[pygetset]
-        fn path(&self, vm: &VirtualMachine) -> PyObjectRef {
+        fn path(&self, vm: &VirtualMachine) -> PyResult {
             self.mode.process_path(&self.pathval, vm)
         }
 
         #[pymethod]
-        fn is_dir(&self, follow_symlinks: FollowSymlinks, vm: &VirtualMachine) -> PyResult<bool> {
+        fn is_dir(&self, args: DirEntryFollowSymlinks, vm: &VirtualMachine) -> PyResult<bool> {
+            let follow_symlinks = args.follow_symlinks.into_bool();
             #[cfg(windows)]
             if let Some(find) = &self.find {
                 // Follow only real symlinks. Junctions are not symlinks, so
                 // FILE_ATTRIBUTE_DIRECTORY is used as-is. A directory symlink
                 // is not a directory when follow_symlinks is false.
                 let is_symlink = find.is_symlink();
-                if !(follow_symlinks.0 && is_symlink) {
-                    return Ok(!is_symlink && find.is_directory());
-                }
+                return if follow_symlinks && is_symlink {
+                    self.test_mode_via_stat(true, libc::S_IFDIR as _, vm)
+                } else {
+                    Ok(!is_symlink && find.is_directory())
+                };
             }
             if let Ok(file_type) = &self.file_type
-                && (!follow_symlinks.0 || !file_type.is_symlink())
+                && (!follow_symlinks || !file_type.is_symlink())
             {
                 return Ok(file_type.is_dir());
             }
             #[cfg(unix)]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
-                let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks.0 && is_symlink);
+                let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
                 if !need_stat {
                     return Ok(dt == libc::DT_DIR);
                 }
             }
             #[cfg(unix)]
-            return self.test_mode_via_stat(follow_symlinks.0, libc::S_IFDIR as _, vm);
+            return self.test_mode_via_stat(follow_symlinks, libc::S_IFDIR as _, vm);
             #[cfg(not(unix))]
-            match super::fs_metadata(&self.pathval, follow_symlinks.0) {
+            match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_dir()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e.into_pyexception(vm)),
@@ -848,30 +976,33 @@ pub(super) mod _os {
         }
 
         #[pymethod]
-        fn is_file(&self, follow_symlinks: FollowSymlinks, vm: &VirtualMachine) -> PyResult<bool> {
+        fn is_file(&self, args: DirEntryFollowSymlinks, vm: &VirtualMachine) -> PyResult<bool> {
+            let follow_symlinks = args.follow_symlinks.into_bool();
             #[cfg(windows)]
-            if let Some(find) = &self.find
-                && (!follow_symlinks.0 || !find.is_symlink())
-            {
-                return Ok(find.is_file());
+            if let Some(find) = &self.find {
+                return if follow_symlinks && find.is_symlink() {
+                    self.test_mode_via_stat(true, libc::S_IFREG as _, vm)
+                } else {
+                    Ok(find.is_file())
+                };
             }
             if let Ok(file_type) = &self.file_type
-                && (!follow_symlinks.0 || !file_type.is_symlink())
+                && (!follow_symlinks || !file_type.is_symlink())
             {
                 return Ok(file_type.is_file());
             }
             #[cfg(unix)]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
-                let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks.0 && is_symlink);
+                let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
                 if !need_stat {
                     return Ok(dt == libc::DT_REG);
                 }
             }
             #[cfg(unix)]
-            return self.test_mode_via_stat(follow_symlinks.0, libc::S_IFREG as _, vm);
+            return self.test_mode_via_stat(follow_symlinks, libc::S_IFREG as _, vm);
             #[cfg(not(unix))]
-            match super::fs_metadata(&self.pathval, follow_symlinks.0) {
+            match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_file()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e.into_pyexception(vm)),
@@ -884,8 +1015,9 @@ pub(super) mod _os {
         }
 
         #[pymethod]
-        fn stat(&self, follow_symlinks: FollowSymlinks, vm: &VirtualMachine) -> PyResult {
-            self.payload.stat(follow_symlinks, vm)
+        fn stat(&self, args: DirEntryFollowSymlinks, vm: &VirtualMachine) -> PyResult {
+            self.payload
+                .stat(FollowSymlinks(args.follow_symlinks.into_bool()), vm)
         }
 
         #[cfg(windows)]
@@ -934,13 +1066,13 @@ pub(super) mod _os {
         #[cfg(windows)]
         #[pymethod]
         fn is_junction(&self, _vm: &VirtualMachine) -> bool {
-            self.pathval.to_wide_cstring().is_ok_and(|path| {
-                host_nt::test_file_type_by_name(&path, host_nt::TestType::Junction)
-            })
+            self.find
+                .as_ref()
+                .is_some_and(host_nt::ScandirEntry::is_junction)
         }
 
         #[pymethod]
-        fn __fspath__(&self, vm: &VirtualMachine) -> PyObjectRef {
+        fn __fspath__(&self, vm: &VirtualMachine) -> PyResult {
             self.path(vm)
         }
 
@@ -959,7 +1091,7 @@ pub(super) mod _os {
         }
     }
 
-    impl Representable for DirEntry {
+    impl DirEntry {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = match zelf.as_object().get_attr("name", vm) {
@@ -1027,14 +1159,16 @@ pub(super) mod _os {
     impl Destructor for ScandirIterator {
         fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             // Emit ResourceWarning if the iterator is not yet exhausted/closed
-            if zelf.entries.read().is_some() {
-                let _ = crate::stdlib::_warnings::warn(
-                    vm.ctx.exceptions.resource_warning,
-                    format!("unclosed scandir iterator {:?}", zelf.as_object()),
-                    1,
+            let resource = zelf.entries.write().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
                     vm,
                 );
-                zelf.close();
             }
             Ok(())
         }
@@ -1179,14 +1313,16 @@ pub(super) mod _os {
     #[cfg(all(unix, not(target_os = "redox")))]
     impl Destructor for ScandirIteratorFd {
         fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            if zelf.dir.lock().is_some() {
-                let _ = crate::stdlib::_warnings::warn(
-                    vm.ctx.exceptions.resource_warning,
-                    format!("unclosed scandir iterator {:?}", zelf.as_object()),
-                    1,
+            let resource = zelf.dir.lock().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
                     vm,
                 );
-                zelf.close();
             }
             Ok(())
         }
@@ -1492,13 +1628,19 @@ pub(super) mod _os {
     }
 
     #[derive(FromArgs)]
+    struct TruthFollowSymlinks {
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        follow_symlinks: ArgIntoBool,
+    }
+
+    #[derive(FromArgs)]
     struct StatArgs<'a> {
         #[pyarg(any)]
         path: OsPathOrFd<'a>,
         #[pyarg(flatten)]
         dir_fd: DirFd<'a, { STAT_DIR_FD as usize }>,
         #[pyarg(flatten)]
-        follow_symlinks: FollowSymlinks,
+        follow_symlinks: TruthFollowSymlinks,
     }
 
     fn stat_at(
@@ -1507,8 +1649,14 @@ pub(super) mod _os {
         follow_symlinks: FollowSymlinks,
         vm: &VirtualMachine,
     ) -> PyResult {
-        if matches!(path, OsPathOrFd::Fd(_)) && !follow_symlinks.0 {
-            return Err(vm.new_value_error("stat: cannot use fd and follow_symlinks together"));
+        if matches!(path, OsPathOrFd::Fd(_)) {
+            #[cfg(not(any(windows, target_os = "redox")))]
+            if dir_fd.get_opt().is_some() {
+                return Err(vm.new_value_error("stat: can't specify dir_fd without matching path"));
+            }
+            if !follow_symlinks.0 {
+                return Err(vm.new_value_error("stat: cannot use fd and follow_symlinks together"));
+            }
         }
         let stat = stat_inner(path.clone(), dir_fd, follow_symlinks)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))?
@@ -1523,7 +1671,12 @@ pub(super) mod _os {
             dir_fd,
             follow_symlinks,
         } = args;
-        stat_at(path, dir_fd, follow_symlinks, vm)
+        stat_at(
+            path,
+            dir_fd,
+            FollowSymlinks(follow_symlinks.follow_symlinks.into_bool()),
+            vm,
+        )
     }
 
     #[derive(FromArgs)]
@@ -1553,12 +1706,12 @@ pub(super) mod _os {
 
     #[pyfunction]
     fn getcwd(vm: &VirtualMachine) -> PyResult {
-        Ok(OutputMode::String.process_path(curdir_inner(vm)?, vm))
+        OutputMode::String.process_path(curdir_inner(vm)?, vm)
     }
 
     #[pyfunction]
     fn getcwdb(vm: &VirtualMachine) -> PyResult {
-        Ok(OutputMode::Bytes.process_path(curdir_inner(vm)?, vm))
+        OutputMode::Bytes.process_path(curdir_inner(vm)?, vm)
     }
 
     #[derive(FromArgs)]
@@ -1620,12 +1773,8 @@ pub(super) mod _os {
         #[cfg(not(any(unix, target_os = "wasi")))]
         let dst_dir_fd = None;
 
-        crate::host_env::posix::rename(&src, src_dir_fd, &dst, dst_dir_fd).map_err(|err| {
-            let builder = err.to_os_error_builder(vm);
-            let builder = builder.filename(src.filename(vm));
-            let builder = builder.filename2(dst.filename(vm));
-            builder.build(vm).upcast()
-        })
+        crate::host_env::posix::rename(&src, src_dir_fd, &dst, dst_dir_fd)
+            .map_err(|err| OSErrorBuilder::with_filenames(&err, &src, &dst, vm))
     }
 
     #[pyfunction]
@@ -1649,12 +1798,8 @@ pub(super) mod _os {
         #[cfg(not(any(unix, target_os = "wasi")))]
         let dst_dir_fd = None;
 
-        crate::host_env::posix::replace(&src, src_dir_fd, &dst, dst_dir_fd).map_err(|err| {
-            let builder = err.to_os_error_builder(vm);
-            let builder = builder.filename(src.filename(vm));
-            let builder = builder.filename2(dst.filename(vm));
-            builder.build(vm).upcast()
-        })
+        crate::host_env::posix::replace(&src, src_dir_fd, &dst, dst_dir_fd)
+            .map_err(|err| OSErrorBuilder::with_filenames(&err, &src, &dst, vm))
     }
 
     #[pyfunction]
@@ -1689,7 +1834,7 @@ pub(super) mod _os {
 
     #[pyfunction]
     fn _exit(status: ExitStatus) {
-        crate::host_env::os::exit(status.status)
+        crate::host_env::os::exit_immediately(status.status)
     }
 
     #[pyfunction]
@@ -1706,8 +1851,8 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    pub fn isatty(fd: i32) -> bool {
-        crate::host_env::os::isatty(fd)
+    pub fn isatty(fd: ArgCInt) -> bool {
+        crate::host_env::os::isatty(fd.into_primitive())
     }
 
     #[pyfunction]
@@ -1730,8 +1875,12 @@ pub(super) mod _os {
         src_dir_fd: DirFd<'fd, { LINK_DIR_FD as usize }, SrcDirFd>,
         #[pyarg(flatten)]
         dst_dir_fd: DirFd<'fd, { LINK_DIR_FD as usize }, DstDirFd>,
-        #[pyarg(named, default = cfg!(not(windows)), py_default = "(os.name != 'nt')")]
-        follow_symlinks: bool,
+        #[pyarg(
+            named,
+            default = if cfg!(windows) { ArgIntoBool::FALSE } else { ArgIntoBool::TRUE },
+            py_default = "(os.name != 'nt')"
+        )]
+        follow_symlinks: ArgIntoBool,
     }
 
     #[pyfunction]
@@ -1743,6 +1892,7 @@ pub(super) mod _os {
             dst_dir_fd,
             follow_symlinks,
         } = args;
+        let follow_symlinks = follow_symlinks.into_bool();
 
         #[cfg(unix)]
         {
@@ -1763,10 +1913,7 @@ pub(super) mod _os {
                 dst_cstr.as_c_str(),
                 follow_symlinks,
             ) {
-                let builder = err.to_os_error_builder(vm);
-                let builder = builder.filename(src.filename(vm));
-                let builder = builder.filename2(dst.filename(vm));
-                return Err(builder.build(vm).upcast());
+                return Err(OSErrorBuilder::with_filenames(&err, &src, &dst, vm));
             }
 
             Ok(())
@@ -1775,23 +1922,16 @@ pub(super) mod _os {
         #[cfg(windows)]
         {
             let _ = (src_dir_fd, dst_dir_fd);
-            let src_path = if follow_symlinks {
-                crate::host_env::fs::canonicalize(&src.path)
-                    .unwrap_or_else(|_| PathBuf::from(src.path.clone()))
-            } else {
-                PathBuf::from(src.path.clone())
-            };
+            if follow_symlinks {
+                return Err(vm.new_not_implemented_error(
+                    "link: follow_symlinks=True unavailable on this platform",
+                ));
+            }
             // CreateHardLinkW(new, existing)
-            let src_wide = src_path
-                .to_wide_cstring()
-                .map_err(|err| err.into_pyexception(vm))?;
+            let src_wide = src.to_wide_cstring(vm)?;
             let dst_wide = dst.to_wide_cstring(vm)?;
-            rustpython_host_env::winapi::create_hard_link(&dst_wide, &src_wide).map_err(|err| {
-                let builder = err.to_os_error_builder(vm);
-                let builder = builder.filename(src.filename(vm));
-                let builder = builder.filename2(dst.filename(vm));
-                builder.build(vm).upcast()
-            })
+            rustpython_host_env::winapi::create_hard_link(&dst_wide, &src_wide)
+                .map_err(|err| OSErrorBuilder::with_filenames(&err, &src, &dst, vm))
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -1804,16 +1944,18 @@ pub(super) mod _os {
                 PathBuf::from(src.path.clone())
             };
 
-            fs::hard_link(&src_path, &dst.path).map_err(|err| {
-                let builder = err.to_os_error_builder(vm);
-                let builder = builder.filename(src.filename(vm));
-                let builder = builder.filename2(dst.filename(vm));
-                builder.build(vm).upcast()
-            })
+            fs::hard_link(&src_path, &dst.path)
+                .map_err(|err| OSErrorBuilder::with_filenames(&err, &src, &dst, vm))
         }
     }
 
     #[cfg(any(unix, windows))]
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
     #[derive(FromArgs)]
     struct SystemArgs {
         #[pyarg(any)]
@@ -1821,8 +1963,16 @@ pub(super) mod _os {
     }
 
     #[cfg(any(unix, windows))]
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
     #[pyfunction]
     fn system(command: SystemArgs, vm: &VirtualMachine) -> PyResult<i32> {
+        use crate::utils::ToCString;
+
         let command = command.command;
         let cstr = command.to_cstring(vm)?;
         let x = crate::host_env::os::system(cstr.as_c_str());
@@ -1832,14 +1982,58 @@ pub(super) mod _os {
     #[derive(FromArgs)]
     struct UtimeArgs<'fd> {
         path: OsPath,
-        #[pyarg(any, default)]
-        times: Option<PyTupleRef>,
-        #[pyarg(named, default)]
-        ns: Option<PyTupleRef>,
+        #[pyarg(any, default = None)]
+        times: Option<PyObjectRef>,
+        #[pyarg(named, optional)]
+        ns: OptionalArg<PyObjectRef>,
         #[pyarg(flatten)]
         dir_fd: DirFd<'fd, { UTIME_DIR_FD as usize }>,
         #[pyarg(flatten)]
-        follow_symlinks: FollowSymlinks,
+        follow_symlinks: TruthFollowSymlinks,
+    }
+
+    fn file_time_seconds(obj: &PyObject, vm: &VirtualMachine) -> PyResult<FileTimeSeconds> {
+        obj.try_index(vm)
+            .and_then(|value| value.try_to_primitive(vm))
+            .map_err(|err| {
+                if err.fast_isinstance(vm.ctx.exceptions.overflow_error) {
+                    vm.new_overflow_error("timestamp out of range for platform time_t")
+                } else {
+                    err
+                }
+            })
+    }
+
+    fn file_time(obj: &PyObject, vm: &VirtualMachine) -> PyResult<FileTime> {
+        if obj.number().is_index() {
+            return Ok(FileTime {
+                seconds: file_time_seconds(obj, vm)?,
+                nanoseconds: 0,
+            });
+        }
+        let value = if let Some(float) = obj.downcast_ref::<PyFloat>() {
+            float.to_f64()
+        } else {
+            obj.try_float(vm)?.to_f64()
+        };
+        if value.is_nan() {
+            return Err(vm.new_value_error("Invalid value NaN (not a number)"));
+        }
+        let mut seconds = value.trunc();
+        let mut nanoseconds = (value.fract() * 1_000_000_000.0).floor();
+        if nanoseconds < 0.0 {
+            nanoseconds += 1_000_000_000.0;
+            seconds -= 1.0;
+        }
+        let minimum = FileTimeSeconds::MIN as f64;
+        // The signed maximum rounds up when represented by f64.
+        if !(minimum..-minimum).contains(&seconds) {
+            return Err(vm.new_overflow_error("timestamp out of range for platform time_t"));
+        }
+        Ok(FileTime {
+            seconds: seconds as FileTimeSeconds,
+            nanoseconds: nanoseconds as libc::c_long,
+        })
     }
 
     #[pyfunction]
@@ -1851,18 +2045,26 @@ pub(super) mod _os {
                 Some((tup.as_slice()[0].clone(), tup.as_slice()[1].clone()))
             }
         };
+        let exact_pair = |arg: &PyObject| {
+            arg.class()
+                .is(vm.ctx.types.tuple_type)
+                .then(|| arg.downcast_ref::<PyTuple>().and_then(parse_tup))
+                .flatten()
+        };
         let (acc, modif) = match (args.times, args.ns) {
-            (Some(t), None) => {
-                let (a, m) = parse_tup(&t).ok_or_else(|| {
-                    vm.new_type_error("utime: 'times' must be either a tuple of two ints or None")
+            (Some(t), OptionalArg::Missing) => {
+                let (a, m) = exact_pair(&t).ok_or_else(|| {
+                    vm.new_type_error(
+                        "utime: 'times' must be either a tuple of two numbers or None",
+                    )
                 })?;
-                (a.try_into_value(vm)?, m.try_into_value(vm)?)
+                (file_time(&a, vm)?, file_time(&m, vm)?)
             }
-            (None, Some(ns)) => {
-                let (a, m) = parse_tup(&ns)
+            (None, OptionalArg::Present(ns)) => {
+                let (a, m) = exact_pair(&ns)
                     .ok_or_else(|| vm.new_type_error("utime: 'ns' must be a tuple of two ints"))?;
                 let ns_in_sec: PyObjectRef = vm.ctx.new_int(1_000_000_000).into();
-                let ns_to_dur = |obj: PyObjectRef| {
+                let ns_to_time = |obj: PyObjectRef| {
                     let divmod = vm._divmod(&obj, &ns_in_sec)?;
                     let (div, rem) = divmod
                         .downcast_ref::<PyTuple>()
@@ -1874,31 +2076,53 @@ pub(super) mod _os {
                                 divmod.class().name()
                             ))
                         })?;
-                    let secs = div.try_index(vm)?.try_to_primitive(vm)?;
-                    let ns = rem.try_index(vm)?.try_to_primitive(vm)?;
-                    Ok(Duration::new(secs, ns))
+                    let seconds = file_time_seconds(&div, vm)?;
+                    let rem = rem.try_index(vm)?;
+                    let nanoseconds = rem.try_to_primitive::<libc::c_long>(vm).map_err(|err| {
+                        if err.fast_isinstance(vm.ctx.exceptions.overflow_error) {
+                            vm.new_overflow_error("Python int too large to convert to C long")
+                        } else {
+                            err
+                        }
+                    })?;
+                    Ok(FileTime {
+                        seconds,
+                        nanoseconds,
+                    })
                 };
-                // TODO: do validation to make sure this doesn't.. underflow?
-                (ns_to_dur(a)?, ns_to_dur(m)?)
+                (ns_to_time(a)?, ns_to_time(m)?)
             }
-            (None, None) => {
+            (None, OptionalArg::Missing) => {
                 let now = SystemTime::now();
                 let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+                let now = FileTime {
+                    seconds: now.as_secs().try_into().map_err(|_| {
+                        vm.new_overflow_error("timestamp out of range for platform time_t")
+                    })?,
+                    nanoseconds: now.subsec_nanos() as libc::c_long,
+                };
                 (now, now)
             }
-            (Some(_), Some(_)) => {
+            (Some(_), OptionalArg::Present(_)) => {
                 return Err(vm.new_value_error(
                     "utime: you may specify either 'times' or 'ns' but not both",
                 ));
             }
         };
-        utime_impl(args.path, acc, modif, args.dir_fd, args.follow_symlinks, vm)
+        utime_impl(
+            args.path,
+            acc,
+            modif,
+            args.dir_fd,
+            FollowSymlinks(args.follow_symlinks.follow_symlinks.into_bool()),
+            vm,
+        )
     }
 
     fn utime_impl(
         path: OsPath,
-        acc: Duration,
-        modif: Duration,
+        acc: FileTime,
+        modif: FileTime,
         dir_fd: DirFd<'_, { UTIME_DIR_FD as usize }>,
         _follow_symlinks: FollowSymlinks,
         vm: &VirtualMachine,
@@ -1938,8 +2162,15 @@ pub(super) mod _os {
                 ));
             }
 
-            crate::host_env::os::set_file_times(&path, acc, modif)
-                .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
+            let wide_path = path.to_wide_cstring(vm)?;
+            host_nt::set_file_times(
+                &wide_path,
+                acc.seconds,
+                acc.nanoseconds.into(),
+                modif.seconds,
+                modif.nanoseconds.into(),
+            )
+            .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
         }
     }
 
@@ -2010,15 +2241,15 @@ pub(super) mod _os {
     #[cfg(target_os = "linux")]
     #[derive(FromArgs)]
     struct CopyFileRangeArgs<'fd> {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         src: crt_fd::Borrowed<'fd>,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         dst: crt_fd::Borrowed<'fd>,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         count: i64,
-        #[pyarg(any, default)]
+        #[pyarg(any, default = None)]
         offset_src: Option<crt_fd::Offset>,
-        #[pyarg(any, default)]
+        #[pyarg(any, default = None)]
         offset_dst: Option<crt_fd::Offset>,
     }
 
@@ -2051,13 +2282,37 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn strerror(code: i32) -> String {
-        crate::host_env::time::strerror(code)
+    fn strerror(code: ArgCInt, vm: &VirtualMachine) -> PyResult<crate::builtins::PyStrRef> {
+        let code = code.into_primitive();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let message = crate::host_env::errno::strerror_locale(code);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let message = crate::host_env::errno::strerror_string(code);
+        message
+            .map(|message| vm.ctx.new_str(message))
+            .ok_or_else(|| vm.new_value_error("strerror() argument out of range"))
     }
 
     #[pyfunction]
-    pub(crate) fn ftruncate(fd: crt_fd::Borrowed<'_>, length: crt_fd::Offset) -> io::Result<()> {
-        crt_fd::ftruncate(fd, length)
+    fn ftruncate(fd: ArgCInt, length: crt_fd::Offset, vm: &VirtualMachine) -> PyResult<()> {
+        ftruncate_impl(fd.into_primitive(), length, vm)
+    }
+
+    fn ftruncate_impl(
+        fd: crt_fd::Raw,
+        length: crt_fd::Offset,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        use crate::host_env::os::ErrorExt;
+
+        vm.audit("os.truncate", || (fd, length))?;
+        loop {
+            match vm.allow_threads(|| crt_fd::ftruncate_raw(fd, length)) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.posix_errno() == libc::EINTR => vm.check_signals()?,
+                Err(err) => return Err(err.into_pyexception(vm)),
+            }
+        }
     }
 
     #[derive(FromArgs)]
@@ -2065,17 +2320,35 @@ pub(super) mod _os {
         #[pyarg(any)]
         path: PyObjectRef,
         #[pyarg(any)]
-        length: crt_fd::Offset,
+        length: PyObjectRef,
     }
 
     #[pyfunction]
     fn truncate(args: TruncateArgs, vm: &VirtualMachine) -> PyResult<()> {
         let TruncateArgs { path, length } = args;
-        match path.clone().try_into_value::<crt_fd::Borrowed<'_>>(vm) {
-            Ok(fd) => return ftruncate(fd, length).map_err(|e| e.into_pyexception(vm)),
-            Err(e) if e.fast_isinstance(vm.ctx.exceptions.warning) => return Err(e),
-            Err(_) => {}
-        }
+        let index =
+            if path.downcast_ref::<PyStr>().is_some() || path.downcast_ref::<PyBytes>().is_some() {
+                None
+            } else {
+                path.try_index_opt(vm)
+            };
+        let path = if let Some(index) = index {
+            super::warn_if_bool_fd(&path, vm)?;
+            Either::A(index?.try_to_primitive::<crt_fd::Raw>(vm)?)
+        } else {
+            Either::B(
+                PathConverter::new()
+                    .function("truncate")
+                    .try_path_inner(path, true, vm)?,
+            )
+        };
+        let length = length.try_into_value::<crt_fd::Offset>(vm)?;
+        let path = match path {
+            Either::A(fd) => {
+                return ftruncate_impl(fd, length, vm);
+            }
+            Either::B(path) => path,
+        };
 
         #[cold]
         fn error(
@@ -2086,14 +2359,15 @@ pub(super) mod _os {
             OSErrorBuilder::with_filename(&error, path, vm)
         }
 
-        let path = OsPath::try_from_object(vm, path)?;
+        let filename = path.filename(vm)?;
+        vm.audit("os.truncate", || (filename, length))?;
+
         // TODO: just call libc::truncate() on POSIX
         let f = match crate::host_env::fs::open_write(&path) {
             Ok(f) => f,
             Err(e) => return Err(error(vm, e, path)),
         };
         f.set_len(length as u64).map_err(|e| error(vm, e, path))?;
-        drop(f);
         Ok(())
     }
 
@@ -2109,22 +2383,24 @@ pub(super) mod _os {
     #[derive(FromArgs)]
     struct WaitStatusArgs {
         #[pyarg(any)]
-        status: i32,
+        status: ArgCInt,
     }
 
     #[cfg(unix)]
     #[pyfunction]
     fn waitstatus_to_exitcode(status: WaitStatusArgs, vm: &VirtualMachine) -> PyResult<i32> {
-        let status = status.status;
-        let status = u32::try_from(status)
-            .map_err(|_| vm.new_value_error(format!("invalid WEXITSTATUS: {status}")))?;
-
-        if let Some(exitcode) = crate::host_env::time::waitstatus_to_exitcode(status as libc::c_int)
-        {
-            return Ok(exitcode);
-        }
-
-        Err(vm.new_value_error(format!("Invalid wait status: {}", status as libc::c_int)))
+        use crate::host_env::time::{WaitStatusError, waitstatus_to_exitcode};
+        waitstatus_to_exitcode(status.status.into_primitive()).map_err(|err| {
+            let message = match err {
+                WaitStatusError::InvalidExitStatus(code) => format!("invalid WEXITSTATUS: {code}"),
+                WaitStatusError::InvalidTermSignal(signal) => format!("invalid WTERMSIG: {signal}"),
+                WaitStatusError::Stopped(signal) => {
+                    format!("process stopped by delivery of signal {signal}")
+                }
+                WaitStatusError::InvalidStatus(status) => format!("invalid wait status: {status}"),
+            };
+            vm.new_value_error(message)
+        })
     }
 
     #[cfg(windows)]
@@ -2153,12 +2429,15 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn device_encoding(fd: DeviceEncodingArgs, _vm: &VirtualMachine) -> Option<String> {
+    fn device_encoding(fd: DeviceEncodingArgs, vm: &VirtualMachine) -> Option<String> {
         let fd = fd.fd;
-        if !isatty(fd) {
+        if cfg!(not(windows)) && !crate::host_env::os::isatty(fd) {
             return None;
         }
 
+        if cfg!(not(windows)) && vm.state.config.settings.utf8_mode > 0 {
+            return Some("utf-8".to_owned());
+        }
         rustpython_host_env::os::device_encoding(fd)
     }
 
@@ -2295,10 +2574,31 @@ pub(super) mod _os {
         let mut supports = super::platform::module::support_funcs();
         supports.extend(vec![
             SupportFunc::new("open", Some(false), Some(OPEN_DIR_FD), Some(false)),
-            SupportFunc::new("access", Some(false), Some(false), None),
+            SupportFunc::new(
+                "access",
+                Some(false),
+                Some(ACCESS_DIR_FD),
+                Some(cfg!(all(
+                    any(unix, target_os = "wasi"),
+                    not(any(
+                        target_os = "espidf",
+                        target_os = "horizon",
+                        target_os = "vita",
+                    )),
+                ))),
+            )
+            .with_effective_ids(Some(cfg!(all(
+                any(unix, target_os = "wasi"),
+                not(any(
+                    target_os = "android",
+                    target_os = "espidf",
+                    target_os = "horizon",
+                    target_os = "vita",
+                )),
+            )))),
             SupportFunc::new("chdir", None, Some(false), Some(false)),
             // chflags Some, None Some
-            SupportFunc::new("link", Some(false), Some(false), Some(cfg!(unix))),
+            SupportFunc::new("link", Some(false), Some(cfg!(unix)), Some(cfg!(unix))),
             SupportFunc::new("listdir", Some(LISTDIR_FD), Some(false), Some(false)),
             SupportFunc::new("mkdir", Some(false), Some(MKDIR_DIR_FD), Some(false)),
             // mkfifo Some Some None
@@ -2311,6 +2611,7 @@ pub(super) mod _os {
             SupportFunc::new("rmdir", Some(false), Some(RMDIR_DIR_FD), Some(false)),
             SupportFunc::new("scandir", Some(SCANDIR_FD), Some(false), Some(false)),
             SupportFunc::new("stat", Some(true), Some(STAT_DIR_FD), Some(true)),
+            SupportFunc::new("lstat", Some(false), Some(STAT_DIR_FD), Some(false)),
             SupportFunc::new("fstat", Some(false), Some(false), Some(false)),
             SupportFunc::new("symlink", Some(false), Some(SYMLINK_DIR_FD), Some(false)),
             SupportFunc::new("truncate", Some(true), Some(false), Some(false)),
@@ -2326,7 +2627,6 @@ pub(super) mod _os {
         supports
     }
 }
-pub(crate) use _os::ftruncate;
 
 pub(crate) struct SupportFunc {
     name: &'static str,
@@ -2336,6 +2636,7 @@ pub(crate) struct SupportFunc {
     fd: Option<bool>,
     dir_fd: Option<bool>,
     follow_symlinks: Option<bool>,
+    effective_ids: Option<bool>,
 }
 
 impl SupportFunc {
@@ -2350,7 +2651,13 @@ impl SupportFunc {
             fd,
             dir_fd,
             follow_symlinks,
+            effective_ids: None,
         }
+    }
+
+    pub(crate) const fn with_effective_ids(mut self, effective_ids: Option<bool>) -> Self {
+        self.effective_ids = effective_ids;
+        self
     }
 }
 
@@ -2359,6 +2666,7 @@ pub fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
     let supports_fd = PySet::default().into_ref(&vm.ctx);
     let supports_dir_fd = PySet::default().into_ref(&vm.ctx);
     let supports_follow_symlinks = PySet::default().into_ref(&vm.ctx);
+    let supports_effective_ids = PySet::default().into_ref(&vm.ctx);
     for support in support_funcs {
         let func_obj = module.get_attr(support.name, vm)?;
         if support.fd.unwrap_or(false) {
@@ -2368,7 +2676,10 @@ pub fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
             supports_dir_fd.clone().add(func_obj.clone(), vm)?;
         }
         if support.follow_symlinks.unwrap_or(false) {
-            supports_follow_symlinks.clone().add(func_obj, vm)?;
+            supports_follow_symlinks.clone().add(func_obj.clone(), vm)?;
+        }
+        if support.effective_ids.unwrap_or(false) {
+            supports_effective_ids.clone().add(func_obj, vm)?;
         }
     }
 
@@ -2376,32 +2687,43 @@ pub fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
         "supports_fd" => supports_fd,
         "supports_dir_fd" => supports_dir_fd,
         "supports_follow_symlinks" => supports_follow_symlinks,
+        "supports_effective_ids" => supports_effective_ids,
         "error" => vm.ctx.exceptions.os_error.to_owned(),
     });
 
     Ok(())
 }
 
-/// Convert a mapping (e.g. os._Environ) to a plain dict for use by execve/posix_spawn.
-///
-/// For `os._Environ`, accesses the internal `_data` dict directly at the Rust level.
-/// This avoids Python-level method calls that can deadlock after fork() when
-/// parking_lot locks are held by threads that no longer exist.
+/// The existing direct-dict path also avoids Python callbacks for os._Environ
+/// after fork, when locks inherited from vanished threads may still be held.
 #[cfg(any(unix, windows))]
-pub(crate) fn envobj_to_dict(
-    env: crate::function::ArgMapping,
+pub(crate) fn envobj_fast_dict(
+    env: &crate::function::ArgMapping,
     vm: &VirtualMachine,
-) -> PyResult<crate::builtins::PyDictRef> {
+) -> Option<crate::builtins::PyDictRef> {
     let obj = env.obj();
     if let Some(dict) = obj.downcast_ref_if_exact::<crate::builtins::PyDict>(vm) {
-        return Ok(dict.to_owned());
+        return Some(dict.to_owned());
     }
     if let Some(inst_dict) = obj.dict()
         && let Ok(Some(data)) = inst_dict.get_item_opt("_data", vm)
         && let Some(dict) = data.downcast_ref_if_exact::<crate::builtins::PyDict>(vm)
     {
-        return Ok(dict.to_owned());
+        return Some(dict.to_owned());
     }
+    None
+}
+
+/// Convert a mapping to a plain dict for Windows execve.
+#[cfg(windows)]
+pub(crate) fn envobj_to_dict(
+    env: crate::function::ArgMapping,
+    vm: &VirtualMachine,
+) -> PyResult<crate::builtins::PyDictRef> {
+    if let Some(dict) = envobj_fast_dict(&env, vm) {
+        return Ok(dict);
+    }
+    let obj = env.obj();
     let keys = vm.call_method(obj, "keys", ())?;
     let dict = vm.ctx.new_dict();
     for key in keys.get_iter(vm)?.into_iter::<PyObjectRef>(vm) {

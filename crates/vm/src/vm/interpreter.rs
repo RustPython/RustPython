@@ -7,7 +7,14 @@ use super::{
     thread,
 };
 use crate::{
-    PyResult, builtins, common::rc::PyRc, frozen::FrozenModule, getpath, py_freeze, stdlib::atexit,
+    PyResult, builtins,
+    common::rc::PyRc,
+    frozen::FrozenModule,
+    frozen_resources::{
+        FrozenModuleRegistry, FrozenRegistration, FrozenResourceBundle, ResourceError,
+    },
+    getpath, py_freeze,
+    stdlib::atexit,
     vm::PyBaseExceptionRef,
 };
 use alloc::collections::BTreeMap;
@@ -37,8 +44,10 @@ pub struct InterpreterBuilder {
     settings: Settings,
     pub ctx: PyRc<Context>,
     module_defs: Vec<&'static builtins::PyModuleDef>,
-    frozen_modules: Vec<(&'static str, FrozenModule)>,
+    frozen_modules: Vec<FrozenRegistration>,
     init_hooks: Vec<InitFunc>,
+    #[cfg(native_host_io)]
+    host_io: crate::native_host_io::HostIo,
 }
 
 /// Options for constructing a main or sub-interpreter VM.
@@ -46,8 +55,10 @@ struct InitializeVmOpts<'a> {
     settings: Settings,
     ctx: PyRc<Context>,
     module_defs: Vec<&'static builtins::PyModuleDef>,
-    frozen_modules: Vec<(&'static str, FrozenModule)>,
+    frozen_modules: Vec<FrozenRegistration>,
     init_hooks: Vec<InitFunc>,
+    #[cfg(native_host_io)]
+    host_io: crate::native_host_io::HostIo,
     is_main: bool,
     whence: InterpreterWhence,
     /// When `Some`, reuse parent module_defs/frozen/config seeds for a subinterpreter.
@@ -66,6 +77,8 @@ where
         module_defs,
         frozen_modules,
         init_hooks,
+        #[cfg(native_host_io)]
+        host_io,
         is_main,
         whence,
         parent_state,
@@ -74,6 +87,8 @@ where
     use crate::codecs::CodecsRegistry;
     use crate::common::lock::PyMutex;
     use crate::warn::WarningsState;
+    #[cfg(feature = "rustpython-compiler")]
+    use core::sync::atomic::AtomicUsize;
     use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use crossbeam_utils::atomic::AtomicCell;
 
@@ -84,8 +99,12 @@ where
     let (config, all_module_defs, frozen, int_max_str_digits) = if let Some(parent) = parent_state {
         // Subinterpreter: clone config and module tables from parent, fresh runtime state.
         let int_max_str_digits = AtomicCell::new(parent.int_max_str_digits.load());
+        let mut config = parent.config.clone();
+        // The executable startup snapshot applies only to its initial interpreter.
+        config.settings.closed_stdio = [false; 3];
+        config.settings.inspect = parent.inspect.load(Ordering::Relaxed);
         (
-            parent.config.clone(),
+            config,
             parent.module_defs.clone(),
             parent.frozen.clone(),
             int_max_str_digits,
@@ -120,12 +139,10 @@ where
             other => other,
         } as usize);
 
-        let mut frozen: std::collections::HashMap<
-            &'static str,
-            FrozenModule,
-            rapidhash::quality::RandomState,
-        > = core_frozen_inits().collect();
-        frozen.extend(frozen_modules);
+        let mut frozen: FrozenModuleRegistry = core_frozen_inits().collect();
+        for registration in frozen_modules {
+            frozen.apply_registration(registration);
+        }
 
         (config, all_module_defs, frozen, int_max_str_digits)
     };
@@ -133,6 +150,7 @@ where
     // Per-interpreter ephemeral state (must not be shared across interpreters).
     let codec_registry = CodecsRegistry::new(&ctx);
     let warnings = WarningsState::init_state(&ctx);
+    let lazy_imports = crate::lazy_import::LazyImportsState::new(&ctx);
 
     let interpreter_id = runtime::alloc_interpreter_id();
     let runtime_root_id = parent_state.map_or(interpreter_id, |parent| parent.runtime_root_id);
@@ -148,20 +166,45 @@ where
 
     // Create PyGlobalState (≈ PyInterpreterState)
     let global_state = PyRc::new(PyGlobalState {
+        #[cfg(native_host_io)]
+        host_io,
         gc: crate::gc_state::GcInterpreterState::new(&ctx),
         interpreter_id,
         runtime_root_id,
         whence,
         is_main,
+        inspect: AtomicBool::new(config.settings.inspect),
+        #[cfg(feature = "rustpython-compiler")]
+        interactive_src_count: AtomicUsize::new(0),
         config,
+        modules: Default::default(),
+        builtins_copy: Default::default(),
+        sysdict_copy: Default::default(),
         module_defs: all_module_defs,
         frozen,
         stacksize: AtomicCell::new(0),
         thread_count: AtomicCell::new(0),
         atexit_funcs: PyMutex::default(),
         audit_hooks: PyMutex::default(),
+        signal_handlers: Default::default(),
         codec_registry,
+        filesystem_codec_ready: AtomicBool::new(false),
+        unicode_names_loaded: AtomicBool::new(false),
+        import_time_header: AtomicBool::new(false),
+        lazy_imports,
         struct_format_cache: crate::buffer::FormatSpecCache::default(),
+        #[cfg(all(
+            feature = "host_env",
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "android"
+            ),
+            not(any(target_env = "musl", target_env = "sgx"))
+        ))]
+        ctypes_buffer_views: Default::default(),
+        functools_placeholder: Default::default(),
         finalizing: AtomicBool::new(false),
         #[cfg(feature = "threading")]
         finalizing_thread_ident: AtomicCell::new(0),
@@ -175,6 +218,7 @@ where
         global_trace_func: PyMutex::default(),
         global_profile_func: PyMutex::default(),
         type_mutex: PyMutex::default(),
+        common_type_descriptors: crate::builtins::type_::CommonTypeDescriptors::new(&ctx),
         #[cfg(feature = "threading")]
         main_thread_ident,
         #[cfg(feature = "threading")]
@@ -190,10 +234,11 @@ where
         stop_the_world: StopTheWorldState::new(),
         feature_flags,
         own_gil,
-        running_main: AtomicBool::new(false),
+        running_main: AtomicCell::new(None),
         ready: AtomicBool::new(false),
         id_refcount: AtomicI64::new(0),
         require_idref: AtomicBool::new(false),
+        types: Default::default(),
     });
 
     // Create VM with the global state
@@ -218,10 +263,25 @@ where
     // `initialize()` runs Python bytecode directly (e.g. importing `codecs`
     // and `encodings`) before any `enter_vm` scope exists, so attach this
     // thread for the duration so type cache reads see it as ATTACHED.
-    let vm_guard = thread::VmBootstrapGuard::new(&vm);
-    vm.initialize();
-    vm.state.ready.store(true, Ordering::Release);
-    drop(vm_guard);
+    // Weak references to static types created below must also belong to this interpreter.
+    {
+        let _vm_guard = thread::VmBootstrapGuard::new(&vm);
+        crate::builtins::PyType::init_static_types_for_interpreter(&vm);
+        if whence != InterpreterWhence::Unknown {
+            vm.initialize();
+        }
+    }
+
+    if whence != InterpreterWhence::Unknown && vm.startup_error.is_none() {
+        #[cfg(feature = "threading")]
+        {
+            let factory = alloc::sync::Arc::new(thread::InterpreterThreadFactory::new(&vm));
+            vm.thread_factory = Some(factory.clone());
+            runtime::publish_thread_factory(vm.state.interpreter_id, &factory);
+        }
+        // Publish readiness only after arbitrary-ID thread creation is available.
+        vm.state.ready.store(true, Ordering::Release);
+    }
 
     // Clone global_state for Interpreter after all initialization is done
     let global_state = vm.state.clone();
@@ -232,6 +292,7 @@ where
 fn create_subinterpreter_from_parent(
     parent: &VirtualMachine,
     config: runtime::InterpreterConfig,
+    whence: InterpreterWhence,
 ) -> Result<Interpreter, &'static str> {
     config.check()?;
     // Suspend the caller's current VM attachment (if any) for the duration
@@ -257,18 +318,26 @@ fn create_subinterpreter_from_parent(
             module_defs: Vec::new(),
             frozen_modules: Vec::new(),
             init_hooks: Vec::new(),
+            #[cfg(native_host_io)]
+            host_io: Default::default(),
             is_main: false,
-            whence: InterpreterWhence::Stdlib,
+            whence,
             parent_state: Some(&parent.state),
             interp_config: config,
         },
         |_| {},
     );
     let interp = Interpreter { global_state, vm };
+    if interp.vm.startup_error.is_some() {
+        return Err("subinterpreter initialization failed");
+    }
     // Every interpreter has a `__main__` module once it is initialized.
-    interp.enter(|vm| {
-        let _ = vm.ensure_main_module();
-    });
+    if whence != InterpreterWhence::Unknown {
+        interp.enter(|vm| {
+            let _ = vm.ensure_main_module();
+            vm.apply_startup_lazy_imports();
+        });
+    }
     Ok(interp)
 }
 
@@ -282,7 +351,17 @@ impl InterpreterBuilder {
             module_defs: Vec::new(),
             frozen_modules: Vec::new(),
             init_hooks: Vec::new(),
+            #[cfg(native_host_io)]
+            host_io: Default::default(),
         }
+    }
+
+    /// Supply explicitly granted I/O capabilities for this interpreter.
+    #[must_use]
+    #[cfg(native_host_io)]
+    pub fn host_io(mut self, table: rustpython_wasi_host::Table) -> Self {
+        self.host_io = table.into();
+        self
     }
 
     /// Set custom settings for the interpreter.
@@ -358,6 +437,8 @@ impl InterpreterBuilder {
     ///
     /// Frozen modules are Python modules compiled into the binary.
     /// This method accepts any iterator of (name, FrozenModule) pairs.
+    /// It registers code only. To include embedded package data, use
+    /// [`Self::add_frozen_modules_with_resources`] with the matching resource bundle.
     ///
     /// # Example
     /// ```
@@ -372,13 +453,34 @@ impl InterpreterBuilder {
     where
         I: IntoIterator<Item = (&'static str, FrozenModule)>,
     {
-        self.frozen_modules.extend(frozen);
+        self.frozen_modules
+            .push(FrozenRegistration::code_only(frozen));
         self
+    }
+
+    /// Add frozen code and resources as one ownership-preserving registration.
+    ///
+    /// Every resource owner must be a package in this registration. Replacing a
+    /// package or module in a later registration never inherits its old resources,
+    /// even if the replacement contains identical bytecode.
+    pub fn add_frozen_modules_with_resources<I>(
+        mut self,
+        frozen: I,
+        resources: &'static [FrozenResourceBundle],
+    ) -> Result<Self, ResourceError>
+    where
+        I: IntoIterator<Item = (&'static str, FrozenModule)>,
+    {
+        self.frozen_modules
+            .push(FrozenRegistration::with_resources(frozen, resources)?);
+        Ok(self)
     }
 
     /// Build the interpreter.
     ///
-    /// This consumes the configuration and returns a fully initialized Interpreter.
+    /// This consumes the configuration and initializes an interpreter.
+    /// Use `VirtualMachine::check_initialization` before executing Python code
+    /// to handle a startup configuration or codec error without panicking.
     #[must_use]
     pub fn build(self) -> Interpreter {
         let (vm, global_state) = initialize_vm(
@@ -388,6 +490,8 @@ impl InterpreterBuilder {
                 module_defs: self.module_defs,
                 frozen_modules: self.frozen_modules,
                 init_hooks: self.init_hooks,
+                #[cfg(native_host_io)]
+                host_io: self.host_io,
                 is_main: true,
                 whence: InterpreterWhence::Runtime,
                 parent_state: None,
@@ -440,6 +544,12 @@ pub struct Interpreter {
     vm: VirtualMachine,
 }
 
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        thread::clear_async_exception_on_owner_drop(&self.vm);
+    }
+}
+
 impl Interpreter {
     /// Create a new interpreter configuration builder.
     ///
@@ -479,6 +589,8 @@ impl Interpreter {
                 module_defs: Vec::new(),
                 frozen_modules: Vec::new(),
                 init_hooks: Vec::new(),
+                #[cfg(native_host_io)]
+                host_io: Default::default(),
                 is_main: true,
                 whence: InterpreterWhence::Runtime,
                 parent_state: None,
@@ -566,7 +678,16 @@ impl Interpreter {
         parent: &VirtualMachine,
         config: runtime::InterpreterConfig,
     ) -> Result<Self, &'static str> {
-        create_subinterpreter_from_parent(parent, config)
+        create_subinterpreter_from_parent(parent, config, InterpreterWhence::Stdlib)
+    }
+
+    #[cfg(feature = "threading")]
+    pub(crate) fn create_subinterpreter_from_vm_with_whence(
+        parent: &VirtualMachine,
+        config: runtime::InterpreterConfig,
+        whence: InterpreterWhence,
+    ) -> Result<Self, &'static str> {
+        create_subinterpreter_from_parent(parent, config, whence)
     }
 
     /// Create a subinterpreter with an explicit PEP 734 / `PyInterpreterConfig`.
@@ -574,13 +695,31 @@ impl Interpreter {
         &self,
         config: runtime::InterpreterConfig,
     ) -> Result<Self, &'static str> {
-        create_subinterpreter_from_parent(&self.vm, config)
+        create_subinterpreter_from_parent(&self.vm, config, InterpreterWhence::Stdlib)
     }
 
     /// Spawn a new OS-thread VM that shares this interpreter's `sys` / builtins.
     #[cfg(feature = "threading")]
     pub fn new_thread(&self) -> thread::ThreadedVirtualMachine {
         self.vm.new_thread()
+    }
+
+    /// Move the main execution context into a separate owner, leaving this
+    /// handle available to create worker VMs for the same interpreter.
+    ///
+    /// The returned interpreter must run and finalize on the original thread.
+    /// This handle should only create worker VMs and must not be finalized.
+    /// Unlike `new_thread()`, this preserves the main VM's signal handlers and
+    /// all of its other thread-local state.
+    #[cfg(feature = "threading")]
+    #[must_use]
+    pub fn take_main_thread(&mut self) -> Self {
+        let replacement = self.vm.new_thread_vm();
+        let vm = core::mem::replace(&mut self.vm, replacement);
+        Self {
+            global_state: self.global_state.clone(),
+            vm,
+        }
     }
 
     /// Run a function with the main virtual machine and return a PyResult of the result.
@@ -631,14 +770,33 @@ impl Interpreter {
         self.finalize(res.err())
     }
 
+    /// Py_RunMain
+    ///
+    /// Run a function that reports its own errors and returns the exit code,
+    /// then finalize with that exit code. An unhandled `KeyboardInterrupt`
+    /// exits through the default SIGINT handler instead.
+    pub fn run_main<F>(self, f: F) -> u32
+    where
+        F: FnOnce(&VirtualMachine) -> u32,
+    {
+        crate::signal::clear_unhandled_keyboard_interrupt();
+        let exit_code = self.enter(f);
+        let exit_code = self.finalize_with_exit_code(exit_code);
+        if crate::signal::unhandled_keyboard_interrupt() {
+            crate::signal::exit_sigint()
+        } else {
+            exit_code
+        }
+    }
+
     /// Finalize vm and turns an exception to exit code.
     ///
     /// Finalization steps (matching Py_FinalizeEx):
-    /// 1. Flush stdout and stderr.
     /// 1. Handle exit exception and turn it to exit code.
     /// 1. Call threading._shutdown() to join non-daemon threads.
     /// 1. Run atexit exit functions.
     /// 1. Set finalizing flag and hang remaining daemon threads.
+    /// 1. Flush stdout and stderr.
     /// 1. Forced GC collection pass (collect cycles while builtins are available).
     /// 1. Module finalization (finalize_modules).
     /// 1. Clear interpreter-owned cross-interpreter data.
@@ -646,93 +804,187 @@ impl Interpreter {
     ///
     /// Note that calling `finalize` is not necessary by purpose though.
     pub fn finalize(self, exc: Option<PyBaseExceptionRef>) -> u32 {
+        self.finalize_inner(|vm| exc.map_or(0, |exc| vm.handle_exit_exception(exc)))
+    }
+
+    /// Finalize vm with an exit code the caller has already determined.
+    ///
+    /// See [`Interpreter::finalize`] for the finalization steps.
+    pub fn finalize_with_exit_code(self, exit_code: u32) -> u32 {
+        self.finalize_inner(|_| exit_code)
+    }
+
+    fn finalize_inner(self, exit_code: impl FnOnce(&VirtualMachine) -> u32) -> u32 {
+        // A PyInterpreterState_New-style state has never run Python and has
+        // no modules, streams or shutdown callbacks to finalize.
+        if self.whence() == InterpreterWhence::Unknown {
+            return exit_code(&self.vm);
+        }
         self.enter(|vm| {
-            let mut flush_status = vm.flush_std();
-
             // See if any exception leaked out:
-            let exit_code = if let Some(exc) = exc {
-                vm.handle_exit_exception(exc)
-            } else {
-                0
-            };
+            let exit_code = exit_code(vm);
 
-            // Wait for thread shutdown - call threading._shutdown() if available.
-            // This waits for all non-daemon threads to complete.
-            // threading module may not be imported, so ignore import errors.
-            #[cfg(feature = "threading")]
-            if let Ok(threading) = vm.import("threading", 0)
-                && let Ok(shutdown) = threading.get_attr("_shutdown", vm)
-                && let Err(e) = shutdown.call((), vm)
-            {
-                vm.run_unraisable(
-                    e,
-                    Some("Exception ignored in threading shutdown".to_owned()),
-                    threading,
-                );
-            }
-
-            // Run atexit handlers before setting finalizing flag.
-            // This allows unraisable exceptions from atexit handlers to be reported.
-            atexit::_run_exitfuncs(vm);
-
-            // Clean up any lingering subinterpreters. This has to happen before
-            // the finalizing flag is set, or else threads might get prematurely
-            // blocked.
-            #[cfg(feature = "threading")]
-            finalize_subinterpreters(vm);
-
-            // Remaining daemon threads hang in `_PyThreadState_HangThread` when
-            // they next attach (or at the eval-breaker if they are already
-            // running). Their `_ThreadHandle` stays not-done so `is_alive()`
-            // is still true for `join()` during the GC that follows.
-            #[cfg(feature = "threading")]
-            {
-                vm.state.stop_the_world.stop_the_world(&vm.state);
-                vm.state
-                    .finalizing_thread_ident
-                    .store(crate::stdlib::_thread::get_ident());
-            }
-            vm.state.finalizing.store(true, Ordering::Release);
-            #[cfg(feature = "threading")]
-            {
-                thread::set_other_threads_shutting_down(&vm.state);
-                vm.state.stop_the_world.start_the_world(&vm.state);
-                crate::signal::set_finalizing_bit();
-            }
-
-            // GC pass - collect cycles before module cleanup
-            vm.state.gc.collect_force(2);
-
-            // Module finalization: remove modules from sys.modules, GC collect
-            // (while builtins is still available for __del__), then clear module dicts.
-            vm.finalize_modules();
-
-            // CPython clears low-level cross-interpreter container data from
-            // _PyAtExit_Fini(), after Python atexit callbacks and module
-            // finalization.  In particular, values sent by an atexit callback
-            // must also become unbound when this interpreter goes away.
-            let interpreter_id = vm.state.interpreter_id;
-            crate::stdlib::_interpchannels::clear_interpreter(interpreter_id);
-            crate::stdlib::_interpqueues::clear_interpreter(interpreter_id);
-
-            if vm.flush_std() < 0 && flush_status == 0 {
-                flush_status = -1;
-            }
-
-            // Match CPython: if exit_code is 0 and stdout flush failed, exit 120
-            let exit_code = if exit_code == 0 && flush_status < 0 {
+            // A failed shutdown flush overrides even an explicit nonzero exit code.
+            if vm.finalize_ex() < 0 {
                 EXITCODE_FLUSH_FAILURE
             } else {
                 exit_code
-            };
-
-            // Daemon threads may still exist, so use the safe `process()`,
-            // not `drain_all()`.
-            #[cfg(feature = "threading")]
-            crate::object::qsbr::QSBR.process();
-
-            exit_code
+            }
         })
+    }
+}
+
+impl VirtualMachine {
+    /// Py_Exit
+    ///
+    /// Finalize the interpreter and exit the process with `status`.
+    pub fn exit_process(&self, status: u32) -> ! {
+        if self.state.thread_is_running_main() {
+            self.state.set_not_running_main();
+        }
+        let status = if self.finalize_ex() < 0 {
+            EXITCODE_FLUSH_FAILURE
+        } else {
+            status
+        };
+        crate::host_env::os::exit(status as i32)
+    }
+
+    /// The steps of Py_FinalizeEx.
+    /// Return a negative value if any flush failed.
+    fn finalize_ex(&self) -> i32 {
+        let vm = self;
+        // Wait for thread shutdown - call threading._shutdown() if available.
+        // This waits for all non-daemon threads to complete.
+        // A program that never imported threading has no such threads, and
+        // importing it here would run Python code the program did not ask for.
+        #[cfg(feature = "threading")]
+        let shutdown_called = core::cell::Cell::new(false);
+        #[cfg(feature = "threading")]
+        let threading_shutdown = || {
+            // A second call would rerun the threading atexit callbacks in a
+            // subinterpreter.
+            if !shutdown_called.get()
+                && let Ok(threading) = vm.sys_modules().get_item("threading", vm)
+                // Another thread may still be running the module's first import,
+                // and `_shutdown` is defined only once that finishes.
+                && crate::import::import_ensure_initialized(
+                    &threading,
+                    vm.ctx.intern_str("threading"),
+                    vm,
+                )
+                .is_ok()
+                && let Ok(shutdown) = threading.get_attr("_shutdown", vm)
+            {
+                shutdown_called.set(true);
+                if let Err(e) = shutdown.call((), vm) {
+                    vm.run_unraisable(
+                        e,
+                        Some("Exception ignored in threading shutdown".to_owned()),
+                        threading,
+                    );
+                }
+            }
+        };
+        #[cfg(feature = "threading")]
+        threading_shutdown();
+
+        // Exit callbacks and subinterpreter cleanup can start non-daemon
+        // threads. Recheck after stopping all interpreters so new work cannot
+        // race the transition to finalization.
+        #[cfg(feature = "threading")]
+        loop {
+            atexit::_run_exitfuncs(vm);
+            finalize_subinterpreters(vm);
+            // An exit callback may have imported threading for the first time.
+            // Its main thread handle has to be marked done before the threads
+            // that join it are waited for.
+            threading_shutdown();
+            crate::stdlib::_thread::_thread::_shutdown(vm);
+
+            let mut stopped = super::stop_the_world::StopTheWorldGroup::new();
+            let has_callbacks = !vm.state.atexit_funcs.lock().is_empty();
+            let has_subinterpreters = vm.state.is_main
+                && !runtime::owned_interpreter_ids_for(vm.state.runtime_root_id).is_empty();
+            let has_threads = crate::stdlib::_thread::_thread::has_pending_shutdown_threads(vm);
+            if has_callbacks || has_subinterpreters || has_threads {
+                stopped.restart();
+                continue;
+            }
+
+            // Remaining daemon threads hang when they next attach or reach a
+            // safepoint. Publish finalization while the world is still stopped.
+            vm.state
+                .finalizing_thread_ident
+                .store(crate::stdlib::_thread::get_ident());
+            vm.state.finalizing.store(true, Ordering::Release);
+            thread::set_other_threads_shutting_down(&vm.state);
+            stopped.restart();
+            break;
+        }
+
+        // The bit routes running daemon threads to the eval-breaker slow path,
+        // where they see `finalizing`. The span ends with this function: the
+        // word is shared by every interpreter in the process, and one left set
+        // costs every interpreter that outlives this one the per-instruction
+        // slow path.
+        #[cfg(feature = "threading")]
+        crate::signal::begin_finalize_request();
+        #[cfg(feature = "threading")]
+        scopeguard::defer! { crate::signal::end_finalize_request(); }
+
+        #[cfg(not(feature = "threading"))]
+        {
+            atexit::_run_exitfuncs(vm);
+            vm.state.finalizing.store(true, Ordering::Release);
+        }
+
+        // Exit callbacks have finished, but modules and the user unraisable
+        // hook are still available to report a failed stream flush.
+        let mut flush_status = vm.flush_std();
+
+        #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
+        crate::stdlib::_signal::_signal::finalize_signal_handlers(vm);
+
+        // GC pass - collect cycles before module cleanup
+        vm.state.gc.collect_force(2);
+
+        // Module finalization: remove modules from sys.modules, GC collect
+        // (while builtins is still available for __del__), then clear module dicts.
+        vm.finalize_modules();
+
+        // CPython clears low-level cross-interpreter container data from
+        // _PyAtExit_Fini(), after Python atexit callbacks and module
+        // finalization.  In particular, values sent by an atexit callback
+        // must also become unbound when this interpreter goes away.
+        let interpreter_id = vm.state.interpreter_id;
+        crate::stdlib::_interpchannels::clear_interpreter(interpreter_id);
+        crate::stdlib::_interpqueues::clear_interpreter(interpreter_id);
+
+        if vm.flush_std() < 0 && flush_status == 0 {
+            flush_status = -1;
+        }
+
+        // Daemon threads may still exist, so use the safe `process()`,
+        // not `drain_all()`.
+        #[cfg(feature = "threading")]
+        crate::object::qsbr::QSBR.process();
+
+        vm.clear_async_exception();
+        // `PyThreadState_Clear` drops `tstate->context` before
+        // `_PyTypes_FiniTypes`. A `__del__` may still look up attributes
+        // on static types. Drop outside the `RefCell` borrow so a finalizer
+        // can use contextvars again.
+        drop(vm.context_stack.take());
+
+        // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
+        // that can run `__del__` are gone.
+        vm.state.types.clear_subclasses();
+        vm.state.types.cache.clear();
+        vm.state.types.clear_attributes();
+        vm.state.types.clear_weakrefs();
+
+        flush_status
     }
 }
 
@@ -794,6 +1046,15 @@ fn core_frozen_inits() -> impl Iterator<Item = (&'static str, FrozenModule)> {
     ext_modules!(
         iter,
         dir = "../../Lib/core_modules",
+        crate_name = "rustpython_compiler_core"
+    );
+
+    // Open the package directory directly so py_freeze can handle Git
+    // checkouts that materialize the directory symlink as a plain file.
+    ext_modules!(
+        iter,
+        dir = "../../Lib/python_packages/__phello__",
+        module_name = "__phello__",
         crate_name = "rustpython_compiler_core"
     );
 
@@ -872,7 +1133,7 @@ mod tests {
         builtins::{PyStr, int},
         vm::{MAIN_INTERPRETER_ID, runtime},
     };
-    use malachite_bigint::ToBigInt;
+    use rustpython_bigint::ToBigInt;
 
     #[test]
     fn add_py_integers() {
@@ -894,6 +1155,19 @@ mod tests {
             let value = res.downcast_ref::<PyStr>().unwrap();
             assert_eq!(value.as_wtf8(), "Hello Hello Hello Hello ")
         })
+    }
+
+    #[test]
+    fn uninitialized_interpreter_preserves_exit_code() {
+        let parent = Interpreter::without_stdlib(Default::default());
+        let raw = create_subinterpreter_from_parent(
+            &parent.vm,
+            runtime::InterpreterConfig::ISOLATED,
+            InterpreterWhence::Unknown,
+        )
+        .unwrap();
+        assert!(!raw.vm.initialized);
+        assert_eq!(raw.finalize_with_exit_code(23), 23);
     }
 
     /// Main interpreter is marked main with Runtime whence and is registered.
@@ -1287,7 +1561,6 @@ mod tests {
             let thread_vm = vm.new_thread();
             std::thread::spawn(move || {
                 thread_vm.run(|vm| {
-                    main_started_worker.store(true, Ordering::Release);
                     let deadline = Instant::now() + Duration::from_secs(30);
                     let mut operations = 0;
                     while !sub_finished_worker.load(Ordering::Acquire) && Instant::now() < deadline
@@ -1297,6 +1570,11 @@ mod tests {
                         let result = vm._add(&a, &b).unwrap();
                         assert_eq!(*int::get_value(&result), 42_i32.to_bigint().unwrap());
                         operations += 1;
+                        if operations == 1 {
+                            // Publish readiness only after actual progress. Otherwise
+                            // the sub can finish before this loop's first iteration.
+                            main_started_worker.store(true, Ordering::Release);
+                        }
                         // The protocol calls above never reach a safepoint on
                         // their own; a bytecode loop would. Without this, a
                         // concurrent stop-the-world could not finish while this
@@ -1314,7 +1592,12 @@ mod tests {
         let sub_worker = sub.enter(|vm| {
             let thread_vm = vm.new_thread();
             std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !main_started_worker.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "main interpreter made no progress before the readiness deadline"
+                    );
                     std::thread::yield_now();
                 }
                 thread_vm.run(|vm| {
@@ -1380,8 +1663,6 @@ mod tests {
         });
     }
 
-    /// Subclassing a shared type records the subclass on an object every
-    /// interpreter reaches, but only the interpreter that created it lists it.
     fn run(vm: &VirtualMachine, scope: &crate::scope::Scope, source: &str) {
         let code = vm
             .compile(source, crate::compiler::Mode::Exec, "<test>")
@@ -1390,6 +1671,9 @@ mod tests {
         vm.run_code_obj(code, scope.clone()).unwrap();
     }
 
+    /// Heap subclasses of a static type appear only in the creating
+    /// interpreter's subclass list. The shared `PyType.subclasses` field of a
+    /// static type stays empty.
     #[test]
     fn subinterpreter_subclasses_are_scoped_to_their_interpreter() {
         use crate::scope::Scope;
@@ -1421,13 +1705,14 @@ mod tests {
         });
 
         main.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &main_scope, "MainOnly"));
             assert!(!lists_subclass(vm, &main_scope, "SubOnly"));
-            // A subclass built before either interpreter existed belongs to the
-            // shared context, so it stays visible to both.
+            // Static-to-static links are recreated for every interpreter.
             assert!(lists_subclass(vm, &main_scope, "bool"));
         });
         sub.enter(|vm| {
+            assert!(vm.ctx.types.int_type.subclasses.read().is_empty());
             assert!(lists_subclass(vm, &sub_scope, "SubOnly"));
             assert!(!lists_subclass(vm, &sub_scope, "MainOnly"));
             assert!(lists_subclass(vm, &sub_scope, "bool"));
@@ -1464,6 +1749,7 @@ mod tests {
         let sub = main.create_subinterpreter();
 
         let sub_scope = sub.enter(|vm| {
+            vm.state.gc.disable();
             let scope = vm.new_scope_with_builtins();
             run(vm, &scope, CYCLE);
             assert_eq!(live_nodes(vm), 2);
@@ -1931,6 +2217,56 @@ for _ in range(40):
 
         stop.store(true, Ordering::Release);
         worker.join().expect("nested worker panicked");
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn nested_enter_restores_detached_state() {
+        use super::super::thread::{ThreadState, current_thread_slot};
+        use alloc::sync::Arc;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::{catch_unwind, resume_unwind};
+
+        let main = Interpreter::without_stdlib(Default::default());
+        main.enter(|vm| {
+            let parent_slot = current_thread_slot().unwrap();
+            let sub = vm.allow_threads(|| {
+                let sub = main.create_subinterpreter();
+                assert_ne!(
+                    parent_slot.state.load(Ordering::Acquire),
+                    ThreadState::Attached as i32,
+                );
+                sub
+            });
+            for nested in [&main, &sub] {
+                for unwind in [false, true] {
+                    vm.allow_threads(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            nested.enter(|_| {
+                                assert_eq!(
+                                    current_thread_slot().unwrap().state.load(Ordering::Acquire),
+                                    ThreadState::Attached as i32,
+                                );
+                                if unwind {
+                                    resume_unwind(Box::new(()));
+                                }
+                            });
+                        }));
+                        assert_eq!(result.is_err(), unwind);
+                        assert!(Arc::ptr_eq(&current_thread_slot().unwrap(), &parent_slot));
+                        // A concurrent collector may have suspended the detached slot.
+                        assert_ne!(
+                            parent_slot.state.load(Ordering::Acquire),
+                            ThreadState::Attached as i32,
+                        );
+                    });
+                    assert_eq!(
+                        parent_slot.state.load(Ordering::Acquire),
+                        ThreadState::Attached as i32,
+                    );
+                }
+            }
+        });
     }
 
     /// A thread blocked on a detaching lock must not stall stop-the-world.

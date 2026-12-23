@@ -16,7 +16,7 @@ use crate::{
     },
     object::{Traverse, TraverseFn},
 };
-use alloc::fmt;
+use alloc::{collections::TryReserveError, fmt};
 use core::mem::size_of;
 use core::ops::ControlFlow;
 use core::sync::atomic::{
@@ -31,7 +31,7 @@ use num_traits::ToPrimitive;
 /// hash value of an object returned by __hash__
 type HashValue = hash::PyHash;
 /// index calculated by resolving collision
-type HashIndex = hash::PyHash;
+type HashIndex = hash::PyUHash;
 /// index into dict.indices
 type IndexIndex = usize;
 /// index into dict.entries
@@ -184,6 +184,8 @@ impl IndexEntry {
 struct DictInner<T> {
     used: usize,
     filled: usize,
+    // Only private atomic relocations invalidate same-size reverse iteration.
+    relocation_epoch: u64,
     indices: Vec<IndexEntry>,
     entries: Vec<Option<DictEntry<T>>>,
 }
@@ -210,7 +212,7 @@ impl<T: Clone> Clone for Dict<T> {
         }
         // Keep dense copies cheap, but do not carry mostly empty storage into
         // a new dictionary. pop_back can leave oversized indices without holes.
-        let inner = if inner.used >= inner.entries.len() - inner.entries.len() / 3
+        let mut inner = if inner.used >= inner.entries.len() - inner.entries.len() / 3
             && (inner.indices.len() <= 8 || inner.used >= inner.indices.len() / 4)
         {
             inner.clone()
@@ -218,6 +220,7 @@ impl<T: Clone> Clone for Dict<T> {
             let mut copy = DictInner {
                 used: inner.used,
                 filled: inner.used,
+                relocation_epoch: 0,
                 indices: Vec::new(),
                 entries: Vec::with_capacity(inner.used),
             };
@@ -226,6 +229,7 @@ impl<T: Clone> Clone for Dict<T> {
             copy.resize(inner.used * 2);
             copy
         };
+        inner.relocation_epoch = 0;
         Self {
             inner: PyRwLock::new(inner),
             keys_version: AtomicU32::new(0),
@@ -239,6 +243,7 @@ impl<T> Default for Dict<T> {
             inner: PyRwLock::new(DictInner {
                 used: 0,
                 filled: 0,
+                relocation_epoch: 0,
                 indices: vec![IndexEntry::FREE; 8],
                 entries: Vec::new(),
             }),
@@ -256,27 +261,34 @@ struct DictEntry<T> {
 }
 static_assertions::assert_eq_size!(DictEntry<PyObjectRef>, Option<DictEntry<PyObjectRef>>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictSize {
     indices_size: usize,
     pub entries_size: usize,
     pub used: usize,
     filled: usize,
+    relocation_epoch: u64,
 }
 
-/// The dict was resized under an iterator holding an older [`DictSize`].
+impl DictSize {
+    pub(crate) fn has_same_used_and_relocations(&self, other: &Self) -> bool {
+        self.used == other.used && self.relocation_epoch == other.relocation_epoch
+    }
+}
+
+/// The dict changed under an iterator holding an older [`DictSize`].
 #[derive(Debug)]
 pub(crate) struct DictChanged;
 
 struct GenIndexes {
     idx: HashIndex,
-    perturb: HashValue,
+    perturb: hash::PyUHash,
     mask: HashIndex,
 }
 
 impl GenIndexes {
     const fn new(hash: HashValue, mask: HashIndex) -> Self {
-        let hash = hash.abs();
+        let hash = hash as hash::PyUHash;
         Self {
             idx: hash,
             perturb: hash,
@@ -291,7 +303,7 @@ impl GenIndexes {
             .wrapping_add(self.perturb)
             .wrapping_add(1);
         self.perturb >>= 5;
-        (prev & self.mask) as usize
+        prev & self.mask
     }
 }
 
@@ -324,7 +336,7 @@ impl<T> DictInner<T> {
             self.entries = compacted;
         }
         self.indices = vec![IndexEntry::FREE; new_size];
-        let mask = (new_size - 1) as i64;
+        let mask = (new_size - 1) as HashIndex;
         for (entry_idx, entry) in self.entries.iter_mut().enumerate() {
             // SAFETY: compaction above removed every hole, so every slot is
             // occupied here.
@@ -387,6 +399,7 @@ impl<T> DictInner<T> {
             entries_size: self.entries.len(),
             used: self.used,
             filled: self.filled,
+            relocation_epoch: self.relocation_epoch,
         }
     }
 
@@ -578,22 +591,14 @@ impl<T: Clone> Dict<T> {
         }
     }
 
-    /// Store a key
-    pub(crate) fn insert<K>(&self, vm: &VirtualMachine, key: &K, value: T) -> PyResult<()>
-    where
-        K: DictKey + ?Sized,
-    {
-        let hash = key.key_hash(vm)?;
-        self.insert_known_hash(vm, key, hash, value)
-    }
-
-    /// Store a key whose hash the caller already knows.
+    /// Store a key.
     ///
     /// `hash` must be computed for `key` or read from [`Self::keys_with_hashes`]
-    /// or [`Self::next_entry_with_hash`] on a container holding this same key.
+    /// or [`Self::items_with_hashes`] or [`Self::next_entry_with_hash`] on a
+    /// container holding this same key.
     /// A wrong hash lands the entry in a bucket no lookup probes, silently
     /// losing the key.
-    pub(crate) fn insert_known_hash<K>(
+    pub(crate) fn insert<K>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -603,16 +608,16 @@ impl<T: Clone> Dict<T> {
     where
         K: DictKey + ?Sized,
     {
-        self.insert_known_hash_indexed(vm, key, hash, value)?;
+        self.insert_indexed(vm, key, hash, value)?;
         Ok(())
     }
 
-    /// [`Self::insert_known_hash`], also reporting the entry index it stored to.
+    /// [`Self::insert`], also reporting the entry index it stored to.
     ///
     /// The index doubles as a `hint` for [`Self::get_hint`] /
     /// [`Self::insert_with_hint`], so a caller that wants one gets it from the
     /// store itself instead of probing the dict a second time.
-    fn insert_known_hash_indexed<K>(
+    fn insert_indexed<K>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -622,65 +627,35 @@ impl<T: Clone> Dict<T> {
     where
         K: DictKey + ?Sized,
     {
-        let (stored_index, _removed) = loop {
-            let (entry_index, index_index) = self.lookup(vm, key, hash, None)?;
-            let mut inner = self.write();
-            if let Some(index) = entry_index.index() {
-                // Update existing key
-                if let Some(entry) = inner.entries.get_mut(index) {
-                    let Some(entry) = entry.as_mut() else {
-                        // The dict was changed since we did lookup. Let's try again.
-                        // this is very rare to happen
-                        // (and seems only happen with very high freq gc, and about one time in 10000 iters)
-                        // but still possible
-                        continue;
-                    };
-                    #[expect(
-                        clippy::redundant_else,
-                        reason = "Keeping the empty `else` block here for documentation"
-                    )]
-                    if entry.index == index_index {
-                        let removed = core::mem::replace(&mut entry.value, value);
-                        // defer dec RC
-                        break (index, Some(removed));
-                    } else {
-                        // stuff shifted around, let's try again
-                    }
-                } else {
-                    // The dict was changed since we did lookup. Let's try again.
+        let mut value = Some(value);
+        let (stored_index, _removed) = self.with_slot_mut_prepared(
+            vm,
+            key,
+            hash,
+            Some(|| key.to_pyobject(vm)),
+            |inner, (entry_index, index_index), prepared| {
+                if let Some(index) = entry_index.index() {
+                    let entry = inner.entries[index].as_mut().unwrap();
+                    let removed = core::mem::replace(&mut entry.value, value.take().unwrap());
+                    return (index, Some(removed));
                 }
-            } else {
-                // New key - validate slot is still what lookup found
-                if inner.indices.get(index_index) != Some(&entry_index) {
-                    // Dict was resized since lookup, retry
-                    continue;
-                }
+                let key = prepared.take().unwrap();
                 self.invalidate_keys_version();
                 let stored = inner.unchecked_push(
                     index_index,
                     hash,
-                    key.to_pyobject(vm),
-                    value,
+                    key,
+                    value.take().unwrap(),
                     entry_index,
                 );
-                break (stored, None);
-            }
-        };
+                (stored, None)
+            },
+        )?;
         Ok(stored_index)
     }
 
+    /// [`Self::insert`] for membership. Same hash contract.
     pub(crate) fn contains<K: DictKey + ?Sized>(
-        &self,
-        vm: &VirtualMachine,
-        key: &K,
-    ) -> PyResult<bool> {
-        let key_hash = key.key_hash(vm)?;
-        self.contains_known_hash(vm, key, key_hash)
-    }
-
-    /// [`Self::contains`] with a known hash. Same contract as
-    /// [`Self::insert_known_hash`].
-    pub(crate) fn contains_known_hash<K: DictKey + ?Sized>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -690,19 +665,9 @@ impl<T: Clone> Dict<T> {
         Ok(entry.index().is_some())
     }
 
-    /// Retrieve a key
+    /// Retrieve a key. Same hash contract as [`Self::insert`].
     #[cfg_attr(feature = "flame-it", flame("Dict"))]
     pub(crate) fn get<K: DictKey + ?Sized>(
-        &self,
-        vm: &VirtualMachine,
-        key: &K,
-    ) -> PyResult<Option<T>> {
-        let hash = key.key_hash(vm)?;
-        self._get_inner(vm, key, hash)
-    }
-
-    /// `_PyDict_GetItem_KnownHash`: lookup using a caller-supplied hash.
-    pub(crate) fn get_known_hash<K: DictKey + ?Sized>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -719,8 +684,8 @@ impl<T: Clone> Dict<T> {
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
     ) -> PyResult<Option<u16>> {
-        let hash = key.key_hash(vm)?;
         let (entry, _) = self.lookup(vm, key, hash, None)?;
         let Some(index) = entry.index() else {
             return Ok(None);
@@ -736,22 +701,12 @@ impl<T: Clone> Dict<T> {
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
     ) -> PyResult<Option<(T, Option<u16>)>> {
-        let hash = key.key_hash(vm)?;
-        let ret = loop {
-            let (entry, index_index) = self.lookup(vm, key, hash, None)?;
-            if let Some(index) = entry.index() {
-                let inner = self.read();
-                if let Some(entry) = inner.get_entry_checked(index, index_index) {
-                    // The dict was not changed since we did lookup
-                    break Some((entry.value.clone(), u16::try_from(index).ok()));
-                }
-                // The dict was changed since we did lookup. Let's try again.
-            } else {
-                break None;
-            }
-        };
-        Ok(ret)
+        let ((entry, _), value) =
+            self.lookup_extract(vm, key, hash, None, |entry| entry.value.clone())?;
+        let hint = entry.index().and_then(|index| u16::try_from(index).ok());
+        Ok(value.map(|value| (value, hint)))
     }
 
     /// Replace the value at entry index `hint` if that entry's key is
@@ -763,6 +718,7 @@ impl<T: Clone> Dict<T> {
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
         hint: usize,
         value: T,
     ) -> PyResult<Option<u16>> {
@@ -770,45 +726,25 @@ impl<T: Clone> Dict<T> {
             let mut inner = self.write();
             match inner.entries.get_mut(hint) {
                 Some(Some(entry)) if key.key_is(&entry.key) => {
-                    let removed = core::mem::replace(&mut entry.value, value);
+                    let _removed = core::mem::replace(&mut entry.value, value);
                     drop(inner);
                     // defer dec RC until after the lock is released
-                    drop(removed);
                     return Ok(None);
                 }
                 _ => value,
             }
         };
-        let hash = key.key_hash(vm)?;
-        let stored = self.insert_known_hash_indexed(vm, key, hash, value)?;
+        let stored = self.insert_indexed(vm, key, hash, value)?;
         Ok(u16::try_from(stored).ok())
     }
 
     /// Fast path lookup using a cached entry index (`hint`).
     ///
-    /// Returns `None` if the hint is stale or the key no longer matches.
-    pub(crate) fn get_hint<K: DictKey + ?Sized>(
-        &self,
-        vm: &VirtualMachine,
-        key: &K,
-        hint: usize,
-    ) -> PyResult<Option<T>> {
-        let (entry_key, entry_value) = {
-            let inner = self.read();
-            let Some(Some(entry)) = inner.entries.get(hint) else {
-                return Ok(None);
-            };
-            if key.key_is(&entry.key) {
-                return Ok(Some(entry.value.clone()));
-            }
-            (entry.key.clone(), entry.value.clone())
-        };
-        // key_eq may run Python __eq__, so must be outside the lock.
-        if key.key_eq(vm, &entry_key)? {
-            Ok(Some(entry_value))
-        } else {
-            Ok(None)
-        }
+    /// Returns `None` if the hint is stale or its key is not identical to `key`.
+    pub(crate) fn get_hint<K: DictKey + ?Sized>(&self, key: &K, hint: usize) -> Option<T> {
+        let inner = self.read();
+        let entry = inner.entries.get(hint)?.as_ref()?;
+        key.key_is(&entry.key).then(|| entry.value.clone())
     }
 
     /// Read an entry directly when a cached keys-version still describes the
@@ -860,8 +796,8 @@ impl<T: Clone> Dict<T> {
         other: &Self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
     ) -> PyResult<Option<T>> {
-        let hash = key.key_hash(vm)?;
         if let Some(x) = self._get_inner(vm, key, hash)? {
             Ok(Some(x))
         } else {
@@ -884,36 +820,29 @@ impl<T: Clone> Dict<T> {
 
     /// Install an owned table, releasing the old entries after unlocking.
     pub(crate) fn replace_contents(&self, other: Self) {
-        let replacement = other.inner.into_inner();
+        let mut replacement = other.inner.into_inner();
         let _removed = {
             let mut inner = self.write();
             self.invalidate_keys_version();
+            // Relocation history belongs to this dict, not the incoming table.
+            replacement.relocation_epoch = inner.relocation_epoch;
             core::mem::replace(&mut *inner, replacement)
         };
     }
 
-    /// Delete a key
-    pub(crate) fn delete<K>(&self, vm: &VirtualMachine, key: &K) -> PyResult<()>
+    /// Delete a key. Same hash contract as [`Self::insert`].
+    pub(crate) fn delete<K>(&self, vm: &VirtualMachine, key: &K, hash: HashValue) -> PyResult<()>
     where
         K: DictKey + ?Sized,
     {
-        if self.remove_if_exists(vm, key)?.is_some() {
+        if self.remove_if_exists(vm, key, hash)?.is_some() {
             Ok(())
         } else {
             Err(vm.new_key_error(key.to_pyobject(vm)))
         }
     }
 
-    pub(crate) fn delete_if_exists<K>(&self, vm: &VirtualMachine, key: &K) -> PyResult<bool>
-    where
-        K: DictKey + ?Sized,
-    {
-        self.remove_if_exists(vm, key).map(|opt| opt.is_some())
-    }
-
-    /// [`Self::delete_if_exists`] with a known hash. Same contract as
-    /// [`Self::insert_known_hash`].
-    pub(crate) fn delete_if_exists_known_hash<K>(
+    pub(crate) fn delete_if_exists<K>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -922,44 +851,39 @@ impl<T: Clone> Dict<T> {
     where
         K: DictKey + ?Sized,
     {
-        self.remove_if_known_hash(vm, key, hash, |_| Ok(true))
+        self.remove_if_exists(vm, key, hash)
             .map(|opt| opt.is_some())
     }
 
-    pub(crate) fn delete_if<K, F>(&self, vm: &VirtualMachine, key: &K, pred: F) -> PyResult<bool>
-    where
-        K: DictKey + ?Sized,
-        F: Fn(&T) -> PyResult<bool>,
-    {
-        self.remove_if(vm, key, pred).map(|opt| opt.is_some())
-    }
-
-    pub(crate) fn remove_if_exists<K>(&self, vm: &VirtualMachine, key: &K) -> PyResult<Option<T>>
-    where
-        K: DictKey + ?Sized,
-    {
-        self.remove_if(vm, key, |_| Ok(true))
-    }
-
-    /// pred should be VERY CAREFUL about what it does as it is called while
-    /// the dict's internal mutex is held
-    pub(crate) fn remove_if<K, F>(
+    pub(crate) fn delete_if<K, F>(
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
         pred: F,
-    ) -> PyResult<Option<T>>
+    ) -> PyResult<bool>
     where
         K: DictKey + ?Sized,
         F: Fn(&T) -> PyResult<bool>,
     {
-        let hash = key.key_hash(vm)?;
-        self.remove_if_known_hash(vm, key, hash, pred)
+        self.remove_if(vm, key, hash, pred).map(|opt| opt.is_some())
     }
 
-    /// [`Self::remove_if`] with a known hash. Same contract as
-    /// [`Self::insert_known_hash`].
-    fn remove_if_known_hash<K, F>(
+    pub(crate) fn remove_if_exists<K>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+    ) -> PyResult<Option<T>>
+    where
+        K: DictKey + ?Sized,
+    {
+        self.remove_if(vm, key, hash, |_| Ok(true))
+    }
+
+    /// pred should be VERY CAREFUL about what it does as it is called while
+    /// the dict's internal mutex is held. Same hash contract as [`Self::insert`].
+    pub(crate) fn remove_if<K, F>(
         &self,
         vm: &VirtualMachine,
         key: &K,
@@ -980,106 +904,79 @@ impl<T: Clone> Dict<T> {
         Ok(removed.map(|entry| entry.value))
     }
 
-    /// Delete an existing key or insert a missing key using its known hash.
-    /// Same contract as [`Self::insert_known_hash`].
-    pub(crate) fn delete_or_insert_known_hash(
+    /// Delete an existing key or insert a missing key. Same hash contract as
+    /// [`Self::insert`].
+    pub(crate) fn delete_or_insert(
         &self,
         vm: &VirtualMachine,
         key: &PyObject,
         hash: HashValue,
         value: T,
     ) -> PyResult<()> {
-        let _removed = loop {
-            let lookup = self.lookup(vm, key, hash, None)?;
-            let (entry, index_index) = lookup;
-            if entry.index().is_some() {
-                match self.pop_inner(lookup) {
-                    ControlFlow::Break(Some(entry)) => break Some(entry),
-                    _ => continue,
-                }
-            }
-
-            let mut inner = self.write();
-            if inner.indices.get(index_index) != Some(&entry) {
-                continue;
-            }
+        // Set symmetric difference performs a discard followed by an add.
+        // The second lookup is observable through equality callbacks.
+        let removed = self.with_slot_mut(vm, key, hash, |inner, (entry, index_index)| {
+            let index = entry.index()?;
             self.invalidate_keys_version();
-            inner.unchecked_push(index_index, hash, key.to_owned(), value, entry);
-            break None;
-        };
+            inner.indices[index_index] = IndexEntry::DUMMY;
+            inner.used -= 1;
+            inner.entries[index].take()
+        })?;
+        if removed.is_none() {
+            self.insert(vm, key, hash, value)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn setdefault<K, F>(&self, vm: &VirtualMachine, key: &K, default: F) -> PyResult<T>
+    /// Get the value for `key`, inserting `default()` if it is absent.
+    /// Same hash contract as [`Self::insert`].
+    pub(crate) fn setdefault<K, F>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+        default: F,
+    ) -> PyResult<T>
     where
         K: DictKey + ?Sized,
         F: FnOnce() -> T,
     {
-        let hash = key.key_hash(vm)?;
-        let mut default = Some(default);
-        loop {
-            let (index_entry, index_index) = self.lookup(vm, key, hash, None)?;
-            if let Some(index) = index_entry.index() {
-                let inner = self.read();
-                if let Some(entry) = inner.get_entry_checked(index, index_index) {
-                    return Ok(entry.value.clone());
-                }
-                continue;
-            }
-            let mut inner = self.write();
-            if inner.indices.get(index_index) != Some(&index_entry) {
-                continue;
-            }
-            let value = default
-                .take()
-                .expect("default must only be computed on insertion")();
-            self.invalidate_keys_version();
-            inner.unchecked_push(
-                index_index,
-                hash,
-                key.to_pyobject(vm),
-                value.clone(),
-                index_entry,
-            );
-            return Ok(value);
-        }
+        self.setdefault_entry(vm, key, hash, default)
+            .map(|(_, value)| value)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn setdefault_entry<K, F>(
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash: HashValue,
         default: F,
     ) -> PyResult<(PyObjectRef, T)>
     where
         K: DictKey + ?Sized,
         F: FnOnce() -> T,
     {
-        let hash = key.key_hash(vm)?;
-        let mut default = Some(default);
-        loop {
-            let (index_entry, index_index) = self.lookup(vm, key, hash, None)?;
-            if let Some(index) = index_entry.index() {
-                let inner = self.read();
-                if let Some(entry) = inner.get_entry_checked(index, index_index) {
-                    return Ok((entry.key.clone(), entry.value.clone()));
+        self.with_slot_mut_prepared(
+            vm,
+            key,
+            hash,
+            Some(|| {
+                // Preserve lazy factory-before-key ordering, outside the guard.
+                let value = default();
+                (key.to_pyobject(vm), value)
+            }),
+            |inner, (index_entry, index_index), prepared| {
+                if let Some(index) = index_entry.index() {
+                    let entry = inner.entries[index].as_ref().unwrap();
+                    return (entry.key.clone(), entry.value.clone());
                 }
-                continue;
-            }
-            let mut inner = self.write();
-            if inner.indices.get(index_index) != Some(&index_entry) {
-                continue;
-            }
-            let value = default
-                .take()
-                .expect("default must only be computed on insertion")();
-            let key_obj = key.to_pyobject(vm);
-            let ret = (key_obj.clone(), value.clone());
-            self.invalidate_keys_version();
-            inner.unchecked_push(index_index, hash, key_obj, value, index_entry);
-            return Ok(ret);
-        }
+                let (key, value) = prepared.take().unwrap();
+                let ret = (key.clone(), value.clone());
+                self.invalidate_keys_version();
+                inner.unchecked_push(index_index, hash, key, value, index_entry);
+                ret
+            },
+        )
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1098,12 +995,38 @@ impl<T: Clone> Dict<T> {
     /// keeps rather than both the key and the value.
     pub(crate) fn next_entry_checked<R>(
         &self,
-        mut position: EntryIndex,
+        position: EntryIndex,
         old: &DictSize,
         project: impl FnOnce(&PyObject, &T) -> R,
     ) -> Result<Option<(usize, R)>, DictChanged> {
+        self.next_entry_checked_by(position, old, PartialEq::eq, project)
+    }
+
+    /// Dictionary iterators allow ordinary same-used key replacement, while
+    /// set iterators retain the stricter layout check above.
+    pub(crate) fn next_dict_entry_checked<R>(
+        &self,
+        position: EntryIndex,
+        old: &DictSize,
+        project: impl FnOnce(&PyObject, &T) -> R,
+    ) -> Result<Option<(usize, R)>, DictChanged> {
+        self.next_entry_checked_by(
+            position,
+            old,
+            DictSize::has_same_used_and_relocations,
+            project,
+        )
+    }
+
+    fn next_entry_checked_by<R>(
+        &self,
+        mut position: EntryIndex,
+        old: &DictSize,
+        unchanged: impl FnOnce(&DictSize, &DictSize) -> bool,
+        project: impl FnOnce(&PyObject, &T) -> R,
+    ) -> Result<Option<(usize, R)>, DictChanged> {
         let inner = self.read();
-        if inner.size() != *old {
+        if !unchanged(&inner.size(), old) {
             return Err(DictChanged);
         }
         loop {
@@ -1117,7 +1040,8 @@ impl<T: Clone> Dict<T> {
         }
     }
 
-    /// [`Self::next_entry_checked`] in reverse.
+    /// Step backward, validating the live size and private relocation history
+    /// under the same read guard. Ordinary same-size mutations may change layout.
     pub(crate) fn prev_entry_checked<R>(
         &self,
         mut position: EntryIndex,
@@ -1125,7 +1049,7 @@ impl<T: Clone> Dict<T> {
         project: impl FnOnce(&PyObject, &T) -> R,
     ) -> Result<Option<(usize, R)>, DictChanged> {
         let inner = self.read();
-        if inner.size() != *old {
+        if !inner.size().has_same_used_and_relocations(old) {
             return Err(DictChanged);
         }
         loop {
@@ -1161,27 +1085,18 @@ impl<T: Clone> Dict<T> {
         }
     }
 
-    pub(crate) fn prev_entry(&self, mut position: EntryIndex) -> Option<(usize, PyObjectRef, T)> {
-        let inner = self.read();
-        loop {
-            let entry = inner.entries.get(position)?;
-            if let Some(entry) = entry {
-                break Some((position, entry.key.clone(), entry.value.clone()));
-            }
-            if position == 0 {
-                break None;
-            }
-            position -= 1;
-        }
-    }
-
     pub(crate) fn len_from_entry_index(&self, position: EntryIndex) -> usize {
         self.read().entries.len().saturating_sub(position)
     }
 
-    pub(crate) fn has_changed_size(&self, old: &DictSize) -> bool {
-        let current = self.read().size();
-        current != *old
+    /// Inspect keys without allocating or cloning their references.
+    /// The predicate must not run Python or mutate this table.
+    pub(crate) fn any_key(&self, mut predicate: impl FnMut(&PyObject) -> bool) -> bool {
+        self.read()
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| predicate(&entry.key))
     }
 
     pub(crate) fn keys(&self) -> Vec<PyObjectRef> {
@@ -1192,8 +1107,33 @@ impl<T: Clone> Dict<T> {
             .collect()
     }
 
+    // Reserve for live entries while holding one read guard. These projections
+    // only clone references, so no Python callback can run under the guard.
+    fn try_snapshot<R>(
+        &self,
+        project: impl Fn(&DictEntry<T>) -> R,
+    ) -> Result<Vec<R>, TryReserveError> {
+        let inner = self.read();
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(inner.used)?;
+        snapshot.extend(inner.entries.iter().flatten().map(project));
+        Ok(snapshot)
+    }
+
+    pub(crate) fn try_keys(&self) -> Result<Vec<PyObjectRef>, TryReserveError> {
+        self.try_snapshot(|entry| entry.key.clone())
+    }
+
+    pub(crate) fn try_values(&self) -> Result<Vec<T>, TryReserveError> {
+        self.try_snapshot(|entry| entry.value.clone())
+    }
+
+    pub(crate) fn try_items(&self) -> Result<Vec<(PyObjectRef, T)>, TryReserveError> {
+        self.try_snapshot(|entry| (entry.key.clone(), entry.value.clone()))
+    }
+
     /// All keys paired with the hash stored in their entry, for feeding
-    /// [`Self::insert_known_hash`] without re-calling `__hash__`.
+    /// [`Self::insert`] without re-calling `__hash__`.
     pub(crate) fn keys_with_hashes(&self) -> Vec<(PyObjectRef, HashValue)> {
         self.read()
             .entries
@@ -1218,12 +1158,24 @@ impl<T: Clone> Dict<T> {
             .collect()
     }
 
-    /// Fold stored hashes under the read lock; the callback must not run Python.
-    pub(crate) fn fold_hashes<Acc, Fold>(&self, init: Acc, f: Fold) -> Acc
+    pub(crate) fn items_with_hashes(&self) -> Vec<(PyObjectRef, T, HashValue)> {
+        self.read()
+            .entries
+            .iter()
+            .filter_map(|v| v.as_ref().map(|v| (v.key.clone(), v.value.clone(), v.hash)))
+            .collect()
+    }
+
+    /// Fold the length and stored hashes under one read lock; neither callback
+    /// may run Python or release owned Python references.
+    pub(crate) fn fold_hashes<Acc, Init, Fold>(&self, init: Init, f: Fold) -> Acc
     where
+        Init: FnOnce(usize) -> Acc,
         Fold: FnMut(Acc, HashValue) -> Acc,
     {
-        self.read()
+        let inner = self.read();
+        let init = init(inner.used);
+        inner
             .entries
             .iter()
             .filter_map(|v| v.as_ref().map(|v| v.hash))
@@ -1243,30 +1195,29 @@ impl<T: Clone> Dict<T> {
         Ok(ret)
     }
 
-    /// [`Self::lookup`], additionally reading the matched entry when the probe
-    /// settles it by key identity.
+    /// [`Self::lookup`], additionally reading the matched entry under the
+    /// probe's guard, after any equality callback has been revalidated.
     ///
-    /// That is the common case, and it is decided while the read guard is still
-    /// held — so a caller that only wants the entry's value gets it here instead
-    /// of taking the lock a second time to re-find what the probe already had.
+    /// Key identity is the common case and is decided while the read guard is
+    /// still held. After equality, the current entry is read under the guard
+    /// that revalidated it, without a second lookup by stale coordinates.
     /// `extract` therefore runs under the guard and must not run Python. It is
-    /// not called when the key had to be compared with `key_eq`, which does run
-    /// Python and so releases the guard first.
+    /// called only after reacquiring the guard when `key_eq` runs Python.
     #[cfg_attr(feature = "flame-it", flame("Dict"))]
-    fn lookup_extract<K: DictKey + ?Sized, R>(
-        &self,
+    fn lookup_extract<'a, K: DictKey + ?Sized, R>(
+        &'a self,
         vm: &VirtualMachine,
         key: &K,
         hash_value: HashValue,
-        mut lock: Option<PyRwLockReadGuard<'_, DictInner<T>>>,
+        mut lock: Option<PyRwLockReadGuard<'a, DictInner<T>>>,
         extract: impl Fn(&DictEntry<T>) -> R,
     ) -> PyResult<(LookupResult, Option<R>)> {
         let mut idxs = None;
         let mut free_slot = None;
-        let ret = 'outer: loop {
-            let (entry_key, ret) = {
+        loop {
+            let (entry_key, ret, indices_ptr, indices_len) = {
                 let inner = lock.take().unwrap_or_else(|| self.read());
-                let mask = (inner.indices.len() - 1) as i64;
+                let mask = (inner.indices.len() - 1) as HashIndex;
                 let idxs = idxs.get_or_insert_with(|| GenIndexes::new(hash_value, mask));
                 if idxs.mask != mask {
                     // Dict was resized since last probe, restart
@@ -1308,7 +1259,12 @@ impl<T: Clone> Dict<T> {
                             if key.key_is(&entry.key) {
                                 return Ok((ret, Some(extract(entry))));
                             } else if entry.hash == hash_value {
-                                break (entry.key.clone(), ret);
+                                break (
+                                    entry.key.clone(),
+                                    ret,
+                                    inner.indices.as_ptr(),
+                                    inner.indices.len(),
+                                );
                             } else {
                                 // entry mismatch
                             }
@@ -1318,20 +1274,35 @@ impl<T: Clone> Dict<T> {
                 }
             };
 
-            #[expect(
-                clippy::redundant_else,
-                reason = "Keeping the empty `else` block here for documentation"
-            )]
-            // This comparison needs to be done outside the lock.
-            if key.key_eq(vm, &entry_key)? {
-                break 'outer ret;
-            } else {
-                // hash collision
+            // Equality and releasing its temporary key can both run Python.
+            // Drop the owner before checking the table, without holding a lock.
+            let entry_key_id = entry_key.get_id();
+            let equal = key.key_eq(vm, &entry_key);
+            drop(entry_key);
+            let equal = equal?;
+            let inner = self.read();
+            let entry = inner
+                .get_entry_checked(ret.0.index().unwrap(), ret.1)
+                .filter(|entry| {
+                    inner.indices.as_ptr() == indices_ptr
+                        && inner.indices.len() == indices_len
+                        && inner.indices.get(ret.1) == Some(&ret.0)
+                        && entry.hash == hash_value
+                        && entry.key.get_id() == entry_key_id
+                });
+            let Some(entry) = entry else {
+                // A callback may recycle the same entry and bucket for a
+                // different key, or rebuild the table around the same key.
+                idxs = None;
+                free_slot = None;
+                continue;
+            };
+            if equal {
+                return Ok((ret, Some(extract(entry))));
             }
-
-            // warn!("Perturb value: {}", i);
-        };
-        Ok((ret, None))
+            // Hash collision: continue probing the unchanged table.
+            lock = Some(inner);
+        }
     }
 
     // returns Err(()) if changed since lookup
@@ -1375,13 +1346,13 @@ impl<T: Clone> Dict<T> {
         Ok(ControlFlow::Break(removed))
     }
 
-    /// Retrieve and delete a key
+    /// Retrieve and delete a key. Same hash contract as [`Self::insert`].
     pub(crate) fn pop<K: DictKey + ?Sized>(
         &self,
         vm: &VirtualMachine,
         key: &K,
+        hash_value: HashValue,
     ) -> PyResult<Option<T>> {
-        let hash_value = key.key_hash(vm)?;
         let removed = loop {
             let lookup = self.lookup(vm, key, hash_value, None)?;
             match self.pop_inner(lookup) {
@@ -1390,6 +1361,293 @@ impl<T: Clone> Dict<T> {
             }
         };
         Ok(removed)
+    }
+
+    // Locate an entry and mutate it under one guard. The operation must not
+    // run Python or drop owned Python references while the guard is held.
+    fn with_entry_mut<K: DictKey + ?Sized, R>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash_value: HashValue,
+        update: impl FnOnce(&mut DictInner<T>, EntryIndex) -> R,
+    ) -> PyResult<Option<R>> {
+        let mut update = Some(update);
+        self.with_slot_mut(vm, key, hash_value, |inner, (entry, _)| {
+            entry
+                .index()
+                .map(|index| update.take().unwrap()(inner, index))
+        })
+    }
+
+    // Probe and commit under one guard, including when the key is absent.
+    // The callback must not run Python, allocate Python objects, or drop owned
+    // Python references (including unused captures) while the guard is held.
+    fn with_slot_mut<K: DictKey + ?Sized, R>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash_value: HashValue,
+        update: impl FnOnce(&mut DictInner<T>, LookupResult) -> R,
+    ) -> PyResult<R> {
+        self.with_slot_mut_prepared(vm, key, hash_value, None::<fn() -> ()>, |inner, slot, _| {
+            update(inner, slot)
+        })
+    }
+
+    // Preparation may run Python, but only after absence was established and
+    // the guard released. Retain that probe's witnesses so an unchanged route
+    // does not repeat equality. Unused preparation/captures stay outside guards.
+    fn with_slot_mut_prepared<K: DictKey + ?Sized, P, F: FnOnce() -> P, R>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash_value: HashValue,
+        mut prepare: Option<F>,
+        update: impl FnOnce(&mut DictInner<T>, LookupResult, &mut Option<P>) -> R,
+    ) -> PyResult<R> {
+        struct ProbeWitness {
+            index_index: IndexIndex,
+            entry_index: IndexEntry,
+            key: Option<(HashValue, PyObjectRef)>,
+        }
+
+        impl ProbeWitness {
+            fn matches<T>(&self, inner: &DictInner<T>) -> bool {
+                inner.indices.get(self.index_index) == Some(&self.entry_index)
+                    && self.key.as_ref().is_none_or(|(hash, key)| {
+                        inner
+                            .get_entry_checked(self.entry_index.index().unwrap(), self.index_index)
+                            .is_some_and(|entry| entry.hash == *hash && entry.key.is(key))
+                    })
+            }
+        }
+
+        let mut prepared = None;
+        let mut pending_vacancy: Option<(LookupResult, IndexIndex)> = None;
+        let mut idxs = None;
+        let mut free_slot = None;
+        let mut prefix = Vec::<ProbeWitness>::new();
+        let mut compared: Option<(EntryIndex, IndexIndex, PyObjectRef, bool)> = None;
+        let mut initial_guard = Some(self.write());
+        {
+            let inner = initial_guard.as_mut().unwrap();
+            let mut probes = GenIndexes::new(hash_value, (inner.indices.len() - 1) as HashIndex);
+            // An identity-only update cannot run Python or invalidate a probe.
+            // Avoid allocating witnesses for unrelated bucket collisions. Once
+            // equality or key preparation may run Python, use the full path
+            // below, retaining the guard while restarting the probe.
+            loop {
+                let index_index = probes.next();
+                let index_entry = inner.indices[index_index];
+                match index_entry {
+                    IndexEntry::FREE => break,
+                    IndexEntry::DUMMY => continue,
+                    _ => {}
+                }
+                let entry = inner.entries[index_entry.index().unwrap()]
+                    .as_ref()
+                    .unwrap();
+                if key.key_is(&entry.key) {
+                    return Ok(update(inner, (index_entry, index_index), &mut prepared));
+                }
+                if entry.hash == hash_value {
+                    break;
+                }
+            }
+        }
+        'lookup: loop {
+            // Keep the compared key alive until after the guard is released,
+            // including when equality cleared the dictionary and recycled its
+            // entry and bucket for a different key.
+            let comparison = compared.take();
+            let mut inner = initial_guard.take().unwrap_or_else(|| self.write());
+            let mask = (inner.indices.len() - 1) as HashIndex;
+            let probes = idxs.get_or_insert_with(|| GenIndexes::new(hash_value, mask));
+            if probes.mask != mask {
+                drop(inner);
+                prefix.clear();
+                idxs = None;
+                free_slot = None;
+                pending_vacancy = None;
+                continue;
+            }
+            if let Some((slot, terminal_free)) = pending_vacancy.take() {
+                // The terminal FREE matters even when insertion chose an earlier
+                // DUMMY. Every preceding occupied/DUMMY bucket is witnessed.
+                if inner.indices.get(terminal_free) == Some(&IndexEntry::FREE)
+                    && prefix.iter().all(|witness| witness.matches(&inner))
+                {
+                    let result = update(&mut inner, slot, &mut prepared);
+                    return Ok(result);
+                }
+                drop(inner);
+                prefix.clear();
+                idxs = None;
+                free_slot = None;
+                continue;
+            }
+            let matched = if let Some((entry_index, index_index, candidate, equal)) = &comparison {
+                let valid = inner.indices.get(*index_index).and_then(|i| i.index())
+                    == Some(*entry_index)
+                    && inner
+                        .get_entry_checked(*entry_index, *index_index)
+                        .is_some_and(|entry| entry.hash == hash_value && entry.key.is(candidate));
+                // A false comparison can survive while another previously
+                // probed bucket changes (including after nested compaction).
+                // Revalidate the whole prefix before continuing past it.
+                let prefix_valid = *equal || prefix.iter().all(|witness| witness.matches(&inner));
+                if !valid || !prefix_valid {
+                    drop(inner);
+                    prefix.clear();
+                    idxs = None;
+                    free_slot = None;
+                    continue;
+                }
+                equal.then_some((inner.indices[*index_index], *index_index))
+            } else {
+                None
+            };
+            let mut terminal_free = None;
+            let slot = match matched {
+                Some(slot) => slot,
+                None => loop {
+                    let index_index = probes.next();
+                    let index_entry = inner.indices[index_index];
+                    match index_entry {
+                        IndexEntry::FREE => {
+                            terminal_free = Some(index_index);
+                            break free_slot.map_or((IndexEntry::FREE, index_index), |index| {
+                                (IndexEntry::DUMMY, index)
+                            });
+                        }
+                        IndexEntry::DUMMY => {
+                            if free_slot.is_none() {
+                                free_slot = Some(index_index);
+                            }
+                            prefix.push(ProbeWitness {
+                                index_index,
+                                entry_index: index_entry,
+                                key: None,
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let entry_index = index_entry.index().unwrap();
+                    let entry = inner.entries[entry_index].as_ref().unwrap();
+                    if key.key_is(&entry.key) {
+                        break (index_entry, index_index);
+                    }
+                    prefix.push(ProbeWitness {
+                        index_index,
+                        entry_index: index_entry,
+                        key: Some((entry.hash, entry.key.clone())),
+                    });
+                    if entry.hash == hash_value {
+                        let candidate = entry.key.clone();
+                        drop(inner);
+                        drop(comparison);
+                        let equal = key.key_eq(vm, &candidate)?;
+                        compared = Some((entry_index, index_index, candidate, equal));
+                        continue 'lookup;
+                    }
+                },
+            };
+            if slot.0.index().is_none() && prepare.is_some() {
+                pending_vacancy = Some((slot, terminal_free.unwrap()));
+                drop(inner);
+                drop(comparison);
+                prepared = Some(prepare.take().unwrap()());
+                continue;
+            }
+            let result = update(&mut inner, slot, &mut prepared);
+            return Ok(result);
+        }
+    }
+
+    /// Retrieve a value while revalidating keys after equality callbacks.
+    /// Unlike a raw lookup result, the returned value cannot refer to a slot
+    /// cleared and recycled by reentrant Python code.
+    pub(crate) fn get_reentrant<K: DictKey + ?Sized>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+    ) -> PyResult<Option<T>> {
+        self.with_entry_mut(vm, key, hash, |inner, index| {
+            inner.entries[index].as_ref().unwrap().value.clone()
+        })
+    }
+
+    /// Remove a verified entry, releasing its key after the table lock is gone.
+    pub(crate) fn pop_reentrant<K: DictKey + ?Sized>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+    ) -> PyResult<Option<T>> {
+        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
+            self.invalidate_keys_version();
+            let entry = inner.entries[index].take().unwrap();
+            inner.indices[entry.index] = IndexEntry::DUMMY;
+            inner.used -= 1;
+            entry
+        })?;
+        Ok(removed.map(|entry| entry.value))
+    }
+
+    /// Move an existing entry to the end and return its current value without
+    /// making the key temporarily absent. Equality runs unlocked.
+    pub(crate) fn move_to_end<K: DictKey + ?Sized>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+    ) -> PyResult<Option<T>> {
+        self.with_entry_mut(vm, key, hash, |inner, entry_index| {
+            let value = inner.entries[entry_index].as_ref().unwrap().value.clone();
+            if inner.entries[entry_index + 1..].iter().any(Option::is_some) {
+                // Reserve before taking the entry. No reader can observe an
+                // absent entry, and no hashing, equality or finalizer runs in
+                // this critical section.
+                inner.entries.reserve(1);
+                self.invalidate_keys_version();
+                inner.relocation_epoch = inner.relocation_epoch.wrapping_add(1);
+                let entry = inner.entries[entry_index].take().unwrap();
+                let new_index = inner.entries.len();
+                inner.indices[entry.index] = unsafe {
+                    // SAFETY: new_index is a valid nonnegative entry index.
+                    IndexEntry::from_index_unchecked(new_index)
+                };
+                inner.entries.push(Some(entry));
+                let holes = inner.entries.len() - inner.used;
+                if holes >= 2 && holes >= inner.used {
+                    // Moves do not increase `filled`, so ordinary insertion's
+                    // resize threshold cannot bound their accumulated holes.
+                    let indices_size = inner.indices.len();
+                    inner.resize(indices_size);
+                }
+            }
+            value
+        })
+    }
+
+    // Replace only a still-matching value. The predicate must not run Python.
+    // Keep both the replacement and removed value alive outside the guard.
+    pub(crate) fn replace_if<K: DictKey + ?Sized>(
+        &self,
+        vm: &VirtualMachine,
+        key: &K,
+        hash: HashValue,
+        replacement: T,
+        matches: impl FnOnce(&T) -> bool,
+    ) -> PyResult<bool> {
+        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
+            let entry = inner.entries[index].as_mut().unwrap();
+            matches(&entry.value).then(|| core::mem::replace(&mut entry.value, replacement.clone()))
+        })?;
+        Ok(removed.flatten().is_some())
     }
 
     pub(crate) fn pop_back(&self) -> Option<(PyObjectRef, T)> {
@@ -1688,7 +1946,7 @@ impl DictKey for Wtf8 {
     #[inline]
     fn key_hash(&self, _vm: &VirtualMachine) -> PyResult<HashValue> {
         // follow a similar route as the hashing of PyStrRef
-        Ok(crate::vm::hash_secret().hash_bytes(self.as_bytes()))
+        Ok(crate::vm::hash_secret().hash_wtf8(self))
     }
 
     #[inline(always)]
@@ -1838,15 +2096,474 @@ mod tests {
     use super::*;
     use crate::{Interpreter, common::ascii};
 
+    fn hash_key<K: DictKey + ?Sized>(vm: &VirtualMachine, key: &K) -> HashValue {
+        key.key_hash(vm).unwrap()
+    }
+
+    #[test]
+    fn unicode_key_adapters_match_python_strings() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for text in ["é", "∑", "𐀀"] {
+                let string = vm.ctx.new_str(text);
+                assert_eq!(hash_key(vm, text), string.hash(vm));
+                assert_eq!(hash_key(vm, <&Wtf8>::from(text)), string.hash(vm));
+            }
+        });
+    }
+
+    #[test]
+    fn minimum_hash_probing_terminates() {
+        let mut probes = GenIndexes::new(hash::PyHash::MIN, 7);
+        let mut seen = 0u8;
+        for _ in 0..usize::BITS + 8 {
+            seen |= 1 << probes.next();
+        }
+        assert_eq!(seen, u8::MAX);
+    }
+
+    fn assert_table_invariants<T: Clone>(dict: &Dict<T>) {
+        let inner = dict.read();
+        assert_eq!(inner.entries.iter().flatten().count(), inner.used);
+        assert_eq!(
+            inner
+                .indices
+                .iter()
+                .filter(|index| index.index().is_some())
+                .count(),
+            inner.used
+        );
+        assert_eq!(
+            inner
+                .indices
+                .iter()
+                .filter(|index| **index != IndexEntry::FREE)
+                .count(),
+            inner.filled
+        );
+        for (index, entry) in inner.entries.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            assert_eq!(inner.indices[entry.index].index(), Some(index));
+            let mut probes = GenIndexes::new(entry.hash, (inner.indices.len() - 1) as HashIndex);
+            let mut reached = false;
+            // After the finite perturb prefix, probing visits the entire table.
+            for _ in 0..inner.indices.len() + 64 {
+                let bucket = probes.next();
+                assert_ne!(inner.indices[bucket], IndexEntry::FREE);
+                if bucket == entry.index {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "live entry must be reachable before a free bucket");
+        }
+        for (bucket, index) in inner.indices.iter().enumerate() {
+            if let Some(index) = index.index() {
+                assert_eq!(inner.entries[index].as_ref().unwrap().index, bucket);
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_paths_preserve_table_invariants() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let initial_buckets = dict.read().indices.len();
+            for key in 0..16usize {
+                dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                assert_table_invariants(&dict);
+            }
+            assert!(dict.read().indices.len() > initial_buckets);
+            let key: PyObjectRef = vm.ctx.new_int(3).into();
+            let hash = hash_key(vm, &3usize);
+            dict.delete_or_insert(vm, &key, hash, 30).unwrap();
+            assert_table_invariants(&dict);
+            let filled = dict.read().filled;
+            dict.delete_or_insert(vm, &key, hash, 30).unwrap();
+            assert_eq!(dict.read().filled, filled);
+            assert_table_invariants(&dict);
+            dict.insert(vm, &3usize, hash, 31).unwrap();
+            assert_eq!(dict.get(vm, &3usize, hash).unwrap(), Some(31));
+            assert_eq!(dict.setdefault(vm, &3usize, hash, || 32).unwrap(), 31);
+            let (_, value) = dict
+                .setdefault_entry(vm, &17usize, hash_key(vm, &17usize), || 17)
+                .unwrap();
+            assert_eq!(value, 17);
+            assert_eq!(dict.len(), 17);
+            assert_table_invariants(&dict);
+        });
+    }
+
+    #[test]
+    fn identity_update_across_bucket_collisions() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let first: PyObjectRef = vm.ctx.new_int(0).into();
+            let second: PyObjectRef = vm.ctx.new_int(8).into();
+            let first_hash = hash_key(vm, &*first);
+            let second_hash = hash_key(vm, &*second);
+            let mask = dict.read().indices.len() - 1;
+            assert_ne!(first_hash, second_hash);
+            assert_eq!(first_hash as usize & mask, second_hash as usize & mask);
+            dict.insert(vm, &*first, first_hash, 1).unwrap();
+            dict.insert(vm, &*second, second_hash, 2).unwrap();
+            dict.insert(vm, &*second, second_hash, 3).unwrap();
+            assert_eq!(dict.get(vm, &*second, second_hash).unwrap(), Some(3));
+            assert_eq!(dict.len(), 2);
+            assert_table_invariants(&dict);
+
+            dict.delete(vm, &*first, first_hash).unwrap();
+            dict.insert(vm, &*second, second_hash, 4).unwrap();
+            assert_eq!(dict.get(vm, &*second, second_hash).unwrap(), Some(4));
+            assert_eq!(dict.len(), 1);
+            assert_table_invariants(&dict);
+        });
+    }
+
+    #[test]
+    fn insertion_reprobes_after_native_key_preparation() {
+        struct PreparingKey<'a> {
+            dict: &'a Dict<usize>,
+            conversions: core::cell::Cell<usize>,
+        }
+        impl DictKey for PreparingKey<'_> {
+            type Owned = usize;
+            fn _to_owned(&self, vm: &VirtualMachine) -> usize {
+                self.conversions.set(self.conversions.get() + 1);
+                assert_eq!(self.conversions.get(), 1);
+                for key in 0..16usize {
+                    self.dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                }
+                64
+            }
+            fn key_hash(&self, vm: &VirtualMachine) -> PyResult<HashValue> {
+                64usize.key_hash(vm)
+            }
+            fn key_is(&self, _other: &PyObject) -> bool {
+                false
+            }
+            fn key_eq(&self, vm: &VirtualMachine, other: &PyObject) -> PyResult<bool> {
+                64usize.key_eq(vm, other)
+            }
+            fn key_as_isize(&self, _vm: &VirtualMachine) -> PyResult<isize> {
+                Ok(64)
+            }
+        }
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let initial_buckets = dict.read().indices.len();
+            let key = PreparingKey {
+                dict: &dict,
+                conversions: core::cell::Cell::new(0),
+            };
+            dict.insert(vm, &key, hash_key(vm, &key), 64).unwrap();
+            assert_eq!(key.conversions.get(), 1);
+            assert!(dict.read().indices.len() > initial_buckets);
+            assert_eq!(dict.len(), 17);
+            assert_eq!(
+                dict.get(vm, &64usize, hash_key(vm, &64usize)).unwrap(),
+                Some(64)
+            );
+            assert_table_invariants(&dict);
+        });
+    }
+
+    #[test]
+    fn setdefault_reprobes_after_native_factory_inserts_winner() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let calls = core::cell::Cell::new(0);
+            let hash = hash_key(vm, &64usize);
+            let (key, value) = dict
+                .setdefault_entry(vm, &64usize, hash, || {
+                    calls.set(calls.get() + 1);
+                    for key in 0..16usize {
+                        dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                    }
+                    dict.insert(vm, &64usize, hash, 77).unwrap();
+                    99
+                })
+                .unwrap();
+            assert_eq!(calls.get(), 1);
+            assert_eq!(value, 77);
+            assert!(64usize.key_eq(vm, &key).unwrap());
+            assert_eq!(dict.get(vm, &64usize, hash).unwrap(), Some(77));
+            assert_eq!(dict.len(), 17);
+            assert_table_invariants(&dict);
+        });
+    }
+
+    #[test]
+    fn insertion_preparation_keeps_unchanged_comparison() {
+        struct CountedKey {
+            key: PyObjectRef,
+            comparisons: core::cell::Cell<usize>,
+            preparations: core::cell::Cell<usize>,
+        }
+        impl DictKey for CountedKey {
+            type Owned = PyObjectRef;
+            fn _to_owned(&self, _vm: &VirtualMachine) -> PyObjectRef {
+                self.preparations.set(self.preparations.get() + 1);
+                self.key.clone()
+            }
+            fn key_hash(&self, vm: &VirtualMachine) -> PyResult<HashValue> {
+                self.key.key_hash(vm)
+            }
+            fn key_is(&self, other: &PyObject) -> bool {
+                self.key.is(other)
+            }
+            fn key_eq(&self, vm: &VirtualMachine, other: &PyObject) -> PyResult<bool> {
+                self.comparisons.set(self.comparisons.get() + 1);
+                self.key.key_eq(vm, other)
+            }
+            fn key_as_isize(&self, vm: &VirtualMachine) -> PyResult<isize> {
+                self.key.key_as_isize(vm)
+            }
+        }
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            // Exact native integers with equal hashes, without Python callbacks.
+            for use_default in [false, true] {
+                let dict = Dict::default();
+                let first: PyObjectRef = vm.ctx.new_int(0).into();
+                let key = CountedKey {
+                    key: vm.ctx.new_int(hash::MODULUS).into(),
+                    comparisons: core::cell::Cell::new(0),
+                    preparations: core::cell::Cell::new(0),
+                };
+                let hash = hash_key(vm, &key);
+                assert_eq!(hash_key(vm, &*first), hash);
+                dict.insert(vm, &*first, hash, 1).unwrap();
+                if use_default {
+                    assert_eq!(dict.setdefault(vm, &key, hash, || 2).unwrap(), 2);
+                } else {
+                    dict.insert(vm, &key, hash, 2).unwrap();
+                }
+                assert_eq!(key.comparisons.get(), 1);
+                assert_eq!(key.preparations.get(), 1);
+                assert_eq!(dict.len(), 2);
+                assert_table_invariants(&dict);
+            }
+        });
+    }
+
+    #[test]
+    fn insertion_preparation_revalidates_same_size_vacancy() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let initial_buckets = dict.read().indices.len();
+            let hash = hash_key(vm, &8usize);
+            let calls = core::cell::Cell::new(0);
+            // A winner occupies the saved terminal FREE without resizing.
+            assert_eq!(
+                dict.setdefault(vm, &8usize, hash, || {
+                    calls.set(calls.get() + 1);
+                    dict.insert(vm, &8usize, hash, 77).unwrap();
+                    99
+                })
+                .unwrap(),
+                77
+            );
+            assert_eq!(calls.get(), 1);
+            assert_eq!(dict.len(), 1);
+            assert_eq!(dict.read().indices.len(), initial_buckets);
+            assert_table_invariants(&dict);
+
+            let dict = Dict::default();
+            dict.insert(vm, &0usize, hash_key(vm, &0usize), 0).unwrap();
+            dict.delete(vm, &0usize, hash_key(vm, &0usize)).unwrap();
+            assert_eq!(dict.read().indices[0], IndexEntry::DUMMY);
+            // Preparation consumes the saved first DUMMY, but not the terminal
+            // FREE at bucket 1. Both keys must survive the resulting re-probe.
+            assert_eq!(
+                dict.setdefault(vm, &8usize, hash, || {
+                    dict.insert(vm, &16usize, hash_key(vm, &16usize), 16)
+                        .unwrap();
+                    8
+                })
+                .unwrap(),
+                8
+            );
+            assert_eq!(dict.read().indices.len(), initial_buckets);
+            assert_eq!(
+                dict.get(vm, &16usize, hash_key(vm, &16usize)).unwrap(),
+                Some(16)
+            );
+            assert_eq!(dict.get(vm, &8usize, hash).unwrap(), Some(8));
+            assert_eq!(dict.len(), 2);
+            assert_table_invariants(&dict);
+        });
+    }
+
+    #[test]
+    fn move_to_end_preserves_values_and_invalidates_layout() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            let keys = [
+                vm.ctx.intern_str("first"),
+                vm.ctx.intern_str("middle"),
+                vm.ctx.intern_str("last"),
+            ];
+            for (value, key) in keys.iter().enumerate() {
+                dict.insert(vm, *key, hash_key(vm, *key), value).unwrap();
+            }
+            let hint = dict
+                .hint_for_key(vm, keys[1], hash_key(vm, keys[1]))
+                .unwrap()
+                .unwrap() as usize;
+            let version = dict.assign_keys_version();
+            let size = dict.size();
+            assert_ne!(version, 0);
+            assert_eq!(
+                dict.move_to_end(vm, keys[1], hash_key(vm, keys[1]))
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(dict.values(), vec![0, 2, 1]);
+            assert_eq!(dict.keys_version(), 0);
+            assert_eq!(dict.get_index_if_keys_version(version, hint), None);
+            assert_eq!(dict.get_hint(keys[1], hint), None);
+            assert!(dict.next_entry_checked(0, &size, |_, v| *v).is_err());
+            assert!(
+                dict.prev_entry_checked(size.entries_size - 1, &size, |_, v| *v)
+                    .is_err()
+            );
+
+            let version = dict.assign_keys_version();
+            let size = dict.size();
+            assert_eq!(
+                dict.move_to_end(vm, keys[1], hash_key(vm, keys[1]))
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(dict.keys_version(), version);
+            assert_eq!(dict.size(), size);
+            assert_eq!(
+                dict.move_to_end(vm, "absent", hash_key(vm, "absent"))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(dict.keys_version(), version);
+            assert_eq!(dict.size(), size);
+            assert_eq!(dict.values(), vec![0, 2, 1]);
+        });
+    }
+
+    #[test]
+    fn move_to_end_compacts_and_keeps_indices_consistent() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for count in [2, 3, 32] {
+                let dict = Dict::default();
+                for key in 0..count {
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                }
+                for step in 0..1024 {
+                    let key = step % count;
+                    let size = dict.size();
+                    let hint = dict
+                        .hint_for_key(vm, &key, hash_key(vm, &key))
+                        .unwrap()
+                        .unwrap() as usize;
+                    let version = dict.assign_keys_version();
+                    assert_eq!(
+                        dict.move_to_end(vm, &key, hash_key(vm, &key)).unwrap(),
+                        Some(key)
+                    );
+                    assert_eq!(dict.get_index_if_keys_version(version, hint), None);
+                    assert!(dict.next_entry_checked(0, &size, |_, v| *v).is_err());
+                    assert!(
+                        dict.prev_entry_checked(size.entries_size - 1, &size, |_, v| *v)
+                            .is_err()
+                    );
+                    let inner = dict.read();
+                    assert_eq!(inner.used, count);
+                    assert_eq!(inner.filled, count);
+                    assert!(inner.entries.len() < 2 * count);
+                    assert!(inner.entries.capacity() <= 4 * count);
+                    let values: Vec<_> = inner.entries.iter().flatten().map(|e| e.value).collect();
+                    assert_eq!(
+                        values,
+                        (1..=count).map(|i| (key + i) % count).collect::<Vec<_>>()
+                    );
+                    for (index, entry) in inner.entries.iter().enumerate() {
+                        if let Some(entry) = entry {
+                            assert_eq!(inner.indices[entry.index].index(), Some(index));
+                            assert_eq!(entry.hash, entry.value.key_hash(vm).unwrap());
+                        }
+                    }
+                    for (bucket, index) in inner.indices.iter().enumerate() {
+                        if let Some(index) = index.index() {
+                            assert_eq!(inner.entries[index].as_ref().unwrap().index, bucket);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn move_to_end_restores_only_matching_shared_shapes() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let first = vm.ctx.intern_str("move_first");
+            let last = vm.ctx.intern_str("move_last");
+            let dict = Dict::default();
+            let peer = Dict::default();
+            for table in [&dict, &peer] {
+                table.insert(vm, first, hash_key(vm, first), 1).unwrap();
+                table.insert(vm, last, hash_key(vm, last), 2).unwrap();
+            }
+            let version = dict.assign_keys_version();
+            assert_eq!(peer.assign_keys_version(), version);
+            dict.move_to_end(vm, first, hash_key(vm, first)).unwrap();
+            assert_ne!(dict.assign_keys_version(), version);
+            dict.move_to_end(vm, last, hash_key(vm, last)).unwrap();
+            // The second move compacts back to the original hole-free layout.
+            assert_eq!(dict.assign_keys_version(), version);
+            assert_eq!(dict.get_index_if_keys_version(version, 0), Some(1));
+            assert_eq!(dict.get_index_if_keys_version(version, 1), Some(2));
+        });
+    }
+
+    #[test]
+    fn fallible_snapshots_preserve_live_entry_order() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let dict = Dict::default();
+            for key in 0..16usize {
+                dict.insert(vm, &key, hash_key(vm, &key), key * 10).unwrap();
+            }
+            let deleted = 5usize;
+            dict.delete(vm, &deleted, hash_key(vm, &deleted)).unwrap();
+            dict.insert(vm, &deleted, hash_key(vm, &deleted), 77)
+                .unwrap();
+            let keys = dict.try_keys().unwrap();
+            let values = dict.try_values().unwrap();
+            let items = dict.try_items().unwrap();
+            assert_eq!(keys.len(), 16);
+            assert_eq!(items.len(), 16);
+            assert_eq!(
+                values,
+                (0..16)
+                    .filter(|i| *i != deleted)
+                    .map(|i| i * 10)
+                    .chain([77])
+                    .collect::<Vec<_>>()
+            );
+            for ((k, v), (expected_key, expected_value)) in
+                items.iter().zip(keys.iter().zip(values))
+            {
+                assert!(k.is(expected_key));
+                assert_eq!(*v, expected_value);
+            }
+        });
+    }
+
     #[test]
     fn clone_compacts_deleted_entries() {
         Interpreter::without_stdlib(Default::default()).enter(|vm| {
             let dict = Dict::default();
             for key in 0..128usize {
-                dict.insert(vm, &key, key).unwrap();
+                dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
             }
             for key in 0..120usize {
-                dict.delete(vm, &key).unwrap();
+                dict.delete(vm, &key, hash_key(vm, &key)).unwrap();
             }
             let version = dict.assign_keys_version();
             let copied = dict.clone();
@@ -1863,10 +2580,12 @@ mod tests {
             }
             assert_eq!(copied.values(), (120..128).collect::<Vec<_>>());
             for key in 120..128usize {
-                assert_eq!(copied.get(vm, &key).unwrap(), Some(key));
+                assert_eq!(copied.get(vm, &key, hash_key(vm, &key)).unwrap(), Some(key));
             }
-            copied.insert(vm, &0usize, 0).unwrap();
-            assert!(!dict.contains(vm, &0usize).unwrap());
+            copied
+                .insert(vm, &0usize, hash_key(vm, &0usize), 0)
+                .unwrap();
+            assert!(!dict.contains(vm, &0usize, hash_key(vm, &0usize)).unwrap());
         });
     }
 
@@ -1875,7 +2594,7 @@ mod tests {
         Interpreter::without_stdlib(Default::default()).enter(|vm| {
             let dict = Dict::default();
             for key in 0..128usize {
-                dict.insert(vm, &key, ()).unwrap();
+                dict.insert(vm, &key, hash_key(vm, &key), ()).unwrap();
             }
             for _ in 0..124 {
                 dict.pop_back().unwrap();
@@ -1884,8 +2603,8 @@ mod tests {
             assert_eq!(copied.len(), 4);
             assert!(copied.read().indices.len() < dict.read().indices.len());
             for key in 0..4usize {
-                assert!(copied.contains(vm, &key).unwrap());
-                dict.delete(vm, &key).unwrap();
+                assert!(copied.contains(vm, &key, hash_key(vm, &key)).unwrap());
+                dict.delete(vm, &key, hash_key(vm, &key)).unwrap();
             }
             let empty = dict.clone();
             assert_eq!(dict.len(), 0);
@@ -1905,10 +2624,14 @@ mod tests {
             let padding = vm.ctx.intern_str("padding");
             let first: Dict<i32> = Dict::default();
             let second: Dict<i32> = Dict::default();
-            first.insert(vm, name, 10).unwrap();
-            first.insert(vm, padding, 20).unwrap();
-            second.insert(vm, padding, 30).unwrap();
-            second.insert(vm, name, 40).unwrap();
+            first.insert(vm, name, hash_key(vm, name), 10).unwrap();
+            first
+                .insert(vm, padding, hash_key(vm, padding), 20)
+                .unwrap();
+            second
+                .insert(vm, padding, hash_key(vm, padding), 30)
+                .unwrap();
+            second.insert(vm, name, hash_key(vm, name), 40).unwrap();
             let (first_version, first_index) = first.module_attr_cache(name, vm).unwrap();
             let (second_version, second_index) = second.module_attr_cache(name, vm).unwrap();
             assert_ne!(first_version, second_version);
@@ -1933,21 +2656,35 @@ mod tests {
             );
 
             let foreign_key: PyObjectRef = vm.ctx.new_int(7).into();
-            first.insert(vm, &*foreign_key, 50).unwrap();
+            first
+                .insert(vm, &*foreign_key, hash_key(vm, &*foreign_key), 50)
+                .unwrap();
             assert!(first.module_attr_cache(name, vm).is_none());
             assert_eq!(
                 first.get_cached_module_attr(name, first_version as usize, first_index.into(), vm),
                 None
             );
-            first.delete(vm, &*foreign_key).unwrap();
             first
-                .insert(vm, vm.ctx.intern_str("__getattr__"), 60)
+                .delete(vm, &*foreign_key, hash_key(vm, &*foreign_key))
+                .unwrap();
+            first
+                .insert(
+                    vm,
+                    vm.ctx.intern_str("__getattr__"),
+                    hash_key(vm, vm.ctx.intern_str("__getattr__")),
+                    60,
+                )
                 .unwrap();
             assert!(first.module_attr_cache(name, vm).is_none());
 
             let noninterned: Dict<i32> = Dict::default();
             noninterned
-                .insert(vm, &*vm.ctx.new_str("target"), 70)
+                .insert(
+                    vm,
+                    &*vm.ctx.new_str("target"),
+                    hash_key(vm, &*vm.ctx.new_str("target")),
+                    70,
+                )
                 .unwrap();
             let (version, index) = noninterned.module_attr_cache(name, vm).unwrap();
             assert_eq!(
@@ -1965,27 +2702,31 @@ mod tests {
 
             let key1 = vm.new_pyobj(true);
             let value1 = vm.new_pyobj(ascii!("abc"));
-            dict.insert(vm, &*key1, value1).unwrap();
+            dict.insert(vm, &*key1, hash_key(vm, &*key1), value1)
+                .unwrap();
             assert_eq!(1, dict.len());
 
             let key2 = vm.new_pyobj(ascii!("x"));
             let value2 = vm.new_pyobj(ascii!("def"));
-            dict.insert(vm, &*key2, value2.clone()).unwrap();
+            dict.insert(vm, &*key2, hash_key(vm, &*key2), value2.clone())
+                .unwrap();
             assert_eq!(2, dict.len());
 
-            dict.insert(vm, &*key1, value2.clone()).unwrap();
+            dict.insert(vm, &*key1, hash_key(vm, &*key1), value2.clone())
+                .unwrap();
             assert_eq!(2, dict.len());
 
-            dict.delete(vm, &*key1).unwrap();
+            dict.delete(vm, &*key1, hash_key(vm, &*key1)).unwrap();
             assert_eq!(1, dict.len());
 
-            dict.insert(vm, &*key1, value2.clone()).unwrap();
+            dict.insert(vm, &*key1, hash_key(vm, &*key1), value2.clone())
+                .unwrap();
             assert_eq!(2, dict.len());
 
-            assert!(dict.contains(vm, &*key1).unwrap());
-            assert!(dict.contains(vm, "x").unwrap());
+            assert!(dict.contains(vm, &*key1, hash_key(vm, &*key1)).unwrap());
+            assert!(dict.contains(vm, "x", hash_key(vm, "x")).unwrap());
 
-            let val = dict.get(vm, "x").unwrap().unwrap();
+            let val = dict.get(vm, "x", hash_key(vm, "x")).unwrap().unwrap();
             vm.bool_eq(&val, &value2)
                 .expect("retrieved value must be equal to inserted value.");
         })
@@ -2008,12 +2749,16 @@ mod tests {
                 (inner.indices.len(), inner.entries.capacity())
             };
             for key in 0..count {
-                dict.insert(vm, &key, vm.ctx.none()).unwrap();
+                dict.insert(vm, &key, hash_key(vm, &key), vm.ctx.none())
+                    .unwrap();
                 let inner = dict.read();
                 assert_eq!((inner.indices.len(), inner.entries.capacity()), capacity);
             }
             assert_eq!(dict.len(), count);
-            assert!(dict.contains(vm, &(count - 1)).unwrap());
+            assert!(
+                dict.contains(vm, &(count - 1), hash_key(vm, &(count - 1)))
+                    .unwrap()
+            );
 
             // Existing and tombstoned layouts are left intact.
             dict.reserve_for_empty(count * 4);
@@ -2022,7 +2767,7 @@ mod tests {
                 assert_eq!((inner.indices.len(), inner.entries.capacity()), capacity);
             }
             for key in 0..count {
-                dict.delete(vm, &key).unwrap();
+                dict.delete(vm, &key, hash_key(vm, &key)).unwrap();
             }
             let old_size = dict.read().size();
             dict.reserve_for_empty(count * 4);
@@ -2061,19 +2806,21 @@ mod tests {
     fn replace_contents_invalidates_cached_indices() {
         Interpreter::without_stdlib(Default::default()).enter(|vm| {
             let dict = Dict::default();
-            dict.insert(vm, &1usize, ()).unwrap();
+            dict.insert(vm, &1usize, hash_key(vm, &1usize), ()).unwrap();
             let old_version = dict.assign_keys_version();
             assert_ne!(old_version, 0);
 
             let replacement = Dict::default();
-            replacement.insert(vm, &2usize, ()).unwrap();
+            replacement
+                .insert(vm, &2usize, hash_key(vm, &2usize), ())
+                .unwrap();
             assert_ne!(replacement.assign_keys_version(), 0);
             dict.replace_contents(replacement);
 
             assert_eq!(dict.keys_version(), 0);
             assert_eq!(dict.get_index_if_keys_version(old_version, 0), None);
-            assert!(!dict.contains(vm, &1usize).unwrap());
-            assert!(dict.contains(vm, &2usize).unwrap());
+            assert!(!dict.contains(vm, &1usize, hash_key(vm, &1usize)).unwrap());
+            assert!(dict.contains(vm, &2usize, hash_key(vm, &2usize)).unwrap());
         });
     }
 }

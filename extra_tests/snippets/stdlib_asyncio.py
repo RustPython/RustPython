@@ -5,9 +5,62 @@ loop" before it gets anywhere, and does not expose _current_tasks at all, so
 these only run where they are reachable.
 """
 
+import subprocess
 import sys
 
 from testutils import assert_raises
+
+# An unclosed event loop must not deadlock during interpreter shutdown.
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "import asyncio; loop = asyncio.new_event_loop(); "
+        "asyncio.set_event_loop(loop); loop.run_until_complete(asyncio.sleep(0))",
+    ],
+    check=True,
+    timeout=10,
+)
+
+# An omitted callback context captures registration context; an explicit None
+# delegates context selection to call_soon at completion. These are different
+# states even though an Option-based Rust argument used to collapse them.
+import asyncio
+import contextvars
+
+callback_value = contextvars.ContextVar("callback_value", default="unset")
+callback_loop = asyncio.new_event_loop()
+try:
+    for already_done in (False, True):
+        callback_events = []
+        callback_future = callback_loop.create_future()
+        if already_done:
+            callback_future.set_result(None)
+        callback_value.set("registration")
+        callback_future.add_done_callback(
+            lambda f: callback_events.append(("omitted", callback_value.get()))
+        )
+        callback_future.add_done_callback(
+            lambda f: callback_events.append(("none", callback_value.get())),
+            context=None,
+        )
+        explicit_context = contextvars.copy_context()
+        explicit_context.run(callback_value.set, "explicit")
+        callback_future.add_done_callback(
+            lambda f: callback_events.append(("explicit", callback_value.get())),
+            context=explicit_context,
+        )
+        callback_value.set("completion")
+        if not already_done:
+            callback_future.set_result(None)
+        callback_loop.run_until_complete(asyncio.sleep(0))
+        assert callback_events == [
+            ("omitted", "registration"),
+            ("none", "registration" if already_done else "completion"),
+            ("explicit", "explicit"),
+        ], callback_events
+finally:
+    callback_loop.close()
 
 if sys.implementation.name != "rustpython":
     sys.exit(0)
@@ -76,9 +129,9 @@ finally:
 # to the same future; the field must not be locked while that runs.
 
 
-class Reentrant:
+class Reentrant(_asyncio.Future):
     def __hash__(self):
-        _asyncio.future_add_to_awaited_by(awaited, Reentrant())
+        _asyncio.future_add_to_awaited_by(awaited, Reentrant(loop=object()))
         return 1
 
     def __eq__(self, other):
@@ -86,15 +139,15 @@ class Reentrant:
 
 
 awaited = _asyncio.Future(loop=object())
-_asyncio.future_add_to_awaited_by(awaited, Reentrant())
+_asyncio.future_add_to_awaited_by(awaited, Reentrant(loop=object()))
 with assert_raises(RecursionError):
     # converting the single waiter into a set hashes both of them
-    _asyncio.future_add_to_awaited_by(awaited, Reentrant())
+    _asyncio.future_add_to_awaited_by(awaited, Reentrant(loop=object()))
 
 plain = _asyncio.Future(loop=object())
-waiter = object()
+waiter = _asyncio.Future(loop=object())
 _asyncio.future_add_to_awaited_by(plain, waiter)
-_asyncio.future_add_to_awaited_by(plain, object())
+_asyncio.future_add_to_awaited_by(plain, _asyncio.Future(loop=object()))
 assert waiter in plain._asyncio_awaited_by
 _asyncio.future_discard_from_awaited_by(plain, waiter)
 assert waiter not in plain._asyncio_awaited_by

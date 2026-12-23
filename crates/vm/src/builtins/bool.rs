@@ -1,12 +1,11 @@
 use super::{PyInt, PyStrRef, PyType, PyTypeRef, PyUtf8StrRef};
-use crate::common::format::FormatSpec;
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, VirtualMachine,
     class::{PyClassDef, PyClassImpl},
-    convert::{IntoPyException, ToPyObject, ToPyResult},
+    convert::{ToPyObject, ToPyResult},
     function::{FuncArgs, OptionalArg},
     protocol::PyNumberMethods,
-    types::{AsNumber, Constructor, Representable},
+    types::{AsNumber, Constructor},
 };
 use core::fmt::{Debug, Formatter};
 use num_traits::Zero;
@@ -115,8 +114,22 @@ impl Constructor for PyBool {
     }
 }
 
-#[pyclass(with(Constructor, AsNumber, Representable), flags(_MATCH_SELF))]
+#[pyclass(with(Constructor, AsNumber), flags(_MATCH_SELF))]
 impl Py<PyBool> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let value = zelf
+            .downcast_ref::<PyBool>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        let name = if !value.0.as_bigint().is_zero() {
+            vm.ctx.names.True
+        } else {
+            vm.ctx.names.False
+        };
+        Ok(name.to_owned())
+    }
+
     #[pymethod]
     fn __format__(
         zelf: PyObjectRef,
@@ -124,9 +137,11 @@ impl Py<PyBool> {
         vm: &VirtualMachine,
     ) -> PyResult<String> {
         let new_bool = zelf.try_to_bool(vm)?;
-        FormatSpec::parse(format_spec.as_str())
-            .and_then(|format_spec| format_spec.format_bool(new_bool))
-            .map_err(|err| err.into_pyexception(vm))
+        crate::format::parse_format_spec(zelf.as_object(), format_spec.as_str(), vm)?
+            .format_bool(new_bool)
+            .map_err(|err| {
+                crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm)
+            })
     }
 }
 
@@ -186,23 +201,6 @@ impl AsNumber for PyBool {
     }
 }
 
-impl Representable for PyBool {
-    #[inline]
-    fn slot_repr(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        let name = if get_value(zelf.as_object()) {
-            vm.ctx.names.True
-        } else {
-            vm.ctx.names.False
-        };
-        Ok(name.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use slot_repr instead")
-    }
-}
-
 fn vectorcall_bool(
     zelf_obj: &PyObject,
     args: Vec<PyObjectRef>,
@@ -221,7 +219,7 @@ pub(crate) fn init(context: &'static Context) {
         .types
         .bool_type
         .slots
-        .vectorcall
+        .constructor_vectorcall
         .store(Some(vectorcall_bool));
 }
 

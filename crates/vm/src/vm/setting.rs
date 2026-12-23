@@ -1,10 +1,11 @@
 use core::num::NonZeroI32;
-#[cfg(feature = "flame-it")]
 use std::ffi::OsString;
 
 /// Path configuration computed at runtime (like PyConfig path outputs)
 #[derive(Debug, Clone, Default)]
 pub struct Paths {
+    /// program_name: the name the interpreter was invoked as
+    pub program_name: OsString,
     /// sys.executable
     pub executable: String,
     /// sys._base_executable (original interpreter in venv)
@@ -19,8 +20,8 @@ pub struct Paths {
     pub base_exec_prefix: String,
     /// sys._stdlib_dir
     pub stdlib_dir: Option<String>,
-    /// Computed module_search_paths (complete sys.path)
-    pub module_search_paths: Vec<String>,
+    /// Computed native search paths, decoded with the filesystem codec into sys.path.
+    pub module_search_paths: Vec<OsString>,
 }
 
 /// Combined configuration: user settings + computed paths
@@ -30,12 +31,24 @@ pub struct Paths {
 pub struct PyConfig {
     pub settings: Settings,
     pub paths: Paths,
+    pub(super) filesystem: alloc::sync::Arc<super::filesystem::FilesystemCodec>,
 }
 
 impl PyConfig {
     #[must_use]
-    pub fn new(settings: Settings, paths: Paths) -> Self {
-        Self { settings, paths }
+    pub fn new(mut settings: Settings, paths: Paths) -> Self {
+        if cfg!(windows) && settings.legacy_windows_fs_encoding {
+            settings.utf8_mode = 0;
+        }
+        if settings.utf8_mode < 0 {
+            settings.utf8_mode = 1;
+        }
+        let filesystem = alloc::sync::Arc::new(super::filesystem::FilesystemCodec::new(&settings));
+        Self {
+            settings,
+            paths,
+            filesystem,
+        }
     }
 }
 
@@ -62,20 +75,20 @@ pub struct Settings {
 
     // int tracemalloc;
     // int perf_profiling;
-    // int import_time;
+    /// -X importtime, PYTHONPROFILEIMPORTTIME: 2 also reports cached imports.
+    pub import_time: u8,
     /// -X no_debug_ranges: disable column info in bytecode
     pub code_debug_ranges: bool,
     // int show_ref_count;
     // int dump_refs;
     // wchar_t *dump_refs_file;
     // int malloc_stats;
-    // wchar_t *filesystem_encoding;
-    // wchar_t *filesystem_errors;
-    // wchar_t *pycache_prefix;
+    /// -X pycache_prefix, PYTHONPYCACHEPREFIX
+    pub pycache_prefix: Option<OsString>,
     // int parse_argv;
     // PyWideStringList orig_argv;
-    /// sys.argv
-    pub argv: Vec<String>,
+    /// sys.argv, decoded with the filesystem encoding during sys initialization.
+    pub argv: Vec<OsString>,
 
     // spell-checker:ignore Xfoo
     /// -Xfoo[=bar]
@@ -99,6 +112,10 @@ pub struct Settings {
 
     /// -X context_aware_warnings, whether warnings are context aware
     pub context_aware_warnings: bool,
+
+    /// -X lazy_imports, PYTHON_LAZY_IMPORTS: -1 for normal, 1 for all.
+    /// This startup value is independent of later sys.set_lazy_imports() calls.
+    pub lazy_imports: i8,
 
     /// -i
     pub inspect: bool,
@@ -124,15 +141,22 @@ pub struct Settings {
     /// -u, PYTHONUNBUFFERED=x
     pub buffered_stdio: bool,
 
+    /// Standard descriptors closed at executable startup, before runtime sanitization.
+    /// Embeddings normally leave this unset and inspect current descriptors instead.
+    pub closed_stdio: [bool; 3],
+
     /// PYTHONIOENCODING - stdio encoding
     pub stdio_encoding: Option<String>,
     /// PYTHONIOENCODING - stdio error handler
     pub stdio_errors: Option<String>,
     pub utf8_mode: i8,
+    /// Windows-only legacy filesystem bytes codec (PEP 529).
+    pub legacy_windows_fs_encoding: bool,
     /// --check-hash-based-pycs
     pub check_hash_pycs_mode: CheckHashPycsMode,
 
-    // int use_frozen_modules;
+    /// -X frozen_modules=on|off (bootstrap modules remain available).
+    pub use_frozen_modules: bool,
     /// -P
     pub safe_path: bool,
 
@@ -145,10 +169,14 @@ pub struct Settings {
     // /* --- Path configuration inputs ------------ */
     // int pathconfig_warnings;
     // wchar_t *program_name;
-    /// Environment PYTHONPATH (and RUSTPYTHONPATH)
-    pub path_list: Vec<String>,
+    /// Native PYTHONPATH (and RUSTPYTHONPATH) entries, retained without Unicode loss.
+    pub path_list: Vec<OsString>,
 
-    // wchar_t *home;
+    /// Standalone CLI ._pth path override; embedded applications do not discover these files.
+    pub under_pth: Option<crate::getpath::UnderPth>,
+
+    /// PYTHONHOME: explicit prefix, optionally followed by the exec prefix.
+    pub home: Option<String>,
     // wchar_t *platlibdir;
     /// -d command line switch
     pub debug: u8,
@@ -180,7 +208,7 @@ pub enum CheckHashPycsMode {
 impl Settings {
     #[must_use]
     pub fn with_path(mut self, path: String) -> Self {
-        self.path_list.push(path);
+        self.path_list.push(path.into());
         self
     }
 }
@@ -196,6 +224,7 @@ impl Default for Settings {
             install_signal_handlers: true,
             user_site_directory: true,
             import_site: true,
+            use_frozen_modules: true,
             ignore_environment: false,
             verbose: 0,
             quiet: false,
@@ -208,18 +237,25 @@ impl Default for Settings {
             warn_default_encoding: false,
             thread_inherit_context: false,
             context_aware_warnings: false,
+            lazy_imports: -1,
             warnoptions: vec![],
             path_list: vec![],
+            under_pth: None,
+            home: None,
             argv: vec![],
             hash_seed: None,
             faulthandler: false,
+            import_time: 0,
+            pycache_prefix: None,
             code_debug_ranges: true,
             buffered_stdio: true,
+            closed_stdio: [false; 3],
             check_hash_pycs_mode: CheckHashPycsMode::Default,
             allow_external_library: cfg!(feature = "importlib"),
             stdio_encoding: None,
             stdio_errors: None,
             utf8_mode: -1,
+            legacy_windows_fs_encoding: false,
             int_max_str_digits: 4300,
             cpu_count: None,
             #[cfg(feature = "flame-it")]

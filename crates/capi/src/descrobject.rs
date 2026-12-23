@@ -1,9 +1,13 @@
 use crate::PyObject;
-use crate::methodobject::{PyMethodDef, build_method_def};
+use crate::methodobject::PyMethodDef;
 use crate::object::PyTypeObject;
 use crate::pystate::with_vm;
 use crate::util::{CStrExt, FfiPtrExt};
-use core::ffi::{c_char, c_int, c_void};
+use core::{
+    ffi::{c_char, c_int, c_void},
+    iter::FusedIterator,
+    marker::PhantomData,
+};
 use rustpython_vm::builtins::{
     DescriptorMemberDef, MemberAccess, MemberKind, PyDescriptorOwned, PyGetSet, PyMappingProxy,
     PyMemberDescriptor, PyMemberFlags, PyType,
@@ -29,16 +33,11 @@ pub struct PyGetSetDef {
 }
 
 impl PyGetSetDef {
-    pub(crate) fn iter<'a>(mut defs: *const Self) -> impl Iterator<Item = &'a Self> {
-        core::iter::from_fn(move || {
-            let def = unsafe { &*defs };
-            if def.name.is_null() {
-                None
-            } else {
-                defs = unsafe { defs.add(1) };
-                Some(def)
-            }
-        })
+    pub(crate) const fn iter<'a>(defs: *const Self) -> PyGetSetDefIter<'a> {
+        PyGetSetDefIter {
+            defs,
+            phantom: PhantomData,
+        }
     }
     pub(crate) fn build(
         &self,
@@ -115,6 +114,27 @@ impl PyGetSetDef {
     }
 }
 
+pub(crate) struct PyGetSetDefIter<'def> {
+    defs: *const PyGetSetDef,
+    phantom: PhantomData<&'def PyGetSetDef>,
+}
+
+impl<'def> Iterator for PyGetSetDefIter<'def> {
+    type Item = &'def PyGetSetDef;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let def = unsafe { &*self.defs };
+        if def.name.is_null() {
+            None
+        } else {
+            self.defs = unsafe { self.defs.add(1) };
+            Some(def)
+        }
+    }
+}
+
+impl FusedIterator for PyGetSetDefIter<'_> {}
+
 #[repr(C)]
 pub struct PyMemberDef {
     pub name: *const c_char,
@@ -125,16 +145,11 @@ pub struct PyMemberDef {
 }
 
 impl PyMemberDef {
-    pub(crate) fn iter<'a>(mut defs: *const Self) -> impl Iterator<Item = &'a Self> {
-        core::iter::from_fn(move || {
-            let def = unsafe { &*defs };
-            if def.name.is_null() {
-                None
-            } else {
-                defs = unsafe { defs.add(1) };
-                Some(def)
-            }
-        })
+    pub(crate) const fn iter<'a>(defs: *const Self) -> PyMemberDefIter<'a> {
+        PyMemberDefIter {
+            defs,
+            phantom: PhantomData,
+        }
     }
 
     pub(crate) fn build(
@@ -187,6 +202,27 @@ impl PyMemberDef {
     }
 }
 
+pub struct PyMemberDefIter<'def> {
+    defs: *const PyMemberDef,
+    phantom: PhantomData<&'def PyMemberDef>,
+}
+
+impl<'def> Iterator for PyMemberDefIter<'def> {
+    type Item = &'def PyMemberDef;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let def = unsafe { &*self.defs };
+        if def.name.is_null() {
+            None
+        } else {
+            self.defs = unsafe { self.defs.add(1) };
+            Some(def)
+        }
+    }
+}
+
+impl FusedIterator for PyMemberDefIter<'_> {}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyDictProxy_New(mapping: *mut PyObject) -> *mut PyObject {
     with_vm(|vm| {
@@ -201,7 +237,7 @@ pub unsafe extern "C" fn PyDescr_NewMethod(
     method: *mut PyMethodDef,
 ) -> *mut PyObject {
     with_vm(|vm| {
-        let method = build_method_def(vm, unsafe { &*method }, true)?;
+        let method = unsafe { &*method }.build_method_def(vm)?;
         Ok(method.build_method(unsafe { typ.assume_borrowed() }, vm))
     })
 }
@@ -212,8 +248,8 @@ pub unsafe extern "C" fn PyDescr_NewClassMethod(
     method: *mut PyMethodDef,
 ) -> *mut PyObject {
     with_vm(|vm| {
-        let method = build_method_def(vm, unsafe { &*method }, true)?;
-        Ok(method.build_method(unsafe { typ.assume_borrowed() }, vm))
+        let method = unsafe { &*method }.build_method_def(vm)?;
+        Ok(method.build_classmethod(unsafe { typ.assume_borrowed() }, vm))
     })
 }
 

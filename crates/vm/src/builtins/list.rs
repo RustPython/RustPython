@@ -1,33 +1,36 @@
+use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{
-    PositionIterInternal, PyGenericAlias, PyTupleRef, PyType, PyTypeRef,
+    PyGenericAlias, PyTupleRef, PyType, PyTypeRef,
     iter::{builtins_iter, builtins_reversed},
-    locked_next, locked_rev_next,
 };
 use crate::atomic_func;
 use crate::common::lock::{
-    PyMappedRwLockReadGuard, PyMutex, PyRwLock, PyRwLockReadGuard, PyRwLockWriteGuard,
+    PyMappedRwLockReadGuard, PyRwLock, PyRwLockReadGuard, PyRwLockWriteGuard,
 };
 use crate::object::{Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
-    builtins::{PyFloat, PyInt, PyStr, PyTuple},
+    builtins::{
+        PyDict, PyFloat, PyFrozenSet, PyInt, PySet, PyStr, PyTuple,
+        dict::{PyDictItems, PyDictKeys, PyDictValues},
+    },
     class::{PyClassDef, PyClassImpl},
-    convert::ToPyObject,
-    function::{Either, FuncArgs, OptionalArg, PyComparisonValue, PySsize},
+    convert::{IntoPyException, ToPyObject},
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
     protocol::{PyIterReturn, PyMappingMethods, PySequenceMethods},
     recursion::ReprGuard,
     sequence::{MutObjectSequenceOp, OptionalRangeArgs, SequenceExt, SequenceMutExt},
-    sliceable::{SaturatedSlice, SequenceIndex, SliceableSequenceOp},
+    sliceable::{NameList, SaturatedSlice, SequenceIndex, SliceableSequenceOp},
     sorting::timsort,
     types::{
         AsMapping, AsSequence, Comparable, Constructor, Initializer, IterNext, Iterable,
-        PyComparisonOp, Representable, RichCompareFunc, SelfIter,
+        PyComparisonOp, RichCompareFunc, SelfIter,
     },
     vm::VirtualMachine,
 };
 use rustpython_common::wtf8::Wtf8Buf;
 
-use alloc::fmt;
+use alloc::{collections::TryReserveError, fmt};
 use core::cell::Cell;
 use core::ops::DerefMut;
 use core::ptr::NonNull;
@@ -73,11 +76,14 @@ unsafe impl Traverse for PyList {
         // This is safe because during GC collection, the object is unreachable
         // and no other code should be accessing it.
         if let Some(mut guard) = self.elements.try_write() {
+            let mut elements = core::mem::take(&mut *guard);
+            // Only detached children are reversed; callbacks run after unlocking.
+            elements.reverse();
             if out.is_empty() {
                 // Reuse the allocation so deallocation does not need more memory.
-                *out = core::mem::take(&mut *guard);
+                *out = elements;
             } else {
-                out.extend(guard.drain(..));
+                out.extend(elements);
             }
         }
     }
@@ -181,9 +187,8 @@ impl PyList {
 pub(crate) struct SortOptions {
     #[pyarg(named, optional)]
     key: Option<PyObjectRef>,
-    #[pytraverse(skip)]
-    #[pyarg(named, default)]
-    reverse: bool,
+    #[pyarg(named, default, py_default = "False")]
+    reverse: Option<PyObjectRef>,
 }
 
 pub type PyListRef = PyRef<PyList>;
@@ -195,11 +200,28 @@ struct PopArgs {
 }
 
 impl PyList {
-    pub(crate) fn append(&self, object: PyObjectRef) {
-        self.borrow_vec_mut().push(object);
+    /// Lock the list and reserve before recording a mutation. On failure the
+    /// guard is released before the caller drops the item being inserted.
+    #[inline]
+    fn try_grow(
+        &self,
+        additional: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRwLockWriteGuard<'_, Vec<PyObjectRef>>> {
+        let mut elements = self.elements.write();
+        if let Err(err) = elements.try_reserve(additional) {
+            drop(elements);
+            return Err(err.into_pyexception(vm));
+        }
+        self.mutation_counter.fetch_add(1, Ordering::Relaxed);
+        Ok(elements)
     }
 
     pub(crate) fn sort(&self, options: SortOptions, vm: &VirtualMachine) -> PyResult<()> {
+        let reverse = match &options.reverse {
+            Some(reverse) => reverse.try_to_bool(vm)?,
+            None => false,
+        };
         // replace list contents with [] for duration of sort.
         // this prevents keyfunc from messing with the list and makes it easy to
         // check if it tries to append elements to it.
@@ -208,20 +230,31 @@ impl PyList {
             let version_before = self.mutation_counter.load(Ordering::Relaxed);
             (core::mem::take(&mut *guard), version_before)
         };
-        let res = do_sort(vm, &mut elements, options.key.as_deref(), options.reverse);
+        let res = do_sort(vm, &mut elements, options.key.as_deref(), reverse);
         let mutated = {
             let mut guard = self.elements.write();
             let mutated = self.mutation_counter.load(Ordering::Relaxed) != version_before;
             core::mem::swap(&mut *guard, &mut elements);
             mutated
         };
-        res?;
+        let result = res.and_then(|()| {
+            if mutated {
+                Err(vm.new_value_error("list modified during sort"))
+            } else {
+                Ok(())
+            }
+        });
+        // The original list is visible and unlocked before finalizers run.
+        elements.into_iter().rev().for_each(drop);
+        result
+    }
 
-        if mutated {
-            return Err(vm.new_value_error("list modified during sort"));
-        }
-
-        Ok(())
+    fn try_clone_elements(&self) -> Result<Vec<PyObjectRef>, TryReserveError> {
+        let source = self.borrow_vec();
+        let mut elements = Vec::new();
+        elements.try_reserve_exact(source.len())?;
+        elements.extend_from_slice(&source);
+        Ok(elements)
     }
 
     fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
@@ -232,8 +265,18 @@ impl PyList {
                 other.class().name()
             ))
         })?;
-        let mut elements = self.borrow_vec().to_vec();
-        elements.extend(other.borrow_vec().iter().cloned());
+        let mut elements = self
+            .try_clone_elements()
+            .map_err(|err| err.into_pyexception(vm))?;
+        {
+            // Preserve the separate snapshots: no second list lock is held
+            // while copying self, including when the operands are identical.
+            let source = other.borrow_vec();
+            elements.try_reserve_exact(source.len()).map(|()| {
+                elements.extend_from_slice(&source);
+            })
+        }
+        .map_err(|err| err.into_pyexception(vm))?;
         Ok(Self::from(elements).into_ref(&vm.ctx))
     }
 
@@ -264,7 +307,7 @@ impl PyList {
     }
 
     fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
-        match SequenceIndex::try_from_borrowed_object(vm, needle, "list")? {
+        match SequenceIndex::try_from_borrowed_object::<NameList>(vm, needle)? {
             SequenceIndex::Int(i) => {
                 let vec = self.borrow_vec();
                 let pos = vec
@@ -285,7 +328,7 @@ impl PyList {
         value: Option<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let removed = {
+        let _removed = {
             let mut elements = self.borrow_vec_mut();
             let index = elements
                 .wrap_index(index)
@@ -296,7 +339,6 @@ impl PyList {
                 elements.remove(index)
             }
         };
-        drop(removed);
         Ok(())
     }
 
@@ -356,14 +398,12 @@ impl PyList {
         };
         if slice.step() == 1 {
             removed.into_iter().rev().for_each(drop);
-        } else {
-            drop(removed);
         }
         Ok(())
     }
 
     fn _setitem(&self, needle: &PyObject, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        match SequenceIndex::try_from_borrowed_object(vm, needle, "list")? {
+        match SequenceIndex::try_from_borrowed_object::<NameList>(vm, needle)? {
             SequenceIndex::Int(index) => self.assign_item(index, Some(value), vm),
             SequenceIndex::Slice(slice) => {
                 let items = extract_cloned(&value, self, vm)?;
@@ -396,7 +436,7 @@ impl PyList {
     }
 
     fn _delitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        match SequenceIndex::try_from_borrowed_object(vm, needle, "list")? {
+        match SequenceIndex::try_from_borrowed_object::<NameList>(vm, needle)? {
             SequenceIndex::Int(i) => self.assign_item(i, None, vm),
             SequenceIndex::Slice(slice) => self.assign_slice(slice, None, vm),
         }
@@ -408,21 +448,69 @@ impl PyList {
 }
 
 #[pyclass(
-    with(
-        Constructor,
-        Initializer,
-        AsMapping,
-        Iterable,
-        Comparable,
-        AsSequence,
-        Representable
-    ),
-    flags(BASETYPE, SEQUENCE, _MATCH_SELF)
+    with(Constructor, Initializer, AsMapping, Iterable, Comparable, AsSequence),
+    flags(BASETYPE, SEQUENCE, _MATCH_SELF, LIST_SUBCLASS)
 )]
 impl Py<PyList> {
     #[pymethod]
-    pub(crate) fn append(&self, object: PyObjectRef) {
-        self.payload.append(object)
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyList>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyList::repr(zelf, vm)
+    }
+
+    #[pymethod]
+    pub(crate) fn append(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let mut elements = self.payload.try_grow(1, vm)?;
+        elements.push(object);
+        Ok(())
+    }
+
+    /// Snapshot only exact native sources, without invoking their iteration
+    /// protocol or holding a destination lock. Subclasses use the iterator path.
+    fn try_extend_snapshot(
+        iterable: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<Vec<PyObjectRef>>> {
+        let snapshot = if let Some(list) = iterable.downcast_ref_if_exact::<PyList>(vm) {
+            list.payload().try_clone_elements()
+        } else if let Some(set) = iterable.downcast_ref_if_exact::<PySet>(vm) {
+            set.try_elements()
+        } else if let Some(set) = iterable.downcast_ref_if_exact::<PyFrozenSet>(vm) {
+            set.try_elements()
+        } else if let Some(dict) = iterable.downcast_ref_if_exact::<PyDict>(vm) {
+            dict._as_dict_inner().try_keys()
+        } else if let Some(keys) = iterable.downcast_ref_if_exact::<PyDictKeys>(vm) {
+            keys.dict.as_dict()._as_dict_inner().try_keys()
+        } else if let Some(values) = iterable.downcast_ref_if_exact::<PyDictValues>(vm) {
+            values.dict.as_dict()._as_dict_inner().try_values()
+        } else if let Some(items) = iterable.downcast_ref_if_exact::<PyDictItems>(vm) {
+            let items = items
+                .dict
+                .as_dict()
+                ._as_dict_inner()
+                .try_items()
+                .map_err(|err| err.into_pyexception(vm))?;
+            let mut tuples = Vec::new();
+            tuples
+                .try_reserve_exact(items.len())
+                .map_err(|err| err.into_pyexception(vm))?;
+            // Build Python objects only after releasing the dictionary lock.
+            tuples.extend(
+                items
+                    .into_iter()
+                    .map(|(key, value)| vm.new_tuple((key, value)).into()),
+            );
+            Ok(tuples)
+        } else {
+            return Ok(None);
+        };
+        snapshot.map(Some).map_err(|err| err.into_pyexception(vm))
     }
 
     #[pymethod]
@@ -433,36 +521,21 @@ impl Py<PyList> {
             return self.borrow_vec_mut().imul(vm, 2);
         }
         if let Some(tuple) = iterable.downcast_ref_if_exact::<PyTuple>(vm) {
-            let mut elements = self.borrow_vec_mut();
-            elements
-                .try_reserve(tuple.len())
-                .map_err(|_| vm.no_memory_error())?;
-            elements.extend_from_slice(tuple.as_slice());
+            self.payload
+                .try_grow(tuple.len(), vm)?
+                .extend_from_slice(tuple.as_slice());
             return Ok(());
         }
-        let cls = iterable.class();
-        if cls.is(vm.ctx.types.list_type)
-            || cls.is(vm.ctx.types.set_type)
-            || cls.is(vm.ctx.types.frozenset_type)
-            || cls.is(vm.ctx.types.dict_type)
-            || cls.is(vm.ctx.types.dict_keys_type)
-            || cls.is(vm.ctx.types.dict_values_type)
-            || cls.is(vm.ctx.types.dict_items_type)
-        {
-            // Snapshot mutable native sources before locking the destination.
-            let mut new_elements =
-                vm.extract_elements_sized(&iterable, &|| self.borrow_vec().len(), Ok)?;
-            let mut elements = self.borrow_vec_mut();
-            elements
-                .try_reserve(new_elements.len())
-                .map_err(|_| vm.no_memory_error())?;
-            elements.append(&mut new_elements);
+        if let Some(mut new_elements) = Self::try_extend_snapshot(&iterable, vm)? {
+            self.payload
+                .try_grow(new_elements.len(), vm)?
+                .append(&mut new_elements);
             return Ok(());
         }
 
-        let iter = iterable.clone().get_iter(vm)?;
+        let iter = iterable.get_iter(vm)?;
         // Count the destination after the hint: both calls can mutate it.
-        let hint = vm.length_hint_opt(iterable.clone())?.unwrap_or(8);
+        let hint = vm.length_hint_opt_ref(&iterable)?.unwrap_or(8);
         {
             let mut elements = self.borrow_vec_mut();
             if elements.len() <= (isize::MAX as usize) - hint {
@@ -491,10 +564,16 @@ impl Py<PyList> {
     }
 
     #[pymethod]
-    pub(crate) fn insert(&self, index: PySsize, object: PyObjectRef) {
-        let mut elements = self.borrow_vec_mut();
+    pub(crate) fn insert(
+        &self,
+        index: PySsize,
+        object: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let mut elements = self.payload.try_grow(1, vm)?;
         let index = elements.saturate_index(index);
         elements.insert(index, object);
+        Ok(())
     }
 
     #[pymethod]
@@ -504,8 +583,12 @@ impl Py<PyList> {
     }
 
     #[pymethod]
-    fn copy(&self, vm: &VirtualMachine) -> PyRef<PyList> {
-        PyList::from(self.borrow_vec().to_vec()).into_ref(&vm.ctx)
+    fn copy(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyList>> {
+        let elements = self
+            .payload
+            .try_clone_elements()
+            .map_err(|err| err.into_pyexception(vm))?;
+        Ok(PyList::from(elements).into_ref(&vm.ctx))
     }
 
     #[pymethod]
@@ -521,9 +604,9 @@ impl Py<PyList> {
 
     #[pymethod]
     fn __reversed__(zelf: PyRef<PyList>) -> PyListReverseIterator {
-        let position = zelf.__len__().saturating_sub(1);
+        let position = zelf.__len__() as isize - 1;
         PyListReverseIterator {
-            internal: PyMutex::new(PositionIterInternal::new(zelf, position)),
+            internal: NativeSequenceIter::new(zelf, NativeIterKind::ListReverse, position),
         }
     }
 
@@ -544,12 +627,12 @@ impl Py<PyList> {
         range: OptionalRangeArgs,
         vm: &VirtualMachine,
     ) -> PyResult<usize> {
-        let (start, stop) = range.saturate(self.__len__(), vm)?;
-        let index = self.mut_index_range(vm, &value, start..stop)?;
+        let bounds = range.index_range(|| self.__len__(), vm)?;
+        let index = self.mut_index_range(vm, &value, bounds)?;
         if let Some(index) = index.into() {
             Ok(index)
         } else {
-            Err(vm.new_value_error(format!("'{}' is not in list", value.str(vm)?)))
+            Err(vm.new_value_error("list.index(x): x not in list"))
         }
     }
 
@@ -575,14 +658,13 @@ impl Py<PyList> {
 
         if let Some(index) = index.into() {
             // defer delete out of borrow
-            let removed = {
+            let _removed = {
                 let mut elements = self.borrow_vec_mut();
                 (index < elements.len()).then(|| elements.remove(index))
             };
-            drop(removed);
             Ok(())
         } else {
-            Err(vm.new_value_error(format!("'{}' is not in list", value.str(vm)?)))
+            Err(vm.new_value_error("list.remove(x): x not in list"))
         }
     }
 
@@ -767,42 +849,86 @@ impl AsSequence for PyList {
 impl Iterable for PyList {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyListIterator {
-            internal: PyMutex::new(PositionIterInternal::new(zelf, 0)),
+            internal: NativeSequenceIter::new(zelf, NativeIterKind::List, 0),
         }
         .into_pyobject(vm))
     }
 }
 
 impl Comparable for PyList {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        let (Some(zelf), Some(other)) = (zelf.downcast_ref::<Self>(), other.downcast_ref::<Self>())
+        else {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        };
+        if let Some(equal) = op.identical_optimization(zelf, other) {
+            return Ok(Either::B(equal.into()));
+        }
+        if matches!(op, PyComparisonOp::Eq | PyComparisonOp::Ne)
+            && zelf.__len__() != other.__len__()
+        {
+            return Ok(Either::B((op == PyComparisonOp::Ne).into()));
+        }
+
+        let mut index = 0;
+        loop {
+            let a = zelf.borrow_vec().get(index).cloned();
+            let b = other.borrow_vec().get(index).cloned();
+            let (Some(a), Some(b)) = (a, b) else {
+                break;
+            };
+            let equal = vm.identical_or_equal(&a, &b);
+            // Equality and finalizers may replace, remove, or append elements.
+            // Release both roots before observing the lists again, left first.
+            drop(a);
+            if !equal? {
+                break;
+            }
+            index += 1;
+        }
+
+        let a_len = zelf.__len__();
+        let b_len = other.__len__();
+        if index >= a_len || index >= b_len {
+            return Ok(Either::B(op.eval_ord(a_len.cmp(&b_len)).into()));
+        }
+        if let Some(equal) = op.eval_eq(|| false) {
+            return Ok(Either::B(equal.into()));
+        }
+        // CPython reloads the first unequal pair after its equality callback.
+        let a = zelf.borrow_vec().get(index).cloned();
+        let b = other.borrow_vec().get(index).cloned();
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(Either::B(
+                op.eval_ord(zelf.__len__().cmp(&other.__len__())).into(),
+            ));
+        };
+        let result = PyObject::rich_compare(&a, &b, op, vm);
+        drop(a);
+        result.map(Either::A)
+    }
+
     fn cmp(
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
         vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
-        if let Some(res) = op.identical_optimization(zelf, other) {
-            return Ok(res.into());
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
         }
-        let other = class_or_notimplemented!(Self, other);
-        // Item comparison can mutate either list (clear, resize). Holding the
-        // element lock across that callback deadlocks on the write side.
-        crate::iter::richcompare_mutating_seqs(
-            |i| {
-                let a = zelf.borrow_vec();
-                (a.len(), a.get(i).cloned())
-            },
-            |i| {
-                let b = other.borrow_vec();
-                (b.len(), b.get(i).cloned())
-            },
-            op,
-            vm,
-        )
-        .map(PyComparisonValue::Implemented)
     }
 }
 
-impl Representable for PyList {
+impl PyList {
     #[inline]
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
         if zelf.__len__() == 0 {
@@ -840,10 +966,6 @@ impl Representable for PyList {
         } else {
             Ok(vm.ctx.intern_str("[...]").to_owned())
         }
-    }
-
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("repr() is overridden directly")
     }
 }
 
@@ -1009,39 +1131,27 @@ fn tuple_lt(elem: &Elem, a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyR
     }
 }
 
-fn timsort_by<T, K, L>(items: &mut [T], reverse: bool, key: &K, mut lt: L) -> PyResult<()>
+fn timsort_by<T, K, L>(items: &mut [T], key: &K, mut lt: L) -> PyResult<()>
 where
     T: Clone,
     K: Fn(&T) -> &PyObject,
     L: FnMut(&PyObject, &PyObject) -> PyResult<bool>,
 {
-    timsort(items, &mut |a, b| {
-        let (a, b) = if reverse {
-            (key(b), key(a))
-        } else {
-            (key(a), key(b))
-        };
-        lt(a, b)
-    })
+    timsort(items, &mut |a, b| lt(key(a), key(b)))
 }
 
-fn timsort_specialized<T, K>(
-    vm: &VirtualMachine,
-    items: &mut [T],
-    reverse: bool,
-    key: K,
-) -> PyResult<()>
+fn timsort_specialized<T, K>(vm: &VirtualMachine, items: &mut [T], key: K) -> PyResult<()>
 where
     T: Clone,
     K: Fn(&T) -> &PyObject,
 {
     match pre_sort_check(items.iter().map(&key), vm) {
-        PreSort::Str => timsort_by(items, reverse, &key, |a, b| Ok(str_lt(a, b))),
-        PreSort::Int => timsort_by(items, reverse, &key, |a, b| Ok(int_lt(a, b))),
-        PreSort::Float => timsort_by(items, reverse, &key, |a, b| Ok(float_lt(a, b))),
-        PreSort::Object(cmp) => timsort_by(items, reverse, &key, |a, b| object_lt(cmp, a, b, vm)),
-        PreSort::Tuple(elem) => timsort_by(items, reverse, &key, |a, b| tuple_lt(&elem, a, b, vm)),
-        PreSort::Generic => timsort_by(items, reverse, &key, |a, b| {
+        PreSort::Str => timsort_by(items, &key, |a, b| Ok(str_lt(a, b))),
+        PreSort::Int => timsort_by(items, &key, |a, b| Ok(int_lt(a, b))),
+        PreSort::Float => timsort_by(items, &key, |a, b| Ok(float_lt(a, b))),
+        PreSort::Object(cmp) => timsort_by(items, &key, |a, b| object_lt(cmp, a, b, vm)),
+        PreSort::Tuple(elem) => timsort_by(items, &key, |a, b| tuple_lt(&elem, a, b, vm)),
+        PreSort::Generic => timsort_by(items, &key, |a, b| {
             a.rich_compare_bool(b, PyComparisonOp::Lt, vm)
         }),
     }
@@ -1054,28 +1164,49 @@ fn do_sort(
     reverse: bool,
 ) -> PyResult<()> {
     if let Some(key_func) = key_func {
-        let mut items = values
-            .iter()
-            .map(|x| Ok((x.clone(), key_func.call((x.clone(),), vm)?)))
-            .collect::<Result<Vec<_>, _>>()?;
-        timsort_specialized(
-            vm,
-            &mut items,
-            reverse,
-            |item: &(PyObjectRef, PyObjectRef)| &*item.1,
-        )?;
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(values.len())
+            .map_err(|_| vm.no_memory_error())?;
+        for value in values.iter() {
+            let key = match key_func.call((value.clone(),), vm) {
+                Ok(key) => key,
+                Err(error) => {
+                    // Key construction unwinds in reverse, unlike completed sorting.
+                    items.into_iter().rev().for_each(drop);
+                    return Err(error);
+                }
+            };
+            items.push((value.clone(), key));
+        }
+        if reverse {
+            items.reverse();
+        }
+        let result =
+            timsort_specialized(vm, &mut items, |item: &(PyObjectRef, PyObjectRef)| &*item.1);
+        // Even a failed comparison may have permuted the elements. Preserve that
+        // permutation and release keys in its order before restoring the list.
         *values = items.into_iter().map(|(val, _)| val).collect();
+        if reverse {
+            values.reverse();
+        }
+        result
     } else {
-        timsort_specialized(vm, values, reverse, |x| x)?
+        if reverse {
+            values.reverse();
+        }
+        let result = timsort_specialized(vm, values, |x| x);
+        if reverse {
+            values.reverse();
+        }
+        result
     }
-
-    Ok(())
 }
 
 #[pyclass(module = false, name = "list_iterator", traverse)]
 #[derive(Debug)]
 pub(crate) struct PyListIterator {
-    internal: PyMutex<PositionIterInternal<PyListRef>>,
+    internal: NativeSequenceIter<PyListRef>,
 }
 
 impl PyPayload for PyListIterator {
@@ -1089,22 +1220,20 @@ impl PyPayload for PyListIterator {
 impl Py<PyListIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().length_hint(|obj| obj.__len__())
+        self.internal.length_hint(|obj| obj.__len__())
     }
 
     #[pymethod]
     fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        self.internal
-            .lock()
-            .set_state(&object, |obj, pos| pos.min(obj.__len__()), vm)
+        self.internal.set_state(&object, |obj| obj.__len__(), vm)
     }
 
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let func = builtins_iter(vm)?;
-        Ok(self.internal.lock().reduce(
+        Ok(self.internal.reduce(
             func,
-            |x| x.clone().into(),
+            |x| x.into(),
             |vm| vm.ctx.new_list(Vec::new()).into(),
             vm,
         ))
@@ -1114,32 +1243,22 @@ impl Py<PyListIterator> {
 impl PyListIterator {
     /// Fast path for FOR_ITER specialization.
     pub(crate) fn fast_next(&self) -> Option<PyObjectRef> {
-        locked_next(&self.internal, |list, pos| {
-            let vec = list.borrow_vec();
-            Ok(PyIterReturn::from_result(vec.get(pos).cloned().ok_or(None)))
-        })
-        .ok()
-        .and_then(|r| match r {
-            PyIterReturn::Return(v) => Some(v),
-            PyIterReturn::StopIteration(_) => None,
-        })
+        self.internal
+            .next(|list, pos| list.borrow_vec().get(pos).cloned())
     }
 }
 
 impl SelfIter for PyListIterator {}
 impl IterNext for PyListIterator {
     fn next(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        locked_next(&zelf.internal, |list, pos| {
-            let vec = list.borrow_vec();
-            Ok(PyIterReturn::from_result(vec.get(pos).cloned().ok_or(None)))
-        })
+        Ok(PyIterReturn::from_result(zelf.fast_next().ok_or(None)))
     }
 }
 
 #[pyclass(module = false, name = "list_reverseiterator", traverse)]
 #[derive(Debug)]
 pub(crate) struct PyListReverseIterator {
-    internal: PyMutex<PositionIterInternal<PyListRef>>,
+    internal: NativeSequenceIter<PyListRef>,
 }
 
 impl PyPayload for PyListReverseIterator {
@@ -1153,22 +1272,20 @@ impl PyPayload for PyListReverseIterator {
 impl Py<PyListReverseIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().rev_length_hint(|obj| obj.__len__())
+        self.internal.length_hint(|obj| obj.__len__())
     }
 
     #[pymethod]
     fn __setstate__(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        self.internal
-            .lock()
-            .set_state(&state, |obj, pos| pos.min(obj.__len__()), vm)
+        self.internal.set_state(&state, |obj| obj.__len__(), vm)
     }
 
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let func = builtins_reversed(vm)?;
-        Ok(self.internal.lock().reduce(
+        Ok(self.internal.reduce(
             func,
-            |x| x.clone().into(),
+            |x| x.into(),
             |vm| vm.ctx.new_list(Vec::new()).into(),
             vm,
         ))
@@ -1178,10 +1295,11 @@ impl Py<PyListReverseIterator> {
 impl SelfIter for PyListReverseIterator {}
 impl IterNext for PyListReverseIterator {
     fn next(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        locked_rev_next(&zelf.internal, |list, pos| {
-            let vec = list.borrow_vec();
-            Ok(PyIterReturn::from_result(vec.get(pos).cloned().ok_or(None)))
-        })
+        Ok(PyIterReturn::from_result(
+            zelf.internal
+                .next(|list, pos| list.borrow_vec().get(pos).cloned())
+                .ok_or(None),
+        ))
     }
 }
 
@@ -1202,8 +1320,35 @@ fn vectorcall_list(
 pub(crate) fn init(context: &'static Context) {
     let list_type = &context.types.list_type;
     PyList::extend_class(context, list_type);
-    list_type.slots.vectorcall.store(Some(vectorcall_list));
+    list_type
+        .slots
+        .constructor_vectorcall
+        .store(Some(vectorcall_list));
 
     PyListIterator::extend_class(context, context.types.list_iterator_type);
     PyListReverseIterator::extend_class(context, context.types.list_reverseiterator_type);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_reserve_failure_keeps_contents_and_mutation_counter() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let value: PyObjectRef = vm.ctx.new_int(1).into();
+            let list = PyList::from(vec![value.clone()]);
+            let before = list.mutation_counter.load(Ordering::Relaxed);
+            // This overflows the Vec capacity calculation without requesting memory.
+            let err = match list.try_grow(usize::MAX, vm) {
+                Ok(_) => panic!("overflowing capacity was accepted"),
+                Err(err) => err,
+            };
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(list.mutation_counter.load(Ordering::Relaxed), before);
+            let elements = list.borrow_vec();
+            assert_eq!(elements.len(), 1);
+            assert!(elements[0].is(&value));
+        });
+    }
 }

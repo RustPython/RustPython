@@ -13,17 +13,20 @@ mod util;
 mod class_docs;
 mod compile_bytecode;
 mod from_args;
+mod item;
+mod metadata;
 mod pyclass;
 mod pymodule;
 mod pypayload;
 mod pystructseq;
 mod pytraverse;
+mod text_signature;
 
 use error::Diagnostic;
+use metadata::PunctuatedNestedMeta;
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use syn::{DeriveInput, Item};
-use syn_ext::types::PunctuatedNestedMeta;
 
 pub use pymodule::PyModuleArgs;
 

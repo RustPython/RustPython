@@ -2,10 +2,11 @@ use crate::{
     AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyResult, VirtualMachine,
     anystr::SplitLinesArgs,
     builtins::{
-        PyBaseExceptionRef, PyDict, PyDictRef, PyList, PyListRef, PyStr, PyStrInterned, PyStrRef,
-        PyTuple, PyTupleRef, PyType, PyTypeRef,
+        PyAnyDict, PyBaseExceptionRef, PyDict, PyDictRef, PyList, PyListRef, PyStr, PyStrInterned,
+        PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
     },
     convert::TryFromObject,
+    function::ArgIntoBool,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rustpython_common::lock::OnceCell;
@@ -100,14 +101,33 @@ impl WarningsState {
 
 /// None matches everything; plain strings do exact comparison;
 /// regex objects use .match().
-fn check_matched(obj: &PyObject, arg: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+fn check_matched(
+    obj: &PyObject,
+    arg: Option<&PyObject>,
+    arg2: Option<&Py<PyStr>>,
+    vm: &VirtualMachine,
+) -> PyResult<bool> {
+    // A 'None' filter always matches
     if vm.is_none(obj) {
         return Ok(true);
     }
+    // An internal plain text default filter must match exactly
     if obj.class().is(vm.ctx.types.str_type) {
-        return obj.rich_compare_bool(arg, crate::types::PyComparisonOp::Eq, vm);
+        return match arg {
+            Some(arg) => obj.rich_compare_bool(arg, crate::types::PyComparisonOp::Eq, vm),
+            None => Ok(false),
+        };
     }
-    let result = vm.call_method(obj, "match", (arg.to_owned(),))?;
+    // Otherwise assume a regex filter and call its match() method
+    let result = match arg {
+        Some(arg) => vm.call_method(obj, "match", (arg.to_owned(),))?,
+        None => {
+            let match_filename = vm
+                .import("_py_warnings", 0)?
+                .get_attr("_match_filename", vm)?;
+            match_filename.call((obj.to_owned(), arg2.map(|f| f.to_owned())), vm)?
+        }
+    };
     result.is_true(vm)
 }
 
@@ -128,7 +148,7 @@ fn get_warnings_attr(
             Err(e) => return Err(e),
         }
     } else {
-        let Ok(modules) = vm.sys_module.get_attr(identifier!(vm, modules), vm) else {
+        let Some(modules) = vm.state.modules.get() else {
             return Ok(None);
         };
         match modules.get_item(vm.ctx.intern_str("warnings"), vm) {
@@ -200,22 +220,35 @@ pub(crate) fn get_source_line(
         return Ok(None);
     };
 
-    let module_name = if let Some(dict) = module_globals.downcast_ref::<PyDict>() {
-        match dict.get_item_opt(identifier!(vm, __name__), vm)? {
+    let Some(globals) = PyAnyDict::from_object(module_globals) else {
+        return Ok(None);
+    };
+    // A script's __name__ can be __main__, while its loader requires the
+    // importable name recorded by the module spec. Use internal dictionary
+    // lookup, not a subclass override of __getitem__.
+    let spec = globals.inner_getitem_opt(vm.ctx.intern_str("__spec__"), vm)?;
+    let spec_name = match spec {
+        Some(spec) => vm.get_attribute_opt(&spec, vm.ctx.intern_str("name"))?,
+        None => None,
+    };
+    let module_name = match spec_name.filter(|name| !vm.is_none(name)) {
+        Some(name) => name,
+        None => match globals.inner_getitem_opt(identifier!(vm, __name__), vm)? {
             Some(name) => name,
             None => return Ok(None),
-        }
-    } else {
-        match module_globals.get_item(identifier!(vm, __name__), vm) {
-            Ok(name) => name,
-            Err(_) => return Ok(None),
-        }
+        },
     };
 
     let Some(get_source) = vm.get_attribute_opt(&loader, vm.ctx.intern_str("get_source"))? else {
         return Ok(None);
     };
-    let source = get_source.call((module_name,), vm)?;
+    let source = match get_source.call((module_name,), vm) {
+        Ok(source) => source,
+        Err(error) if error.fast_isinstance(vm.ctx.exceptions.import_error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     if vm.is_none(&source) {
         return Ok(None);
     }
@@ -223,15 +256,16 @@ pub(crate) fn get_source_line(
     let Some(source_str) = source.downcast_ref::<PyStr>() else {
         return Err(vm.new_type_error(format!("expected str, not {}", source.class().name())));
     };
-    let lines = source_str.splitlines(SplitLinesArgs { keepends: false }, vm);
-    if lineno == 0 {
-        return Err(vm.new_index_error("list index out of range"));
-    }
-    lines
-        .get(lineno - 1)
-        .cloned()
-        .ok_or_else(|| vm.new_index_error("list index out of range"))
-        .map(Some)
+    let lines = source_str.splitlines(
+        SplitLinesArgs {
+            keepends: ArgIntoBool::FALSE,
+        },
+        vm,
+    );
+    Ok(lineno
+        .checked_sub(1)
+        .and_then(|index| lines.get(index))
+        .cloned())
 }
 
 /// Get the default action from `sys.modules['warnings'].defaultaction`,
@@ -336,22 +370,14 @@ fn update_registry(
     already_warned(registry, &altkey, true, vm)
 }
 
-fn normalize_module(filename: &Py<PyStr>, vm: &VirtualMachine) -> PyObjectRef {
-    match filename.byte_len() {
-        0 => vm.new_pyobj("<unknown>"),
-        len if len >= 3 && filename.as_bytes().ends_with(b".py") => {
-            vm.new_pyobj(&filename.as_wtf8()[..len - 3])
-        }
-        _ => filename.as_object().to_owned(),
-    }
-}
-
 /// Search a filters list for a matching action.
+#[allow(clippy::too_many_arguments)]
 fn filter_search(
     category: &PyObject,
     text: &PyObject,
     lineno: usize,
-    module: &PyObject,
+    module: Option<&PyObject>,
+    filename: &Py<PyStr>,
     filters: &PyListRef,
     list_name: &str,
     vm: &VirtualMachine,
@@ -378,9 +404,9 @@ fn filter_search(
                 action.class().name()
             )));
         }
-        let good_msg = check_matched(&tmp_item.as_slice()[1], text, vm)?;
+        let good_msg = check_matched(&tmp_item.as_slice()[1], Some(text), None, vm)?;
         let is_subclass = category.is_subclass(&tmp_item.as_slice()[2], vm)?;
-        let good_mod = check_matched(&tmp_item.as_slice()[3], module, vm)?;
+        let good_mod = check_matched(&tmp_item.as_slice()[3], module, Some(filename), vm)?;
         let ln: usize = tmp_item.as_slice()[4]
             .try_int(vm)
             .map_or(0, |v| v.as_u32_mask() as _);
@@ -397,7 +423,8 @@ fn get_filter(
     category: &PyObject,
     text: &PyObject,
     lineno: usize,
-    module: &PyObject,
+    module: Option<&PyObject>,
+    filename: &Py<PyStr>,
     vm: &VirtualMachine,
 ) -> PyResult {
     if let Some(context_filters) = get_warnings_context_filters(vm)? {
@@ -406,6 +433,7 @@ fn get_filter(
             text,
             lineno,
             module,
+            filename,
             &context_filters,
             "_warnings_context _filters",
             vm,
@@ -416,7 +444,9 @@ fn get_filter(
     }
 
     let filters = get_warnings_filters(vm)?;
-    if let Some(action) = filter_search(category, text, lineno, module, &filters, "filters", vm)? {
+    if let Some(action) = filter_search(
+        category, text, lineno, module, filename, &filters, "filters", vm,
+    )? {
         return Ok(action);
     }
     get_default_action(vm)
@@ -430,6 +460,50 @@ pub fn warn(
     vm: &VirtualMachine,
 ) -> PyResult<()> {
     warn_with_skip(message, category, stack_level, source, None, vm)
+}
+
+/// Emit a resource warning with the original object as its source.
+pub fn warn_resource(
+    message: impl Into<rustpython_common::wtf8::Wtf8Buf>,
+    source: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    warn(
+        vm.ctx.new_str(message.into()).into(),
+        Some(vm.ctx.exceptions.resource_warning.to_owned()),
+        1,
+        Some(source.to_owned()),
+        vm,
+    )
+}
+
+/// Emit a ResourceWarning during finalization. Like the CPython fileio and
+/// scandir finalizers, report Warning failures as unraisable and discard other
+/// errors, which can occur while the warnings machinery is shutting down.
+#[cfg(feature = "host_io")]
+pub(crate) fn warn_unclosed_resource(
+    kind: &str,
+    source: &PyObject,
+    owner: &PyObject,
+    vm: &VirtualMachine,
+) {
+    use rustpython_common::wtf8::Wtf8Buf;
+
+    let result = source.repr(vm).and_then(|repr| {
+        let mut message = Wtf8Buf::from(format!("unclosed {kind} "));
+        message.push_wtf8(repr.as_wtf8());
+        warn_resource(message, source, vm)
+    });
+    if let Err(error) = result
+        && error.fast_isinstance(vm.ctx.exceptions.warning)
+    {
+        let message = owner.repr(vm).ok().map(|repr| {
+            let mut message = Wtf8Buf::from(format!("Exception ignored while finalizing {kind} "));
+            message.push_wtf8(repr.as_wtf8());
+            vm.ctx.new_str(message)
+        });
+        vm.run_unraisable_with_message(error, message, vm.ctx.none());
+    }
 }
 
 /// Warn that `coro` was never awaited.
@@ -504,9 +578,11 @@ pub fn warn_explicit(
     source: Option<PyObjectRef>,
     vm: &VirtualMachine,
 ) -> PyResult<()> {
-    // Normalize module. None → silent return (late-shutdown safety).
-    let module = module.unwrap_or_else(|| normalize_module(&filename, vm));
-    if vm.is_none(&module) {
+    // module can be None if a warning is emitted late during Python shutdown.
+    // In this case, the Python warnings module was probably unloaded, filters
+    // are no more available to choose as action. It is safer to ignore the
+    // warning and do nothing.
+    if module.as_ref().is_some_and(|module| vm.is_none(module)) {
         return Ok(());
     }
 
@@ -543,7 +619,14 @@ pub fn warn_explicit(
     }
 
     // Get filter action
-    let action = get_filter(category.as_object(), text.as_object(), lineno, &module, vm)?;
+    let action = get_filter(
+        category.as_object(),
+        text.as_object(),
+        lineno,
+        module.as_deref(),
+        &filename,
+        vm,
+    )?;
     let action_str = PyStrRef::try_from_object(vm, action)
         .map_err(|_| vm.new_type_error("action must be a string"))?;
 
@@ -603,6 +686,7 @@ pub fn warn_explicit(
         lineno_obj,
         source_line,
         source,
+        module,
         vm,
     )
 }
@@ -617,10 +701,10 @@ fn call_show_warning(
     lineno_obj: PyObjectRef,
     source_line: Option<PyObjectRef>,
     source: Option<PyObjectRef>,
+    module: Option<PyObjectRef>,
     vm: &VirtualMachine,
 ) -> PyResult<()> {
-    let Some(show_fn) = get_warnings_attr(vm, identifier!(vm, _showwarnmsg), source.is_some())?
-    else {
+    let Some(show_fn) = get_warnings_attr(vm, identifier!(vm, _showwarnmsg), true)? else {
         show_warning(&filename, lineno, text, &category, source_line, vm);
         return Ok(());
     };
@@ -640,8 +724,9 @@ fn call_show_warning(
             filename.into(),
             lineno_obj,
             vm.ctx.none(),
-            vm.ctx.none(),
+            vm.unwrap_or_none(source_line),
             vm.unwrap_or_none(source),
+            vm.unwrap_or_none(module),
         ],
         vm,
     )?;
@@ -718,20 +803,16 @@ fn setup_context(
     // Stack level comparisons to Python code is off by one as there is no
     // warnings-related stack level to avoid.
     if stack_level <= 0 || f.as_ref().is_some_and(|frame| frame.is_internal_frame()) {
-        while {
+        while stack_level > 1 {
             stack_level -= 1;
-            stack_level > 0
-        } {
             match f {
                 Some(tmp) => f = tmp.f_back(vm),
                 None => break,
             }
         }
     } else {
-        while {
+        while stack_level > 1 {
             stack_level -= 1;
-            stack_level > 0
-        } {
             match f {
                 Some(tmp) => f = next_external_frame_with_skip(&tmp, skip_file_prefixes, vm),
                 None => break,
@@ -745,15 +826,8 @@ fn setup_context(
             f.iframe().code().source_path(),
             f.lineno().max(0) as usize,
         )
-    } else if let Some(frame) = vm.current_frame() {
-        // We have a frame but it wasn't found during stack walking
-        (
-            frame.iframe().globals().to_owned(),
-            vm.ctx.intern_str("<sys>"),
-            1,
-        )
     } else {
-        // No frames on the stack - use sys.__dict__ (interp->sysdict)
+        // An exhausted stack walk uses sys.__dict__ (interp->sysdict).
         let globals = vm
             .sys_module
             .as_object()
@@ -762,12 +836,12 @@ fn setup_context(
                 d.downcast::<crate::builtins::PyDict>()
                     .map_err(|_| vm.new_type_error("sys.__dict__ is not a dictionary"))
             })?;
-        (globals, vm.ctx.intern_str("<sys>"), 0)
+        (globals.into(), vm.ctx.intern_str("<sys>"), 0)
     };
 
-    let registry = match globals.get_item("__warningregistry__", vm) {
-        Ok(r) => r,
-        Err(_) => {
+    let registry = match globals.inner_getitem_opt("__warningregistry__", vm)? {
+        Some(r) => r,
+        None => {
             let r = vm.ctx.new_dict();
             globals.set_item("__warningregistry__", r.clone().into(), vm)?;
             r.into()
@@ -776,7 +850,8 @@ fn setup_context(
 
     // Setup module.
     let module = globals
-        .get_item("__name__", vm)
-        .unwrap_or_else(|_| vm.new_pyobj("<string>"));
+        .inner_getitem_opt("__name__", vm)?
+        .filter(|module| vm.is_none(module) || module.downcastable::<PyStr>())
+        .unwrap_or_else(|| vm.new_pyobj("<string>"));
     Ok((filename.to_owned(), lineno, Some(module), registry))
 }

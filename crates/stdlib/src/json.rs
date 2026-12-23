@@ -5,21 +5,22 @@ mod _json {
     use crate::vm::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{
-            PyBaseExceptionRef, PyDict, PyFloat, PyInt, PyList, PyStr, PyStrRef, PyTuple, PyType,
+            PyAnyDict, PyBaseExceptionRef, PyDict, PyDictRef, PyFloat, PyInt, PyList, PyListRef,
+            PyStr, PyStrRef, PyTuple, PyType,
         },
         convert::ToPyResult,
-        function::{IntoFuncArgs, OptionalArg},
+        function::{ArgIntoBool, IntoFuncArgs},
         protocol::PyIterReturn,
-        types::{Callable, Constructor, PyComparisonOp},
+        types::{Callable, Constructor},
     };
     use core::cell::RefCell;
     use core::str::FromStr;
-    use malachite_bigint::BigInt;
+    use rustpython_bigint::BigInt;
     use rustpython_common::{
         json,
         wtf8::{Wtf8, Wtf8Buf},
     };
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     /// Skip JSON whitespace characters (space, tab, newline, carriage return).
     /// Works with a byte slice and returns the number of bytes skipped.
@@ -51,6 +52,7 @@ mod _json {
         strict: bool,
         object_hook: Option<PyObjectRef>,
         object_pairs_hook: Option<PyObjectRef>,
+        array_hook: Option<PyObjectRef>,
         parse_float: Option<PyObjectRef>,
         parse_int: Option<PyObjectRef>,
         parse_constant: PyObjectRef,
@@ -64,6 +66,7 @@ mod _json {
             let strict = ctx.get_attr("strict", vm)?.try_to_bool(vm)?;
             let object_hook = vm.option_if_none(ctx.get_attr("object_hook", vm)?);
             let object_pairs_hook = vm.option_if_none(ctx.get_attr("object_pairs_hook", vm)?);
+            let array_hook = vm.option_if_none(ctx.get_attr("array_hook", vm)?);
             let parse_float = ctx.get_attr("parse_float", vm)?;
             let parse_float = if vm.is_none(&parse_float) || parse_float.is(vm.ctx.types.float_type)
             {
@@ -83,6 +86,7 @@ mod _json {
                 strict,
                 object_hook,
                 object_pairs_hook,
+                array_hook,
                 parse_float,
                 parse_int,
                 parse_constant,
@@ -93,6 +97,11 @@ mod _json {
 
     #[pyclass(with(Callable, Constructor))]
     impl JsonScanner {
+        #[pygetset]
+        fn array_hook(zelf: &Py<Self>) -> Option<PyObjectRef> {
+            zelf.array_hook.clone()
+        }
+
         fn parse(
             &self,
             pystr: PyStrRef,
@@ -195,10 +204,8 @@ mod _json {
             // RFC 8259 defines JSON numbers in ASCII syntax, including digits,
             // '-', '.', 'e'/'E', and an optional exponent sign, so byte iteration
             // is equivalent to char iteration here.
-            let mut i = 0;
-            if bytes.get(i) == Some(&b'-') {
-                i += 1;
-            }
+            let sign_len = usize::from(bytes.first() == Some(&b'-'));
+            let mut i = sign_len;
             match bytes.get(i) {
                 Some(b'0') => i += 1,
                 Some(b'1'..=b'9') => {
@@ -246,7 +253,10 @@ mod _json {
             } else if let Some(ref parse_int) = self.parse_int {
                 parse_int.call((buf,), vm)
             } else {
-                Ok(vm.new_pyobj(BigInt::from_str(buf).unwrap()))
+                // CPython's default scanner delegates to PyLong_FromString.
+                // Reuse its limit with the digit count already found above.
+                PyInt::check_str_digit_limit(i - sign_len, vm)
+                    .map(|()| vm.new_pyobj(BigInt::from_str(buf).unwrap()))
             };
             Some((ret, buf.len()))
         }
@@ -437,7 +447,7 @@ mod _json {
 
             // Check for empty array
             if bytes.get(byte_idx) == Some(&b']') {
-                return Ok((vm.ctx.new_list(vec![]).into(), char_idx + 1, byte_idx + 1));
+                return self.finalize_array(vec![], char_idx + 1, byte_idx + 1, vm);
             }
 
             let mut values: Vec<PyObjectRef> = Vec::new();
@@ -493,7 +503,23 @@ mod _json {
                 }
             }
 
-            Ok((vm.ctx.new_list(values).into(), char_idx, byte_idx))
+            self.finalize_array(values, char_idx, byte_idx, vm)
+        }
+
+        fn finalize_array(
+            &self,
+            values: Vec<PyObjectRef>,
+            end_char_idx: usize,
+            end_byte_idx: usize,
+            vm: &VirtualMachine,
+        ) -> PyResult<(PyObjectRef, usize, usize)> {
+            let values = vm.ctx.new_list(values);
+            let result = if let Some(ref hook) = self.array_hook {
+                hook.call((values,), vm)?
+            } else {
+                values.into()
+            };
+            Ok((result, end_char_idx, end_byte_idx))
         }
 
         /// Finalize object construction with hooks.
@@ -546,7 +572,7 @@ mod _json {
             // `'[' * 50000 + ']' * 50000` overflows the native Rust stack and
             // crashes the process with SIGSEGV. Matches CPython's
             // _Py_EnterRecursiveCall in Modules/_json.c.
-            vm.with_recursion("while decoding a JSON object from a string", || {
+            vm.with_recursion(" while decoding a JSON object from a string", || {
                 let bytes = pystr.as_bytes();
                 let wtf8 = pystr.as_wtf8();
 
@@ -694,13 +720,13 @@ mod _json {
     }
 
     #[pyfunction]
-    fn encode_basestring(object: PyStrRef) -> Wtf8Buf {
-        json::encode_string(object.as_wtf8(), false)
+    fn encode_basestring(pystr: PyStrRef) -> Wtf8Buf {
+        json::encode_string(pystr.as_wtf8(), false)
     }
 
     #[pyfunction]
-    fn encode_basestring_ascii(object: PyStrRef) -> Wtf8Buf {
-        json::encode_string(object.as_wtf8(), true)
+    fn encode_basestring_ascii(pystr: PyStrRef) -> Wtf8Buf {
+        json::encode_string(pystr.as_wtf8(), true)
     }
 
     /// Which Rust-native string escaper (if any) the `encoder` callable is
@@ -764,8 +790,7 @@ mod _json {
     #[pyclass(name = "Encoder", traverse)]
     #[derive(Debug, PyPayload)]
     struct JsonEncoder {
-        #[pytraverse(skip)]
-        check_circular: bool,
+        markers: Option<PyDictRef>,
         default: PyObjectRef,
         encoder: PyObjectRef,
         #[pytraverse(skip)]
@@ -780,44 +805,53 @@ mod _json {
         skipkeys: bool,
         #[pytraverse(skip)]
         allow_nan: bool,
-        #[pytraverse(skip)]
-        markers: crate::vm::common::lock::PyMutex<HashSet<usize>>,
+    }
+
+    #[derive(FromArgs)]
+    #[from_args(legacy, fname = "make_encoder")]
+    struct EncoderArgs {
+        #[pyarg(any)]
+        markers: PyObjectRef,
+        #[pyarg(any)]
+        default: PyObjectRef,
+        #[pyarg(any)]
+        encoder: PyObjectRef,
+        #[pyarg(any)]
+        indent: PyObjectRef,
+        #[pyarg(any)]
+        key_separator: PyStrRef,
+        #[pyarg(any)]
+        item_separator: PyStrRef,
+        #[pyarg(any)]
+        sort_keys: ArgIntoBool,
+        #[pyarg(any)]
+        skipkeys: ArgIntoBool,
+        #[pyarg(any)]
+        allow_nan: ArgIntoBool,
     }
 
     impl Constructor for JsonEncoder {
-        // markers, default, encoder, indent, key_separator, item_separator,
-        // sort_keys, skipkeys, allow_nan -- exactly as `encoder.py` calls
-        // `c_make_encoder`.
-        // Nested tuple: `FromArgs` is only implemented up to 8-tuples, and
-        // nested tuples count as a single top-level slot while still
-        // consuming their own positional arguments in order.
-        type Args = (
-            PyObjectRef,
-            PyObjectRef,
-            PyObjectRef,
-            PyObjectRef,
-            PyStrRef,
-            PyStrRef,
-            (PyObjectRef, PyObjectRef, PyObjectRef),
-        );
+        type Args = EncoderArgs;
 
         fn py_new(
             _cls: &Py<PyType>,
-            (
+            EncoderArgs {
                 markers,
                 default,
                 encoder,
                 indent,
                 key_separator,
                 item_separator,
-                (sort_keys, skipkeys, allow_nan),
-            ): Self::Args,
+                sort_keys,
+                skipkeys,
+                allow_nan,
+            }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let check_circular = if vm.is_none(&markers) {
-                false
-            } else if markers.downcast_ref::<PyDict>().is_some() {
-                true
+            let markers = if vm.is_none(&markers) {
+                None
+            } else if let Ok(markers) = markers.clone().downcast::<PyDict>() {
+                Some(markers)
             } else {
                 return Err(vm.new_type_error(format!(
                     "make_encoder() argument 1 must be dict or None, not {}",
@@ -836,9 +870,9 @@ mod _json {
                 )));
             };
 
-            let sort_keys = sort_keys.try_to_bool(vm)?;
-            let skipkeys = skipkeys.try_to_bool(vm)?;
-            let allow_nan = allow_nan.try_to_bool(vm)?;
+            let sort_keys = sort_keys.into_bool();
+            let skipkeys = skipkeys.into_bool();
+            let allow_nan = allow_nan.into_bool();
 
             // Detect (by identity) whether `encoder` is one of our own
             // builtin string escapers, so the hot string-encoding path can
@@ -859,7 +893,7 @@ mod _json {
             };
 
             Ok(Self {
-                check_circular,
+                markers,
                 default,
                 encoder,
                 encoder_kind,
@@ -869,7 +903,6 @@ mod _json {
                 sort_keys,
                 skipkeys,
                 allow_nan,
-                markers: crate::vm::common::lock::PyMutex::new(HashSet::new()),
             })
         }
     }
@@ -879,35 +912,39 @@ mod _json {
     /// being serialized when an error occurred), then return it unchanged so
     /// it can be re-raised.
     fn add_note(exc: PyBaseExceptionRef, note: Wtf8Buf, vm: &VirtualMachine) -> PyBaseExceptionRef {
-        // `PyBaseException::add_note` is `pub`, so call it directly instead
+        // `PyBaseException::add_note_str` is `pub`, so call it directly instead
         // of going through the generic attribute-lookup + call machinery.
-        let _ = exc.add_note(vm.ctx.new_str(note), vm);
+        let _ = exc.add_note_str(vm.ctx.new_str(note), vm);
         exc
     }
 
     #[pyclass(with(Callable, Constructor))]
     impl JsonEncoder {
-        /// Push `obj`'s id onto the recursion-detection set (a stand-in for
-        /// CPython's `markers` dict -- nothing outside this call ever reads
-        /// that dict back, so we don't need to actually mutate a real
-        /// Python dict object). Returns the id to later pass to
-        /// `pop_marker`, or `None` if circular-reference checking is
-        /// disabled.
-        fn push_marker(&self, obj: &PyObject, vm: &VirtualMachine) -> PyResult<Option<usize>> {
-            if !self.check_circular {
-                return Ok(None);
-            }
-            let id = obj.get_id();
-            if !self.markers.lock().insert(id) {
-                return Err(vm.new_value_error("Circular reference detected"));
-            }
-            Ok(Some(id))
+        #[pygetset]
+        fn markers(zelf: &Py<Self>) -> Option<PyDictRef> {
+            zelf.markers.clone()
         }
 
-        fn pop_marker(&self, marker: Option<usize>) {
-            if let Some(id) = marker {
-                self.markers.lock().remove(&id);
+        // The caller owns this dict and callbacks can inspect or mutate it.
+        // Use native dict operations even for subclasses, as PyDict_* does.
+        fn push_marker(&self, obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(markers) = &self.markers {
+                let id = vm.ctx.new_int(obj.get_id());
+                if markers.inner_getitem_opt(id.as_object(), vm)?.is_some() {
+                    return Err(vm.new_value_error("Circular reference detected"));
+                }
+                markers.inner_setitem(id.as_object(), obj.to_owned(), vm)?;
             }
+            Ok(())
+        }
+
+        // CPython removes markers only after successful encoding. Keeping them
+        // on errors also keeps the referenced objects alive for the caller.
+        fn pop_marker(&self, obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(markers) = &self.markers {
+                markers.inner_delitem(vm.ctx.new_int(obj.get_id()).as_object(), vm)?;
+            }
+            Ok(())
         }
 
         /// `floatstr`: format a float per JSON rules, honouring `allow_nan`.
@@ -1049,35 +1086,11 @@ mod _json {
             )))
         }
 
-        /// `sorted(dct.items())`: sort dict items by key. Since dict keys
-        /// are unique, comparing keys alone reproduces tuple-comparison
-        /// semantics (the first differing element always decides).
-        fn sort_items(
-            &self,
-            mut items: Vec<(PyObjectRef, PyObjectRef)>,
-            vm: &VirtualMachine,
-        ) -> PyResult<Vec<(PyObjectRef, PyObjectRef)>> {
-            // Use the VM's fallible timsort (the same one backing
-            // `list.sort`/`sorted`) instead of `Vec::sort_by`: a Python-level
-            // key comparison (`__lt__`) can raise partway through (e.g.
-            // comparing `str` and `int` keys), and `Vec::sort_by`'s
-            // comparator is infallible -- swallowing the error and reporting
-            // `Ordering::Equal` instead corrupts the sort's invariants and
-            // makes Rust's sort implementation panic with "comparison
-            // function does not correctly implement a total order",
-            // aborting the whole interpreter instead of propagating a
-            // catchable Python `TypeError` like CPython does.
-            crate::vm::sorting::timsort(&mut items, &mut |a, b| {
-                a.0.rich_compare_bool(&b.0, PyComparisonOp::Lt, vm)
-            })?;
-            Ok(items)
-        }
-
         /// Encode a `list` or `tuple`. `len`/`get` re-read the live
         /// collection on every step (rather than working off a
         /// pre-collected snapshot) so that a `default()`/nested-encoder
         /// callback that shrinks the list mid-encode is observed the same
-        /// way CPython's `PySequence_Fast`-free direct indexing observes it
+        /// way CPython's live sequence iteration observes it
         /// (see `test_encode_mutated`: deleting the last element on every
         /// callback call causes encoding to stop early once the shrinking
         /// list's length catches up with the read cursor).
@@ -1088,13 +1101,13 @@ mod _json {
             out: &mut Wtf8Buf,
             vm: &VirtualMachine,
             len: impl Fn() -> usize,
-            get: impl Fn(usize) -> PyObjectRef,
+            get: impl Fn(usize) -> Option<PyObjectRef>,
         ) -> PyResult<()> {
             if len() == 0 {
                 out.push_str("[]");
                 return Ok(());
             }
-            let marker = self.push_marker(obj, vm)?;
+            self.push_marker(obj, vm)?;
             out.push_char('[');
             let new_level = if self.indent.is_some() {
                 level + 1
@@ -1103,15 +1116,14 @@ mod _json {
             };
             let mut i = 0;
             while i < len() {
-                let value = get(i);
-                if i == 0 {
-                    self.push_newline_indent(out, new_level);
-                } else {
+                let Some(value) = get(i) else {
+                    break;
+                };
+                if i != 0 {
                     out.push_wtf8(self.item_separator.as_wtf8());
-                    self.push_newline_indent(out, new_level);
                 }
+                self.push_newline_indent(out, new_level);
                 if let Err(e) = self.encode_value(&value, new_level, out, vm) {
-                    self.pop_marker(marker);
                     return Err(add_note(
                         e,
                         Wtf8Buf::from(format!("when serializing {} item {i}", obj.class().name())),
@@ -1120,61 +1132,84 @@ mod _json {
                 }
                 i += 1;
             }
+            self.pop_marker(obj, vm)?;
             self.push_newline_indent(out, level);
             out.push_char(']');
-            self.pop_marker(marker);
             Ok(())
         }
 
-        /// Fetch `dct.items()` for encoding. For an exact `dict` this reads
-        /// the native table directly (matching CPython's fast path); for a
-        /// `dict` subclass (e.g. `collections.OrderedDict`) it calls the
-        /// real (possibly overridden) `.items()` method instead, so a
-        /// subclass's custom ordering/behavior is respected.
+        // Keep an exact items list alive rather than eagerly validating or
+        // copying its pairs: callbacks may change the next item or its length.
         fn dict_items(
             &self,
             obj: &PyObject,
-            dict: &Py<PyDict>,
+            dict: &PyAnyDict,
             vm: &VirtualMachine,
-        ) -> PyResult<Vec<(PyObjectRef, PyObjectRef)>> {
-            if obj.class().is(vm.ctx.types.dict_type) {
-                return Ok(dict.items_vec());
+        ) -> PyResult<PyListRef> {
+            let items = if obj.class().is(vm.ctx.types.dict_type)
+                || obj.class().is(vm.ctx.types.frozendict_type)
+            {
+                vm.ctx.new_list(
+                    dict.items_vec()
+                        .into_iter()
+                        .map(|(key, value)| vm.new_tuple((key, value)).into())
+                        .collect(),
+                )
+            } else {
+                obj.try_mapping(vm)?.items(vm)?.try_into_value(vm)?
+            };
+            if self.sort_keys {
+                // The mapping helper returns an exact list, so this uses the
+                // shared list sort including tuple comparison and mutation checks.
+                vm.call_method(items.as_object(), "sort", ())?;
             }
-            let items_obj = obj.get_attr("items", vm)?.call((), vm)?;
-            vm.extract_elements_with(&items_obj, |item| {
-                use crate::vm::builtins::PyTupleRef;
-                let tuple: PyTupleRef = item.try_into_value(vm)?;
-                if tuple.as_slice().len() != 2 {
-                    return Err(vm.new_value_error("items() must return 2-tuples"));
+            Ok(items)
+        }
+
+        fn encode_dict_item(
+            &self,
+            obj: &PyObject,
+            (key, value): (&PyObject, &PyObject),
+            first: &mut bool,
+            level: isize,
+            out: &mut Wtf8Buf,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let mut key_out = Wtf8Buf::new();
+            if !self.write_dict_key(key, &mut key_out, vm)? {
+                return Ok(());
+            }
+            if *first {
+                *first = false;
+            } else {
+                out.push_wtf8(self.item_separator.as_wtf8());
+            }
+            self.push_newline_indent(out, level);
+            out.push_wtf8(&key_out);
+            out.push_wtf8(self.key_separator.as_wtf8());
+            self.encode_value(value, level, out, vm).map_err(|e| {
+                let mut note =
+                    Wtf8Buf::from(format!("when serializing {} item ", obj.class().name()));
+                if let Ok(r) = key.repr(vm) {
+                    note.push_wtf8(r.as_wtf8());
                 }
-                let slice = tuple.as_slice();
-                Ok((slice[0].clone(), slice[1].clone()))
+                add_note(e, note, vm)
             })
         }
 
         fn encode_dict(
             &self,
             obj: &PyObject,
-            dict: &Py<PyDict>,
+            dict: &PyAnyDict,
             level: isize,
             out: &mut Wtf8Buf,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let mut items = self.dict_items(obj, dict, vm)?;
-            if items.is_empty() {
+            if dict.is_empty() {
                 out.push_str("{}");
                 return Ok(());
             }
-            let marker = self.push_marker(obj, vm)?;
-            if self.sort_keys {
-                items = match self.sort_items(items, vm) {
-                    Ok(items) => items,
-                    Err(e) => {
-                        self.pop_marker(marker);
-                        return Err(e);
-                    }
-                };
-            }
+            self.push_marker(obj, vm)?;
             out.push_char('{');
             let new_level = if self.indent.is_some() {
                 level + 1
@@ -1182,42 +1217,51 @@ mod _json {
                 level
             };
             let mut first = true;
-            for (key, value) in &items {
-                let mut key_out = Wtf8Buf::new();
-                let wrote = match self.write_dict_key(key, &mut key_out, vm) {
-                    Ok(wrote) => wrote,
-                    Err(e) => {
-                        self.pop_marker(marker);
-                        return Err(e);
-                    }
-                };
-                if !wrote {
-                    continue;
+            if self.sort_keys
+                || !(obj.class().is(vm.ctx.types.dict_type)
+                    || obj.class().is(vm.ctx.types.frozendict_type))
+            {
+                let items = self.dict_items(obj, dict, vm)?;
+                let mut index = 0;
+                loop {
+                    // Release the list guard before any user code. Owning the
+                    // tuple keeps its key/value alive even if the list shrinks.
+                    let item = items.borrow_vec().get(index).cloned();
+                    let Some(item) = item else { break };
+                    let pair = item
+                        .downcast_ref::<PyTuple>()
+                        .filter(|pair| pair.as_slice().len() == 2)
+                        .ok_or_else(|| vm.new_value_error("items must return 2-tuples"))?;
+                    self.encode_dict_item(
+                        obj,
+                        (&pair.as_slice()[0], &pair.as_slice()[1]),
+                        &mut first,
+                        new_level,
+                        out,
+                        vm,
+                    )?;
+                    index += 1;
                 }
-                if first {
-                    first = false;
-                    self.push_newline_indent(out, new_level);
-                } else {
-                    out.push_wtf8(self.item_separator.as_wtf8());
-                    self.push_newline_indent(out, new_level);
-                }
-                out.push_wtf8(&key_out);
-                out.push_wtf8(self.key_separator.as_wtf8());
-                if let Err(e) = self.encode_value(value, new_level, out, vm) {
-                    self.pop_marker(marker);
-                    let mut note =
-                        Wtf8Buf::from(format!("when serializing {} item ", obj.class().name()));
-                    if let Ok(r) = key.repr(vm) {
-                        note.push_wtf8(r.as_wtf8());
-                    }
-                    return Err(add_note(e, note, vm));
+            } else {
+                let mut position = 0;
+                // next_entry clones both references and releases the table
+                // lock before callbacks. Do not snapshot: later values and
+                // entries must reflect mutations made while encoding.
+                while let Some((next, key, value)) = dict.next_entry(position) {
+                    position = next;
+                    let result =
+                        self.encode_dict_item(obj, (&key, &value), &mut first, new_level, out, vm);
+                    // Match PyDict_Next's owned-reference release order even
+                    // when callbacks remove these objects from the dictionary.
+                    drop(key);
+                    result?;
                 }
             }
+            self.pop_marker(obj, vm)?;
             if !first {
                 self.push_newline_indent(out, level);
             }
             out.push_char('}');
-            self.pop_marker(marker);
             Ok(())
         }
 
@@ -1228,23 +1272,18 @@ mod _json {
             out: &mut Wtf8Buf,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let marker = self.push_marker(obj, vm)?;
-            let new_obj = match self.default.call((obj.to_owned(),), vm) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.pop_marker(marker);
-                    return Err(e);
-                }
-            };
+            self.push_marker(obj, vm)?;
+            let new_obj = self.default.call((obj.to_owned(),), vm)?;
             let result = self.encode_value(&new_obj, level, out, vm);
-            self.pop_marker(marker);
+            drop(new_obj);
             result.map_err(|e| {
                 add_note(
                     e,
                     Wtf8Buf::from(format!("when serializing {} object", obj.class().name())),
                     vm,
                 )
-            })
+            })?;
+            self.pop_marker(obj, vm)
         }
 
         fn encode_value(
@@ -1254,7 +1293,7 @@ mod _json {
             out: &mut Wtf8Buf,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            vm.with_recursion("while encoding a JSON object", || {
+            vm.with_recursion(" while encoding a JSON object", || {
                 if let Some(s) = obj.downcast_ref::<PyStr>() {
                     self.write_str_obj(obj, s, out, vm)
                 } else if vm.is_none(obj) {
@@ -1280,12 +1319,19 @@ mod _json {
                         out,
                         vm,
                         || list.borrow_vec().len(),
-                        |i| list.borrow_vec()[i].clone(),
+                        |i| list.borrow_vec().get(i).cloned(),
                     )
                 } else if let Some(tuple) = obj.downcast_ref::<PyTuple>() {
                     let slice = tuple.as_slice();
-                    self.encode_list(obj, level, out, vm, || slice.len(), |i| slice[i].clone())
-                } else if let Some(dict) = obj.downcast_ref::<PyDict>() {
+                    self.encode_list(
+                        obj,
+                        level,
+                        out,
+                        vm,
+                        || slice.len(),
+                        |i| slice.get(i).cloned(),
+                    )
+                } else if let Some(dict) = PyAnyDict::from_object(obj) {
                     self.encode_dict(obj, dict, level, out, vm)
                 } else {
                     self.encode_default(obj, level, out, vm)
@@ -1294,11 +1340,29 @@ mod _json {
         }
     }
 
-    impl Callable for JsonEncoder {
-        type Args = (PyObjectRef, PyObjectRef);
+    #[derive(FromArgs)]
+    struct EncoderCallArgs {
+        #[pyarg(any)]
+        obj: PyObjectRef,
+        #[pyarg(any)]
+        _current_indent_level: PyObjectRef,
+    }
 
-        fn call(zelf: &Py<Self>, (obj, indent_level): Self::Args, vm: &VirtualMachine) -> PyResult {
-            let level: isize = indent_level.try_index(vm)?.try_to_primitive(vm)?;
+    impl Callable for JsonEncoder {
+        type Args = EncoderCallArgs;
+
+        fn call(
+            zelf: &Py<Self>,
+            EncoderCallArgs {
+                obj,
+                _current_indent_level,
+            }: Self::Args,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            let level: isize = _current_indent_level.try_index(vm)?.try_to_primitive(vm)?;
+            // CPython starts its indent cache with indent * initial_level;
+            // negative string repetition produces the same prefix as zero.
+            let level = level.max(0);
             let mut out = Wtf8Buf::new();
             zelf.encode_value(&obj, level, &mut out, vm)?;
             Ok(vm.new_tuple((out,)).into())
@@ -1320,15 +1384,30 @@ mod _json {
         }
     }
 
+    #[derive(FromArgs)]
+    struct ScanStringArgs {
+        #[pyarg(positional)]
+        pystr: PyStrRef,
+        #[pyarg(positional)]
+        end: isize,
+        #[pyarg(positional, default = ArgIntoBool::TRUE)]
+        strict: ArgIntoBool,
+    }
+
     #[pyfunction]
-    fn scanstring(
-        s: PyStrRef,
-        end: usize,
-        strict: OptionalArg<bool>,
-        vm: &VirtualMachine,
-    ) -> PyResult<(Wtf8Buf, usize)> {
+    fn scanstring(args: ScanStringArgs, vm: &VirtualMachine) -> PyResult<(Wtf8Buf, usize)> {
+        let ScanStringArgs {
+            pystr: s,
+            end,
+            strict,
+        } = args;
         flame_guard!("_json::scanstring");
         let wtf8 = s.as_wtf8();
+
+        if end < 0 || end as usize > s.char_len() {
+            return Err(vm.new_value_error("end is out of bounds"));
+        }
+        let end = end as usize;
 
         // Convert char index `end` to byte index
         let byte_idx = if end == 0 {
@@ -1336,21 +1415,11 @@ mod _json {
         } else {
             wtf8.code_point_indices()
                 .nth(end)
-                .map(|(i, _)| i)
-                .ok_or_else(|| {
-                    py_decode_error(
-                        json::DecodeError {
-                            msg: "Unterminated string starting at".to_owned(),
-                            pos: end - 1,
-                        },
-                        s.clone(),
-                        vm,
-                    )
-                })?
+                .map_or(wtf8.len(), |(i, _)| i)
         };
 
         let (result, end_char_idx, _bytes_consumed) =
-            json::scan_string(&wtf8[byte_idx..], end, strict.unwrap_or(true))
+            json::scan_string(&wtf8[byte_idx..], end, strict.into_bool())
                 .map_err(|e| py_decode_error(e, s, vm))?;
 
         Ok((result, end_char_idx))

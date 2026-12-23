@@ -1,4 +1,4 @@
-// spell-checker: words LDSHARED ARFLAGS CPPFLAGS CCSHARED BASECFLAGS BLDSHARED
+// spell-checker: words LDSHARED LDCXXSHARED ARFLAGS CPPFLAGS CCSHARED BASECFLAGS BLDSHARED
 
 pub(crate) use _sysconfigdata::module_def;
 
@@ -19,6 +19,16 @@ mod _sysconfigdata {
         let paths = &vm.state.config.paths;
         build_time_vars.set_item("prefix", paths.prefix.clone().to_pyobject(vm), vm)?;
         build_time_vars.set_item("exec_prefix", paths.exec_prefix.clone().to_pyobject(vm), vm)?;
+        if let Some(source_dir) = crate::getpath::source_directory(paths) {
+            build_time_vars.set_item(
+                "srcdir",
+                source_dir.to_string_lossy().as_ref().to_pyobject(vm),
+                vm,
+            )?;
+        }
+        if let Some(stdlib_dir) = &paths.stdlib_dir {
+            build_time_vars.set_item("LIBDEST", stdlib_dir.to_pyobject(vm), vm)?;
+        }
         let bindir = format!("{}/bin", paths.exec_prefix);
         build_time_vars.set_item("BINDIR", bindir.to_pyobject(vm), vm)?;
 
@@ -26,7 +36,7 @@ mod _sysconfigdata {
 
         // Ensure the module is registered under the platform-specific name
         // (import_builtin() already handles this, but double-check for safety)
-        let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+        let sys_modules = vm.sys_modules();
         let sysconfigdata_name = sysconfigdata_name();
         sys_modules.set_item(sysconfigdata_name.as_str(), module.to_owned().into(), vm)?;
 
@@ -60,6 +70,7 @@ mod _sysconfigdata {
             "CPPFLAGS" => "",
             "LDFLAGS" => "",
             "LDSHARED" => "cc -shared",
+            "LDCXXSHARED" => "c++ -shared",
             "CCSHARED" => "",
             "SHLIB_SUFFIX" => ".so",
             "SO" => ".so",

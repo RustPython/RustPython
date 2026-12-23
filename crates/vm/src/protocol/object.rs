@@ -3,17 +3,52 @@
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt, PyList, PyStr, PyTuple,
-        PyTupleRef, PyType, PyTypeRef, PyUtf8Str, int::check_int_to_str_digits, pystr::AsPyStr,
+        PyBaseExceptionRef, PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt,
+        PyListRef, PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
+        int::check_int_to_str_digits, pystr::AsPyStr,
     },
     common::{hash::PyHash, str::to_ascii},
     convert::ToPyObject,
     dict_inner::DictKey,
     function::{Either, FuncArgs, PyArithmeticValue, PySetterValue},
-    object::PyPayload,
     protocol::PyIter,
-    types::{Constructor, PyComparisonOp},
+    types::{Constructor, HashFunc, PyComparisonOp, PyTypeFlags},
 };
+
+/// Converts an index key the way a sequence does before it refuses the
+/// operation, so an error from `__index__` or the size check wins.
+pub(crate) fn sequence_index_key(key: &PyObject, vm: &VirtualMachine) -> PyResult<Option<isize>> {
+    let Some(index) = key.try_index_opt(vm) else {
+        return Ok(None);
+    };
+    index?.try_to_primitive(vm).map(Some).map_err(|_| {
+        vm.new_index_error(format!(
+            "cannot fit '{}' into an index-sized integer",
+            key.class().name()
+        ))
+    })
+}
+
+// CPython reports the native slot being entered, not the container that
+// happened to invoke it. Resolve the slot only when the stack check fails.
+#[cold]
+fn hash_recursion_context(vm: &VirtualMachine, hash: HashFunc) -> &'static str {
+    let types = &vm.ctx.types;
+    let uses_slot = |class: &Py<PyType>| {
+        class
+            .slots()
+            .hash
+            .load()
+            .is_some_and(|slot| core::ptr::fn_addr_eq(slot, hash))
+    };
+    if uses_slot(types.tuple_type) {
+        " while hashing a tuple"
+    } else if uses_slot(types.frozendict_type) {
+        " while hashing a frozendict"
+    } else {
+        " while hashing"
+    }
+}
 
 // RustPython doesn't need these items
 // PyObject *Py_NotImplemented
@@ -56,26 +91,20 @@ impl PyObjectRef {
     }
 
     // PyObject *PyObject_Dir(PyObject *o)
-    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyList> {
-        let attributes = self.class().get_attributes(&vm.ctx);
-
-        let dict = PyDict::from_attributes(attributes, vm)?.into_ref(&vm.ctx);
-
-        if let Some(object_dict) = self.dict() {
-            vm.call_method(
-                dict.as_object(),
-                identifier!(vm, update).as_str(),
-                (object_dict,),
-            )?;
-        }
-
-        let attributes = dict.into_iter().map(|(k, _v)| k).collect::<Vec<_>>();
-
-        Ok(PyList::from(attributes))
+    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyListRef> {
+        vm.dir(Some(self))
     }
 }
 
 impl PyObject {
+    /// Return the truth value of an optional abstract-method marker.
+    pub(crate) fn is_abstract(&self, vm: &VirtualMachine) -> PyResult<bool> {
+        match vm.get_attribute_opt(self, "__isabstractmethod__")? {
+            Some(marker) => marker.try_to_bool(vm),
+            None => Ok(false),
+        }
+    }
+
     /// Takes an object and returns an iterator for it.
     /// This is typically a new iterator but if the argument is an iterator, this
     /// returns itself.
@@ -224,19 +253,33 @@ impl PyObject {
             return Err(exc);
         };
 
+        // Only the object key runs a `str` subclass's `__hash__`.
+        let exact_str = attr_name.class().is(vm.ctx.types.str_type);
+        // A `KeyError` raised by that `__hash__` reads as a missing attribute
+        // too, on assignment as well as on deletion.
+        let key_error_to_attribute_error = |e: PyBaseExceptionRef| {
+            if e.fast_isinstance(vm.ctx.exceptions.key_error) {
+                vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned())
+            } else {
+                e
+            }
+        };
         if let PySetterValue::Assign(value) = value {
-            instance_dict
-                .get_or_insert(vm)
-                .set_item(attr_name, value, vm)?;
+            let dict = instance_dict.get_or_insert(vm);
+            if exact_str {
+                dict.set_item(attr_name, value, vm)
+            } else {
+                dict.set_item(attr_name.as_object(), value, vm)
+            }
+            .map_err(key_error_to_attribute_error)?;
             instance_dict.maybe_materialize_inline_values();
         } else if let Some(dict) = instance_dict.get() {
-            dict.del_item(attr_name, vm).map_err(|e| {
-                if e.fast_isinstance(vm.ctx.exceptions.key_error) {
-                    vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned())
-                } else {
-                    e
-                }
-            })?;
+            if exact_str {
+                dict.del_item(attr_name, vm)
+            } else {
+                dict.del_item(attr_name.as_object(), vm)
+            }
+            .map_err(key_error_to_attribute_error)?;
         } else {
             return Err(vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned()));
         }
@@ -277,7 +320,19 @@ impl PyObject {
         let attr = if let Some(dict) = dict {
             // `Py<PyStr>` rather than its `&Wtf8`: the key type carries the
             // cached hash and compares interned keys by pointer.
-            dict.get_item_opt(name_str, vm)?
+            if name_str.class().is(vm.ctx.types.str_type) {
+                dict.get_item_opt(name_str, vm)?
+            } else if dict.is_empty()
+                && !(obj_cls.slots.flags.has_feature(PyTypeFlags::MANAGED_DICT)
+                    && obj_cls.slots.itemsize == 0)
+            {
+                // An empty dict that is not a managed one stands for a dict
+                // not created yet: skip the lookup.
+                None
+            } else {
+                // Only the object key runs a subclass's `__hash__`.
+                dict.get_item_opt(name_str.as_object(), vm)?
+            }
         } else {
             None
         };
@@ -327,7 +382,7 @@ impl PyObject {
     ) -> PyResult<Either<PyObjectRef, bool>> {
         // Single recursion guard for the entire comparison
         // (do_richcompare in Objects/object.c).
-        vm.with_recursion("in comparison", || self._cmp_inner(other, op, vm))
+        vm.with_recursion(" in comparison", || self._cmp_inner(other, op, vm))
     }
 
     fn _cmp_inner(
@@ -419,7 +474,7 @@ impl PyObject {
     }
 
     pub fn repr(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-        vm.with_recursion("while getting the repr of an object", || {
+        vm.with_recursion(" while getting the repr of an object", || {
             self.class().slots().repr.load().map_or_else(
                 || {
                     Err(vm.new_runtime_error(format!(
@@ -542,7 +597,7 @@ impl PyObject {
         debug_assert!(n >= 2);
 
         for i in 0..n {
-            let result = vm.with_recursion("in __issubclass__", || {
+            let result = vm.with_recursion(" in __issubclass__", || {
                 bases.as_slice()[i].abstract_issubclass(cls, vm)
             })?;
 
@@ -611,7 +666,7 @@ impl PyObject {
         // Check if cls is a tuple
         if let Some(tuple) = cls.downcast_ref::<PyTuple>() {
             for item in tuple {
-                if vm.with_recursion("in __subclasscheck__", || derived.is_subclass(item, vm))? {
+                if vm.with_recursion(" in __subclasscheck__", || derived.is_subclass(item, vm))? {
                     return Ok(true);
                 }
             }
@@ -620,7 +675,7 @@ impl PyObject {
 
         // Check for __subclasscheck__ method using lookup_special
         if let Some(checker) = cls.lookup_special(identifier!(vm, __subclasscheck__), vm)? {
-            let res = vm.with_recursion("in __subclasscheck__", || {
+            let res = vm.with_recursion(" in __subclasscheck__", || {
                 checker.call((derived.to_owned(),), vm)
             })?;
             return res.try_to_bool(vm);
@@ -698,7 +753,7 @@ impl PyObject {
         // Check if cls is a tuple
         if let Some(tuple) = cls.downcast_ref::<PyTuple>() {
             for item in tuple {
-                if vm.with_recursion("in __instancecheck__", || {
+                if vm.with_recursion(" in __instancecheck__", || {
                     self.object_recursive_isinstance(item, vm)
                 })? {
                     return Ok(true);
@@ -709,7 +764,7 @@ impl PyObject {
 
         // Check for __instancecheck__ method using lookup_special
         if let Some(checker) = cls.lookup_special(identifier!(vm, __instancecheck__), vm)? {
-            let res = vm.with_recursion("in __instancecheck__", || {
+            let res = vm.with_recursion(" in __instancecheck__", || {
                 checker.call((self.to_owned(),), vm)
             })?;
             return res.try_to_bool(vm);
@@ -721,7 +776,8 @@ impl PyObject {
 
     pub fn hash(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
         if let Some(hash) = self.class().slots().hash.load() {
-            return vm.with_recursion("while hashing", || hash(self, vm));
+            return vm
+                .with_recursion_context(|| hash_recursion_context(vm, hash), || hash(self, vm));
         }
 
         Err(vm.new_type_error(format!("unhashable type: '{}'", self.class().slot_name())))
@@ -812,6 +868,10 @@ impl PyObject {
             return f(seq, i, Some(value), vm);
         }
 
+        // Every heap type carries a sequence table.
+        if seq.slots().has_any() || self.class().heaptype_ext().is_some() {
+            sequence_index_key(&needle.to_pyobject(vm), vm)?;
+        }
         Err(vm.new_type_error(format!(
             "'{}' object does not support item assignment",
             self.class().slot_name()
@@ -836,8 +896,11 @@ impl PyObject {
 
         // A type carrying a sequence table turns the deletion down in
         // PySequence_DelItem's words instead; every heap type carries one.
+        let index_key = (seq.slots().has_any() || self.class().heaptype_ext().is_some())
+            && sequence_index_key(&needle.to_pyobject(vm), vm)?.is_some();
+        // Read the name only now: the key's __index__ may have renamed the type.
         let name = self.class().slot_name();
-        let msg = if seq.slots().has_any() || self.class().heaptype_ext().is_some() {
+        let msg = if index_key {
             format!("'{name}' object doesn't support item deletion")
         } else {
             format!("'{name}' object does not support item deletion")

@@ -117,3 +117,745 @@ if __name__ == '__main__':
         encoding="utf-8",
     )
     subprocess.run([sys.executable, str(script)], check=True, timeout=30)
+
+
+# Releasing queued buffers can run a finalizer which reenters the channel API.
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        """
+import _interpchannels as channels
+import _interpreters
+import sys
+
+released = []
+
+class Exporter(bytearray):
+    def __del__(self):
+        channels.list_all()
+        released.append(True)
+
+for operation in ("destroy", "close", "drop", "timeout"):
+    # CPython 3.14.6 also deadlocks when close/drop releases a reentrant exporter.
+    if sys.implementation.name == "cpython" and operation in ("close", "drop"):
+        continue
+    channel = channels.create(3)
+    released.clear()
+    if operation == "timeout":
+        try:
+            channels.send_buffer(channel, Exporter(b"data"), timeout=0)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("send must time out without a receiver")
+    else:
+        channels.send_buffer(channel, Exporter(b"data"), blocking=False)
+        assert not released
+        if operation == "destroy":
+            channels.destroy(channel)
+        elif operation == "close":
+            channels.close(channel, force=True)
+        else:
+            del channel
+    assert released == [True], operation
+""",
+    ],
+    check=True,
+    timeout=30,
+)
+
+
+def check_preserve_exc_conversion():
+    trace = []
+
+    class Flag:
+        def __init__(self, name, raises=False):
+            self.name = name
+            self.raises = raises
+
+        def __bool__(self):
+            trace.append(self.name)
+            if self.raises:
+                raise RuntimeError(self.name)
+            return False
+
+        def __del__(self):
+            trace.append("del-" + self.name)
+
+    class Id:
+        def __index__(self):
+            trace.append("id")
+            return -1
+
+    # Conversion is required even when preserve_exc's value is unused. It must
+    # precede restrict conversion and the implementation's id lookup.
+    try:
+        _interpreters.call(
+            Id(),
+            None,
+            preserve_exc=Flag("preserve", True),
+            restrict=Flag("restrict", True),
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "preserve"
+    else:
+        raise AssertionError("preserve_exc was not converted")
+    assert [event for event in trace if not event.startswith("del-")] == ["preserve"]
+
+    trace.clear()
+    try:
+        _interpreters.call(
+            Id(), None, preserve_exc=Flag("preserve"), restrict=Flag("restrict", True)
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "restrict"
+    else:
+        raise AssertionError("restrict was not converted")
+    assert trace[:2] == ["preserve", "restrict"], trace
+
+    # The original kwargs ownership must survive conversion. Both **dict
+    # insertion orders retain the original inputs through id resolution.
+    for reverse in (False, True):
+        trace.clear()
+        try:
+            if reverse:
+                _interpreters.call(
+                    Id(),
+                    None,
+                    **{"restrict": Flag("restrict"), "preserve_exc": Flag("preserve")},
+                )
+            else:
+                _interpreters.call(
+                    Id(),
+                    None,
+                    **{"preserve_exc": Flag("preserve"), "restrict": Flag("restrict")},
+                )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("negative id was accepted")
+        cleanup = (
+            ["del-restrict", "del-preserve"]
+            if reverse
+            else ["del-preserve", "del-restrict"]
+        )
+        assert trace == ["preserve", "restrict", "id"] + cleanup, trace
+
+    # Existing tuple/dict conversions still take precedence over the flags.
+    for bad in ({"args": None}, {"kwargs": None}):
+        trace.clear()
+        try:
+            _interpreters.call(Id(), None, preserve_exc=Flag("preserve", True), **bad)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("invalid call arguments were accepted")
+        assert [event for event in trace if not event.startswith("del-")] == [], trace
+
+
+check_preserve_exc_conversion()
+
+
+# Clinic binding must finish before module-specific id/config interpretation.
+def check_interpreter_clinic():
+    import inspect
+
+    signatures = {
+        "list_all": "(*, require_ready=False)",
+        "create": "(config='isolated', *, reqrefs=False)",
+        "destroy": "(id, *, restrict=False)",
+        "is_running": "(id, *, restrict=False)",
+        "whence": "(id)",
+        "get_config": "(id, *, restrict=False)",
+        "is_shareable": "(obj)",
+        "exec": "(id, code, shared={}, *, restrict=False)",
+        "run_string": "(id, script, shared={}, *, restrict=False)",
+        "run_func": "(id, func, shared={}, *, restrict=False)",
+        "call": "(id, callable, args=(), kwargs={}, *, preserve_exc=False, restrict=False)",
+        "set___main___attrs": "(id, updates, *, restrict=False)",
+        "incref": "(id, *, implieslink=False, restrict=False)",
+        "decref": "(id, *, restrict=False)",
+        "capture_exception": "(exc=None)",
+    }
+    for name, expected in signatures.items():
+        func = getattr(_interpreters, name)
+        assert str(inspect.signature(func)) == expected, name
+        raw = " ".join(func.__text_signature__.split())
+        assert raw == "($module, /, " + expected[1:], (name, raw)
+
+    trace = []
+
+    class Flag:
+        def __init__(self, label, raises=False):
+            self.label = label
+            self.raises = raises
+
+        def __bool__(self):
+            trace.append(self.label)
+            if self.raises:
+                raise RuntimeError(self.label)
+            return False
+
+    class Id:
+        def __index__(self):
+            trace.append("id")
+            return -1
+
+        def __repr__(self):
+            return "negative-id"
+
+    def check_error(func, args, kwargs, error, message, expected_trace=()):
+        trace.clear()
+        try:
+            func(*args, **kwargs)
+        except error as exc:
+            assert str(exc) == message, (func.__name__, str(exc), message)
+        else:
+            raise AssertionError(func.__name__)
+        assert trace == list(expected_trace), (func.__name__, trace, expected_trace)
+
+    for name, missing in [
+        ("exec", "code"),
+        ("run_string", "script"),
+        ("run_func", "func"),
+        ("call", "callable"),
+        ("set___main___attrs", "updates"),
+    ]:
+        check_error(
+            getattr(_interpreters, name),
+            (),
+            {"id": -1},
+            TypeError,
+            f"{name}() missing required argument '{missing}' (pos 2)",
+        )
+
+    # The unused preserve_exc flag still runs its Clinic bool converter, before id.
+    check_error(
+        _interpreters.call,
+        (Id(), None),
+        {"preserve_exc": Flag("preserve", True)},
+        RuntimeError,
+        "preserve",
+        ["preserve"],
+    )
+    check_error(
+        _interpreters.call,
+        (Id(), None),
+        {"preserve_exc": Flag("preserve"), "restrict": Flag("restrict", True)},
+        RuntimeError,
+        "restrict",
+        ["preserve", "restrict"],
+    )
+    check_error(
+        _interpreters.incref,
+        (Id(),),
+        {"implieslink": Flag("implieslink"), "restrict": Flag("restrict")},
+        ValueError,
+        "interpreter ID must be a non-negative int, got negative-id",
+        ["implieslink", "restrict", "id"],
+    )
+
+    # Real typed arguments are checked in Clinic order, before later flags and id.
+    for name, args, kwargs, parameter, expected_type in [
+        ("exec", (Id(), None), {"shared": None}, "shared", "dict"),
+        ("run_func", (Id(), None), {"shared": None}, "shared", "dict"),
+        ("run_string", (Id(), None), {"shared": None}, "script", "str"),
+        ("call", (Id(), None), {"args": None, "kwargs": None}, "args", "tuple"),
+        ("call", (Id(), None), {"kwargs": None}, "kwargs", "dict"),
+        ("set___main___attrs", (Id(), None), {}, "updates", "dict"),
+    ]:
+        kwargs["restrict"] = Flag("restrict", True)
+        check_error(
+            getattr(_interpreters, name),
+            args,
+            kwargs,
+            TypeError,
+            f"{name}() argument '{parameter}' must be {expected_type}, not None",
+        )
+
+    # Full keyword binding rejects duplicates/unknown names before conversion.
+    check_error(
+        _interpreters.call,
+        (-1, None),
+        {"id": 2, "preserve_exc": Flag("preserve", True)},
+        TypeError,
+        "argument for call() given by name ('id') and position (1)",
+    )
+    check_error(
+        _interpreters.call,
+        (-1, None),
+        {"unexpected": 1, "preserve_exc": Flag("preserve", True)},
+        TypeError,
+        "call() got an unexpected keyword argument 'unexpected'",
+    )
+
+    # O! accepts subclasses without invoking user conversion protocols.
+    class TupleSubclass(tuple):
+        pass
+
+    class DictSubclass(dict):
+        pass
+
+    class StrSubclass(str):
+        pass
+
+    for name, args, kwargs in [
+        ("call", (-1, None), {"args": TupleSubclass(), "kwargs": DictSubclass()}),
+        ("run_string", (-1, StrSubclass("pass")), {"shared": DictSubclass()}),
+        ("exec", (-1, None), {"shared": DictSubclass()}),
+        ("set___main___attrs", (-1, DictSubclass()), {}),
+    ]:
+        check_error(
+            getattr(_interpreters, name),
+            args,
+            kwargs,
+            ValueError,
+            "interpreter ID must be a non-negative int, got -1",
+        )
+    assert _interpreters.capture_exception() is None
+    assert _interpreters.capture_exception(None) is None
+    assert _interpreters.is_shareable(obj=None)
+
+    # The native wrapper keeps original owners, including failed conversions.
+    class TemporaryFlag(Flag):
+        def __del__(self):
+            trace.append("del-" + self.label)
+
+    for raises in (False, True):
+        for mode in range(4):
+            trace.clear()
+            try:
+                if mode == 0:
+                    _interpreters.call(
+                        Id(),
+                        None,
+                        preserve_exc=TemporaryFlag("preserve"),
+                        restrict=TemporaryFlag("restrict", raises),
+                    )
+                elif mode == 1:
+                    _interpreters.call(
+                        Id(),
+                        None,
+                        restrict=TemporaryFlag("restrict", raises),
+                        preserve_exc=TemporaryFlag("preserve"),
+                    )
+                elif mode == 2:
+                    _interpreters.call(
+                        Id(),
+                        None,
+                        **{
+                            "preserve_exc": TemporaryFlag("preserve"),
+                            "restrict": TemporaryFlag("restrict", raises),
+                        },
+                    )
+                else:
+                    _interpreters.call(
+                        Id(),
+                        None,
+                        **{
+                            "restrict": TemporaryFlag("restrict", raises),
+                            "preserve_exc": TemporaryFlag("preserve"),
+                        },
+                    )
+            except (ValueError, RuntimeError):
+                pass
+            else:
+                raise AssertionError(mode)
+            expected = ["preserve", "restrict"] + ([] if raises else ["id"])
+            # Direct calls release the evaluation stack in reverse, whereas
+            # expanded calls release the keyword mapping in insertion order.
+            reverse = mode % 2 == 1
+            if mode < 2:
+                reverse = not reverse
+            if raises:
+                # The __bool__ traceback owns restrict until exception cleanup.
+                reverse = False
+            expected += (
+                ["del-restrict", "del-preserve"]
+                if reverse
+                else ["del-preserve", "del-restrict"]
+            )
+            assert trace == expected, (mode, raises, trace)
+
+    class TemporaryId(Id):
+        def __del__(self):
+            trace.append("del-id")
+
+    class TemporaryValue:
+        def __init__(self, name):
+            self.name = name
+
+        def __del__(self):
+            trace.append("del-" + self.name)
+
+    class TemporaryTuple(tuple):
+        def __del__(self):
+            trace.append("del-args")
+
+    class TemporaryDict(dict):
+        def __del__(self):
+            trace.append("del-kwargs")
+
+    # Positional values and borrowed payloads have the same owners as flags.
+    # Binding failures must also release those owners without any conversion.
+    for invoke, converted, destroyed in (
+        (
+            lambda: _interpreters.call(
+                TemporaryId(),
+                TemporaryValue("callable"),
+                TemporaryTuple(),
+                TemporaryDict(),
+                preserve_exc=TemporaryFlag("preserve"),
+                restrict=TemporaryFlag("restrict"),
+            ),
+            ["preserve", "restrict", "id"],
+            ["restrict", "preserve", "kwargs", "args", "callable", "id"],
+        ),
+        (
+            lambda: _interpreters.call(
+                restrict=TemporaryFlag("restrict"),
+                callable=TemporaryValue("callable"),
+                id=TemporaryId(),
+                kwargs=TemporaryDict(),
+                preserve_exc=TemporaryFlag("preserve"),
+                args=TemporaryTuple(),
+            ),
+            ["preserve", "restrict", "id"],
+            ["args", "preserve", "kwargs", "id", "callable", "restrict"],
+        ),
+        (
+            lambda: _interpreters.call(
+                TemporaryId(),
+                TemporaryValue("callable"),
+                TemporaryTuple(),
+                TemporaryDict(),
+                **dict(
+                    restrict=TemporaryFlag("restrict"),
+                    preserve_exc=TemporaryFlag("preserve"),
+                ),
+            ),
+            ["preserve", "restrict", "id"],
+            ["restrict", "preserve", "kwargs", "args", "callable", "id"],
+        ),
+        (
+            lambda: _interpreters.call(
+                **dict(
+                    id=TemporaryId(),
+                    callable=TemporaryValue("callable"),
+                    args=TemporaryTuple(),
+                    kwargs=TemporaryDict(),
+                    preserve_exc=TemporaryFlag("preserve"),
+                    restrict=TemporaryFlag("restrict"),
+                )
+            ),
+            ["preserve", "restrict", "id"],
+            ["id", "callable", "args", "kwargs", "preserve", "restrict"],
+        ),
+        (
+            lambda: _interpreters.call(
+                TemporaryId(),
+                TemporaryValue("callable"),
+                preserve_exc=TemporaryFlag("preserve"),
+                restrict=TemporaryFlag("restrict"),
+                unexpected=TemporaryValue("unexpected"),
+            ),
+            [],
+            ["unexpected", "restrict", "preserve", "callable", "id"],
+        ),
+        (
+            lambda: _interpreters.call(
+                TemporaryId(),
+                TemporaryValue("callable"),
+                **dict(
+                    preserve_exc=TemporaryFlag("preserve"),
+                    restrict=TemporaryFlag("restrict"),
+                    unexpected=TemporaryValue("unexpected"),
+                ),
+            ),
+            [],
+            ["preserve", "restrict", "unexpected", "callable", "id"],
+        ),
+    ):
+        for _ in range(32):
+            trace.clear()
+            try:
+                invoke()
+            except (TypeError, ValueError):
+                pass
+            else:
+                raise AssertionError("invalid call succeeded")
+            assert trace == converted + ["del-" + name for name in destroyed], trace
+
+    class TemporaryCurrentId(TemporaryId):
+        def __index__(self):
+            trace.append("id")
+            return _interpreters.get_current()[0]
+
+    for invoke, destroyed in (
+        (
+            lambda: _interpreters.is_running(
+                TemporaryCurrentId(), restrict=TemporaryFlag("restrict")
+            ),
+            ["restrict", "id"],
+        ),
+        (
+            lambda: _interpreters.is_running(
+                **dict(id=TemporaryCurrentId(), restrict=TemporaryFlag("restrict"))
+            ),
+            ["id", "restrict"],
+        ),
+    ):
+        trace.clear()
+        assert isinstance(invoke(), bool)
+        assert trace == ["restrict", "id"] + ["del-" + name for name in destroyed]
+
+    check_error(
+        _interpreters.call,
+        (-1, None),
+        {"args": None, "unexpected": 1},
+        TypeError,
+        "call() got an unexpected keyword argument 'unexpected'",
+    )
+
+
+check_interpreter_clinic()
+
+
+def names(xs):
+    return {c.__name__ for c in xs}
+
+
+# Heap subclasses of a static type stay on the creating interpreter's list.
+main_before = names(int.__subclasses__())
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+class SubInt(int):
+    pass
+assert 'SubInt' in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+    assert "SubInt" not in names(int.__subclasses__())
+    assert names(int.__subclasses__()) == main_before
+
+    class MainSub(int):
+        pass
+
+    res = _interpreters.exec(
+        interp,
+        """
+assert 'MainSub' not in {c.__name__ for c in int.__subclasses__()}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert "SubInt" not in names(int.__subclasses__())
+assert "MainSub" in names(int.__subclasses__())
+
+
+# Static-to-static links are recreated for a fresh interpreter.
+assert int in object.__subclasses__()
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+assert int in object.__subclasses__()
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+
+
+# Main still works after destroy.
+list(int.__subclasses__())
+int.__mro__
+(1).__class__
+
+
+# A queued ChannelID keeps the referenced mailbox alive, even after the
+# sender drops its last local ID. An explicitly resolvable ID reconstructs
+# the high-level endpoint without changing its direction.
+def check_channel_transport():
+    from concurrent import interpreters
+
+    import _interpchannels as low
+    from test.support import channels
+
+    mailbox = low.create()
+    receiver, sender = channels.create()
+    try:
+        assert interpreters.is_shareable(receiver)
+        assert interpreters.is_shareable(sender)
+        source = low._channel_id(int(sender.id), send=True, _resolve=True)
+        low.send(mailbox, source, blocking=False)
+        del source, sender
+        got, unbound = low.recv(mailbox)
+        assert type(got) is channels.SendChannel
+        assert unbound is None
+        got.send_nowait(b"resolved")
+        assert receiver.recv_nowait() == b"resolved"
+
+        payload = low.create()
+        expected = int(payload)
+        low.send(mailbox, payload, blocking=False)
+        del payload
+        received_id, unbound = low.recv(mailbox)
+        assert int(received_id) == expected
+        assert unbound is None
+    finally:
+        receiver.close()
+        low.destroy(mailbox)
+
+
+check_channel_transport()
+
+
+# Per-interpreter static type namespace.
+import ast
+
+assert not hasattr(ast.AST, "_rp_marker")
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+import ast
+ast.AST._rp_marker = 1
+assert ast.AST._rp_marker == 1
+""",
+    )
+    assert res is None, res
+    assert not hasattr(ast.AST, "_rp_marker")
+finally:
+    _interpreters.destroy(interp)
+
+main_add_id = id(int.__add__)
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+assert id(int.__add__) != {main_add_id}
+""",
+    )
+    assert res is None, res
+finally:
+    _interpreters.destroy(interp)
+assert int.__add__(1, 2) == 3
+
+
+# Per-interpreter weakrefs to static types.
+import weakref
+
+main_int_ref = weakref.ref(int)
+main_int_proxy = weakref.proxy(int)
+main_ref_ids = [id(x) for x in weakref.getweakrefs(int)]
+main_count = weakref.getweakrefcount(int)
+assert main_int_ref() is int
+assert weakref.ref(int) is main_int_ref
+assert id(main_int_ref) in main_ref_ids
+
+interp = _interpreters.create()
+try:
+    res = _interpreters.exec(
+        interp,
+        f"""
+import os
+import weakref
+
+r = weakref.ref(int)
+assert r() is int
+assert r is weakref.ref(int)
+assert id(r) != {id(main_int_ref)}
+child_ids = [id(x) for x in weakref.getweakrefs(int)]
+assert all(i not in child_ids for i in {main_ref_ids})
+p = weakref.proxy(int)
+assert id(p) != {id(main_int_proxy)}
+
+def cb(wr, _exit=os._exit):
+    _exit(3)
+cb_ref = weakref.ref(int, cb)
+assert any(
+    x.__callback__ is cb
+    for x in weakref.getweakrefs(int)
+    if isinstance(x, weakref.ref)
+)
+""",
+    )
+    assert res is None, res
+    assert weakref.ref(int) is main_int_ref
+    assert weakref.getweakrefcount(int) == main_count
+    assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids
+finally:
+    _interpreters.destroy(interp)
+
+assert weakref.ref(int) is main_int_ref
+assert weakref.ref(int)() is int
+assert weakref.getweakrefcount(int) == main_count
+assert [id(x) for x in weakref.getweakrefs(int)] == main_ref_ids
+
+
+# The public monitoring sentinels must match the objects used by dispatch
+# in each interpreter, even after another interpreter imports sys.
+from concurrent import interpreters
+
+monitoring_source = """
+import sys
+m = sys.monitoring
+disable, missing = m.DISABLE, m.MISSING
+assert disable is not missing
+assert sys.monitoring.DISABLE is disable
+assert sys.monitoring.MISSING is missing
+events = m.events.PY_START
+calls = []
+
+def target():
+    return 5
+
+def callback(code, offset):
+    assert code is target.__code__
+    assert m.DISABLE is disable and m.MISSING is missing
+    calls.append(offset)
+    return disable
+
+def caller():
+    return target()
+
+seen = []
+
+def on_call(code, offset, callee, arg):
+    if code is caller.__code__ and callee is target:
+        seen.append(arg is missing)
+
+m.use_tool_id(4, "sentinel")
+m.register_callback(4, m.events.CALL, on_call)
+m.set_local_events(4, caller.__code__, m.events.CALL)
+assert caller() == 5
+assert seen == [True], ("MISSING in CALL", seen)
+m.set_local_events(4, caller.__code__, 0)
+m.register_callback(4, events, callback)
+m.set_local_events(4, target.__code__, events)
+try:
+    assert target() == target() == 5
+    assert len(calls) == 1, ("before restart", calls, m.get_local_events(4, target.__code__))
+    m.restart_events()
+    assert target() == target() == 5
+    assert len(calls) == 2, ("after restart", calls, m.get_local_events(4, target.__code__))
+finally:
+    m.free_tool_id(4)
+"""
+exec(monitoring_source, {})
+for _ in range(2):
+    interp = interpreters.create()
+    try:
+        interp.exec(monitoring_source)
+    finally:
+        interp.close()
+exec(monitoring_source, {})

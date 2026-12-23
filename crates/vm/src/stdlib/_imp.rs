@@ -7,6 +7,8 @@ pub(crate) use _imp::module_def;
 
 pub(super) use crate::vm::resolve_frozen_alias;
 
+mod resources;
+
 #[cfg(feature = "threading")]
 #[pymodule(sub, name = "_imp")]
 mod lock {
@@ -180,25 +182,42 @@ fn find_frozen(name: &str, vm: &VirtualMachine) -> Result<FrozenModule, FrozenEr
         return Ok(frozen);
     }
 
-    // use_frozen(): override > 0 → true, override < 0 → false, 0 → default (true)
+    // use_frozen(): override > 0 → true, override < 0 → false, 0 → startup setting
     // When disabled, non-bootstrap modules are simply not found (same as look_up_frozen)
     let override_val = vm.state.override_frozen_modules.load();
-    if override_val < 0 {
+    if override_val < 0
+        || (override_val == 0
+            && vm.import_bootstrap_complete
+            && !vm.state.config.settings.use_frozen_modules)
+    {
         return Err(FrozenError::NotFound);
     }
 
     Ok(frozen)
 }
 
-#[pymodule(with(lock))]
+#[pymodule(with(lock, resources::resources))]
 mod _imp {
     use crate::{
-        PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBytesRef, PyCode, PyMemoryView, PyModule, PyStrRef, PyUtf8StrRef},
+        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult, VirtualMachine,
+        builtins::{
+            PyBytesRef, PyCode, PyDict, PyImportError, PyMemoryView, PyModule, PyStrRef,
+            PyUtf8StrRef,
+        },
         import, version,
     };
 
     use super::FrozenError;
+
+    // Private exact-dict relocation primitive for future import-cache ordering.
+    #[pyfunction]
+    fn _dict_move_to_end(
+        modules: PyRefExact<PyDict>,
+        key: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyObjectRef> {
+        modules.move_to_end(key, vm)
+    }
 
     #[pyattr]
     fn check_hash_based_pycs(vm: &VirtualMachine) -> PyStrRef {
@@ -214,27 +233,94 @@ mod _imp {
         Vec::new()
     }
 
+    // This hook is also used by eager imports that satisfy pending lazy targets.
     #[pyfunction]
-    fn is_builtin(name: PyUtf8StrRef, vm: &VirtualMachine) -> bool {
-        vm.state.module_defs.contains_key(name.as_str())
+    fn _set_lazy_attributes(
+        _modobj: PyObjectRef,
+        name: PyStrRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        crate::lazy_import::clear_submodule(&name, false, vm)?;
+        vm.state.lazy_imports.discard_module(name, vm)
     }
 
     #[pyfunction]
-    fn is_frozen(name: PyUtf8StrRef, vm: &VirtualMachine) -> bool {
-        super::find_frozen(name.as_str(), vm).is_ok()
+    fn is_builtin(name: PyStrRef, vm: &VirtualMachine) -> i32 {
+        match name.to_str() {
+            Some("sys" | "builtins") => -1,
+            Some(name) => i32::from(vm.state.module_defs.contains_key(name)),
+            None => 0,
+        }
+    }
+
+    #[pyfunction]
+    fn is_frozen(name: PyStrRef, vm: &VirtualMachine) -> bool {
+        name.to_str()
+            .is_some_and(|name| super::find_frozen(name, vm).is_ok())
     }
 
     #[pyfunction]
     fn create_builtin(spec: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        let sys_modules = vm.sys_module.get_attr("modules", vm).unwrap();
-        let name: PyUtf8StrRef = spec.get_attr("name", vm)?.try_into_value(vm)?;
+        let name_obj = spec.get_attr("name", vm)?;
+        let name: PyStrRef = name_obj.downcast().map_err(|obj| {
+            vm.new_type_error(format!(
+                "name must be string, not {:.200}",
+                obj.class().name()
+            ))
+        })?;
+        if name.is_empty() {
+            return Err(vm.new_value_error("name must not be empty"));
+        }
+        // Builtin module names use ASCII even when an unknown name is supplied.
+        if !name.as_bytes().is_ascii() {
+            vm.state
+                .codec_registry
+                .encode_text(name.clone(), "ascii", None, vm)?;
+        }
+        let name_str = name.as_utf8().expect("ASCII module name").as_str();
+        if name_str.contains('\0') {
+            return Err(vm.new_value_error("embedded null character"));
+        }
+        if !matches!(name_str, "sys" | "builtins") && !vm.state.module_defs.contains_key(name_str) {
+            let exc = vm.new_payload_exception::<PyImportError>(
+                vm.ctx.exceptions.module_not_found_error.to_owned(),
+                vec![
+                    vm.ctx
+                        .new_str(format!("{name_str} module not found"))
+                        .into(),
+                ]
+                .into(),
+            )?;
+            exc.as_object().set_attr("name", name.clone(), vm)?;
+            return Err(exc.upcast());
+        }
 
-        // Check sys.modules first
+        // CPython reloads core extensions from per-interpreter initialization
+        // snapshots, using the original registry even if sys.modules is rebound.
+        if let Some(snapshot) = match name_str {
+            "sys" => vm.state.sysdict_copy.get(),
+            "builtins" => vm.state.builtins_copy.get(),
+            _ => None,
+        } {
+            if !vm.state.is_main_interpreter()
+                && vm.state.feature_flags.check_multi_interp_extensions
+            {
+                return Err(vm.new_import_error(
+                    format!("module {name_str} does not support loading in subinterpreters"),
+                    name.clone(),
+                ));
+            }
+            let module = crate::import::add_module(vm, name_str)?;
+            module.dict().merge_dict(snapshot, true, vm)?;
+            return Ok(module.into());
+        }
+
+        let sys_modules = vm.sys_modules();
+        // Only registered builtins (or the two core modules) may use this cache.
         if let Ok(module) = sys_modules.get_item(&*name, vm) {
             return Ok(module);
         }
 
-        let name_str = name.as_str();
         if let Some(&def) = vm.state.module_defs.get(name_str) {
             // Phase 1: Create module (use create slot if provided, else default creation)
             let module = if let Some(create) = def.slots.create {
@@ -247,11 +333,11 @@ mod _imp {
 
             // Initialize module dict and methods
             // Corresponds to PyModule_FromDefAndSpec: md_def, _add_methods_to_object, PyModule_SetDocString
-            PyModule::__init_dict_from_def(vm, &module);
+            PyModule::__init_dict_from_def(vm, &module)?;
             module.__init_methods(vm)?;
 
             // Add to sys.modules BEFORE exec (critical for circular import handling)
-            sys_modules.set_item(name.as_pystr(), module.clone().into(), vm)?;
+            sys_modules.set_item(&*name, module.clone().into(), vm)?;
 
             // Phase 2: Call exec slot (can safely import other modules now)
             if let Some(exec) = def.slots.exec {
@@ -269,7 +355,8 @@ mod _imp {
         #[pyarg(positional)]
         spec: PyObjectRef,
         #[pyarg(positional, optional)]
-        _file: crate::function::OptionalArg<PyObjectRef>,
+        #[allow(dead_code)]
+        file: crate::function::OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
@@ -289,7 +376,7 @@ mod _imp {
             return Err(vm.new_value_error("embedded null character".to_owned()));
         }
 
-        let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+        let sys_modules = vm.sys_modules();
         if let Ok(module) = sys_modules.get_item(&*name, vm) {
             return Ok(module);
         }
@@ -337,12 +424,12 @@ mod _imp {
     }
 
     #[pyfunction]
-    fn exec_dynamic(_module: PyRef<PyModule>) -> i32 {
+    fn exec_dynamic(_imp: &Py<PyModule>, _mod: PyRef<PyModule>) -> i32 {
         0
     }
 
     #[pyfunction]
-    fn exec_builtin(_mod: PyRef<PyModule>) -> i32 {
+    fn exec_builtin(_imp: &Py<PyModule>, _mod: PyRef<PyModule>) -> i32 {
         // For multi-phase init modules, exec is already called in create_builtin
         0
     }
@@ -422,7 +509,7 @@ mod _imp {
     #[derive(FromArgs)]
     struct FindFrozenArgs {
         #[pyarg(positional)]
-        name: PyUtf8StrRef,
+        name: PyStrRef,
         #[pyarg(named, default)]
         withdata: bool,
     }
@@ -434,8 +521,9 @@ mod _imp {
         vm: &VirtualMachine,
     ) -> PyResult<Option<(Option<PyRef<PyMemoryView>>, bool, Option<PyStrRef>)>> {
         let FindFrozenArgs { name, withdata } = args;
-
-        let name_str = name.as_str();
+        let Some(name_str) = name.to_str() else {
+            return Ok(None);
+        };
         let info = match super::find_frozen(name_str, vm) {
             Ok(info) => info,
             Err(FrozenError::NotFound | FrozenError::Disabled | FrozenError::BadName) => {
@@ -488,7 +576,7 @@ fn update_code_filenames(
     new_name: &'static PyStrInterned,
 ) {
     let current = code.source_path();
-    if !core::ptr::eq(current, old_name) && current.as_str() != old_name.as_str() {
+    if !core::ptr::eq(current, old_name) && current.as_wtf8() != old_name.as_wtf8() {
         return;
     }
     code.set_source_path(new_name);

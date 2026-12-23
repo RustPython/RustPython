@@ -28,6 +28,34 @@ pub const MAX_WBITS: i32 = 15;
 pub const DEF_BUF_SIZE: usize = 16 * 1024;
 pub const DEF_MEM_LEVEL: u8 = 8;
 
+// CPython uses a large-file off_t except on Windows (always 32-bit) and
+// GNU/Hurd, where its configure script disables large-file support.
+#[cfg(windows)]
+pub type ChecksumLength = i32;
+#[cfg(not(any(windows, target_os = "hurd")))]
+pub type ChecksumLength = i64;
+#[cfg(target_os = "hurd")]
+pub type ChecksumLength = libc::off_t;
+
+#[must_use]
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: ChecksumLength) -> u32 {
+    z_checksum_to_u32(libz_rs_sys::adler32_combine64(
+        z_checksum_from_u32(adler1),
+        z_checksum_from_u32(adler2),
+        z_checksum_length(len2),
+    ))
+}
+
+// As in zlib, CRC combination requires a nonnegative length.
+#[must_use]
+pub fn crc32_combine(crc1: u32, crc2: u32, len2: ChecksumLength) -> u32 {
+    z_checksum_to_u32(libz_rs_sys::crc32_combine64(
+        z_checksum_from_u32(crc1),
+        z_checksum_from_u32(crc2),
+        z_checksum_length(len2),
+    ))
+}
+
 const USE_AFTER_FINISH_ERR: &str = "Error -2: inconsistent stream state";
 
 fn valid_level(level: i32) -> bool {
@@ -55,6 +83,34 @@ const fn z_size_to_u64(value: core::ffi::c_ulong) -> u64 {
     #[cfg(any(target_pointer_width = "32", windows))]
     {
         value as u64
+    }
+}
+
+const fn z_checksum_length(value: ChecksumLength) -> libz_rs_sys::z_off64_t {
+    #[cfg(any(
+        all(windows, not(target_env = "gnu")),
+        all(target_os = "hurd", target_pointer_width = "32")
+    ))]
+    {
+        value as i64
+    }
+    #[cfg(not(any(
+        all(windows, not(target_env = "gnu")),
+        all(target_os = "hurd", target_pointer_width = "32")
+    )))]
+    {
+        value
+    }
+}
+
+const fn z_checksum_from_u32(value: u32) -> core::ffi::c_ulong {
+    #[cfg(all(target_pointer_width = "64", not(windows)))]
+    {
+        value as u64
+    }
+    #[cfg(any(target_pointer_width = "32", windows))]
+    {
+        value
     }
 }
 
@@ -350,9 +406,6 @@ fn decompress_chunks(
     max_length: Option<usize>,
     calc_flush: impl Fn(bool) -> InflateFlush,
 ) -> Result<(Vec<u8>, bool), String> {
-    if data.is_empty() {
-        return Ok((Vec::new(), false));
-    }
     let max_length = max_length.unwrap_or(usize::MAX);
     let mut buf = Vec::new();
 
@@ -378,7 +431,9 @@ fn decompress_chunks(
             match res {
                 Ok(status) => {
                     let stream_end = status == Status::StreamEnd;
-                    if stream_end || data.is_empty() {
+                    // A full output buffer can leave output pending in inflate,
+                    // even with no input left: only a partial buffer ends it.
+                    if stream_end || (data.is_empty() && produced < additional) {
                         buf.shrink_to_fit();
                         return Ok((buf, stream_end));
                     } else if !chunk.is_empty() && consumed == 0 {
@@ -698,6 +753,9 @@ impl Decompressor {
 
     /// `Decompress.flush(length)`.
     pub fn flush(&mut self, length: usize) -> Result<Vec<u8>, String> {
+        if self.eof && self.decompress.is_none() {
+            return Ok(Vec::new());
+        }
         let data = core::mem::take(&mut self.unconsumed_tail);
         let (ret, stream_end) = self.decompress_inner(&data, length, None, true)?;
         self.eof |= stream_end;
@@ -1021,5 +1079,57 @@ mod tests {
         assert_eq!(d.flush(DEF_BUF_SIZE).unwrap(), b"");
         assert_eq!(d.unconsumed_tail(), b"");
         assert_eq!(d.unused_data(), b"NEXT");
+    }
+
+    /// Decode raw deflate of `b"x" * 1168` in 100-byte steps until all
+    /// input is consumed. Inflate then still holds the last 68 bytes.
+    fn drained_raw_deflate() -> (Decompressor, Vec<u8>) {
+        let mut co = Compressor::new(6, 8, -MAX_WBITS, 8, 0, None).unwrap();
+        let mut raw = co.compress(&[b'x'; 1168]).unwrap();
+        raw.extend(co.flush(Z_FINISH).unwrap());
+        let mut d = Decompressor::new(-MAX_WBITS, None).unwrap();
+        let mut out = d.decompress(&raw, Some(100)).unwrap();
+        while !d.unconsumed_tail().is_empty() {
+            let tail = d.unconsumed_tail().to_vec();
+            out.extend(d.decompress(&tail, Some(100)).unwrap());
+        }
+        assert_eq!(out.len(), 1100);
+        assert!(!d.eof());
+        (d, out)
+    }
+
+    #[test]
+    fn empty_input_returns_pending_output() {
+        let (mut d, mut out) = drained_raw_deflate();
+        out.extend(d.decompress(b"", Some(100)).unwrap());
+        assert_eq!(out, [b'x'; 1168]);
+        assert!(d.eof());
+    }
+
+    #[test]
+    fn flush_returns_pending_output() {
+        let (mut d, mut out) = drained_raw_deflate();
+        out.extend(d.flush(DEF_BUF_SIZE).unwrap());
+        assert_eq!(out, [b'x'; 1168]);
+        assert!(d.eof());
+    }
+
+    #[test]
+    fn small_bufsize_returns_pending_output() {
+        let data = [b'x'; 1168];
+        let raw = compress(&data, 6, -MAX_WBITS).unwrap();
+        for bufsize in [1, 100] {
+            assert_eq!(decompress(&raw, -MAX_WBITS, bufsize).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn empty_flush_does_not_finish_a_stream() {
+        let encoded = compress(b"later input", -1, MAX_WBITS).unwrap();
+        let mut d = Decompressor::new(MAX_WBITS, None).unwrap();
+        assert_eq!(d.flush(DEF_BUF_SIZE).unwrap(), b"");
+        assert!(!d.eof());
+        assert_eq!(d.decompress(&encoded, None).unwrap(), b"later input");
+        assert!(d.eof());
     }
 }

@@ -1,7 +1,7 @@
+use super::native_iter::{NativeIterKind, NativeSequenceIter};
 use super::{
-    PositionIterInternal, PyBytesRef, PyDict, PyList, PyTuple, PyTupleRef, PyType, PyTypeRef,
-    int::{PyInt, PyIntRef},
-    iter::{IterStatus, builtins_iter},
+    PyAnyDict, PyBytesRef, PyDict, PyList, PyTuple, PyTupleRef, PyType, PyTypeRef, int::PyInt,
+    iter::builtins_iter,
 };
 use crate::{
     AsObject, Context, Py, PyExact, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
@@ -11,23 +11,24 @@ use crate::{
     bytes_inner::{swapcase_ascii, title_ascii},
     cformat::cformat_string,
     class::{PyClassDef, PyClassImpl},
+    codecs::TextCodecArgs,
     common::{
         lock::LazyLock,
         str::{PyKindStr, StrData, StrKind},
     },
-    convert::{IntoPyException, ToPyException, ToPyObject, ToPyResult},
+    convert::{ToPyException, ToPyObject, ToPyResult},
     format::{format, format_map},
-    function::{ArgIterable, FuncArgs, OptionalArg, PyComparisonValue, PySsize},
-    intern::PyInterned,
-    object::{MaybeTraverse, Traverse, TraverseFn},
-    protocol::{
-        BufferFlags, PyBuffer, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods,
+    function::{
+        ArgIndex, ArgIterable, ArgNulFreeStr, FuncArgs, OptionalArg, PyComparisonValue, PySsize,
     },
-    sequence::SequenceExt,
+    intern::PyInterned,
+    object::{MaybeTraverse, TraverseFn},
+    protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
+    sequence::repeat_byte_slice,
     sliceable::{SequenceIndex, SliceableSequenceOp},
     types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        AsMapping, AsNumber, AsSequence, Comparable, Constructor, IterNext, Iterable,
+        PyComparisonOp, SelfIter,
     },
 };
 use alloc::{borrow::Cow, fmt};
@@ -39,11 +40,9 @@ use itertools::Itertools;
 use memchr::memchr;
 use num_traits::ToPrimitive;
 use rustpython_common::{
-    ascii,
     atomic::{self, PyAtomic, Radium},
-    format::{FormatSpec, FormatString, FromTemplate},
+    format::{FormatString, FromTemplate},
     hash,
-    lock::PyMutex,
     str::DeduceStrKind,
     wtf8::{CodePoint, Wtf8, Wtf8Buf, Wtf8Concat},
 };
@@ -53,6 +52,13 @@ use rustpython_unicode::{self as unicode, case};
 impl<'a> TryFromBorrowedObject<'a> for String {
     fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
         obj.try_value_with(|pystr: &Py<PyUtf8Str>| Ok(pystr.as_str().to_owned()), vm)
+    }
+}
+
+impl<'a> TryFromBorrowedObject<'a> for Wtf8Buf {
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
+        let pystr: &Py<PyStr> = TryFromBorrowedObject::try_from_borrowed_object(vm, obj)?;
+        Ok(pystr.as_wtf8().to_owned())
     }
 }
 
@@ -307,17 +313,17 @@ impl<'a> AsPyStr<'a> for &'a PyUtf8StrInterned {
     }
 }
 
-#[pyclass(module = false, name = "str_iterator", traverse = "manual")]
-#[derive(Debug)]
-pub(crate) struct PyStrIterator {
-    internal: PyMutex<(PositionIterInternal<PyStrRef>, usize)>,
+#[derive(Debug, Clone, Traverse)]
+struct StrIterState {
+    string: PyStrRef,
+    #[pytraverse(skip)]
+    byte_offset: usize,
 }
 
-unsafe impl Traverse for PyStrIterator {
-    fn traverse(&self, tracer: &mut TraverseFn<'_>) {
-        // No need to worry about deadlock, for inner is a PyStr and can't make ref cycle
-        self.internal.lock().0.traverse(tracer);
-    }
+#[pyclass(module = false, name = "str_iterator", traverse)]
+#[derive(Debug)]
+pub(crate) struct PyStrIterator {
+    internal: NativeSequenceIter<StrIterState>,
 }
 
 impl PyPayload for PyStrIterator {
@@ -330,24 +336,27 @@ impl PyPayload for PyStrIterator {
 impl Py<PyStrIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().0.length_hint(|obj| obj.char_len())
+        self.internal.length_hint(|state| state.string.char_len())
     }
 
     #[pymethod]
     fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let mut internal = self.internal.lock();
-        internal.1 = usize::MAX;
-        internal
-            .0
-            .set_state(&object, |obj, pos| pos.min(obj.char_len()), vm)
+        self.internal.set_state(
+            &object,
+            |state| {
+                state.byte_offset = usize::MAX;
+                state.string.char_len()
+            },
+            vm,
+        )
     }
 
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let func = builtins_iter(vm)?;
-        Ok(self.internal.lock().0.reduce(
+        Ok(self.internal.reduce(
             func,
-            |x| x.clone().into(),
+            |state| state.string.into(),
             |vm| vm.ctx.empty_str.to_owned().into(),
             vm,
         ))
@@ -358,31 +367,76 @@ impl SelfIter for PyStrIterator {}
 
 impl IterNext for PyStrIterator {
     fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        let mut internal = zelf.internal.lock();
-
-        if let IterStatus::Active(s) = &internal.0.status {
-            let value = s.as_wtf8();
-
-            if internal.1 == usize::MAX {
-                if let Some((offset, ch)) = value.code_point_indices().nth(internal.0.position) {
-                    internal.0.position += 1;
-                    internal.1 = offset + ch.len_wtf8();
-                    return Ok(PyIterReturn::Return(ch.to_pyobject(vm)));
-                }
-            } else if let Some(value) = value.get(internal.1..)
-                && let Some(ch) = value.code_points().next()
-            {
-                internal.0.position += 1;
-                internal.1 += ch.len_wtf8();
-                return Ok(PyIterReturn::Return(ch.to_pyobject(vm)));
+        let ch = zelf.internal.next(|state, index| {
+            let value = state.string.as_wtf8();
+            if state.byte_offset == usize::MAX {
+                value.code_point_indices().nth(index).map(|(start, ch)| {
+                    state.byte_offset = start + ch.len_wtf8();
+                    ch
+                })
+            } else {
+                value
+                    .get(state.byte_offset..)?
+                    .code_points()
+                    .next()
+                    .inspect(|ch| {
+                        state.byte_offset += ch.len_wtf8();
+                    })
             }
-            let released = internal.0.exhaust();
-            // The string is released after the lock. A `__del__` that iterates
-            // again would otherwise reach for a lock this call still holds.
-            drop(internal);
-            drop(released);
-        }
-        Ok(PyIterReturn::StopIteration(None))
+        });
+        Ok(PyIterReturn::from_result(
+            ch.map(|ch| ch.to_pyobject(vm)).ok_or(None),
+        ))
+    }
+}
+
+#[pyclass(module = false, name = "str_ascii_iterator", traverse)]
+#[derive(Debug)]
+pub(crate) struct PyStrAsciiIterator {
+    internal: NativeSequenceIter<PyStrRef>,
+}
+
+impl PyPayload for PyStrAsciiIterator {
+    fn class(ctx: &Context) -> &'static Py<PyType> {
+        ctx.types.str_ascii_iterator_type
+    }
+}
+
+#[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
+impl Py<PyStrAsciiIterator> {
+    #[pymethod]
+    fn __length_hint__(&self) -> usize {
+        self.internal.length_hint(|string| string.byte_len())
+    }
+
+    #[pymethod]
+    fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        self.internal
+            .set_state(&object, |string| string.byte_len(), vm)
+    }
+
+    #[pymethod]
+    fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        let func = builtins_iter(vm)?;
+        Ok(self.internal.reduce(
+            func,
+            |string| string.into(),
+            |vm| vm.ctx.empty_str.to_owned().into(),
+            vm,
+        ))
+    }
+}
+
+impl SelfIter for PyStrAsciiIterator {}
+
+impl IterNext for PyStrAsciiIterator {
+    fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+        let byte = zelf
+            .internal
+            .next(|string, index| string.as_bytes().get(index).copied());
+        Ok(PyIterReturn::from_result(
+            byte.map(|byte| vm.ctx.latin1_char(byte).into()).ok_or(None),
+        ))
     }
 }
 
@@ -391,15 +445,20 @@ pub struct StrArgs {
     #[pyarg(any, optional)]
     object: OptionalArg<PyObjectRef>,
     #[pyarg(any, optional)]
-    encoding: OptionalArg<PyUtf8StrRef>,
+    encoding: OptionalArg<ArgNulFreeStr>,
     #[pyarg(any, optional)]
-    errors: OptionalArg<PyUtf8StrRef>,
+    errors: OptionalArg<ArgNulFreeStr>,
 }
 
 impl Constructor for PyStr {
     type Args = StrArgs;
 
     fn slot_new(cls: PyTypeRef, func_args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        // Preserve the keyword-free str_vectorcall arity diagnostic.
+        if func_args.kwargs.is_empty() && func_args.args.len() > 3 {
+            return Err(vm.new_arity_type_error(Self::NAME, 0..=3, func_args.args.len()));
+        }
+
         // Optimization: return exact str as-is (only when no encoding/errors provided)
         if cls.is(vm.ctx.types.str_type)
             && func_args.args.len() == 1
@@ -434,34 +493,11 @@ impl Constructor for PyStr {
         match args.object {
             OptionalArg::Present(input) => {
                 let encoding = args.encoding.into_option();
-                let errors = args.errors.into_option();
+                let errors = args.errors.into_option().map(ArgNulFreeStr::into_utf8_ref);
                 // CPython parity: presence of `encoding` OR `errors` triggers
                 // decode mode. When `errors` is given alone, the encoding
                 // defaults to UTF-8.
                 if encoding.is_some() || errors.is_some() {
-                    // CPython rejects str / non-bytes-like input early with
-                    // specific TypeError wording (unicode_new_impl).
-                    if input.fast_isinstance(vm.ctx.types.str_type) {
-                        return Err(vm.new_type_error("decoding str is not supported"));
-                    }
-                    let input = if input.fast_isinstance(vm.ctx.types.bytes_type)
-                        || input.fast_isinstance(vm.ctx.types.bytearray_type)
-                    {
-                        input
-                    } else {
-                        // PyUnicode_FromEncodedObject: whatever an exporter
-                        // complains about, the argument is simply not bytes-like.
-                        let buffer = PyBuffer::from_object(vm, &input, BufferFlags::SIMPLE)
-                            .map_err(|_| {
-                                vm.new_type_error(format!(
-                                    "decoding to str: need a bytes-like object, {} found",
-                                    input.class().name()
-                                ))
-                            })?;
-                        vm.ctx
-                            .new_bytes(buffer.contiguous_or_collect(<[u8]>::to_vec))
-                            .into()
-                    };
                     let enc_str = encoding.as_ref().map_or("utf-8", |e| e.as_str());
                     let s = vm
                         .state
@@ -607,9 +643,7 @@ impl PyStr {
             // This only works for `str` itself, not its subclasses.
             return Ok(zelf);
         }
-        zelf.as_wtf8()
-            .as_bytes()
-            .mul(vm, value)
+        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm)
             .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
     }
 
@@ -709,7 +743,12 @@ impl PyStr {
 
     #[cold]
     fn _compute_hash(&self, _vm: &VirtualMachine) -> hash::PyHash {
-        let hash_val = crate::vm::hash_secret().hash_bytes(self.as_bytes());
+        let secret = crate::vm::hash_secret();
+        let hash_val = if self.kind().is_ascii() {
+            secret.hash_bytes(self.as_bytes())
+        } else {
+            secret.hash_wtf8(self.as_wtf8())
+        };
         debug_assert_ne!(hash_val, hash::SENTINEL);
         // spell-checker:ignore cmpxchg
         // like with char_len, we don't need a cmpxchg loop, since it'll always be the same value
@@ -791,9 +830,18 @@ impl PyStr {
             })
         }
         let sep = zelf.as_wtf8();
-        let mut len = sep.len().saturating_mul(items.len().saturating_sub(1));
+        let mut len = 0usize;
+        let overflow = || vm.new_overflow_error("join() result is too long for a Python string");
         for (i, obj) in items.iter().enumerate() {
-            len = len.saturating_add(item_str(i, obj, vm)?.as_wtf8().len());
+            len = len
+                .checked_add(item_str(i, obj, vm)?.as_wtf8().len())
+                .ok_or_else(overflow)?;
+            if i > 0 {
+                len = len.checked_add(sep.len()).ok_or_else(overflow)?;
+            }
+            if isize::try_from(len).is_err() {
+                return Err(overflow());
+            }
         }
         if let [only] = items {
             let only = item_str(0, only, vm)?;
@@ -801,7 +849,10 @@ impl PyStr {
                 return Ok(only.to_owned());
             }
         }
-        let mut joined = Wtf8Buf::with_capacity(len);
+        let mut joined = Wtf8Buf::new();
+        joined
+            .try_reserve_exact(len)
+            .map_err(|_| vm.new_memory_error(""))?;
         for (i, obj) in items.iter().enumerate() {
             if i > 0 {
                 joined.push_wtf8(sep);
@@ -862,19 +913,38 @@ impl PyStr {
 }
 
 #[pyclass(
-    flags(BASETYPE, _MATCH_SELF),
-    with(
-        AsMapping,
-        AsNumber,
-        AsSequence,
-        Representable,
-        Hashable,
-        Comparable,
-        Iterable,
-        Constructor
-    )
+    flags(BASETYPE, _MATCH_SELF, UNICODE_SUBCLASS),
+    with(AsMapping, AsNumber, AsSequence, Comparable, Iterable, Constructor)
 )]
 impl Py<PyStr> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(zelf.hash(vm))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyStr::repr_str(zelf, vm)?))
+    }
+
+    // `part` is a slice of this string. A full-length slice needs no copy,
+    // except when the operation must return a base str for a subclass.
+    fn result_from_slice(&self, part: &Wtf8, vm: &VirtualMachine) -> PyStrRef {
+        if part.len() == self.byte_len() {
+            PyStr::result_unchanged(self.to_owned(), vm)
+        } else {
+            vm.ctx.new_str(part)
+        }
+    }
+
     #[pymethod]
     #[inline(always)]
     pub fn isascii(&self) -> bool {
@@ -890,8 +960,8 @@ impl Py<PyStr> {
     fn lower(&self) -> PyStr {
         match self.as_str_kind() {
             PyKindStr::Ascii(s) => s.to_ascii_lowercase().into(),
-            PyKindStr::Utf8(s) => s.to_lowercase().into(),
-            PyKindStr::Wtf8(w) => w.to_lowercase().into(),
+            PyKindStr::Utf8(s) => case::lowercase_str(s).into(),
+            PyKindStr::Wtf8(w) => case::lowercase_wtf8(w).into(),
         }
     }
 
@@ -913,8 +983,8 @@ impl Py<PyStr> {
     fn upper(&self) -> PyStr {
         match self.as_str_kind() {
             PyKindStr::Ascii(s) => s.to_ascii_uppercase().into(),
-            PyKindStr::Utf8(s) => s.to_uppercase().into(),
-            PyKindStr::Wtf8(w) => w.to_uppercase().into(),
+            PyKindStr::Utf8(s) => case::uppercase_str(s).into(),
+            PyKindStr::Wtf8(w) => case::uppercase_wtf8(w).into(),
         }
     }
 
@@ -1068,18 +1138,15 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn endswith(&self, options: anystr::StartsEndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
-        let (affix, substr) = match options.prepare(self.as_wtf8(), self.len(), |s, r| {
-            &s[self.data.char_range_to_bytes(r)]
-        }) {
-            Some(x) => x,
-            None => return Ok(false),
-        };
-        substr.py_starts_ends_with(
-            &affix,
+    fn endswith(&self, options: anystr::EndsWithArgs, vm: &VirtualMachine) -> PyResult<bool> {
+        options.inner.matches(
+            self.len(),
             "endswith",
             "str",
-            |s, x: &Self| s.ends_with(x.as_wtf8()),
+            |affix: &Self, range| {
+                self.char_range_bytes(range.unwrap_or_else(|| 0..self.len()))
+                    .is_some_and(|(_, text)| text.ends_with(affix.as_wtf8()))
+            },
             vm,
         )
     }
@@ -1090,33 +1157,32 @@ impl Py<PyStr> {
         options: anystr::StartsEndsWithArgs,
         vm: &VirtualMachine,
     ) -> PyResult<bool> {
-        let (affix, substr) = match options.prepare(self.as_wtf8(), self.len(), |s, r| {
-            &s[self.data.char_range_to_bytes(r)]
-        }) {
-            Some(x) => x,
-            None => return Ok(false),
-        };
-        substr.py_starts_ends_with(
-            &affix,
+        options.matches(
+            self.len(),
             "startswith",
             "str",
-            |s, x: &Self| s.starts_with(x.as_wtf8()),
+            |affix: &Self, range| {
+                self.char_range_bytes(range.unwrap_or_else(|| 0..self.len()))
+                    .is_some_and(|(_, text)| text.starts_with(affix.as_wtf8()))
+            },
             vm,
         )
     }
 
     #[pymethod]
-    fn removeprefix(&self, prefix: PyStrRef) -> Wtf8Buf {
-        self.as_wtf8()
-            .py_removeprefix(prefix.as_wtf8(), prefix.byte_len(), |s, p| s.starts_with(p))
-            .to_owned()
+    fn removeprefix(&self, prefix: PyStrRef, vm: &VirtualMachine) -> PyStrRef {
+        let part = self
+            .as_wtf8()
+            .py_removeprefix(prefix.as_wtf8(), prefix.byte_len(), |s, p| s.starts_with(p));
+        self.result_from_slice(part, vm)
     }
 
     #[pymethod]
-    fn removesuffix(&self, suffix: PyStrRef) -> Wtf8Buf {
-        self.as_wtf8()
-            .py_removesuffix(suffix.as_wtf8(), suffix.byte_len(), |s, p| s.ends_with(p))
-            .to_owned()
+    fn removesuffix(&self, suffix: PyStrRef, vm: &VirtualMachine) -> PyStrRef {
+        let part = self
+            .as_wtf8()
+            .py_removesuffix(suffix.as_wtf8(), suffix.byte_len(), |s, p| s.ends_with(p));
+        self.result_from_slice(part, vm)
     }
 
     #[pymethod]
@@ -1166,13 +1232,31 @@ impl Py<PyStr> {
                 zelf.as_object().str(vm)
             };
         }
-        let zelf = zelf.try_into_utf8(vm)?;
-        let s = FormatSpec::parse(format_spec.as_str())
-            .and_then(|format_spec| {
-                format_spec.format_string(&CharLenStr(zelf.as_str(), zelf.char_len()))
-            })
-            .map_err(|err| err.into_pyexception(vm))?;
-        Ok(vm.ctx.new_str(s))
+        let spec = format_spec.as_str();
+        let length = zelf.char_len();
+        let (kept, left, right, fill) =
+            crate::format::parse_format_spec(zelf.as_object(), spec, vm)?
+                .string_layout(length)
+                .map_err(|err| crate::format::format_spec_error(err, zelf.as_object(), spec, vm))?;
+        // The Unicode writer returns the original object when there is
+        // neither truncation nor padding, including for a str subclass.
+        if length != 0 && kept == length && left == 0 && right == 0 {
+            return Ok(zelf);
+        }
+
+        let end = zelf.char_index_to_byte(kept);
+        let capacity = (left + right)
+            .checked_mul(fill.len_wtf8())
+            .and_then(|padding| padding.checked_add(end))
+            .ok_or_else(|| vm.no_memory_error())?;
+        let mut result = Wtf8Buf::new();
+        result
+            .try_reserve_exact(capacity)
+            .map_err(|_| vm.no_memory_error())?;
+        result.extend(core::iter::repeat_n(fill, left));
+        result.push_wtf8(&zelf.as_wtf8()[..end]);
+        result.extend(core::iter::repeat_n(fill, right));
+        Ok(vm.ctx.new_str(result))
     }
 
     #[pymethod]
@@ -1204,28 +1288,53 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn replace(zelf: PyRef<PyStr>, args: ReplaceArgs, vm: &VirtualMachine) -> PyRef<PyStr> {
+    fn replace(
+        zelf: PyRef<PyStr>,
+        args: ReplaceArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<PyStr>> {
         let ReplaceArgs { old, new, count } = args;
         if count == 0 || old.byte_len() > zelf.byte_len() || old.as_wtf8() == new.as_wtf8() {
-            return PyStr::result_unchanged(zelf, vm);
+            return Ok(PyStr::result_unchanged(zelf, vm));
         }
 
         let s = zelf.as_wtf8();
-        let replaced = if count < 0 {
-            s.replace(old.as_wtf8(), new.as_wtf8())
+        let limit = if count < 0 {
+            usize::MAX
         } else {
-            let s_is_empty = s.is_empty();
-            let old_is_empty = old.is_empty();
-
-            if s_is_empty && !old_is_empty {
-                s.to_owned()
-            } else if s_is_empty && old_is_empty {
-                new.as_wtf8().to_owned()
-            } else {
-                s.replacen(old.as_wtf8(), new.as_wtf8(), count as usize)
-            }
+            count as usize
         };
-        vm.ctx.new_str(replaced)
+        let capacity = if new.byte_len() > old.byte_len() {
+            let matches = if old.is_empty() {
+                (zelf.char_len() + 1).min(limit)
+            } else {
+                s.find_iter(old.as_wtf8()).take(limit).count()
+            };
+            anystr::checked_replace_len(s.len(), old.byte_len(), new.byte_len(), matches)
+                .ok_or_else(|| vm.new_overflow_error("replace string is too long"))?
+        } else {
+            s.len()
+        };
+        let replaced = if old.is_empty() {
+            s.replacen(old.as_wtf8(), new.as_wtf8(), limit)
+        } else {
+            let mut matches = s.find_iter(old.as_wtf8()).take(limit);
+            let Some(first) = matches.next() else {
+                drop(matches);
+                return Ok(PyStr::result_unchanged(zelf, vm));
+            };
+            let mut result = Vec::with_capacity(capacity);
+            let mut last = 0;
+            for start in core::iter::once(first).chain(matches) {
+                result.extend_from_slice(&s.as_bytes()[last..start]);
+                result.extend_from_slice(new.as_bytes());
+                last = start + old.byte_len();
+            }
+            result.extend_from_slice(&s.as_bytes()[last..]);
+            // SAFETY: A nonempty WTF-8 needle matches only at code point boundaries.
+            unsafe { Wtf8Buf::from_bytes_unchecked(result) }
+        };
+        Ok(vm.ctx.new_str(replaced))
     }
 
     #[pymethod]
@@ -1280,7 +1389,7 @@ impl Py<PyStr> {
                 | '\u{2029}' => ch.len_wtf8(),
                 _ => continue,
             };
-            let range = if args.keepends {
+            let range = if args.keepends.into_bool() {
                 last_i..i + end_len
             } else {
                 last_i..i
@@ -1308,7 +1417,7 @@ impl Py<PyStr> {
         // and which has its own wording for what it cannot iterate.
         let iterable = ArgIterable::<PyObjectRef>::try_from_object(vm, iterable)
             .map_err(|_| vm.new_type_error("can only join an iterable"))?;
-        let items = iterable.iter_sized(vm)?.collect::<PyResult<Vec<_>>>()?;
+        let items = iterable.collect_sized(vm)?;
         PyStr::join_items(&zelf, &items, vm)
     }
 
@@ -1336,40 +1445,41 @@ impl Py<PyStr> {
 
     #[pymethod]
     pub fn partition(&self, sep: PyStrRef, vm: &VirtualMachine) -> PyResult {
-        let (front, has_mid, back) = self.as_wtf8().py_partition(
-            sep.as_wtf8(),
-            || self.as_wtf8().splitn(2, sep.as_wtf8()),
-            vm,
-        )?;
-        let partition = (
-            self.new_substr(front),
-            if has_mid {
-                sep
-            } else {
-                vm.ctx.new_str(ascii!(""))
-            },
-            self.new_substr(back),
-        );
-        Ok(partition.to_pyobject(vm))
+        self.partition_inner(sep, false, vm)
     }
 
     #[pymethod]
     pub fn rpartition(&self, sep: PyStrRef, vm: &VirtualMachine) -> PyResult {
-        let (back, has_mid, front) = self.as_wtf8().py_partition(
-            sep.as_wtf8(),
-            || self.as_wtf8().rsplitn(2, sep.as_wtf8()),
-            vm,
-        )?;
-        Ok((
-            self.new_substr(front),
-            if has_mid {
-                sep
+        self.partition_inner(sep, true, vm)
+    }
+
+    fn partition_inner(&self, sep: PyStrRef, reverse: bool, vm: &VirtualMachine) -> PyResult {
+        if sep.is_empty() {
+            return Err(vm.new_value_error("empty separator"));
+        }
+        let text = self.as_wtf8();
+        let index = if reverse {
+            text.rfind(sep.as_wtf8())
+        } else {
+            text.find(sep.as_wtf8())
+        };
+        let parts = if let Some(index) = index {
+            (
+                vm.ctx.new_str(&text[..index]),
+                sep.clone(),
+                vm.ctx.new_str(&text[index + sep.byte_len()..]),
+            )
+        } else {
+            let empty = vm.ctx.empty_str.to_owned();
+            // partition preserves the original object, including a subclass,
+            // when there is no separator.
+            if reverse {
+                (empty.clone(), empty, self.to_owned())
             } else {
-                vm.ctx.empty_str.to_owned()
-            },
-            self.new_substr(back),
-        )
-            .to_pyobject(vm))
+                (self.to_owned(), empty.clone(), empty)
+            }
+        };
+        Ok(parts.to_pyobject(vm))
     }
 
     #[pymethod]
@@ -1381,13 +1491,13 @@ impl Py<PyStr> {
         let mut cased = false;
         let mut previous_is_cased = false;
         for c in self.as_wtf8().code_points().map(CodePoint::to_char_lossy) {
-            if c.is_uppercase() || case::is_titlecase(c) {
+            if case::is_uppercase(c) || case::is_titlecase(c) {
                 if previous_is_cased {
                     return false;
                 }
                 previous_is_cased = true;
                 cased = true;
-            } else if c.is_lowercase() {
+            } else if case::is_lowercase(c) {
                 if !previous_is_cased {
                     return false;
                 }
@@ -1443,8 +1553,19 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn expandtabs(&self, args: anystr::ExpandTabsArgs) -> Wtf8Buf {
-        rustpython_common::str::expandtabs(self.as_wtf8(), args.tabsize())
+    fn expandtabs(&self, args: anystr::ExpandTabsArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        let capacity = anystr::checked_expandtabs_len(
+            self.byte_len(),
+            self.as_wtf8().code_points().map(|ch| ch.to_u32()),
+            args.tabsize(),
+        )
+        .ok_or_else(|| vm.new_overflow_error("new string is too long"))?;
+        let mut result = Wtf8Buf::new();
+        result
+            .try_reserve_exact(capacity)
+            .map_err(|_| vm.new_memory_error(""))?;
+        rustpython_common::str::expandtabs_into(self.as_wtf8(), args.tabsize(), &mut result);
+        Ok(result)
     }
 
     #[pymethod]
@@ -1498,20 +1619,20 @@ impl Py<PyStr> {
 
     #[pystaticmethod]
     fn maketrans(
-        dict_or_str: PyObjectRef,
-        to_str: OptionalArg<PyStrRef>,
-        none_str: OptionalArg<PyStrRef>,
+        x: PyObjectRef,
+        y: OptionalArg<PyStrRef>,
+        z: OptionalArg<PyStrRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
         let new_dict = vm.ctx.new_dict();
-        if let OptionalArg::Present(to_str) = to_str {
-            match dict_or_str.downcast::<PyStr>() {
+        if let OptionalArg::Present(y) = y {
+            match x.downcast::<PyStr>() {
                 Ok(from_str) => {
-                    if to_str.len() == from_str.len() {
+                    if y.len() == from_str.len() {
                         for (c1, c2) in from_str
                             .as_wtf8()
                             .code_points()
-                            .zip(to_str.as_wtf8().code_points())
+                            .zip(y.as_wtf8().code_points())
                         {
                             new_dict.set_item(
                                 &*vm.new_pyobj(c1.to_u32()),
@@ -1519,8 +1640,8 @@ impl Py<PyStr> {
                                 vm,
                             )?;
                         }
-                        if let OptionalArg::Present(none_str) = none_str {
-                            for c in none_str.as_wtf8().code_points() {
+                        if let OptionalArg::Present(z) = z {
+                            for c in z.as_wtf8().code_points() {
                                 new_dict.set_item(&*vm.new_pyobj(c.to_u32()), vm.ctx.none(), vm)?;
                             }
                         }
@@ -1536,17 +1657,14 @@ impl Py<PyStr> {
                 )),
             }
         } else {
-            // dict_str must be a dict
-            match dict_or_str.downcast::<PyDict>() {
-                Ok(dict) => {
+            // The single-argument form accepts exact dict and frozendict objects.
+            match PyAnyDict::from_object(&x).filter(|_| {
+                x.class().is(vm.ctx.types.dict_type) || x.class().is(vm.ctx.types.frozendict_type)
+            }) {
+                Some(dict) => {
                     for (key, val) in dict {
-                        // FIXME: ints are key-compatible
-                        if let Some(num) = key.downcast_ref::<PyInt>() {
-                            new_dict.set_item(
-                                &*num.as_bigint().to_i32().to_pyobject(vm),
-                                val,
-                                vm,
-                            )?;
+                        if key.downcast_ref::<PyInt>().is_some() {
+                            new_dict.set_item(&*key, val, vm)?;
                         } else if let Some(string) = key.downcast_ref::<PyStr>() {
                             if string.len() == 1 {
                                 let num_value =
@@ -1565,7 +1683,7 @@ impl Py<PyStr> {
                     }
                     Ok(new_dict.to_pyobject(vm))
                 }
-                _ => Err(vm.new_value_error(
+                _ => Err(vm.new_type_error(
                     "if you give only one argument to maketrans it must be a dict",
                 )),
             }
@@ -1573,8 +1691,13 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn encode(zelf: PyRef<PyStr>, args: EncodeArgs, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
-        encode_string(zelf, args.encoding.as_deref(), args.errors, vm)
+    fn encode(
+        zelf: PyRef<PyStr>,
+        args: TextCodecArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytesRef> {
+        let (encoding, errors) = args.into_parts();
+        encode_string(zelf, encoding.as_deref(), errors, vm)
     }
 
     #[pymethod]
@@ -1628,31 +1751,10 @@ impl PyRef<PyStr> {
     }
 }
 
-struct CharLenStr<'a>(&'a str, usize);
-impl core::ops::Deref for CharLenStr<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-impl crate::common::format::CharLen for CharLenStr<'_> {
-    fn char_len(&self) -> usize {
-        self.1
-    }
-}
-
-impl Representable for PyStr {
+impl PyStr {
     #[inline]
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         zelf.repr(vm)
-    }
-}
-
-impl Hashable for PyStr {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(zelf.hash(vm))
     }
 }
 
@@ -1678,8 +1780,21 @@ impl Comparable for PyStr {
 
 impl Iterable for PyStr {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
+        if zelf.class().is(vm.ctx.types.str_type) && zelf.isascii() {
+            return Ok(PyStrAsciiIterator {
+                internal: NativeSequenceIter::new(zelf, NativeIterKind::Sequence, 0),
+            }
+            .into_pyobject(vm));
+        }
         Ok(PyStrIterator {
-            internal: PyMutex::new((PositionIterInternal::new(zelf, 0), 0)),
+            internal: NativeSequenceIter::new(
+                StrIterState {
+                    string: zelf,
+                    byte_offset: 0,
+                },
+                NativeIterKind::Sequence,
+                0,
+            ),
         }
         .into_pyobject(vm))
     }
@@ -1737,16 +1852,6 @@ impl AsSequence for PyStr {
         });
         &AS_SEQUENCE
     }
-}
-
-#[derive(FromArgs)]
-struct EncodeArgs {
-    // None is filled in as utf-8 when encoding.
-    #[pyarg(any, optional, py_default = "'utf-8'")]
-    encoding: Option<PyUtf8StrRef>,
-    // None is filled in as strict when encoding.
-    #[pyarg(any, optional, py_default = "'strict'")]
-    errors: Option<PyUtf8StrRef>,
 }
 
 #[derive(FromArgs)]
@@ -1867,18 +1972,23 @@ impl ToPyObject for AsciiChar {
 type SplitArgs = anystr::SplitArgs<PyStrRef>;
 
 #[derive(FromArgs)]
+#[from_args(text_signature = "(sub[, start[, end]], /)")]
 pub(crate) struct FindArgs {
     #[pyarg(positional)]
     sub: PyStrRef,
     #[pyarg(positional, default)]
-    start: Option<PyIntRef>,
+    start: Option<ArgIndex>,
     #[pyarg(positional, default)]
-    end: Option<PyIntRef>,
+    end: Option<ArgIndex>,
 }
 
 impl FindArgs {
     fn get_value(self, len: usize) -> (PyStrRef, core::ops::Range<usize>) {
-        let range = adjust_indices(self.start.as_deref(), self.end.as_deref(), len);
+        let range = adjust_indices(
+            self.start.as_ref().map(AsRef::as_ref),
+            self.end.as_ref().map(AsRef::as_ref),
+            len,
+        );
         (self.sub, range)
     }
 }
@@ -1912,10 +2022,11 @@ pub(crate) fn init(ctx: &'static Context) {
     ctx.types
         .str_type
         .slots
-        .vectorcall
+        .constructor_vectorcall
         .store(Some(vectorcall_str));
 
     PyStrIterator::extend_class(ctx, ctx.types.str_iterator_type);
+    PyStrAsciiIterator::extend_class(ctx, ctx.types.str_ascii_iterator_type);
 }
 
 impl PyStr {
@@ -2771,7 +2882,11 @@ mod tests {
                 .unwrap();
             table.set_item("b", vm.ctx.none(), vm).unwrap();
             table
-                .set_item("c", vm.ctx.new_str(ascii!("xda")).into(), vm)
+                .set_item(
+                    "c",
+                    vm.ctx.new_str(rustpython_common::ascii!("xda")).into(),
+                    vm,
+                )
                 .unwrap();
             let translated = Py::<PyStr>::maketrans(
                 table.into(),

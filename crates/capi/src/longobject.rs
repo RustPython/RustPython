@@ -3,7 +3,7 @@ use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use bitflags::bitflags;
 use core::ffi::{CStr, c_char, c_double, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
-use malachite_bigint::{BigInt, BigUint, Sign};
+use rustpython_bigint::{BigInt, BigUint, Sign};
 use rustpython_vm::builtins::{PyInt, try_bigint_to_f64, try_f64_to_bigint};
 use rustpython_vm::common::int::bytes_to_int;
 use rustpython_vm::protocol::handle_bytes_to_int_err;
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn PyLongWriter_Create(
     ndigits: isize,
     digits: *mut *mut c_void,
 ) -> *mut PyLongWriter {
-    with_vm::<PyResult<*mut c_void>, _>(|vm| {
+    with_vm(|vm| {
         unsafe {
             *digits = core::ptr::null_mut();
         }
@@ -577,9 +577,8 @@ pub unsafe extern "C" fn PyLongWriter_Create(
             *digits = writer.digits.as_mut_ptr().cast();
         }
 
-        Ok(Box::into_raw(writer).cast())
+        Ok(Box::into_raw(writer))
     })
-    .cast()
 }
 
 #[unsafe(no_mangle)]

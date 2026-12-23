@@ -3,14 +3,16 @@ pub(crate) use _operator::module_def;
 #[pymodule]
 mod _operator {
     use crate::{
-        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyInt, PyIntRef, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef, PyUtf8StrRef},
-        class::PyClassDef,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+        builtins::{PyIntRef, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef},
         common::wtf8::{Wtf8, Wtf8Buf},
-        function::{ArgBytesLike, ArgumentError, Either, FromArgs, FuncArgs, Param},
+        function::{
+            ArgBytesLike, ArgIndex, ArgumentError, Either, FromArgs, FuncArgs, OptionalArg, Param,
+            PosArgs,
+        },
         protocol::PyIter,
         recursion::ReprGuard,
-        types::{Callable, Constructor, PyComparisonOp, Representable},
+        types::{Callable, Constructor, PyComparisonOp},
     };
     use constant_time_eq::constant_time_eq;
 
@@ -158,17 +160,21 @@ mod _operator {
 
     // Sequence based operators
 
+    // A dict subclass has `__getitem__` but is a mapping, not a sequence.
+    fn check_concat_receiver(a: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+        if a.fast_isinstance(vm.ctx.types.dict_type) {
+            return Err(vm.new_type_error(format!(
+                "'{}' object can't be concatenated",
+                a.class().slot_name()
+            )));
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     fn concat(a: PyObjectRef, b: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // Best attempt at checking that a is sequence-like.
-        if !a.class().has_attr(identifier!(vm, __getitem__))
-            || a.fast_isinstance(vm.ctx.types.dict_type)
-        {
-            return Err(
-                vm.new_type_error(format!("{} object can't be concatenated", a.class().name()))
-            );
-        }
-        vm._add(&a, &b)
+        check_concat_receiver(&a, vm)?;
+        a.sequence_unchecked().concat(&b, vm)
     }
 
     #[pyfunction]
@@ -181,7 +187,7 @@ mod _operator {
         let mut count: usize = 0;
         for element in a.iter::<PyObjectRef>(vm)? {
             let element = element?;
-            if element.is(&b) || vm.bool_eq(&b, &element)? {
+            if element.is(&b) || vm.bool_eq(&element, &b)? {
                 count += 1;
             }
         }
@@ -202,7 +208,7 @@ mod _operator {
     fn index_of(a: PyIter, b: PyObjectRef, vm: &VirtualMachine) -> PyResult<usize> {
         for (index, element) in a.iter::<PyObjectRef>(vm)?.enumerate() {
             let element = element?;
-            if element.is(&b) || vm.bool_eq(&b, &element)? {
+            if element.is(&b) || vm.bool_eq(&element, &b)? {
                 return Ok(index);
             }
         }
@@ -223,25 +229,20 @@ mod _operator {
     struct LengthHintArgs {
         #[pyarg(positional)]
         obj: PyObjectRef,
-        // The value is checked as an exact int.
-        #[pyarg(positional, default = 0)]
-        default: PyObjectRef,
+        #[pyarg(positional, optional, py_default = "0")]
+        default: OptionalArg<ArgIndex>,
     }
 
     #[pyfunction]
-    fn length_hint(args: LengthHintArgs, vm: &VirtualMachine) -> PyResult<usize> {
+    fn length_hint(args: LengthHintArgs, vm: &VirtualMachine) -> PyResult<isize> {
         let LengthHintArgs { obj, default } = args;
-        if !default.fast_isinstance(vm.ctx.types.int_type) {
-            return Err(vm.new_type_error(format!(
-                "'{}' object cannot be interpreted as an integer",
-                default.class().name()
-            )));
-        }
-        let default: usize = default
-            .downcast_ref::<PyInt>()
-            .unwrap()
-            .try_to_primitive(vm)?;
-        obj.length_hint(default, vm)
+        let default = match default {
+            OptionalArg::Present(index) => index.as_ref().as_ssize_t(vm)?,
+            OptionalArg::Missing => 0,
+        };
+        Ok(vm
+            .length_hint_opt(obj)?
+            .map_or(default, |hint| hint as isize))
     }
 
     // Inplace Operators
@@ -258,16 +259,8 @@ mod _operator {
 
     #[pyfunction]
     fn iconcat(a: PyObjectRef, b: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // Best attempt at checking that a is sequence-like.
-        if !a.class().has_attr(identifier!(vm, __getitem__))
-            || a.fast_isinstance(vm.ctx.types.dict_type)
-        {
-            return Err(vm.new_type_error(format!(
-                "'{}' object can't be concatenated",
-                a.class().name()
-            )));
-        }
-        vm._iadd(&a, &b)
+        check_concat_receiver(&a, vm)?;
+        a.sequence_unchecked().inplace_concat(&b, vm)
     }
 
     #[pyfunction]
@@ -351,59 +344,109 @@ mod _operator {
     }
 
     #[pyattr]
-    #[pyclass(name = "attrgetter", module = "operator")]
+    #[pyclass(name = "attrgetter", module = "operator", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyAttrGetter {
-        attrs: Vec<PyStrRef>,
+        attrs: Vec<Vec<PyStrRef>>,
     }
 
     impl PyAttrGetter {
+        // Split at construction, as CPython does. Dotted str subclasses become
+        // exact strings; names without a dot keep the original string object.
+        fn prepare_attr(attr: PyStrRef, vm: &VirtualMachine) -> Vec<PyStrRef> {
+            if !attr.as_bytes().contains(&b'.') {
+                return vec![attr];
+            }
+            attr.as_bytes()
+                .split(|&b| b == b'.')
+                .map(|part| {
+                    let part = Wtf8::from_bytes(part).expect("originally valid WTF-8");
+                    vm.ctx.new_str(part)
+                })
+                .collect()
+        }
+
+        fn attr_name(parts: &[PyStrRef], vm: &VirtualMachine) -> PyStrRef {
+            if parts.len() == 1 {
+                return parts[0].clone();
+            }
+            let mut name = Wtf8Buf::new();
+            for (index, part) in parts.iter().enumerate() {
+                if index != 0 {
+                    name.push_char('.');
+                }
+                name.push_wtf8(part.as_wtf8());
+            }
+            vm.ctx.new_str(name)
+        }
+
         // Go through dotted parts of string and call getattr on whatever is returned.
         fn get_single_attr(
-            obj: PyObjectRef,
-            attr: &Py<PyStr>,
+            mut obj: PyObjectRef,
+            parts: &[PyStrRef],
             vm: &VirtualMachine,
         ) -> PyResult<PyObjectRef> {
-            let attr_str = attr.as_bytes();
-            let parts = attr_str.split(|&b| b == b'.').collect::<Vec<_>>();
-            if parts.len() == 1 {
-                return obj.get_attr(attr, vm);
-            }
-            let mut obj = obj;
             for part in parts {
-                let part = Wtf8::from_bytes(part).expect("originally valid WTF-8");
-                obj = obj.get_attr(&vm.ctx.new_str(part), vm)?;
+                obj = obj.get_attr(part, vm)?;
             }
             Ok(obj)
         }
     }
 
-    #[pyclass(with(Callable, Constructor, Representable))]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyAttrGetter> {
-        #[pygetset]
-        fn __text_signature__(&self) -> &'static str {
-            "(obj, /)"
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyAttrGetter>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyAttrGetter::repr_wtf8(zelf, vm)?))
         }
 
         #[pymethod]
         fn __reduce__(zelf: PyRef<PyAttrGetter>, vm: &VirtualMachine) -> (PyTypeRef, PyTupleRef) {
-            let attrs = vm
-                .ctx
-                .new_tuple(zelf.attrs.iter().map(|v| v.clone().into()).collect());
+            let attrs = vm.ctx.new_tuple(
+                zelf.attrs
+                    .iter()
+                    .map(|parts| PyAttrGetter::attr_name(parts, vm).into())
+                    .collect(),
+            );
             (zelf.class().to_owned(), attrs)
         }
     }
 
-    struct AttrGetterArgs(FuncArgs);
+    // These constructors reject keywords before checking arity or converting
+    // values. Keep that ordering while sharing the positional binder.
+    fn getter_args(
+        args: &mut FuncArgs,
+        name: &str,
+        vm: &VirtualMachine,
+    ) -> Result<Vec<PyObjectRef>, ArgumentError> {
+        if !args.kwargs.is_empty() {
+            return Err(vm
+                .new_type_error(format!("{name}() takes no keyword arguments"))
+                .into());
+        }
+        if args.args.is_empty() {
+            return Err(vm.new_arity_type_error(name, 1..=1, 0).into());
+        }
+        Ok(PosArgs::<PyObjectRef>::from_args(vm, args)?.into_vec())
+    }
+
+    struct AttrGetterArgs(Vec<PyObjectRef>);
 
     impl FromArgs for AttrGetterArgs {
+        // CPython reports "expected 1 argument" even though this is variadic.
+        const BINDING_PARAMS: Option<&'static [Param]> = None;
+
         const PARAMS: Option<&'static [Param]> = Some(&[
             Param::positional_only("attr"),
             Param::var_positional("attrs"),
         ]);
 
-        fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            Ok(Self(core::mem::take(args)))
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            getter_args(args, "attrgetter", vm).map(Self)
         }
     }
 
@@ -411,30 +454,27 @@ mod _operator {
         type Args = AttrGetterArgs;
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            let args = args.0;
-            let n_attr = args.args.len();
-            // Check we get no keyword and at least one positional.
-            if !args.kwargs.is_empty() {
-                return Err(vm.new_type_error("attrgetter() takes no keyword arguments"));
-            }
-            if n_attr == 0 {
-                return Err(vm.new_arity_type_error(Self::NAME, 1..=1, 0));
-            }
-            let mut attrs = Vec::with_capacity(n_attr);
-            for o in args.args {
-                if let Ok(r) = o.try_into_value(vm) {
-                    attrs.push(r);
-                } else {
-                    return Err(vm.new_type_error("attribute name must be a string"));
-                }
+            let mut attrs = Vec::with_capacity(args.0.len());
+            for obj in args.0 {
+                let attr = obj
+                    .downcast::<PyStr>()
+                    .map_err(|_| vm.new_type_error("attribute name must be a string"))?;
+                attrs.push(Self::prepare_attr(attr, vm));
             }
             Ok(Self { attrs })
         }
     }
 
+    #[derive(FromArgs)]
+    struct GetterCallArgs {
+        #[pyarg(positional)]
+        obj: PyObjectRef,
+    }
+
     impl Callable for PyAttrGetter {
-        type Args = PyObjectRef;
-        fn call(zelf: &Py<Self>, obj: Self::Args, vm: &VirtualMachine) -> PyResult {
+        type Args = GetterCallArgs;
+        fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
+            let obj = args.obj;
             // Handle case where we only have one attribute.
             if zelf.attrs.len() == 1 {
                 return Self::get_single_attr(obj, &zelf.attrs[0], vm);
@@ -448,7 +488,7 @@ mod _operator {
         }
     }
 
-    impl Representable for PyAttrGetter {
+    impl PyAttrGetter {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.attrgetter(");
@@ -459,7 +499,7 @@ mod _operator {
                         result.push_str(", ");
                     }
                     first = false;
-                    result.push_wtf8(part.as_object().repr(vm)?.as_wtf8());
+                    result.push_wtf8(Self::attr_name(part, vm).as_object().repr(vm)?.as_wtf8());
                 }
             } else {
                 result.push_str("...");
@@ -470,17 +510,21 @@ mod _operator {
     }
 
     #[pyattr]
-    #[pyclass(name = "itemgetter", module = "operator")]
+    #[pyclass(name = "itemgetter", module = "operator", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItemGetter {
         items: Vec<PyObjectRef>,
     }
 
-    #[pyclass(with(Callable, Constructor, Representable))]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyItemGetter> {
-        #[pygetset]
-        fn __text_signature__(&self) -> &'static str {
-            "(obj, /)"
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyItemGetter>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyItemGetter::repr_wtf8(zelf, vm)?))
         }
 
         #[pymethod]
@@ -489,38 +533,34 @@ mod _operator {
             vm.new_pyobj((zelf.class().to_owned(), items))
         }
     }
-    struct ItemGetterArgs(FuncArgs);
+    struct ItemGetterArgs(Vec<PyObjectRef>);
 
     impl FromArgs for ItemGetterArgs {
+        // CPython reports "expected 1 argument" even though this is variadic.
+        const BINDING_PARAMS: Option<&'static [Param]> = None;
+
         const PARAMS: Option<&'static [Param]> = Some(&[
             Param::positional_only("item"),
             Param::var_positional("items"),
         ]);
 
-        fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            Ok(Self(core::mem::take(args)))
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            getter_args(args, "itemgetter", vm).map(Self)
         }
     }
 
     impl Constructor for PyItemGetter {
         type Args = ItemGetterArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            let args = args.0;
-            // Check we get no keyword and at least one positional.
-            if !args.kwargs.is_empty() {
-                return Err(vm.new_type_error("itemgetter() takes no keyword arguments"));
-            }
-            if args.args.is_empty() {
-                return Err(vm.new_arity_type_error(Self::NAME, 1..=1, 0));
-            }
-            Ok(Self { items: args.args })
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self { items: args.0 })
         }
     }
 
     impl Callable for PyItemGetter {
-        type Args = PyObjectRef;
-        fn call(zelf: &Py<Self>, obj: Self::Args, vm: &VirtualMachine) -> PyResult {
+        type Args = GetterCallArgs;
+        fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
+            let obj = args.obj;
             // Handle case where we only have one attribute.
             if zelf.items.len() == 1 {
                 return obj.get_item(&*zelf.items[0], vm);
@@ -534,7 +574,7 @@ mod _operator {
         }
     }
 
-    impl Representable for PyItemGetter {
+    impl PyItemGetter {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.itemgetter(");
@@ -556,18 +596,22 @@ mod _operator {
     }
 
     #[pyattr]
-    #[pyclass(name = "methodcaller", module = "operator")]
+    #[pyclass(name = "methodcaller", module = "operator", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyMethodCaller {
-        name: PyUtf8StrRef,
+        name: PyStrRef,
         args: FuncArgs,
     }
 
-    #[pyclass(with(Callable, Constructor, Representable))]
+    #[pyclass(with(Callable, Constructor), instance_text_signature)]
     impl Py<PyMethodCaller> {
-        #[pygetset]
-        fn __text_signature__(&self) -> &'static str {
-            "(obj, /)"
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyMethodCaller>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyMethodCaller::repr_wtf8(zelf, vm)?))
         }
 
         #[pymethod]
@@ -591,45 +635,58 @@ mod _operator {
         }
     }
 
-    struct MethodCallerArgs(FuncArgs);
+    struct MethodCallerArgs {
+        name: PyStrRef,
+        args: FuncArgs,
+    }
 
     impl FromArgs for MethodCallerArgs {
+        // CPython names the missing method name in a bespoke constructor error.
+        const BINDING_PARAMS: Option<&'static [Param]> = None;
+
         const PARAMS: Option<&'static [Param]> = Some(&[
             Param::positional_only("name"),
             Param::var_positional("args"),
             Param::var_keyword("kwargs"),
         ]);
 
-        fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            Ok(Self(core::mem::take(args)))
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            let name = OptionalArg::<PyObjectRef>::from_args(vm, args)?
+                .into_option()
+                .ok_or_else(|| {
+                    vm.new_type_error("methodcaller needs at least one argument, the method name")
+                })?
+                .downcast::<PyStr>()
+                .map_err(|_| vm.new_type_error("method name must be a string"))?;
+            Ok(Self {
+                name,
+                args: FuncArgs::from_args(vm, args)?,
+            })
         }
     }
 
     impl Constructor for PyMethodCaller {
         type Args = MethodCallerArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            let mut args = args.0;
-            let name = args.take_positional().ok_or_else(|| {
-                vm.new_type_error("methodcaller needs at least one argument, the method name")
-            })?;
-            let name = name
-                .try_into_value(vm)
-                .map_err(|_| vm.new_type_error("method name must be a string"))?;
-            Ok(Self { name, args })
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                name: args.name,
+                args: args.args,
+            })
         }
     }
 
     impl Callable for PyMethodCaller {
-        type Args = PyObjectRef;
+        type Args = GetterCallArgs;
 
         #[inline]
-        fn call(zelf: &Py<Self>, obj: Self::Args, vm: &VirtualMachine) -> PyResult {
-            vm.call_method(&obj, zelf.name.as_str(), zelf.args.clone())
+        fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
+            let obj = args.obj;
+            obj.get_attr(&zelf.name, vm)?.call(zelf.args.clone(), vm)
         }
     }
 
-    impl Representable for PyMethodCaller {
+    impl PyMethodCaller {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("operator.methodcaller(");

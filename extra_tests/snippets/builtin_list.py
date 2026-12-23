@@ -271,6 +271,27 @@ for size in [1, 2, 3, 4, 5, 8, 10, 100, 1000]:
     assert sorted(lst, key=lambda x: -x) == lst
     assert sorted(lst, key=lambda x: -x, reverse=True) == orig
 
+
+class Truthy:
+    def __bool__(self):
+        return True
+
+
+assert sorted([1, 2, 3], reverse=Truthy()) == [3, 2, 1]
+assert sorted([1, 2, 3], reverse=[]) == [1, 2, 3]
+lst = [1, 2, 3]
+lst.sort(reverse=Truthy())
+assert lst == [3, 2, 1]
+
+
+class RaisingBool:
+    def __bool__(self):
+        raise ZeroDivisionError
+
+
+assert_raises(ZeroDivisionError, sorted, [1, 2, 3], reverse=RaisingBool())
+assert_raises(TypeError, sorted, None, reverse=RaisingBool())
+
 assert sorted([(1, 2, 3), (0, 3, 6)]) == [(0, 3, 6), (1, 2, 3)]
 assert sorted([(1, 2, 3), (0, 3, 6)], key=lambda x: x[0]) == [(0, 3, 6), (1, 2, 3)]
 assert sorted([(1, 2, 3), (0, 3, 6)], key=lambda x: x[1]) == [(1, 2, 3), (0, 3, 6)]
@@ -496,7 +517,7 @@ assert x == z
 assert x == zz
 
 
-# A huge length hint is a MemoryError, not an aborted process
+# A representable huge length hint reaches allocation; a wider one overflows.
 class HugeLen:
     def __len__(self):
         return 2**62
@@ -508,7 +529,7 @@ class HugeLen:
 
 
 slice_target = [3, 1, 2]
-with assert_raises(MemoryError):
+with assert_raises(MemoryError if sys.maxsize >= 2**62 else OverflowError):
     slice_target[1::-1] = HugeLen()
 
 
@@ -1388,3 +1409,22 @@ def test_slice_replacement_lifetime():
 
 
 test_slice_replacement_lifetime()
+
+
+def test_subscript_typeerror_message():
+    def message(index):
+        try:
+            [0, 1, 2][index]
+        except TypeError as err:
+            return str(err)
+        raise AssertionError("TypeError was not raised")
+
+    assert message("x") == "list indices must be integers or slices, not str"
+
+    Long = type("A" * 250, (), {})
+    assert message(Long()) == "list indices must be integers or slices, not {}".format(
+        "A" * 200
+    )
+
+
+test_subscript_typeerror_message()

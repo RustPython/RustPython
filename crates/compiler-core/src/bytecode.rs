@@ -11,13 +11,13 @@ use bitflags::bitflags;
 use core::{
     cell::UnsafeCell,
     hash, mem,
-    ops::{Deref, DerefMut, Index, IndexMut},
+    ops::{Deref, Index, IndexMut},
     sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering},
 };
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_complex::Complex64;
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 pub use crate::bytecode::{
@@ -27,9 +27,9 @@ pub use crate::bytecode::{
     },
     oparg::{
         BinaryOperator, BuildSliceArgCount, CommonConstant, ComparisonOperator, ConvertValueOparg,
-        IntrinsicFunction1, IntrinsicFunction2, Invert, Label, LoadAttr, LoadSuperAttr,
-        MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState, OpArgType,
-        RaiseKind, SpecialMethod, UnpackExArgs,
+        ImportName, IntrinsicFunction1, IntrinsicFunction2, Invert, Label, LoadAttr, LoadGlobal,
+        LoadSuperAttr, MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState,
+        OpArgType, RaiseKind, SpecialMethod, UnpackExArgs,
     },
 };
 
@@ -286,12 +286,16 @@ impl PyCodeLocationInfoKind {
 pub trait Constant: Sized + Clone {
     type Name: AsRef<str>;
 
+    /// Storage of a code object's constants (`co_consts`).
+    type Tuple: Clone + Deref<Target = [Self]> + FromIterator<Self>;
+
     /// Transforms the given Constant to a BorrowedConstant
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self>;
 }
 
 impl Constant for ConstantData {
     type Name = String;
+    type Tuple = Box<[Self]>;
 
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         match self {
@@ -373,19 +377,23 @@ impl ConstantBag for BasicBag {
 }
 
 #[derive(Clone)]
-pub struct Constants<C: Constant>(Box<[C]>);
+pub struct Constants<C: Constant>(C::Tuple);
+
+impl<C: Constant> Constants<C> {
+    pub const fn new(tuple: C::Tuple) -> Self {
+        Self(tuple)
+    }
+
+    pub const fn as_tuple(&self) -> &C::Tuple {
+        &self.0
+    }
+}
 
 impl<C: Constant> Deref for Constants<C> {
     type Target = [C];
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl<C: Constant> DerefMut for Constants<C> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 
@@ -397,15 +405,63 @@ impl<C: Constant> Index<oparg::ConstIdx> for Constants<C> {
     }
 }
 
-impl<C: Constant> IndexMut<oparg::ConstIdx> for Constants<C> {
-    fn index_mut(&mut self, consti: oparg::ConstIdx) -> &mut Self::Output {
-        &mut self.0[consti.as_usize()]
-    }
-}
-
 impl<C: Constant> FromIterator<C> for Constants<C> {
     fn from_iter<T: IntoIterator<Item = C>>(iter: T) -> Self {
         Self(iter.into_iter().collect())
+    }
+}
+
+/// Names referenced by a code object (`co_names`), indexed by [`oparg::NameIdx`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Names<N>(Box<[N]>);
+
+impl<N> Names<N> {
+    #[must_use]
+    pub const fn as_slice(&self) -> &[N] {
+        &self.0
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, N> {
+        self.0.iter()
+    }
+}
+
+impl<N> Index<oparg::NameIdx> for Names<N> {
+    type Output = N;
+
+    fn index(&self, namei: oparg::NameIdx) -> &Self::Output {
+        &self.0[namei.as_usize()]
+    }
+}
+
+impl<N> From<Box<[N]>> for Names<N> {
+    fn from(names: Box<[N]>) -> Self {
+        Self(names)
+    }
+}
+
+impl<N> FromIterator<N> for Names<N> {
+    fn from_iter<T: IntoIterator<Item = N>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a, N> IntoIterator for &'a Names<N> {
+    type Item = &'a N;
+    type IntoIter = core::slice::Iter<'a, N>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -479,7 +535,7 @@ pub struct CodeObject<C: Constant = ConstantData> {
     /// Qualified name of the object (like CPython's co_qualname)
     pub qualname: C::Name,
     pub constants: Constants<C>,
-    pub names: Box<[C::Name]>,
+    pub names: Names<C::Name>,
     pub varnames: Box<[C::Name]>,
     pub cellvars: Box<[C::Name]>,
     pub freevars: Box<[C::Name]>,
@@ -734,6 +790,27 @@ impl Deref for CodeUnits {
 }
 
 impl CodeUnits {
+    /// `fixup_getiter` applied to every `GET_ITER` by `_PyCode_Quicken`.
+    ///
+    /// The compiler can't know if `types.coroutine()` will be called, so a
+    /// yield-from `GET_ITER` is resolved when the code object is created.
+    pub fn fixup_get_iter(&mut self, flags: CodeFlags) {
+        let mode = if flags.intersects(CodeFlags::COROUTINE | CodeFlags::ITERABLE_COROUTINE) {
+            oparg::GET_ITER_YIELD_FROM_NO_CHECK
+        } else {
+            oparg::GET_ITER_YIELD_FROM_CORO_CHECK
+        };
+        let mut i = 0;
+        let units = self.units.get_mut();
+        while i < units.len() {
+            let unit = &mut units[i];
+            if matches!(unit.op, Instruction::GetIter { .. }) && u8::from(unit.arg) != 0 {
+                unit.arg = (mode as u8).into();
+            }
+            i += 1 + unit.op.cache_entries();
+        }
+    }
+
     /// Disable adaptive specialization by setting all counters to unreachable.
     /// Used for CPython-compiled bytecode where specialization may not be safe.
     pub fn disable_specialization(&self) {
@@ -937,24 +1014,44 @@ impl CodeUnits {
     /// (marshal) and `co_code`. Specialized opcodes are mapped back to their
     /// base variants via `deoptimize()` and all CACHE entries are zeroed.
     pub fn original_bytes(&self) -> Vec<u8> {
-        let len = self.len();
-        let mut out = Vec::with_capacity(len * 2);
-        let mut i = 0;
-        while i < len {
-            let op = self.read_op(i).deoptimize();
-            let arg = self.read_arg(i);
-            let caches = op.cache_entries();
-            out.push(u8::from(op));
-            out.push(u8::from(arg));
+        self.original_bytes_with(|_, op| op)
+    }
+
+    /// [`Self::original_bytes`], with `resolve` first replacing the opcode at
+    /// an index, e.g. an instrumentation placeholder by its original opcode.
+    pub fn original_bytes_with(
+        &self,
+        resolve: impl Fn(usize, Instruction) -> Instruction,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len() * 2);
+        for unit in self.original_instructions_with(resolve) {
+            out.push(u8::from(unit.op));
+            out.push(u8::from(unit.arg));
             // Zero-fill all CACHE entries (counter + cached data)
-            for _ in 0..caches {
-                i += 1;
+            for _ in 0..unit.op.cache_entries() {
                 out.push(0); // op = Cache = 0
                 out.push(0); // arg = 0
             }
-            i += 1;
         }
         out
+    }
+
+    /// Iterate over deoptimized instructions, skipping inline cache data.
+    /// `resolve` restores instrumentation placeholders before resolving base opcodes.
+    pub fn original_instructions_with(
+        &self,
+        resolve: impl Fn(usize, Instruction) -> Instruction,
+    ) -> impl Iterator<Item = CodeUnit> {
+        let mut i = 0;
+        core::iter::from_fn(move || {
+            if i >= self.len() {
+                return None;
+            }
+            let op = resolve(i, self.read_op(i)).deoptimize();
+            let unit = CodeUnit::new(op, self.read_arg(i));
+            i += 1 + op.cache_entries();
+            Some(unit)
+        })
     }
 
     /// Initialize adaptive warmup counters for all cacheable instructions.
@@ -1321,7 +1418,11 @@ impl<C: Constant> CodeObject<C> {
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: map_names(self.names),
+            names: self
+                .names
+                .iter()
+                .map(|x| bag.make_name(x.as_ref()))
+                .collect(),
             varnames: map_names(self.varnames),
             cellvars: map_names(self.cellvars),
             freevars: map_names(self.freevars),
@@ -1353,7 +1454,11 @@ impl<C: Constant> CodeObject<C> {
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: map_names(&self.names),
+            names: self
+                .names
+                .iter()
+                .map(|x| bag.make_name(x.as_ref()))
+                .collect(),
             varnames: map_names(&self.varnames),
             cellvars: map_names(&self.cellvars),
             freevars: map_names(&self.freevars),
@@ -1381,7 +1486,7 @@ pub trait InstrDisplayContext {
 
     fn get_constant(&self, consti: oparg::ConstIdx) -> &Self::Constant;
 
-    fn get_name(&self, i: usize) -> &str;
+    fn get_name(&self, namei: oparg::NameIdx) -> &str;
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str;
 
@@ -1396,8 +1501,8 @@ impl<C: Constant> InstrDisplayContext for CodeObject<C> {
         &self.constants[consti]
     }
 
-    fn get_name(&self, i: usize) -> &str {
-        self.names[i].as_ref()
+    fn get_name(&self, namei: oparg::NameIdx) -> &str {
+        self.names[namei].as_ref()
     }
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str {

@@ -2,8 +2,8 @@
 mod jit;
 
 use super::{
-    PyAsyncGen, PyCode, PyCoroutine, PyDictRef, PyGenerator, PyList, PyModule, PyStr, PyStrRef,
-    PyTuple, PyTupleRef, PyType, object,
+    PyAnyDict, PyAsyncGen, PyCode, PyCoroutine, PyDict, PyDictRef, PyGenerator, PyModule, PyStr,
+    PyStrRef, PyTuple, PyTupleRef, PyType, object,
 };
 use crate::common::hash::PyHash;
 use crate::common::lock::PyMutex;
@@ -17,10 +17,7 @@ use crate::{
     frame::{FrameObject, FrameObjectRef},
     function::{Either, FuncArgs, OptionalArg, PyComparisonValue, PySetterValue},
     scope::Scope,
-    types::{
-        Callable, Comparable, Constructor, GetAttr, GetDescriptor, Hashable, PyComparisonOp,
-        Representable,
-    },
+    types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, PyComparisonOp},
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
@@ -66,7 +63,7 @@ fn format_missing_args(
 pub struct PyFunction {
     pub(crate) code: PyAtomicRef<PyCode>,
     #[pymember(name = "__globals__")]
-    pub(crate) globals: PyDictRef,
+    pub(crate) globals: PyRef<PyAnyDict>,
     #[pymember(name = "__builtins__")]
     pub(crate) builtins: PyObjectRef,
     #[pymember(name = "__closure__")]
@@ -98,7 +95,9 @@ fn next_func_version() -> u32 {
 
 unsafe impl Traverse for PyFunction {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+        self.code.traverse(tracer_fn);
         self.globals.traverse(tracer_fn);
+        self.builtins.traverse(tracer_fn);
         if let Some(closure) = self.closure.as_ref() {
             // Visit the closure tuple itself as an edge, not its cells: the
             // tuple is a tracked object that can join a reference cycle, and
@@ -179,15 +178,17 @@ impl PyFunction {
     #[inline]
     pub(crate) fn new(
         code: PyRef<PyCode>,
-        globals: PyDictRef,
+        globals: PyRef<PyAnyDict>,
         vm: &VirtualMachine,
     ) -> PyResult<Self> {
-        let name = PyMutex::new(code.obj_name.to_owned());
-        let module = vm.unwrap_or_none(globals.get_item_opt(identifier!(vm, __name__), vm)?);
-        let builtins = globals.get_item("__builtins__", vm).unwrap_or_else(|_| {
-            // If not in globals, inherit from current execution context
-            crate::frame::current_builtins().unwrap_or_else(|| vm.builtins.dict().into())
-        });
+        let name = PyMutex::new(code.co_name.clone());
+        let module = vm.unwrap_or_none(globals.inner_getitem_opt(identifier!(vm, __name__), vm)?);
+        let builtins = globals
+            .inner_getitem_opt(identifier!(vm, __builtins__), vm)?
+            .unwrap_or_else(|| {
+                // If not in globals, inherit from current execution context.
+                crate::frame::current_builtins().unwrap_or_else(|| vm.builtins.dict().into())
+            });
         // If builtins is a module, use its __dict__ instead
         let builtins = if let Some(module) = builtins.downcast_ref::<PyModule>() {
             module.dict().into()
@@ -200,12 +201,13 @@ impl PyFunction {
             code.code
                 .constants
                 .first()
+                .filter(|c| c.as_object().downcast_ref::<PyStr>().is_some())
                 .map_or_else(|| vm.ctx.none(), |c| c.as_object().to_owned())
         } else {
             vm.ctx.none()
         };
 
-        let qualname = vm.ctx.new_str(code.qualname.as_str());
+        let qualname = code.co_qualname();
         let func = Self {
             code: PyAtomicRef::from(code),
             globals,
@@ -621,7 +623,7 @@ impl Py<PyFunction> {
             } else if let Some(locals) = locals {
                 Some(locals)
             } else {
-                Some(ArgMapping::from_dict_exact(self.globals.clone()))
+                Some(ArgMapping::from_anydict_exact(self.globals.clone()))
             };
             let use_datastack = !is_gen && !is_coro && !is_async_gen;
             let frame = FrameObject::new_ref(
@@ -635,6 +637,7 @@ impl Py<PyFunction> {
             );
             self.fill_locals_from_args(&frame, func_args, vm)?;
             if is_gen || is_coro || is_async_gen {
+                vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
                 return Ok(self.make_generator_or_coro(frame, vm));
             }
             // Tracing active: use heap frame with full trace support.
@@ -654,7 +657,7 @@ impl Py<PyFunction> {
         } else if let Some(locals) = locals {
             crate::frame::FrameLocals::with_locals(locals)
         } else {
-            crate::frame::FrameLocals::with_locals(crate::function::ArgMapping::from_dict_exact(
+            crate::frame::FrameLocals::with_locals(crate::function::ArgMapping::from_anydict_exact(
                 self.globals.clone(),
             ))
         };
@@ -805,7 +808,7 @@ impl Py<PyFunction> {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             None
         } else {
-            Some(ArgMapping::from_dict_exact(self.globals.clone()))
+            Some(ArgMapping::from_anydict_exact(self.globals.clone()))
         };
 
         let frame = FrameObject::new_ref(
@@ -842,7 +845,7 @@ impl Py<PyFunction> {
         &self,
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
-    ) -> PyObjectRef {
+    ) -> PyResult {
         let code: PyRef<PyCode> = (*self.code).to_owned();
 
         debug_assert_eq!(args.len(), code.arg_count as usize);
@@ -862,7 +865,7 @@ impl Py<PyFunction> {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             None
         } else {
-            Some(ArgMapping::from_dict_exact(self.globals.clone()))
+            Some(ArgMapping::from_anydict_exact(self.globals.clone()))
         };
 
         // Heap-backed: the frame outlives the call that made it.
@@ -884,7 +887,8 @@ impl Py<PyFunction> {
             }
         }
 
-        self.make_generator_or_coro(frame, vm)
+        vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+        Ok(self.make_generator_or_coro(frame, vm))
     }
 
     pub(crate) fn invoke_prepared_exact_args(
@@ -897,7 +901,7 @@ impl Py<PyFunction> {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             crate::frame::FrameLocals::lazy()
         } else {
-            crate::frame::FrameLocals::with_locals(ArgMapping::from_dict_exact(
+            crate::frame::FrameLocals::with_locals(ArgMapping::from_anydict_exact(
                 self.globals.clone(),
             ))
         };
@@ -944,7 +948,7 @@ impl Py<PyFunction> {
         // specialization classification, but calling one produces a
         // generator/coroutine object instead of running the frame.
         if self.is_generator_like() {
-            return Ok(self.make_generator_exact_args(args.into_iter(), vm));
+            return self.make_generator_exact_args(args.into_iter(), vm);
         }
         self.invoke_prepared_exact_args(args.into_iter(), vm)
     }
@@ -966,7 +970,7 @@ impl Py<PyFunction> {
         // specialization classification, but calling one produces a
         // generator/coroutine object instead of running the frame.
         if self.is_generator_like() {
-            return Ok(self.make_generator_exact_args(taken, vm));
+            return self.make_generator_exact_args(taken, vm);
         }
         self.invoke_prepared_exact_args(taken, vm)
     }
@@ -995,26 +999,57 @@ impl PyPayload for PyFunction {
 }
 
 #[pyclass(
-    with(GetDescriptor, Callable, Representable, Constructor),
+    with(GetDescriptor, Callable, Constructor),
     flags(HAS_DICT, HAS_WEAKREF, METHOD_DESCRIPTOR)
 )]
 impl Py<PyFunction> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyFunction>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyFunction::repr_wtf8(zelf, vm)))
+    }
+
     #[pygetset]
-    fn __code__(&self) -> PyRef<PyCode> {
-        (*self.code).to_owned()
+    fn __code__(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyCode>> {
+        vm.audit("object.__getattr__", || (self.to_owned(), "__code__"))?;
+        Ok((*self.code).to_owned())
     }
 
     #[pygetset(setter)]
-    fn set___code__(&self, code: PyRef<PyCode>, vm: &VirtualMachine) -> PyResult<()> {
+    fn set___code__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let code = value
+            .into_option()
+            .and_then(|value| value.downcast::<PyCode>().ok())
+            .ok_or_else(|| vm.new_type_error("__code__ must be set to a code object"))?;
+        vm.audit("object.__setattr__", || {
+            (self.to_owned(), "__code__", code.clone())
+        })?;
         let n_free = code.freevars.len();
         let n_closure = self.closure.as_ref().map_or(0, |c| c.as_slice().len());
         if n_closure != n_free {
-            return Err(vm.new_value_error(format!(
-                "{}() requires a code object with {} free vars, not {}",
-                self.qualname.lock(),
-                n_closure,
-                n_free,
+            let name = self.__name__();
+            return Err(vm.new_value_error(wtf8_concat!(
+                name.as_wtf8(),
+                format!("() requires a code object with {n_closure} free vars, not {n_free}"),
             )));
+        }
+        let mask = bytecode::CodeFlags::GENERATOR
+            | bytecode::CodeFlags::COROUTINE
+            | bytecode::CodeFlags::ASYNC_GENERATOR;
+        let old_flags = self.code.flags;
+        let new_flags = code.flags;
+        if (old_flags & mask) != (new_flags & mask) {
+            crate::stdlib::_warnings::warn(
+                vm.ctx.exceptions.deprecation_warning,
+                "Assigning a code object of non-matching type is deprecated \
+                 (e.g., from a generator to a plain function)"
+                    .to_owned(),
+                1,
+                vm,
+            )?;
         }
         #[cfg(feature = "jit")]
         let mut jit_guard = self.jitted_code.lock();
@@ -1028,32 +1063,74 @@ impl Py<PyFunction> {
         Ok(())
     }
 
-    #[pygetset]
-    pub(crate) fn __defaults__(&self) -> Option<PyTupleRef> {
+    pub(crate) fn defaults(&self) -> Option<PyTupleRef> {
         self.defaults_and_kwdefaults.lock().0.clone()
-    }
-    #[pygetset(setter)]
-    fn set___defaults__(&self, defaults: PySetterValue<Option<PyTupleRef>>) {
-        self.defaults_and_kwdefaults.lock().0 = match defaults {
-            PySetterValue::Assign(d) => d,
-            PySetterValue::Delete => None,
-        };
-        self.func_version.store(0, Relaxed);
-        crate::stdlib::_testinternalcapi::note_func_modification();
     }
 
     #[pygetset]
-    pub(crate) fn __kwdefaults__(&self) -> Option<PyDictRef> {
-        self.defaults_and_kwdefaults.lock().1.clone()
+    fn __defaults__(&self, vm: &VirtualMachine) -> PyResult<Option<PyTupleRef>> {
+        vm.audit("object.__getattr__", || (self.to_owned(), "__defaults__"))?;
+        Ok(self.defaults())
     }
+
     #[pygetset(setter)]
-    fn set___kwdefaults__(&self, kwdefaults: PySetterValue<Option<PyDictRef>>) {
-        self.defaults_and_kwdefaults.lock().1 = match kwdefaults {
-            PySetterValue::Assign(d) => d,
-            PySetterValue::Delete => None,
-        };
+    fn set___defaults__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let defaults = value
+            .into_option()
+            .filter(|value| !vm.is_none(value))
+            .map(|value| {
+                value
+                    .downcast::<PyTuple>()
+                    .map_err(|_| vm.new_type_error("__defaults__ must be set to a tuple object"))
+            })
+            .transpose()?;
+        if let Some(defaults) = &defaults {
+            vm.audit("object.__setattr__", || {
+                (self.to_owned(), "__defaults__", defaults.clone())
+            })?;
+        } else {
+            vm.audit("object.__delattr__", || (self.to_owned(), "__defaults__"))?;
+        }
+        // The old tuple may run finalizers that access this function again.
+        // Invalidate the version before dropping it, with the lock released.
+        let _old = core::mem::replace(&mut self.defaults_and_kwdefaults.lock().0, defaults);
         self.func_version.store(0, Relaxed);
         crate::stdlib::_testinternalcapi::note_func_modification();
+        Ok(())
+    }
+
+    pub(crate) fn kwdefaults(&self) -> Option<PyDictRef> {
+        self.defaults_and_kwdefaults.lock().1.clone()
+    }
+
+    #[pygetset]
+    fn __kwdefaults__(&self, vm: &VirtualMachine) -> PyResult<Option<PyDictRef>> {
+        vm.audit("object.__getattr__", || (self.to_owned(), "__kwdefaults__"))?;
+        Ok(self.kwdefaults())
+    }
+
+    #[pygetset(setter)]
+    fn set___kwdefaults__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let kwdefaults = value
+            .into_option()
+            .filter(|value| !vm.is_none(value))
+            .map(|value| {
+                value
+                    .downcast::<PyDict>()
+                    .map_err(|_| vm.new_type_error("__kwdefaults__ must be set to a dict object"))
+            })
+            .transpose()?;
+        if let Some(kwdefaults) = &kwdefaults {
+            vm.audit("object.__setattr__", || {
+                (self.to_owned(), "__kwdefaults__", kwdefaults.clone())
+            })?;
+        } else {
+            vm.audit("object.__delattr__", || (self.to_owned(), "__kwdefaults__"))?;
+        }
+        let _old = core::mem::replace(&mut self.defaults_and_kwdefaults.lock().1, kwdefaults);
+        self.func_version.store(0, Relaxed);
+        crate::stdlib::_testinternalcapi::note_func_modification();
+        Ok(())
     }
 
     #[pygetset]
@@ -1062,8 +1139,13 @@ impl Py<PyFunction> {
     }
 
     #[pygetset(setter)]
-    fn set___name__(&self, name: PyStrRef) {
-        *self.name.lock() = name;
+    fn set___name__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let name = value
+            .into_option()
+            .and_then(|value| value.downcast::<PyStr>().ok())
+            .ok_or_else(|| vm.new_type_error("__name__ must be set to a string object"))?;
+        let _old = core::mem::replace(&mut *self.name.lock(), name);
+        Ok(())
     }
 
     #[pygetset]
@@ -1091,24 +1173,26 @@ impl Py<PyFunction> {
         // Release locks before calling __annotate__ to avoid deadlock
         if let Some(annotate_fn) = annotate_fn {
             let one = vm.ctx.new_int(1);
-            let ann_dict = annotate_fn.call((one,), vm)?;
-            let ann_dict = ann_dict
-                .downcast::<crate::builtins::PyDict>()
-                .map_err(|obj| {
-                    vm.new_type_error(format!(
-                        "__annotate__ returned non-dict of type '{}'",
-                        obj.class().name()
-                    ))
-                })?;
+            let result = annotate_fn.call((one,), vm);
+            drop(annotate_fn);
+            let ann_dict = match result?.downcast::<crate::builtins::PyDict>() {
+                Ok(dict) => dict,
+                Err(obj) => {
+                    return Err(vm.new_type_error(wtf8_concat!(
+                        "__annotate__() must return a dict, not ",
+                        obj.class().fully_qualified_name(vm)?
+                    )));
+                }
+            };
 
             // Cache the result
-            *self.annotations.lock() = Some(ann_dict.clone());
+            let _old_annotations = self.annotations.lock().replace(ann_dict.clone());
             return Ok(ann_dict);
         }
 
         // No __annotate__ or not callable, create empty dict
         let new_dict = vm.ctx.new_dict();
-        *self.annotations.lock() = Some(new_dict.clone());
+        let _old_annotations = self.annotations.lock().replace(new_dict.clone());
         Ok(new_dict)
     }
 
@@ -1118,23 +1202,18 @@ impl Py<PyFunction> {
         value: PySetterValue<Option<PyObjectRef>>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        match value {
+        let annotations = match value {
             PySetterValue::Assign(Some(value)) => {
                 let annotations = value.downcast::<crate::builtins::PyDict>().map_err(|_| {
                     vm.new_type_error("__annotations__ must be set to a dict object")
                 })?;
-                *self.annotations.lock() = Some(annotations);
-                *self.annotate.lock() = None;
+                Some(annotations)
             }
-            PySetterValue::Assign(None) => {
-                *self.annotations.lock() = None;
-                *self.annotate.lock() = None;
-            }
-            PySetterValue::Delete => {
-                // del only clears cached annotations; __annotate__ is preserved
-                *self.annotations.lock() = None;
-            }
-        }
+            PySetterValue::Assign(None) | PySetterValue::Delete => None,
+        };
+        let old_annotations = core::mem::replace(&mut *self.annotations.lock(), annotations);
+        drop(old_annotations);
+        let _old_annotate = self.annotate.lock().take();
         Ok(())
     }
 
@@ -1167,8 +1246,6 @@ impl Py<PyFunction> {
                 if !value.is_callable() {
                     return Err(vm.new_type_error("__annotate__ must be callable or None"));
                 }
-                // Clear cached __annotations__ when __annotate__ is set
-                *self.annotations.lock() = None;
                 Some(value)
             }
             PySetterValue::Assign(None) => None,
@@ -1176,7 +1253,12 @@ impl Py<PyFunction> {
                 return Err(vm.new_type_error("__annotate__ cannot be deleted"));
             }
         };
-        *self.annotate.lock() = annotate;
+        let clear_annotations = annotate.is_some();
+        let old_annotate = core::mem::replace(&mut *self.annotate.lock(), annotate);
+        drop(old_annotate);
+        if clear_annotations {
+            let _old_annotations = self.annotations.lock().take();
+        }
         Ok(())
     }
 
@@ -1192,7 +1274,7 @@ impl Py<PyFunction> {
                 let Ok(qualname) = value.downcast::<PyStr>() else {
                     return Err(vm.new_type_error("__qualname__ must be set to a string object"));
                 };
-                *self.qualname.lock() = qualname;
+                let _old = core::mem::replace(&mut *self.qualname.lock(), qualname);
             }
             PySetterValue::Delete => {
                 return Err(vm.new_type_error("__qualname__ must be set to a string object"));
@@ -1207,19 +1289,12 @@ impl Py<PyFunction> {
     }
 
     #[pygetset(setter)]
-    fn set___type_params__(
-        &self,
-        value: PySetterValue<PyTupleRef>,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        match value {
-            PySetterValue::Assign(value) => {
-                *self.type_params.lock() = value;
-            }
-            PySetterValue::Delete => {
-                return Err(vm.new_type_error("__type_params__ must be set to a tuple object"));
-            }
-        }
+    fn set___type_params__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let type_params = value
+            .into_option()
+            .and_then(|value| value.downcast::<PyTuple>().ok())
+            .ok_or_else(|| vm.new_type_error("__type_params__ must be set to a tuple"))?;
+        let _old = core::mem::replace(&mut *self.type_params.lock(), type_params);
         Ok(())
     }
 
@@ -1266,87 +1341,156 @@ impl Callable for PyFunction {
     }
 }
 
-impl Representable for PyFunction {
+impl PyFunction {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
-            "<function {} at {:#x}>",
-            zelf.__qualname__(),
-            zelf.get_id()
-        ))
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+        let qualname = zelf.__qualname__();
+        wtf8_concat!(
+            "<function ",
+            qualname.as_wtf8(),
+            format!(" at {:#x}>", zelf.get_id()),
+        )
     }
 }
 
+// Keep all original owners until validation finishes. Eager typed conversion
+// can release earlier arguments before formatting a later argument error,
+// allowing finalizers to change the error (including direct __new__ calls).
 #[derive(FromArgs)]
 pub struct PyFunctionNewArgs {
-    #[pyarg(positional)]
-    code: PyRef<PyCode>,
-    #[pyarg(positional)]
-    globals: PyDictRef,
-    #[pyarg(any, optional, error_msg = "arg 3 (name) must be None or string")]
-    name: OptionalArg<PyStrRef>,
-    #[pyarg(any, optional, error_msg = "arg 4 (defaults) must be None or tuple")]
-    argdefs: Option<PyTupleRef>,
-    #[pyarg(any, optional, error_msg = "arg 5 (closure) must be None or tuple")]
-    closure: Option<PyTupleRef>,
-    #[pyarg(any, optional, error_msg = "arg 6 (kwdefaults) must be None or dict")]
-    kwdefaults: Option<PyDictRef>,
+    #[pyarg(any)]
+    code: PyObjectRef,
+    #[pyarg(any)]
+    globals: PyObjectRef,
+    #[pyarg(any, optional)]
+    name: Option<PyObjectRef>,
+    #[pyarg(any, optional)]
+    argdefs: Option<PyObjectRef>,
+    #[pyarg(any, optional)]
+    closure: Option<PyObjectRef>,
+    #[pyarg(any, optional)]
+    kwdefaults: Option<PyObjectRef>,
 }
 
 impl Constructor for PyFunction {
     type Args = PyFunctionNewArgs;
 
     fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        let bad_argument = |name, expected, value: &PyObject| {
+            vm.new_type_error(format!(
+                "function() argument '{name}' must be {expected}, not {}",
+                if vm.is_none(value) {
+                    "None".into()
+                } else {
+                    value.class().slot_name()
+                }
+            ))
+        };
+        let code = args
+            .code
+            .downcast_ref::<PyCode>()
+            .ok_or_else(|| bad_argument("code", "code", &args.code))?;
+        let globals = args
+            .globals
+            .downcast_ref::<PyDict>()
+            .ok_or_else(|| bad_argument("globals", "dict", &args.globals))?;
+        let name = optional_function_argument::<PyStr>(
+            args.name.as_deref(),
+            "arg 3 (name) must be None or string",
+            vm,
+        )?;
+        let argdefs = optional_function_argument::<PyTuple>(
+            args.argdefs.as_deref(),
+            "arg 4 (defaults) must be None or tuple",
+            vm,
+        )?;
+        let closure = optional_function_argument::<PyTuple>(
+            args.closure.as_deref(),
+            "arg 5 (closure) must be None or tuple",
+            vm,
+        )?;
+        if closure.is_none() && !code.freevars.is_empty() {
+            return Err(vm.new_type_error("arg 5 (closure) must be tuple"));
+        }
+        let kwdefaults = optional_function_argument::<PyDict>(
+            args.kwdefaults.as_deref(),
+            "arg 6 (kwdefaults) must be None or dict",
+            vm,
+        )?;
         // Handle closure - must be a tuple of cells
-        let closure = if let Some(closure_tuple) = args.closure {
+        let closure = if let Some(closure_tuple) = closure {
             // Check that closure length matches code's free variables
-            if closure_tuple.as_slice().len() != args.code.freevars.len() {
-                return Err(vm.new_value_error(format!(
-                    "{} requires closure of length {}, not {}",
-                    args.code.obj_name,
-                    args.code.freevars.len(),
-                    closure_tuple.as_slice().len()
+            if closure_tuple.as_slice().len() != code.freevars.len() {
+                return Err(vm.new_value_error(wtf8_concat!(
+                    code.co_name.as_wtf8(),
+                    format!(
+                        " requires closure of length {}, not {}",
+                        code.freevars.len(),
+                        closure_tuple.as_slice().len()
+                    ),
                 )));
             }
 
             // Validate that all items are cells and create typed tuple
+            for value in closure_tuple.as_slice() {
+                if value.downcast_ref::<PyCell>().is_none() {
+                    return Err(vm.new_type_error(format!(
+                        "arg 5 (closure) expected cell, found {}",
+                        value.class().slot_name()
+                    )));
+                }
+            }
             let typed_closure = closure_tuple.try_into_typed::<PyCell>(vm)?;
             Some(typed_closure)
-        } else if !args.code.freevars.is_empty() {
-            return Err(vm.new_type_error("arg 5 (closure) must be tuple"));
         } else {
             None
         };
 
-        let mut func = Self::new(args.code.clone(), args.globals.clone(), vm)?;
+        vm.audit("function.__new__", || (code.to_owned(),))?;
+        let mut func = Self::new(code.to_owned(), globals.to_owned().into(), vm)?;
         // Set function name if provided
-        if let Some(name) = args.name.into_option() {
-            *func.name.lock() = name.clone();
-            // Also update qualname to match the name
-            *func.qualname.lock() = name;
+        if let Some(name) = name {
+            *func.name.lock() = name;
         }
         // Now set additional attributes directly
         if let Some(closure_tuple) = closure {
             func.closure = Some(closure_tuple);
         }
-        if let Some(argdefs) = args.argdefs {
+        if let Some(argdefs) = argdefs {
             func.defaults_and_kwdefaults.lock().0 = Some(argdefs);
         }
-        if let Some(kwdefaults) = args.kwdefaults {
+        if let Some(kwdefaults) = kwdefaults {
             func.defaults_and_kwdefaults.lock().1 = Some(kwdefaults);
         }
 
+        // Keep the original arguments alive through audits and globals lookups.
         Ok(func)
     }
+}
+
+fn optional_function_argument<T: PyPayload>(
+    value: Option<&PyObject>,
+    message: &str,
+    vm: &VirtualMachine,
+) -> PyResult<Option<PyRef<T>>> {
+    value
+        .filter(|value| !vm.is_none(value))
+        .map(|value| {
+            value
+                .downcast_ref::<T>()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| vm.new_type_error(message))
+        })
+        .transpose()
 }
 
 #[pyclass(module = false, name = "method", traverse)]
 #[derive(Debug)]
 pub struct PyBoundMethod {
-    #[pymember(name = "__self__")]
-    object: PyObjectRef,
     #[pymember(name = "__func__")]
     function: PyObjectRef,
+    #[pymember(name = "__self__")]
+    object: PyObjectRef,
 }
 
 impl Callable for PyBoundMethod {
@@ -1363,22 +1507,15 @@ impl Comparable for PyBoundMethod {
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
-        _vm: &VirtualMachine,
+        vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
         op.eq_only(|| {
             let other = class_or_notimplemented!(Self, other);
             Ok(PyComparisonValue::Implemented(
-                zelf.function.is(&other.function) && zelf.object.is(&other.object),
+                vm.identical_or_equal(&zelf.function, &other.function)?
+                    && zelf.object.is(&other.object),
             ))
         })
-    }
-}
-
-impl Hashable for PyBoundMethod {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let self_hash = crate::common::hash::hash_object_id_raw(zelf.object.get_id());
-        let func_hash = zelf.function.hash(vm)?;
-        Ok(crate::common::hash::fix_sentinel(self_hash ^ func_hash))
     }
 }
 
@@ -1435,7 +1572,7 @@ impl Constructor for PyBoundMethod {
 impl PyBoundMethod {
     #[must_use]
     pub const fn new(object: PyObjectRef, function: PyObjectRef) -> Self {
-        Self { object, function }
+        Self { function, object }
     }
 
     #[inline]
@@ -1455,70 +1592,62 @@ impl PyBoundMethod {
 }
 
 #[pyclass(
-    with(
-        Callable,
-        Comparable,
-        Hashable,
-        GetAttr,
-        GetDescriptor,
-        Constructor,
-        Representable
-    ),
+    with(Callable, Comparable, GetAttr, GetDescriptor, Constructor),
     flags(IMMUTABLETYPE, HAS_WEAKREF)
 )]
 impl Py<PyBoundMethod> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyBoundMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let self_hash = crate::common::hash::hash_object_id_raw(zelf.object.get_id());
+        let func_hash = zelf.function.hash(vm)?;
+        Ok(crate::common::hash::fix_sentinel(self_hash ^ func_hash))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyBoundMethod>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyBoundMethod::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod]
     fn __reduce__(
         &self,
         vm: &VirtualMachine,
     ) -> PyResult<(PyObjectRef, (PyObjectRef, PyObjectRef))> {
-        let builtins_getattr = vm.builtins.get_attr("getattr", vm)?;
         let func_self = self.object.clone();
-        let func_name = self.function.get_attr("__name__", vm)?;
+        let mut func_name = self.function.get_attr("__name__", vm)?;
+        if let Some(name) = func_name.downcast_ref::<PyStr>()
+            && name.as_bytes().starts_with(b"__")
+            && !name.as_bytes().ends_with(b"__")
+            && !name.as_bytes().contains(&b'.')
+        {
+            let class = func_self
+                .downcast_ref::<PyType>()
+                .unwrap_or_else(|| func_self.class());
+            let class_name = class.__name__(vm);
+            let class_name = class_name
+                .as_wtf8()
+                .trim_start_matches(|ch| ch.to_u32() == u32::from(b'_'));
+            if !class_name.is_empty() {
+                func_name = vm
+                    .ctx
+                    .new_str(wtf8_concat!("_", class_name, name.as_wtf8()))
+                    .into();
+            }
+        }
+        let builtins_getattr = vm.eval_get_builtin(vm.ctx.intern_str("getattr"))?;
         Ok((builtins_getattr, (func_self, func_name)))
     }
 
     #[pygetset]
     fn __doc__(&self, vm: &VirtualMachine) -> PyResult {
         self.function.get_attr("__doc__", vm)
-    }
-
-    #[pygetset]
-    fn __module__(&self, vm: &VirtualMachine) -> Option<PyObjectRef> {
-        self.function.get_attr("__module__", vm).ok()
-    }
-
-    #[pymethod]
-    fn __dir__(&self, vm: &VirtualMachine) -> PyResult<PyList> {
-        let func_dir = vm.dir(Some(self.function.clone()))?;
-
-        let bound_only = [
-            "__self__",
-            "__func__",
-            "__doc__",
-            "__module__",
-            "__call__",
-            "__get__",
-            "__repr__",
-        ];
-
-        let mut seen = std::collections::HashSet::new();
-        let mut result: Vec<PyObjectRef> = Vec::new();
-
-        for item in func_dir.borrow_vec().iter() {
-            if let Ok(s) = item.clone().downcast::<PyStr>() {
-                seen.insert(s.as_wtf8().to_string());
-            }
-            result.push(item.clone());
-        }
-
-        for name in bound_only {
-            if seen.insert(name.to_owned()) {
-                result.push(vm.ctx.new_str(name).into());
-            }
-        }
-
-        Ok(PyList::from(result))
     }
 }
 
@@ -1529,7 +1658,7 @@ impl PyPayload for PyBoundMethod {
     }
 }
 
-impl Representable for PyBoundMethod {
+impl PyBoundMethod {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let func_name = if let Some(qname) =
@@ -1592,13 +1721,21 @@ impl PyCell {
         // What was here is released after the lock, the way `Py_XSETREF` stores
         // before it decrefs. Releasing it under the lock would let a `__del__`
         // that reads this cell wait on a lock this call still holds.
-        let replaced = core::mem::replace(&mut *self.contents.lock(), x);
-        drop(replaced);
+        let _replaced = core::mem::replace(&mut *self.contents.lock(), x);
     }
 }
 
-#[pyclass(with(Constructor, Representable))]
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
 impl Py<PyCell> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCell>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCell::repr_str(zelf, vm)))
+    }
+
     #[pyslot]
     fn slot_richcompare(
         zelf: &PyObject,
@@ -1614,7 +1751,11 @@ impl Py<PyCell> {
         };
         // compare cells by contents; empty cells come before anything else
         match (zelf.get(), other.get()) {
-            (Some(a), Some(b)) => a.rich_compare(b, op, vm).map(Either::A),
+            (Some(a), Some(b)) => {
+                let result = PyObject::rich_compare(&a, &b, op, vm).map(Either::A);
+                drop(a);
+                result
+            }
             (a, b) => Ok(Either::B(op.eval_ord(b.is_none().cmp(&a.is_none())).into())),
         }
     }
@@ -1634,11 +1775,11 @@ impl Py<PyCell> {
     }
 }
 
-impl Representable for PyCell {
+impl PyCell {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         let id = zelf.get_id();
-        Ok(match zelf.get() {
+        match zelf.get() {
             Some(value) => {
                 let type_name = value.class().slot_name();
                 // CPython renders the type name with "%.80s", which reads at
@@ -1654,7 +1795,7 @@ impl Representable for PyCell {
                 )
             }
             None => format!("<cell at {id:#x}: empty>"),
-        })
+        }
     }
 }
 
@@ -1779,7 +1920,7 @@ pub(crate) fn vectorcall_function(
         // is called in, and a fresh `MAKE_FUNCTION` each time keeps those out
         // of the call-site specialization that would otherwise catch it.
         args.truncate(nargs);
-        return Ok(zelf.make_generator_exact_args(args.into_iter(), vm));
+        return zelf.make_generator_exact_args(args.into_iter(), vm);
     }
 
     if !has_kwargs && base_simple && nargs == code.arg_count as usize {
@@ -1851,6 +1992,12 @@ pub(crate) fn init(context: &'static Context) {
         .slots
         .vectorcall
         .store(Some(vectorcall_function));
+    context
+        .types
+        .function_type
+        .slots
+        .flags
+        .insert(crate::types::PyTypeFlags::HAVE_VECTORCALL);
 
     PyBoundMethod::extend_class(context, context.types.bound_method_type);
     context
@@ -1859,6 +2006,12 @@ pub(crate) fn init(context: &'static Context) {
         .slots
         .vectorcall
         .store(Some(vectorcall_bound_method));
+    context
+        .types
+        .bound_method_type
+        .slots
+        .flags
+        .insert(crate::types::PyTypeFlags::HAVE_VECTORCALL);
 
     PyCell::extend_class(context, context.types.cell_type);
 }

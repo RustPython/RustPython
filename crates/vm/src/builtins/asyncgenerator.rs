@@ -1,4 +1,7 @@
-use super::{PyCode, PyGenerator, PyGenericAlias, PyStrRef, PyType, PyTypeRef};
+use rustpython_common::wtf8::wtf8_concat;
+// spell-checker: ignore AGEN
+
+use super::{PyCode, PyGenericAlias, PyStrRef, PyType, PyTypeRef};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::PyBaseExceptionRef,
@@ -9,7 +12,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, Representable, SelfIter},
+    types::{Destructor, IterNext, Iterable, SelfIter},
 };
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -122,9 +125,18 @@ impl PyAsyncGen {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(PyRef, Representable, Destructor)
+    with(PyRef , Destructor)
 )]
 impl Py<PyAsyncGen> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyAsyncGen>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyAsyncGen::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __name__(&self) -> PyStrRef {
         self.inner.name()
@@ -147,7 +159,7 @@ impl Py<PyAsyncGen> {
 
     #[pygetset]
     fn ag_await(&self, _vm: &VirtualMachine) -> Option<PyObjectRef> {
-        self.inner.frame_opt().and_then(|f| f.yield_from_target())
+        self.inner.yield_from_target()
     }
     #[pygetset]
     fn ag_frame(&self, _vm: &VirtualMachine) -> Option<FrameObjectRef> {
@@ -160,6 +172,15 @@ impl Py<PyAsyncGen> {
     #[pygetset]
     fn ag_code(&self, _vm: &VirtualMachine) -> PyRef<PyCode> {
         self.inner.code()
+    }
+    #[pygetset]
+    fn ag_state(&self) -> &'static str {
+        self.inner.state_name([
+            "AGEN_CREATED",
+            "AGEN_RUNNING",
+            "AGEN_SUSPENDED",
+            "AGEN_CLOSED",
+        ])
     }
     #[pygetset]
     fn ag_suspended(&self, _vm: &VirtualMachine) -> bool {
@@ -241,10 +262,10 @@ impl PyRef<PyAsyncGen> {
     }
 }
 
-impl Representable for PyAsyncGen {
+impl PyAsyncGen {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 
@@ -340,8 +361,11 @@ impl PyAsyncGenASend {
 
 #[pyclass(with(IterNext, Iterable, Destructor))]
 impl Py<PyAsyncGenASend> {
-    #[pymethod(name = "__await__")]
-    const fn r#await(zelf: PyRef<PyAsyncGenASend>, _vm: &VirtualMachine) -> PyRef<PyAsyncGenASend> {
+    #[pymethod]
+    const fn __await__(
+        zelf: PyRef<PyAsyncGenASend>,
+        _vm: &VirtualMachine,
+    ) -> PyRef<PyAsyncGenASend> {
         zelf
     }
 
@@ -512,8 +536,8 @@ impl PyAsyncGenAThrow {
 
 #[pyclass(with(IterNext, Iterable, Destructor))]
 impl Py<PyAsyncGenAThrow> {
-    #[pymethod(name = "__await__")]
-    const fn r#await(
+    #[pymethod]
+    const fn __await__(
         zelf: PyRef<PyAsyncGenAThrow>,
         _vm: &VirtualMachine,
     ) -> PyRef<PyAsyncGenAThrow> {
@@ -720,66 +744,21 @@ impl PyAnextAwaitable {
     /// Get the awaitable iterator from wrapped object.
     // = anextawaitable_getiter.
     fn get_awaitable_iter(&self, vm: &VirtualMachine) -> PyResult {
-        use crate::builtins::PyCoroutine;
         use crate::protocol::PyIter;
 
-        let wrapped = &self.wrapped;
-
-        // If wrapped is already an async_generator_asend, it's an iterator
-        if wrapped.class().is(vm.ctx.types.async_generator_asend)
-            || wrapped.class().is(vm.ctx.types.async_generator_athrow)
-        {
-            return Ok(wrapped.clone());
-        }
-
-        // _PyCoro_GetAwaitableIter equivalent
-        let awaitable = if wrapped.class().is(vm.ctx.types.coroutine_type) {
-            // Coroutine - get __await__ later
-            wrapped.clone()
-        } else {
-            // Check for generator with CO_ITERABLE_COROUTINE flag
-            if let Some(generator) = wrapped.downcast_ref::<PyGenerator>()
-                && generator
-                    .as_coro()
-                    .code()
-                    .flags
-                    .contains(crate::bytecode::CodeFlags::ITERABLE_COROUTINE)
-            {
-                // Return the generator itself as the iterator
-                return Ok(wrapped.clone());
-            }
-            // Try to get __await__ method
-            if let Some(await_method) = vm.get_method(wrapped.clone(), identifier!(vm, __await__)) {
-                await_method?.call((), vm)?
-            } else {
-                return Err(vm.new_type_error(format!(
-                    "'{}' object can't be awaited",
-                    wrapped.class().name()
-                )));
-            }
-        };
+        let awaitable = crate::coroutine::get_awaitable_iter(self.wrapped.clone(), vm)?;
 
         // If awaitable is a coroutine, get its __await__
         if awaitable.class().is(vm.ctx.types.coroutine_type) {
             let coro_await = vm.call_method(&awaitable, "__await__", ())?;
             // Check that __await__ returned an iterator
             if !PyIter::check(&coro_await) {
-                return Err(vm.new_type_error("__await__ returned a non-iterable"));
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "anext_awaitable.__await__() must return an iterable, not ",
+                    coro_await.class().fully_qualified_name(vm)?
+                )));
             }
             return Ok(coro_await);
-        }
-
-        // Check the result is an iterator, not a coroutine
-        if awaitable.downcast_ref::<PyCoroutine>().is_some() {
-            return Err(vm.new_type_error("__await__() returned a coroutine"));
-        }
-
-        // Check that the result is an iterator
-        if !PyIter::check(&awaitable) {
-            return Err(vm.new_type_error(format!(
-                "__await__() returned non-iterator of type '{}'",
-                awaitable.class().name()
-            )));
         }
 
         Ok(awaitable)
@@ -799,8 +778,8 @@ impl PyAnextAwaitable {
 
 #[pyclass(with(IterNext, Iterable))]
 impl Py<PyAnextAwaitable> {
-    #[pymethod(name = "__await__")]
-    fn r#await(zelf: PyRef<PyAnextAwaitable>, _vm: &VirtualMachine) -> PyRef<PyAnextAwaitable> {
+    #[pymethod]
+    fn __await__(zelf: PyRef<PyAnextAwaitable>, _vm: &VirtualMachine) -> PyRef<PyAnextAwaitable> {
         zelf
     }
 

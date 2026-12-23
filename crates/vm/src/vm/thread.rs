@@ -27,6 +27,10 @@ use itertools::Itertools;
 use std::collections::HashMap;
 use std::thread_local;
 
+pub(crate) mod critical_section;
+pub use critical_section::PyOperation;
+pub(crate) mod lock;
+
 /// Thread states for stop-the-world support (`_Py_THREAD_*`).
 ///
 /// DETACHED: not executing Python bytecode (in native code, or idle)
@@ -96,6 +100,9 @@ pub struct ThreadSlot {
     pub thread: std::thread::Thread,
     /// QSBR state for deferred memory reclamation.
     pub(crate) qsbr: Arc<crate::object::qsbr::QsbrSlot>,
+    /// `tstate->critical_section`: tagged pointer to the top-most critical
+    /// section. Only the owning thread reads or writes it.
+    pub(crate) critical_section: AtomicUsize,
 }
 
 #[cfg(feature = "threading")]
@@ -142,7 +149,11 @@ thread_local! {
     /// drops it while the VM is still current, so object destructors can still find
     /// their VM.
     #[cfg(feature = "threading")]
-    static GILSTATE_VM: RefCell<Option<Box<ThreadedVirtualMachine>>> = const { RefCell::new(None) };
+    static GILSTATE_VM: GilStateVm = const { GilStateVm(RefCell::new(None)) };
+
+    // No destructor: this remains readable while other TLS keys are torn down.
+    // An unmatched GILState attachment cannot run Python from its TLS destructor.
+    static PYTHON_CALLBACKS_DISABLED: Cell<bool> = const { Cell::new(false) };
 
     pub(crate) static COROUTINE_ORIGIN_TRACKING_DEPTH: Cell<u32> = const { Cell::new(0) };
 
@@ -154,6 +165,12 @@ thread_local! {
     /// the slot for the currently entered interpreter.
     #[cfg(feature = "threading")]
     static INTERP_THREAD_SLOTS: RefCell<HashMap<i64, CurrentFrameSlot>> =
+        RefCell::new(HashMap::new());
+
+    /// Critical sections of the slots `purge_other_interpreter_slots_after_fork`
+    /// dropped, carried into the slot the next enter of that interpreter builds.
+    #[cfg(feature = "threading")]
+    static FORKED_CRITICAL_SECTIONS: RefCell<HashMap<i64, usize>> =
         RefCell::new(HashMap::new());
 
     /// Current thread's slot for the currently entered interpreter.
@@ -181,6 +198,85 @@ thread_local! {
 
 }
 
+#[cfg(feature = "threading")]
+struct GilStateVm(RefCell<Option<Box<ThreadedVirtualMachine>>>);
+
+#[cfg(feature = "threading")]
+impl core::ops::Deref for GilStateVm {
+    type Target = RefCell<Option<Box<ThreadedVirtualMachine>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "threading")]
+impl Drop for GilStateVm {
+    fn drop(&mut self) {
+        if let Some(_owner) = self.0.get_mut().take() {
+            // Matched release takes the owner before this TLS destructor runs.
+            // This is only defensive cleanup for an unmatched attachment:
+            // arbitrary callback TLS may already have been destroyed.
+            PYTHON_CALLBACKS_DISABLED.with(|disabled| disabled.set(true));
+        }
+    }
+}
+
+fn without_python_callbacks<R>(f: impl FnOnce() -> R) -> R {
+    PYTHON_CALLBACKS_DISABLED.with(|disabled| {
+        let old = disabled.replace(true);
+        scopeguard::defer! { disabled.set(old); }
+        f()
+    })
+}
+
+/// Drop only the asynchronous-exception root, before its owner loses its VM.
+/// Unlike an enter/run scope, this is a terminal operation on the thread state.
+pub(super) fn clear_async_exception_on_owner_drop(vm: &VirtualMachine) {
+    if !vm.async_exception.has_reference() {
+        vm.clear_async_exception();
+        return;
+    }
+    if PYTHON_CALLBACKS_DISABLED.with(Cell::get) {
+        vm.clear_async_exception();
+        return;
+    }
+    #[cfg(feature = "threading")]
+    let can_attach = (!vm.state.finalizing.load(Ordering::Acquire)
+        || crate::stdlib::_thread::get_ident() == vm.state.finalizing_thread_ident.load())
+        && INTERP_THREAD_SLOTS
+            .try_with(|slots| {
+                slots
+                    .borrow()
+                    .get(&vm.state.interpreter_id)
+                    .is_none_or(|slot| {
+                        slot.state.load(Ordering::Acquire) != ThreadState::ShuttingDown as i32
+                    })
+            })
+            .unwrap_or(false);
+    #[cfg(not(feature = "threading"))]
+    let can_attach = true;
+
+    if !can_attach {
+        // Python may no longer execute on this thread. Do not attach and hang,
+        // or route a dead interpreter's finalizers through an enclosing VM.
+        without_python_callbacks(|| vm.clear_async_exception());
+        return;
+    }
+    #[cfg(feature = "threading")]
+    let had_slot =
+        INTERP_THREAD_SLOTS.with(|slots| slots.borrow().contains_key(&vm.state.interpreter_id));
+    enter_vm(vm, || {
+        vm.clear_async_exception();
+        #[cfg(feature = "threading")]
+        if !had_slot {
+            // A drop-only attachment must not leave a newly registered slot.
+            // Existing slots may belong to an enclosing VM and stay untouched.
+            cleanup_current_thread_frames(vm);
+        }
+    });
+}
+
 #[must_use]
 pub fn current_vm_is_set() -> bool {
     VM_STACK.with(|vms| !vms.borrow().is_empty())
@@ -203,14 +299,14 @@ fn set_current_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     // Attach to this VM's interpreter, detaching the enclosing one if this is a
     // switch between interpreters on the same OS thread.
     #[cfg(feature = "threading")]
-    let switched = begin_interpreter_section(vm);
+    let section = begin_interpreter_section(vm);
 
     VM_STACK.with(|vms| {
         vms.borrow_mut().push(vm.into());
         scopeguard::defer! {
             vms.borrow_mut().pop();
             #[cfg(feature = "threading")]
-            end_interpreter_section(switched);
+            end_interpreter_section(section);
         }
         f()
     })
@@ -265,19 +361,19 @@ pub fn enter_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
 #[must_use]
 pub(crate) struct VmBootstrapGuard {
     #[cfg(feature = "threading")]
-    switched: bool,
+    section: InterpreterSection,
 }
 
 impl VmBootstrapGuard {
     pub(crate) fn new(vm: &VirtualMachine) -> Self {
         #[cfg(feature = "threading")]
-        let switched = begin_interpreter_section(vm);
+        let section = begin_interpreter_section(vm);
 
         VM_STACK.with(|vms| vms.borrow_mut().push(vm.into()));
 
         Self {
             #[cfg(feature = "threading")]
-            switched,
+            section,
         }
     }
 }
@@ -289,7 +385,7 @@ impl Drop for VmBootstrapGuard {
         });
 
         #[cfg(feature = "threading")]
-        end_interpreter_section(self.switched);
+        end_interpreter_section(self.section);
     }
 }
 
@@ -305,26 +401,31 @@ pub enum CurrentVmAttachState {
 pub struct SavedThreadState {
     vm_stack: Vec<NonNull<VirtualMachine>>,
     gilstate_vm: Option<Box<ThreadedVirtualMachine>>,
+    was_attached: bool,
 }
 
 /// Detach the current native thread and preserve its VM context for restoration.
 #[cfg(feature = "threading")]
 #[must_use = "the saved thread state must be restored"]
 pub fn save_current_thread() -> SavedThreadState {
+    let was_attached = current_slot_is_attached();
     let vm_stack = VM_STACK.with(|vms| core::mem::take(&mut *vms.borrow_mut()));
     assert!(
         !vm_stack.is_empty(),
         "save_current_thread() called without an attached VM"
     );
     let gilstate_vm = GILSTATE_VM.with(|gilstate_vm| gilstate_vm.borrow_mut().take());
-    detach_thread();
+    if was_attached {
+        detach_thread();
+    }
     SavedThreadState {
         vm_stack,
         gilstate_vm,
+        was_attached,
     }
 }
 
-/// Restore a VM context previously returned by [`save_current_thread`].
+/// Restore the VM context and attachment state returned by [`save_current_thread`].
 #[cfg(feature = "threading")]
 pub fn restore_current_thread(state: SavedThreadState) {
     assert!(
@@ -334,6 +435,7 @@ pub fn restore_current_thread(state: SavedThreadState) {
     let SavedThreadState {
         vm_stack,
         gilstate_vm,
+        was_attached,
     } = state;
     let vm = vm_stack
         .last()
@@ -357,7 +459,9 @@ pub fn restore_current_thread(state: SavedThreadState) {
     // subinterpreter slot (DETACHED); attaching that would leave the parent
     // slot detached and later confuse outermost detach.
     init_thread_slot_if_needed(vm);
-    attach_thread(vm);
+    if was_attached {
+        attach_thread(vm);
+    }
     VM_STACK.with(|vms| *vms.borrow_mut() = vm_stack);
 }
 
@@ -399,6 +503,9 @@ pub fn release_current_thread(state: CurrentVmAttachState) {
     }
 
     let gilstate_vm = GILSTATE_VM.with(|gilstate_vm| gilstate_vm.borrow_mut().take());
+    if let Some(owner) = &gilstate_vm {
+        owner.vm.clear_async_exception();
+    }
     drop(gilstate_vm);
 
     VM_STACK.with(|vms| {
@@ -457,7 +564,14 @@ fn ensure_thread_slot(vm: &VirtualMachine) -> CurrentFrameSlot {
                     .unwrap_or_else(|| vm.ctx.none()),
             ),
             state: core::sync::atomic::AtomicI32::new(
-                if vm.state.stop_the_world.requested.load(Ordering::Acquire) {
+                if vm.state.finalizing.load(Ordering::Acquire)
+                    && vm.state.finalizing_thread_ident.load() != thread_id
+                {
+                    // A daemon may first attach after the shutdown stop.
+                    // Mark the slot rather than hanging here: switching VMs
+                    // must detach the enclosing interpreter first.
+                    ThreadState::ShuttingDown as i32
+                } else if vm.state.stop_the_world.requested.load(Ordering::Acquire) {
                     // Match init_threadstate(): new thread-state starts
                     // suspended while stop-the-world is active.
                     ThreadState::Suspended as i32
@@ -468,6 +582,11 @@ fn ensure_thread_slot(vm: &VirtualMachine) -> CurrentFrameSlot {
             stop_requested: core::sync::atomic::AtomicBool::new(false),
             thread: std::thread::current(),
             qsbr: crate::object::qsbr::QSBR.register(),
+            critical_section: AtomicUsize::new(
+                FORKED_CRITICAL_SECTIONS
+                    .with(|forked| forked.borrow_mut().remove(&interp_id))
+                    .unwrap_or(0),
+            ),
         });
         registry.insert(thread_id, new_slot.clone());
         drop(registry);
@@ -481,6 +600,13 @@ fn ensure_thread_slot(vm: &VirtualMachine) -> CurrentFrameSlot {
 #[must_use]
 pub fn current_thread_slot() -> Option<CurrentFrameSlot> {
     CURRENT_THREAD_SLOT.with(|slot| slot.borrow().clone())
+}
+
+/// Keep cached/orphaned slots alive until child repair permits Python drops.
+#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+pub(crate) fn retain_cached_slots_after_fork(retained: &mut Vec<CurrentFrameSlot>) {
+    INTERP_THREAD_SLOTS.with(|slots| retained.extend(slots.borrow().values().cloned()));
+    CURRENT_THREAD_SLOT.with(|slot| retained.extend(slot.borrow().iter().cloned()));
 }
 
 /// Make `slot` the current thread slot (and the cached top-frame pointer).
@@ -507,6 +633,13 @@ fn current_slot_is_attached() -> bool {
     })
 }
 
+#[cfg(feature = "threading")]
+#[derive(Clone, Copy)]
+enum InterpreterSection {
+    Unchanged,
+    Switched { was_attached: bool },
+}
+
 /// Attach this thread to `vm`'s interpreter for the duration of a section,
 /// detaching whichever interpreter it was attached to (≈ `_PyThreadState_Swap`).
 ///
@@ -516,35 +649,36 @@ fn current_slot_is_attached() -> bool {
 /// code while B's slot is DETACHED would let a collector conclude B is stopped
 /// while this thread keeps mutating the (process-global) object graph.
 ///
-/// Returns whether the attachment changed, i.e. whether the matching
-/// [`end_interpreter_section`] must undo it.
+/// Preserve the enclosing attachment state for [`end_interpreter_section`],
+/// including a detached `allow_threads` scope.
 #[cfg(feature = "threading")]
-fn begin_interpreter_section(vm: &VirtualMachine) -> bool {
+fn begin_interpreter_section(vm: &VirtualMachine) -> InterpreterSection {
     let target = ensure_thread_slot(vm);
+    let was_attached = current_slot_is_attached();
     let already_current = CURRENT_THREAD_SLOT.with(|slot| {
         slot.borrow()
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &target))
     });
-    if already_current && current_slot_is_attached() {
+    if already_current && was_attached {
         // Nested section in the same interpreter: already attached.
-        return false;
+        return InterpreterSection::Unchanged;
     }
-    if !already_current && current_slot_is_attached() {
+    if was_attached {
         detach_thread();
     }
     set_current_thread_slot(target);
     attach_thread(vm);
-    true
+    InterpreterSection::Switched { was_attached }
 }
 
-/// Undo [`begin_interpreter_section`]: detach this interpreter and re-attach the
-/// enclosing one, if any. Call after the VM has been popped from `VM_STACK`.
+/// Undo [`begin_interpreter_section`]: detach this interpreter and restore the
+/// enclosing one's attachment state. Call after the VM is popped from `VM_STACK`.
 #[cfg(feature = "threading")]
-fn end_interpreter_section(switched: bool) {
-    if !switched {
+fn end_interpreter_section(section: InterpreterSection) {
+    let InterpreterSection::Switched { was_attached } = section else {
         return;
-    }
+    };
     if current_slot_is_attached() {
         detach_thread();
     }
@@ -553,7 +687,9 @@ fn end_interpreter_section(switched: bool) {
         // SAFETY: entries on VM_STACK are valid for their enter/set_current_vm scope.
         let vm = unsafe { vm_ptr.as_ref() };
         set_current_thread_slot(ensure_thread_slot(vm));
-        attach_thread(vm);
+        if was_attached {
+            attach_thread(vm);
+        }
     }
 }
 
@@ -586,6 +722,7 @@ fn hang_thread() -> ! {
 pub fn hang_current_thread(state: &PyGlobalState) -> ! {
     CURRENT_THREAD_SLOT.with(|slot| {
         if let Some(s) = slot.borrow().as_ref() {
+            critical_section::suspend_all(s);
             let prev = s
                 .state
                 .swap(ThreadState::ShuttingDown as i32, Ordering::AcqRel);
@@ -663,6 +800,11 @@ fn attach_thread(vm: &VirtualMachine) {
             }
         }
     });
+    if let Some(s) = current_thread_slot() {
+        // Resume previous critical section. This acquires the lock(s) from the
+        // top-most critical section.
+        critical_section::resume(&s);
+    }
     // A stop-the-world may have been requested while this thread was detached.
     // Honoring it here (rather than only at the next bytecode safepoint) keeps
     // a thread doing rapid allow_threads calls from re-attaching and running
@@ -679,6 +821,7 @@ fn attach_thread(vm: &VirtualMachine) {
 fn detach_thread() {
     CURRENT_THREAD_SLOT.with(|slot| {
         if let Some(s) = slot.borrow().as_ref() {
+            critical_section::suspend_all(s);
             match s.state.compare_exchange(
                 ThreadState::Attached as i32,
                 ThreadState::Detached as i32,
@@ -721,10 +864,8 @@ pub fn allow_threads<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     }
 
     detach_thread();
-    let reattach_guard = scopeguard::guard(vm, attach_thread);
-    let result = f();
-    drop(reattach_guard);
-    result
+    let _reattach_guard = scopeguard::guard(vm, attach_thread);
+    f()
 }
 
 /// No-op on non-threading builds.
@@ -760,10 +901,8 @@ pub fn attach_for_callback<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     attach_thread(vm);
     // Detach again even if `f` unwinds, so the `allow_threads` this is nested
     // inside still finds the state it left behind.
-    let redetach_guard = scopeguard::guard((), |()| detach_thread());
-    let result = f();
-    drop(redetach_guard);
-    result
+    let _redetach_guard = scopeguard::guard((), |()| detach_thread());
+    f()
 }
 
 /// No-op on non-threading builds.
@@ -828,10 +967,10 @@ pub fn suspend_if_needed(state: &PyGlobalState) {
 #[cold]
 fn do_suspend(state: &PyGlobalState) {
     let stw = &state.stop_the_world;
-    CURRENT_THREAD_SLOT.with(|slot| {
+    let reattached = CURRENT_THREAD_SLOT.with(|slot| {
         let borrowed = slot.borrow();
         let Some(s) = borrowed.as_ref() else {
-            return;
+            return false;
         };
 
         // Decide whether to park while holding the thread registry. Both edges
@@ -845,6 +984,12 @@ fn do_suspend(state: &PyGlobalState) {
         let park = {
             let _registry = state.thread_frames.lock();
             if stw.requested.load(Ordering::Acquire) {
+                // Release critical sections before publishing SUSPENDED. Only
+                // this thread moves its slot out of ATTACHED, except to
+                // SHUTTING_DOWN, which hangs it below.
+                if s.state.load(Ordering::Acquire) == ThreadState::Attached as i32 {
+                    critical_section::suspend_all(s);
+                }
                 Some(s.state.compare_exchange(
                     ThreadState::Attached as i32,
                     ThreadState::Suspended as i32,
@@ -861,7 +1006,7 @@ fn do_suspend(state: &PyGlobalState) {
         match park {
             None => {
                 super::stw_trace(format_args!("suspend skip not-requested"));
-                return;
+                return false;
             }
             Some(Ok(_)) => {
                 // Consumed this thread's stop request bit.
@@ -871,13 +1016,13 @@ fn do_suspend(state: &PyGlobalState) {
                 Some(ThreadState::Detached) => {
                     // Leaving VM; caller will re-check on next entry.
                     super::stw_trace(format_args!("suspend skip DETACHED"));
-                    return;
+                    return false;
                 }
                 Some(ThreadState::Suspended) => {
                     // Already parked by another path.
                     s.stop_requested.store(false, Ordering::Release);
                     super::stw_trace(format_args!("suspend skip already-suspended"));
-                    return;
+                    return false;
                 }
                 Some(ThreadState::ShuttingDown) => {
                     s.stop_requested.store(false, Ordering::Release);
@@ -886,7 +1031,7 @@ fn do_suspend(state: &PyGlobalState) {
                 }
                 _ => {
                     debug_assert!(false, "unexpected thread state in suspend: {state}");
-                    return;
+                    return false;
                 }
             },
         }
@@ -931,7 +1076,11 @@ fn do_suspend(state: &PyGlobalState) {
         }
         s.stop_requested.store(false, Ordering::Release);
         super::stw_trace(format_args!("suspend resume -> ATTACHED"));
+        true
     });
+    if reattached && let Some(s) = current_thread_slot() {
+        critical_section::resume(&s);
+    }
 }
 
 #[cfg(feature = "threading")]
@@ -1094,12 +1243,12 @@ pub fn get_current_frame() -> *const InterpreterFrame {
 /// Called from push_exception/pop_exception/set_exception.
 #[cfg(feature = "threading")]
 pub fn update_thread_exception(exc: Option<PyBaseExceptionRef>) {
-    CURRENT_THREAD_SLOT.with(|slot| {
-        if let Some(s) = slot.borrow().as_ref() {
-            // SAFETY: Called only from the owning thread. The old ref is dropped
-            // here on the owning thread, which is safe.
-            let _old = unsafe { s.exception.swap(exc) };
-        }
+    // Release the TLS borrow before dropping either exception: traceback
+    // locals can finalize another interpreter and re-enter this thread slot.
+    let slot = current_thread_slot();
+    let _old = slot.and_then(|s| {
+        // SAFETY: Called only from the owning thread.
+        unsafe { s.exception.swap(exc) }
     });
 }
 
@@ -1125,6 +1274,12 @@ pub fn cleanup_current_thread_frames(vm: &VirtualMachine) {
     let slot_for_interp = INTERP_THREAD_SLOTS.with(|slots| slots.borrow_mut().remove(&interp_id));
     let current_slot = CURRENT_THREAD_SLOT.with(|slot| slot.borrow().as_ref().cloned());
     let slot_to_clean = slot_for_interp.or(current_slot);
+    debug_assert!(
+        slot_to_clean
+            .as_ref()
+            .is_none_or(|slot| slot.critical_section.load(Ordering::Relaxed) == 0),
+        "thread cleanup cannot abandon a critical section"
+    );
 
     // A dying thread should not remain logically ATTACHED while its
     // thread-state slot is being removed.
@@ -1221,6 +1376,9 @@ pub fn reinit_frame_slot_after_fork(vm: &VirtualMachine) {
         }
     };
     let top_iframe_ptr = get_current_frame() as usize;
+    // The surviving thread keeps its critical sections.
+    let critical_section =
+        current_thread_slot().map_or(0, |slot| slot.critical_section.load(Ordering::Relaxed));
     let new_slot = Arc::new(ThreadSlot {
         // The surviving child thread keeps executing its current frame chain.
         // Only publish heavy frames for signal safety.
@@ -1236,6 +1394,7 @@ pub fn reinit_frame_slot_after_fork(vm: &VirtualMachine) {
         stop_requested: core::sync::atomic::AtomicBool::new(false),
         thread: std::thread::current(),
         qsbr: crate::object::qsbr::QSBR.register(),
+        critical_section: AtomicUsize::new(critical_section),
     });
     FRAME_SLOT_CACHE.with(|cache| {
         #[cfg(unix)]
@@ -1268,7 +1427,14 @@ pub fn reinit_frame_slot_after_fork(vm: &VirtualMachine) {
 #[cfg(feature = "threading")]
 pub fn purge_other_interpreter_slots_after_fork(keep_id: i64) {
     INTERP_THREAD_SLOTS.with(|slots| {
-        slots.borrow_mut().retain(|&id, _| id == keep_id);
+        slots.borrow_mut().retain(|&id, slot| {
+            let critical_section = slot.critical_section.load(Ordering::Relaxed);
+            if id != keep_id && critical_section != 0 {
+                FORKED_CRITICAL_SECTIONS
+                    .with(|forked| forked.borrow_mut().insert(id, critical_section));
+            }
+            id == keep_id
+        });
     });
 }
 
@@ -1300,6 +1466,9 @@ pub fn with_vm<F, R>(obj: &PyObject, f: F) -> Option<R>
 where
     F: Fn(&VirtualMachine) -> R,
 {
+    if PYTHON_CALLBACKS_DISABLED.with(Cell::get) {
+        return None;
+    }
     let vm_owns_obj = |interp: NonNull<VirtualMachine>| {
         // SAFETY: all references in VM_STACK should be valid
         let vm = unsafe { interp.as_ref() };
@@ -1370,6 +1539,13 @@ where
 #[cfg(feature = "threading")]
 pub struct ThreadedVirtualMachine {
     pub(super) vm: VirtualMachine,
+}
+
+#[cfg(feature = "threading")]
+impl Drop for ThreadedVirtualMachine {
+    fn drop(&mut self) {
+        clear_async_exception_on_owner_drop(&self.vm);
+    }
 }
 
 #[cfg(feature = "threading")]
@@ -1453,45 +1629,134 @@ impl VirtualMachine {
     /// specific guaranteed behavior.
     #[cfg(feature = "threading")]
     pub fn new_thread(&self) -> ThreadedVirtualMachine {
-        let global_trace = self.state.global_trace_func.lock().clone();
-        let global_profile = self.state.global_profile_func.lock().clone();
-        let use_tracing = global_trace.is_some() || global_profile.is_some();
+        ThreadedVirtualMachine {
+            vm: self.new_thread_vm(),
+        }
+    }
 
-        let vm = Self {
-            builtins: self.builtins.clone(),
-            sys_module: self.sys_module.clone(),
-            ctx: self.ctx.clone(),
+    #[cfg(feature = "threading")]
+    pub(super) fn new_thread_vm(&self) -> Self {
+        InterpreterThreadRoots::new(self).into_vm(
+            self.state.clone(),
+            self.recursion_limit.get(),
+            self.thread_factory.clone(),
+        )
+    }
+}
+
+/// Shared roots needed to create a thread state, without sharing any mutable
+/// thread-local VM fields. VMs own this factory; the runtime registry is weak.
+#[cfg(feature = "threading")]
+pub(crate) struct InterpreterThreadFactory {
+    roots: InterpreterThreadRoots,
+    pub(crate) recursion_limit: crossbeam_utils::atomic::AtomicCell<usize>,
+}
+
+#[cfg(feature = "threading")]
+#[derive(Clone)]
+struct InterpreterThreadRoots {
+    builtins: crate::PyRef<crate::builtins::PyModule>,
+    sys_module: crate::PyRef<crate::builtins::PyModule>,
+    ctx: crate::common::rc::PyRc<crate::Context>,
+    wasm_id: Option<String>,
+    import_func: PyObjectRef,
+    importlib: PyObjectRef,
+    initialized: bool,
+    import_bootstrap_complete: bool,
+    callable_cache: super::CallableCache,
+    startup_error: Option<PyBaseExceptionRef>,
+}
+
+#[cfg(feature = "threading")]
+impl InterpreterThreadRoots {
+    fn new(vm: &VirtualMachine) -> Self {
+        Self {
+            builtins: vm.builtins.clone(),
+            sys_module: vm.sys_module.clone(),
+            ctx: vm.ctx.clone(),
+            wasm_id: vm.wasm_id.clone(),
+            import_func: vm.import_func.clone(),
+            importlib: vm.importlib.clone(),
+            initialized: vm.initialized,
+            import_bootstrap_complete: vm.import_bootstrap_complete,
+            callable_cache: vm.callable_cache.clone(),
+            startup_error: vm.startup_error.clone(),
+        }
+    }
+
+    fn into_vm(
+        self,
+        state: crate::common::rc::PyRc<PyGlobalState>,
+        recursion_limit: usize,
+        factory: Option<Arc<InterpreterThreadFactory>>,
+    ) -> VirtualMachine {
+        let global_trace = state.global_trace_func.lock().clone();
+        let global_profile = state.global_profile_func.lock().clone();
+        let use_tracing = global_trace.is_some() || global_profile.is_some();
+        let profile_func = RefCell::new(global_profile.unwrap_or_else(|| self.ctx.none()));
+        let trace_func = RefCell::new(global_trace.unwrap_or_else(|| self.ctx.none()));
+
+        VirtualMachine {
+            thread_factory: factory,
+            builtins: self.builtins,
+            sys_module: self.sys_module,
+            ctx: self.ctx,
             datastack: core::cell::UnsafeCell::new(crate::datastack::DataStack::new()),
-            wasm_id: self.wasm_id.clone(),
+            wasm_id: self.wasm_id,
             exceptions: RefCell::default(),
-            import_func: self.import_func.clone(),
-            importlib: self.importlib.clone(),
-            profile_func: RefCell::new(global_profile.unwrap_or_else(|| self.ctx.none())),
-            trace_func: RefCell::new(global_trace.unwrap_or_else(|| self.ctx.none())),
+            import_func: self.import_func,
+            importlib: self.importlib,
+            import_timing: Cell::default(),
+            profile_func,
+            trace_func,
             use_tracing: Cell::new(use_tracing),
             what_event: Cell::new(None),
             tracing_depth: Cell::new(0),
-            recursion_limit: self.recursion_limit.clone(),
-            signal_handlers: core::cell::OnceCell::new(),
+            recursion_limit: Cell::new(recursion_limit),
             signal_rx: None,
             repr_guards: RefCell::default(),
-            state: self.state.clone(),
+            lazy_imports_resolving: RefCell::default(),
+            state,
             initialized: self.initialized,
+            import_bootstrap_complete: self.import_bootstrap_complete,
+            startup_error: self.startup_error,
             recursion_depth: Cell::new(0),
-            #[cfg(any(miri, target_env = "musl"))]
+            #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
             native_recursion_depth: Cell::new(0),
-            c_stack_soft_limit: Cell::new(Self::calculate_c_stack_soft_limit()),
+            c_stack_soft_limit: Cell::new(VirtualMachine::calculate_c_stack_soft_limit()),
             async_gen_firstiter: RefCell::new(None),
             async_gen_finalizer: RefCell::new(None),
             asyncio_running_loop: RefCell::new(None),
             asyncio_running_task: RefCell::new(None),
             context_stack: RefCell::default(),
-            callable_cache: self.callable_cache.clone(),
+            callable_cache: self.callable_cache,
             pending_tailcall_frame: Cell::new(None),
             pending_tailcall_owner: core::cell::UnsafeCell::new(None),
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
-        };
-        ThreadedVirtualMachine { vm }
+            async_exception: super::async_exception::PendingAsyncException::default(),
+        }
+    }
+}
+
+#[cfg(feature = "threading")]
+impl InterpreterThreadFactory {
+    pub(super) fn new(vm: &VirtualMachine) -> Self {
+        Self {
+            roots: InterpreterThreadRoots::new(vm),
+            recursion_limit: crossbeam_utils::atomic::AtomicCell::new(vm.recursion_limit.get()),
+        }
+    }
+
+    pub(crate) fn new_thread(
+        self: &Arc<Self>,
+        state: crate::common::rc::PyRc<PyGlobalState>,
+    ) -> ThreadedVirtualMachine {
+        ThreadedVirtualMachine {
+            vm: self
+                .roots
+                .clone()
+                .into_vm(state, self.recursion_limit.load(), Some(self.clone())),
+        }
     }
 }

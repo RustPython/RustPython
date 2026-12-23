@@ -2,30 +2,30 @@ use super::{PyByteArray, PyBytes, PyStr, PyType, PyTypeRef, float};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
     TryFromBorrowedObject, VirtualMachine,
-    builtins::PyUtf8StrRef,
+    builtins::{PyBaseExceptionRef, PyUtf8StrRef},
     byte::bytes_from_object,
     class::{PyClassDef, PyClassImpl},
     common::{
-        format::FormatSpec,
         hash,
         int::{bigint_to_finite_float, bytes_to_int, true_div},
         wtf8::Wtf8Buf,
     },
-    convert::{IntoPyException, ToPyObject, ToPyResult},
+    convert::{ToPyObject, ToPyResult},
     function::{
-        ArgByteOrder, ArgIntoBool, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue,
-        PySsize,
+        ArgByteOrder, ArgBytesLike, ArgIndex, FuncArgs, OptionalArg, PyArithmeticValue,
+        PyComparisonValue, int_as_ssize,
     },
     protocol::{PyNumberMethods, handle_bytes_to_int_err, numeric_literal_from_str},
-    types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    types::{AsNumber, Comparable, Constructor, PyComparisonOp},
 };
 use alloc::fmt;
-use core::cell::Cell;
+use core::cell::RefCell;
 use core::ops::{Neg, Not};
 use core::ptr::NonNull;
-use malachite_bigint::{BigInt, Sign};
 use num_integer::{ExtendedGcd, Integer};
 use num_traits::{One, Pow, PrimInt, Signed, ToPrimitive, Zero};
+use rustpython_bigint::{BigInt, BigUint, Sign};
+use rustpython_common::wtf8::wtf8_concat;
 
 #[pyclass(module = false, name = "int")]
 #[derive(Debug)]
@@ -52,7 +52,7 @@ where
 
 // spell-checker:ignore MAXFREELIST
 thread_local! {
-    static INT_FREELIST: Cell<crate::object::FreeList<PyInt>> = const { Cell::new(crate::object::FreeList::new()) };
+    static INT_FREELIST: RefCell<crate::object::FreeList<PyInt>> = const { RefCell::new(crate::object::FreeList::new()) };
 }
 
 impl PyPayload for PyInt {
@@ -70,32 +70,12 @@ impl PyPayload for PyInt {
 
     #[inline]
     unsafe fn freelist_push(obj: *mut PyObject) -> bool {
-        INT_FREELIST
-            .try_with(|fl| {
-                let mut list = fl.take();
-                let stored = if list.len() < Self::MAX_FREELIST {
-                    list.push(obj);
-                    true
-                } else {
-                    false
-                };
-                fl.set(list);
-                stored
-            })
-            .unwrap_or(false)
+        unsafe { crate::object::FreeList::push_local(&INT_FREELIST, obj) }
     }
 
     #[inline]
     unsafe fn freelist_pop(_payload: &Self) -> Option<NonNull<PyObject>> {
-        INT_FREELIST
-            .try_with(|fl| {
-                let mut list = fl.take();
-                let result = list.pop().map(|p| unsafe { NonNull::new_unchecked(p) });
-                fl.set(list);
-                result
-            })
-            .ok()
-            .flatten()
+        crate::object::FreeList::pop_local(&INT_FREELIST)
     }
 }
 
@@ -211,8 +191,14 @@ fn inner_lshift(base: &BigInt, bits: &BigInt, vm: &VirtualMachine) -> PyResult {
         bits,
         |base, bits| base << bits,
         |bits, vm| {
-            // CPython's limit: `(i64::MAX - 1) / 30` digits of 30 bits.
-            const MAX_DIGITS: u128 = (i64::MAX as u128 - 1) / 30;
+            // Match CPython's MAX_LONG_DIGITS for 30-bit, u32 digits. On
+            // 32-bit platforms the allocation, including the reference count,
+            // type pointer and digit-count tag, must fit in Py_ssize_t.
+            const MAX_DIGITS: u128 = if usize::BITS < 64 {
+                (isize::MAX as u128 - 3 * size_of::<usize>() as u128) / size_of::<u32>() as u128
+            } else {
+                (i64::MAX as u128 - 1) / 30
+            };
             let digits = bits.to_u128().map(|shift| {
                 u128::from(base.bits().div_ceil(30)) + shift / 30 + u128::from(shift % 30 != 0)
             });
@@ -220,8 +206,9 @@ fn inner_lshift(base: &BigInt, bits: &BigInt, vm: &VirtualMachine) -> PyResult {
                 return Err(vm.new_overflow_error("too many digits in integer"));
             }
             let shift = bits.to_u64().ok_or_else(|| vm.no_memory_error())?;
+            let shift_bits = usize::try_from(shift).map_err(|_| vm.no_memory_error())?;
             reserve_result_bits(base.bits().checked_add(shift), vm)?;
-            usize::try_from(shift).map_err(|_| vm.no_memory_error())
+            Ok(shift_bits)
         },
         vm,
     )
@@ -296,6 +283,11 @@ impl Constructor for PyInt {
             return Err(vm.new_type_error("int.__new__(bool) is not safe, use bool.__new__()"));
         }
 
+        // Preserve the keyword-free long_vectorcall arity diagnostic.
+        if args.kwargs.is_empty() && args.args.len() > 2 {
+            return Err(vm.new_arity_type_error(Self::NAME, 0..=2, args.args.len()));
+        }
+
         // Optimization: return exact int as-is (only for exact int type, not subclasses)
         if cls.is(vm.ctx.types.int_type)
             && args.args.len() == 1
@@ -333,6 +325,17 @@ impl Constructor for PyInt {
 }
 
 impl PyInt {
+    /// PyNumber_AsSsize_t with no overflow exception, as used by slice indices.
+    pub(crate) fn as_saturated_index(&self) -> isize {
+        self.value.to_isize().unwrap_or_else(|| {
+            if self.value.is_negative() {
+                isize::MIN
+            } else {
+                isize::MAX
+            }
+        })
+    }
+
     fn with_value<T>(cls: PyTypeRef, value: T, vm: &VirtualMachine) -> PyResult<PyRef<Self>>
     where
         T: Into<BigInt> + ToPrimitive,
@@ -407,6 +410,12 @@ impl Py<PyInt> {
             Sign::Minus => out.wrapping_neg(),
             _ => out,
         }
+    }
+
+    // PyLong_AsSsize_t after the caller has established the actual int type.
+    pub(crate) fn as_ssize_t(&self, vm: &VirtualMachine) -> PyResult<isize> {
+        isize::try_from(self.as_bigint())
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C ssize_t"))
     }
 
     // PyLong_AsUInt32, PyLong_AsUInt64 and the unsigned argument converters:
@@ -527,19 +536,40 @@ impl Py<PyInt> {
 #[derive(FromArgs)]
 struct RoundArgs {
     #[pyarg(positional, optional)]
-    ndigits: Option<PyIntRef>,
+    ndigits: Option<ArgIndex>,
 }
 
 #[pyclass(
     itemsize = 4,
-    flags(BASETYPE, _MATCH_SELF),
-    with(PyRef, Comparable, Hashable, Constructor, AsNumber, Representable)
+    flags(BASETYPE, _MATCH_SELF, LONG_SUBCLASS),
+    with(PyRef, Comparable, Constructor, AsNumber)
 )]
 impl Py<PyInt> {
     #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyInt>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(hash::hash_bigint(zelf.as_bigint()))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyInt>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyInt::repr_str(zelf, vm)?))
+    }
+
+    #[pymethod]
     fn __round__(zelf: PyRef<PyInt>, args: RoundArgs, vm: &VirtualMachine) -> PyRef<PyInt> {
         if let Some(ndigits) = args.ndigits {
-            let ndigits = ndigits.as_bigint();
+            let ndigits = ndigits.as_ref().as_bigint();
             // round(12345, -2) == 12300
             // If precision >= 0, then any integer is already rounded correctly
             if let Some(ndigits) = ndigits.neg().to_u32()
@@ -601,20 +631,24 @@ impl Py<PyInt> {
         if format_spec.is_empty() && !zelf.class().is(vm.ctx.types.int_type) {
             return Ok(zelf.as_object().str(vm)?.as_wtf8().to_owned());
         }
-        let format_spec =
-            FormatSpec::parse(format_spec.as_str()).map_err(|err| err.into_pyexception(vm))?;
-        if format_spec.is_decimal_int_format() {
+        let spec = crate::format::parse_format_spec(zelf.as_object(), format_spec.as_str(), vm)?;
+        if spec.is_decimal_int_format() {
             check_int_to_str_digits(zelf.as_bigint(), vm)?;
         }
-        let result = if format_spec.has_locale_format() {
+        let format_error =
+            |err| crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm);
+        if spec.is_int_character_format() {
+            return spec
+                .format_int_character(zelf.as_bigint())
+                .map_err(format_error);
+        }
+        let result = if spec.has_locale_format() {
             let locale = crate::format::get_locale_info();
-            format_spec.format_int_locale(zelf.as_bigint(), &locale)
+            spec.format_int_locale(zelf.as_bigint(), &locale)
         } else {
-            format_spec.format_int(zelf.as_bigint())
+            spec.format_int(zelf.as_bigint())
         };
-        result
-            .map(Wtf8Buf::from_string)
-            .map_err(|err| err.into_pyexception(vm))
+        result.map(Wtf8Buf::from_string).map_err(format_error)
     }
 
     #[pymethod]
@@ -638,71 +672,116 @@ impl Py<PyInt> {
     }
 
     #[pyclassmethod]
-    fn from_bytes(
-        cls: PyTypeRef,
-        args: IntFromByteArgs,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyRef<PyInt>> {
-        let signed = args.signed.into();
-        // PyObject_Bytes, so an iterable of ints is as good as a buffer
-        let bytes = bytes_from_object(vm, &args.bytes)?;
-        let value = match (args.byteorder, signed) {
-            (ArgByteOrder::Big, true) => BigInt::from_signed_bytes_be(&bytes),
-            (ArgByteOrder::Big, false) => BigInt::from_bytes_be(Sign::Plus, &bytes),
-            (ArgByteOrder::Little, true) => BigInt::from_signed_bytes_le(&bytes),
-            (ArgByteOrder::Little, false) => BigInt::from_bytes_le(Sign::Plus, &bytes),
-        };
-        PyInt::with_value(cls, value, vm)
+    fn from_bytes(cls: PyTypeRef, args: IntFromByteArgs, vm: &VirtualMachine) -> PyResult {
+        let IntFromByteArgs {
+            bytes,
+            byteorder,
+            signed,
+        } = args;
+        (|| {
+            let (byteorder, signed) =
+                byte_conversion_options(&byteorder, &signed, "from_bytes", vm)?;
+            let convert = |bytes: &[u8]| match (byteorder, signed) {
+                (ArgByteOrder::Big, true) => BigInt::from_signed_bytes_be(bytes),
+                (ArgByteOrder::Big, false) => BigInt::from_bytes_be(Sign::Plus, bytes),
+                (ArgByteOrder::Little, true) => BigInt::from_signed_bytes_le(bytes),
+                (ArgByteOrder::Little, false) => BigInt::from_bytes_le(Sign::Plus, bytes),
+            };
+            // Buffer exporters take precedence over __bytes__. Request SIMPLE,
+            // rather than copying strided exports as the bytes constructor does.
+            let value = if let Some(bytes) = bytes.downcast_ref_if_exact::<PyBytes>(vm) {
+                convert(bytes.as_bytes())
+            } else if bytes.check_buffer() {
+                let buffer = ArgBytesLike::try_from_borrowed_object(vm, &bytes)?;
+                buffer.with_ref(convert)
+            } else if let Some(method) = crate::vm::PyMethod::get_special_ex::<false>(
+                &bytes,
+                identifier!(vm, __bytes__),
+                vm,
+                true,
+            )? {
+                let result = method.invoke((), vm)?;
+                let Some(bytes) = result.downcast_ref::<PyBytes>() else {
+                    return Err(vm.new_type_error(wtf8_concat!(
+                        bytes.class().fully_qualified_name(vm)?,
+                        ".__bytes__() must return a bytes, not ",
+                        result.class().fully_qualified_name(vm)?
+                    )));
+                };
+                convert(bytes.as_bytes())
+            } else {
+                convert(&bytes_from_object(vm, &bytes)?)
+            };
+            let value = vm.ctx.new_int(value);
+            if cls.is(vm.ctx.types.int_type) {
+                Ok(value.into())
+            } else {
+                cls.as_object().call((value,), vm)
+            }
+        })()
     }
 
     #[pymethod]
     fn to_bytes(&self, args: IntToByteArgs, vm: &VirtualMachine) -> PyResult<PyBytes> {
-        let signed: bool = args.signed.into();
-        // Bound as `isize`, so a length past `isize::MAX` is an OverflowError rather
-        // than a failed allocation later on.
-        let byte_len = args.length;
-        let byte_len = usize::try_from(byte_len)
-            .map_err(|_| vm.new_value_error("length argument must be non-negative"))?;
+        let IntToByteArgs {
+            length,
+            byteorder,
+            signed,
+        } = args;
+        (|| {
+            // Finish binding before conversions, then validate length before either
+            // byteorder's type check or signed's truth conversion can run.
+            let byte_len = match &length {
+                OptionalArg::Present(length) => {
+                    let index = length.try_index(vm)?;
+                    int_as_ssize(index.as_object(), vm)?
+                }
+                OptionalArg::Missing => 1,
+            };
+            let byte_len = usize::try_from(byte_len)
+                .map_err(|_| vm.new_value_error("length cannot be negative"))?;
+            let (byteorder, signed) = byte_conversion_options(&byteorder, &signed, "to_bytes", vm)?;
 
-        let value = self.as_bigint();
-        match value.sign() {
-            Sign::Minus if !signed => {
-                return Err(vm.new_overflow_error("can't convert negative int to unsigned"));
+            let value = self.as_bigint();
+            match value.sign() {
+                Sign::Minus if !signed => {
+                    return Err(vm.new_overflow_error("can't convert negative int to unsigned"));
+                }
+                Sign::NoSign => return Ok(vm.new_zeroed_bytes(byte_len)?.into()),
+                _ => {}
             }
-            Sign::NoSign => return Ok(vm.new_zeroed_bytes(byte_len)?.into()),
-            _ => {}
-        }
 
-        let mut origin_bytes = match (args.byteorder, signed) {
-            (ArgByteOrder::Big, true) => value.to_signed_bytes_be(),
-            (ArgByteOrder::Big, false) => value.to_bytes_be().1,
-            (ArgByteOrder::Little, true) => value.to_signed_bytes_le(),
-            (ArgByteOrder::Little, false) => value.to_bytes_le().1,
-        };
+            let mut origin_bytes = match (byteorder, signed) {
+                (ArgByteOrder::Big, true) => value.to_signed_bytes_be(),
+                (ArgByteOrder::Big, false) => value.to_bytes_be().1,
+                (ArgByteOrder::Little, true) => value.to_signed_bytes_le(),
+                (ArgByteOrder::Little, false) => value.to_bytes_le().1,
+            };
 
-        let origin_len = origin_bytes.len();
-        if origin_len > byte_len {
-            return Err(vm.new_overflow_error("int too big to convert"));
-        }
-
-        let mut append_bytes = vm.new_zeroed_bytes(byte_len - origin_len)?;
-        if value.sign() == Sign::Minus {
-            append_bytes.fill(255);
-        }
-
-        let bytes = match args.byteorder {
-            ArgByteOrder::Big => {
-                let mut bytes = append_bytes;
-                bytes.append(&mut origin_bytes);
-                bytes
+            let origin_len = origin_bytes.len();
+            if origin_len > byte_len {
+                return Err(vm.new_overflow_error("int too big to convert"));
             }
-            ArgByteOrder::Little => {
-                let mut bytes = origin_bytes;
-                bytes.append(&mut append_bytes);
-                bytes
+
+            let mut append_bytes = vm.new_zeroed_bytes(byte_len - origin_len)?;
+            if value.sign() == Sign::Minus {
+                append_bytes.fill(255);
             }
-        };
-        Ok(bytes.into())
+
+            let bytes = match byteorder {
+                ArgByteOrder::Big => {
+                    let mut bytes = append_bytes;
+                    bytes.append(&mut origin_bytes);
+                    bytes
+                }
+                ArgByteOrder::Little => {
+                    let mut bytes = origin_bytes;
+                    bytes.append(&mut append_bytes);
+                    bytes
+                }
+            };
+            Ok(bytes.into())
+        })()
     }
 
     #[pygetset]
@@ -766,24 +845,29 @@ impl Comparable for PyInt {
 }
 
 /// Pre-format check enforcing `sys.get_int_max_str_digits()` on int → str conversions.
-/// Mirrors CPython's PEP 644 DoS mitigation. Cheap fast-path for small values via
-/// bit-count upper bound on decimal digits.
+/// Like CPython's long_to_decimal_string_internal, reject definitely oversized
+/// values from their bit length before doing any allocation or conversion.
 pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> PyResult<()> {
     let limit = vm.state.int_max_str_digits.load();
     if limit == 0 {
         return Ok(());
     }
     let bits = value.bits();
-    // Below ~452 decimal digits: definitely under any reasonable limit.
+    // Below ~452 decimal digits: definitely under any permitted nonzero limit.
     if bits < 1500 {
         return Ok(());
     }
-    // Upper bound on decimal digit count: ⌈bits × log10(2)⌉ + 1, with log10(2) ≈ 0.30103.
-    // Multiply with the u64 bit count: `bits as usize * 30103` wraps on
-    // 32-bit (wasm32) once bits ≳ 142_500, which silently accepts over-limit
-    // conversions.
-    let digits_upper = bits.saturating_mul(30103) / 100_000 + 1;
-    if digits_upper > u64::try_from(limit).unwrap_or(u64::MAX) {
+    // 30102 / 100000 < log10(2) < 30103 / 100000. An n-bit magnitude is
+    // in [2^(n-1), 2^n), so these bounds can accept/reject without allocating.
+    // Use u128 products to avoid overflow, including on 32-bit targets.
+    let digits_upper = u128::from(bits) * 30103 / 100_000 + 1;
+    if digits_upper <= limit as u128 {
+        return Ok(());
+    }
+    let digits_lower = u128::from(bits - 1) * 30102 / 100_000 + 1;
+    // Only the narrow uncertain band needs an exact power-of-ten comparison.
+    // Borrow the magnitude: abs() would copy the entire integer, even positives.
+    if digits_lower > limit as u128 || value.magnitude() >= &Pow::pow(BigUint::from(10u8), limit) {
         return Err(vm.new_value_error(format!(
             "Exceeds the limit ({limit} digits) for integer string conversion; \
              use sys.set_int_max_str_digits() to increase the limit"
@@ -792,18 +876,34 @@ pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> Py
     Ok(())
 }
 
-impl Representable for PyInt {
-    #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        check_int_to_str_digits(zelf.as_bigint(), vm)?;
-        Ok(zelf.to_str_radix_10())
-    }
+pub(crate) fn str_digit_limit_error(
+    got: usize,
+    limit: usize,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    let msg = format!(
+        "Exceeds the limit ({limit} digits) for integer string conversion: \
+         value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    vm.new_value_error(msg)
 }
 
-impl Hashable for PyInt {
+impl PyInt {
+    /// Check the decimal digit count of a literal already validated by a scanner.
+    /// The count excludes a sign and any separators.
     #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        Ok(hash::hash_bigint(zelf.as_bigint()))
+    pub fn check_str_digit_limit(digits: usize, vm: &VirtualMachine) -> PyResult<()> {
+        let limit = vm.state.int_max_str_digits.load();
+        if limit != 0 && digits > limit {
+            return Err(str_digit_limit_error(digits, limit, vm));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+        check_int_to_str_digits(zelf.as_bigint(), vm)?;
+        Ok(zelf.to_str_radix_10())
     }
 }
 
@@ -884,43 +984,91 @@ pub(crate) struct IntOptions {
 #[derive(FromArgs)]
 struct IntFromByteArgs {
     bytes: PyObjectRef,
-    #[pyarg(any, default = ArgByteOrder::Big)]
-    byteorder: ArgByteOrder,
-    #[pyarg(named, default = ArgIntoBool::FALSE)]
-    signed: ArgIntoBool,
+    #[pyarg(any, optional, py_default = "'big'")]
+    byteorder: OptionalArg<PyObjectRef>,
+    #[pyarg(named, optional, py_default = "False")]
+    signed: OptionalArg<PyObjectRef>,
 }
 
 #[derive(FromArgs)]
 struct IntToByteArgs {
-    #[pyarg(any, default = 1)]
-    length: PySsize,
-    #[pyarg(any, default = ArgByteOrder::Big)]
-    byteorder: ArgByteOrder,
-    #[pyarg(named, default = ArgIntoBool::FALSE)]
-    signed: ArgIntoBool,
+    #[pyarg(any, optional, py_default = "1")]
+    length: OptionalArg<PyObjectRef>,
+    #[pyarg(any, optional, py_default = "'big'")]
+    byteorder: OptionalArg<PyObjectRef>,
+    #[pyarg(named, optional, py_default = "False")]
+    signed: OptionalArg<PyObjectRef>,
+}
+
+fn byte_conversion_options(
+    byteorder: &OptionalArg<PyObjectRef>,
+    signed: &OptionalArg<PyObjectRef>,
+    method: &str,
+    vm: &VirtualMachine,
+) -> PyResult<(ArgByteOrder, bool)> {
+    // Clinic checks that byteorder is a str before converting signed, but its
+    // value is checked only once both arguments have been converted.
+    let byteorder = byteorder
+        .as_ref()
+        .map(|obj| {
+            obj.downcast_ref::<PyStr>().ok_or_else(|| {
+                let name = if vm.is_none(obj) {
+                    "None".to_owned()
+                } else {
+                    obj.class().slot_name().to_owned()
+                };
+                let name = &name[..name.floor_char_boundary(name.len().min(50))];
+                vm.new_type_error(format!(
+                    "{method}() argument 'byteorder' must be str, not {name}"
+                ))
+            })
+        })
+        .transpose()?;
+    let signed = signed
+        .as_ref()
+        .map(|obj| obj.try_to_bool(vm))
+        .transpose()?
+        .unwrap_or(false);
+    let byteorder = byteorder
+        .map(|obj| ArgByteOrder::try_from_borrowed_object(vm, obj.as_object()))
+        .transpose()?
+        .unwrap_or(ArgByteOrder::Big);
+    Ok((byteorder, signed))
+}
+
+pub(crate) fn from_str_literal(
+    obj: &Py<PyStr>,
+    base: u32,
+    vm: &VirtualMachine,
+) -> PyResult<BigInt> {
+    bytes_to_int(
+        numeric_literal_from_str(obj).as_bytes(),
+        base,
+        vm.state.int_max_str_digits.load(),
+    )
+    .map_err(|error| handle_bytes_to_int_err(error, obj.as_object(), vm))
+}
+
+pub(crate) fn from_bytes_literal(bytes: &[u8], base: u32, vm: &VirtualMachine) -> PyResult<BigInt> {
+    bytes_to_int(bytes, base, vm.state.int_max_str_digits.load()).map_err(|error| {
+        // _PyLong_FromBytes reports a bytes snapshot, never a subclass's repr
+        // or the mutable exporter. Only its first 200 bytes can be displayed.
+        let literal = vm.ctx.new_bytes(bytes[..bytes.len().min(200)].to_vec());
+        handle_bytes_to_int_err(error, literal.as_object(), vm)
+    })
 }
 
 fn try_int_radix(obj: &PyObject, base: u32, vm: &VirtualMachine) -> PyResult<BigInt> {
     match_class!(match obj.to_owned() {
-        string @ PyStr => {
-            let s = numeric_literal_from_str(&string);
-            bytes_to_int(s.as_bytes(), base, vm.state.int_max_str_digits.load())
-                .map_err(|e| handle_bytes_to_int_err(e, obj, vm))
-        }
-        bytes @ PyBytes => {
-            bytes_to_int(bytes.as_bytes(), base, vm.state.int_max_str_digits.load())
-                .map_err(|e| handle_bytes_to_int_err(e, obj, vm))
-        }
-        bytearray @ PyByteArray => {
-            let inner = bytearray.borrow_buf();
-            bytes_to_int(&inner, base, vm.state.int_max_str_digits.load())
-                .map_err(|e| handle_bytes_to_int_err(e, obj, vm))
-        }
+        string @ PyStr => from_str_literal(&string, base, vm),
+        bytes @ PyBytes => from_bytes_literal(bytes.as_bytes(), base, vm),
+        bytearray @ PyByteArray => from_bytes_literal(&bytearray.borrow_buf(), base, vm),
         _ => Err(vm.new_type_error("int() can't convert non-string with explicit base")),
     })
 }
 
 // Retrieve inner int value:
+#[cfg(any(test, feature = "serde", feature = "jit"))]
 pub(crate) fn get_value(obj: &PyObject) -> &BigInt {
     obj.downcast_ref::<PyInt>().unwrap().as_bigint()
 }
@@ -948,6 +1096,6 @@ pub(crate) fn init(context: &'static Context) {
         .types
         .int_type
         .slots
-        .vectorcall
+        .constructor_vectorcall
         .store(Some(vectorcall_int));
 }

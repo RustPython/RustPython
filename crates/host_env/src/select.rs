@@ -36,9 +36,61 @@ pub mod platform {
 #[allow(non_snake_case)]
 #[cfg(windows)]
 pub mod platform {
-    pub use WinSock::{FD_SET as fd_set, FD_SETSIZE, SOCKET as RawFd, TIMEVAL as timeval, select};
+    pub use WinSock::{SOCKET as RawFd, TIMEVAL as timeval};
     use std::io;
     use windows_sys::Win32::Networking::WinSock;
+
+    // Match CPython's Windows capacity. WinSock uses fd_count to determine
+    // the array length; the windows-sys declaration has the SDK default of 64.
+    pub const FD_SETSIZE: u32 = 512;
+
+    #[allow(non_camel_case_types)]
+    #[repr(C)]
+    pub struct fd_set {
+        fd_count: u32,
+        fd_array: [RawFd; FD_SETSIZE as usize],
+    }
+
+    const _: () = {
+        assert!(core::mem::align_of::<fd_set>() == core::mem::align_of::<WinSock::FD_SET>());
+        assert!(
+            core::mem::offset_of!(fd_set, fd_count)
+                == core::mem::offset_of!(WinSock::FD_SET, fd_count)
+        );
+        assert!(
+            core::mem::offset_of!(fd_set, fd_array)
+                == core::mem::offset_of!(WinSock::FD_SET, fd_array)
+        );
+        assert!(
+            core::mem::size_of::<fd_set>()
+                == core::mem::offset_of!(fd_set, fd_array)
+                    + FD_SETSIZE as usize * core::mem::size_of::<RawFd>()
+        );
+    };
+
+    /// # Safety
+    ///
+    /// Every non-null set must point to an initialized fd_set, and timeout
+    /// must be null or point to an initialized timeval.
+    pub unsafe fn select(
+        nfds: i32,
+        readfds: *mut fd_set,
+        writefds: *mut fd_set,
+        errorfds: *mut fd_set,
+        timeout: *const timeval,
+    ) -> i32 {
+        // fd_set is a count followed by a caller-sized SOCKET array. Both
+        // layouts have the same alignment and offset of the array.
+        unsafe {
+            WinSock::select(
+                nfds,
+                readfds.cast(),
+                writefds.cast(),
+                errorfds.cast(),
+                timeout,
+            )
+        }
+    }
 
     /// # Safety
     ///
@@ -71,8 +123,8 @@ pub mod platform {
     ///
     /// `set` must be a valid mutable pointer to an initialized WinSock fd_set.
     pub unsafe fn FD_ISSET(fd: RawFd, set: *mut fd_set) -> bool {
-        use WinSock::__WSAFDIsSet;
-        unsafe { __WSAFDIsSet(fd as _, set) != 0 }
+        let set = unsafe { &*set };
+        set.fd_array[..set.fd_count as usize].contains(&fd)
     }
 
     #[must_use]
@@ -237,6 +289,19 @@ pub fn duration_to_timeval(d: Duration) -> timeval {
     };
     tv.tv_sec = saturate_secs(d.as_secs(), tv.tv_sec);
     tv
+}
+
+pub fn duration_to_timeval_ceiling(duration: Duration) -> Option<timeval> {
+    let micros = i64::try_from(duration.as_nanos().div_ceil(1000)).ok()?;
+    timeval_from_microseconds(micros)
+}
+
+#[allow(clippy::useless_conversion, reason = "timeval fields can be 32-bit")]
+pub fn timeval_from_microseconds(micros: i64) -> Option<timeval> {
+    Some(timeval {
+        tv_sec: micros.div_euclid(1_000_000).try_into().ok()?,
+        tv_usec: micros.rem_euclid(1_000_000).try_into().ok()?,
+    })
 }
 
 fn saturate_secs<T>(secs: u64, _sample: T) -> T
@@ -430,12 +495,125 @@ pub fn poll_fds(fds: &mut [PollFd], timeout: i32) -> std::io::Result<i32> {
     }
 }
 
+// ppoll preserves Python's nanosecond timeout on platforms with a supported
+// binding. Other poll backends continue to use rounded signed milliseconds.
+#[cfg(unix)]
+pub struct PollTimeout {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    timespec: Option<libc::timespec>,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    milliseconds: i32,
+}
+
+#[cfg(unix)]
+impl PollTimeout {
+    #[allow(clippy::useless_conversion, reason = "time_t can be 32-bit")]
+    pub fn from_nanoseconds(timeout: Option<i64>) -> Option<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(nanoseconds) = timeout {
+            // CPython validates timespec even for negative (infinite) waits.
+            // Floor division matches the normalized signed timespec seconds.
+            libc::time_t::try_from(nanoseconds.div_euclid(1_000_000_000)).ok()?;
+        }
+        Self::from_duration(
+            timeout
+                .filter(|&ns| ns >= 0)
+                .map(|ns| Duration::from_nanos(ns as u64)),
+        )
+    }
+
+    pub fn from_duration(timeout: Option<Duration>) -> Option<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let timespec = match timeout {
+                Some(duration) => Some(libc::timespec {
+                    tv_sec: duration.as_secs().try_into().ok()?,
+                    tv_nsec: duration.subsec_nanos() as _,
+                }),
+                None => None,
+            };
+            Some(Self { timespec })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let milliseconds = match timeout {
+                Some(duration) => duration_as_millis_ceiling(duration)?,
+                None => -1,
+            };
+            Some(Self { milliseconds })
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn poll_fds_with_timeout(fds: &mut [PollFd], timeout: &PollTimeout) -> io::Result<i32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let timespec = timeout.timespec.as_ref().map_or(core::ptr::null(), |ts| ts);
+        // A null mask preserves the calling thread's signal mask. libc owns
+        // any platform-specific copying needed by the ppoll syscall.
+        let result = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as _,
+                timespec,
+                core::ptr::null(),
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        poll_fds(fds, timeout.milliseconds)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
 pub mod epoll {
-    use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
+    use std::os::fd::{IntoRawFd, RawFd};
 
-    pub use rustix::event::Timespec;
-    pub use rustix::event::epoll::{Event, EventData, EventFlags};
+    // Keep the native event layout inside host_env while allowing the syscall
+    // to initialize a Vec of these transparent wrappers directly.
+    #[repr(transparent)]
+    pub struct Event(libc::epoll_event);
+
+    impl Event {
+        pub fn data(&self) -> u64 {
+            self.0.u64
+        }
+
+        pub fn flags(&self) -> u32 {
+            self.0.events
+        }
+    }
+    pub use rustix::event::epoll::EventFlags;
+
+    // Python exposes descriptor integers and permits aliases via fromfd(). The
+    // descriptor may therefore already be closed when this wrapper is dropped.
+    #[derive(Debug)]
+    pub struct EpollFd(RawFd);
+
+    impl EpollFd {
+        pub fn from_raw(fd: RawFd) -> Self {
+            Self(fd)
+        }
+
+        pub fn as_raw(&self) -> RawFd {
+            self.0
+        }
+    }
+
+    impl Drop for EpollFd {
+        fn drop(&mut self) {
+            if self.0 != -1 {
+                let _ = nix::unistd::close(self.0);
+            }
+        }
+    }
 
     #[derive(Debug)]
     pub enum WaitError {
@@ -443,52 +621,74 @@ pub mod epoll {
         Io(std::io::Error),
     }
 
-    pub fn create() -> std::io::Result<OwnedFd> {
-        rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC).map_err(Into::into)
+    pub fn create() -> std::io::Result<EpollFd> {
+        rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+            .map(|fd| EpollFd(fd.into_raw_fd()))
+            .map_err(Into::into)
     }
 
-    pub fn close(fd: OwnedFd) -> nix::Result<()> {
-        nix::unistd::close(fd.into_raw_fd())
+    pub fn close(mut fd: EpollFd) -> nix::Result<()> {
+        let raw = core::mem::replace(&mut fd.0, -1);
+        nix::unistd::close(raw)
     }
 
-    pub fn add<F: AsFd>(epoll: &OwnedFd, fd: F, data: u64, events: u32) -> std::io::Result<()> {
-        rustix::event::epoll::add(
-            epoll,
-            fd,
-            EventData::new_u64(data),
-            EventFlags::from_bits_retain(events),
-        )
-        .map_err(Into::into)
+    fn control(epoll: &EpollFd, op: i32, fd: RawFd, data: u64, events: u32) -> std::io::Result<()> {
+        let mut event = libc::epoll_event {
+            events,
+            u64: data,
+            #[cfg(target_os = "redox")]
+            _pad: 0,
+        };
+        // Both descriptors come from Python and may be invalid. The syscall
+        // reports that as an error without asserting Rust descriptor ownership.
+        let result = unsafe { libc::epoll_ctl(epoll.0, op, fd, &mut event) };
+        if result < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
-    pub fn modify<F: AsFd>(epoll: &OwnedFd, fd: F, data: u64, events: u32) -> std::io::Result<()> {
-        rustix::event::epoll::modify(
-            epoll,
-            fd,
-            EventData::new_u64(data),
-            EventFlags::from_bits_retain(events),
-        )
-        .map_err(Into::into)
+    pub fn add(epoll: &EpollFd, fd: RawFd, data: u64, events: u32) -> std::io::Result<()> {
+        control(epoll, libc::EPOLL_CTL_ADD, fd, data, events)
     }
 
-    pub fn delete<F: AsFd>(epoll: &OwnedFd, fd: F) -> std::io::Result<()> {
-        rustix::event::epoll::delete(epoll, fd).map_err(Into::into)
+    pub fn modify(epoll: &EpollFd, fd: RawFd, data: u64, events: u32) -> std::io::Result<()> {
+        control(epoll, libc::EPOLL_CTL_MOD, fd, data, events)
+    }
+
+    pub fn delete(epoll: &EpollFd, fd: RawFd) -> std::io::Result<()> {
+        control(epoll, libc::EPOLL_CTL_DEL, fd, 0, 0)
     }
 
     pub fn wait(
-        epoll: &OwnedFd,
+        epoll: &EpollFd,
         events: &mut Vec<Event>,
-        timeout: Option<&Timespec>,
+        timeout: i32,
     ) -> Result<usize, WaitError> {
         events.clear();
-        match rustix::event::epoll::wait(epoll, rustix::buffer::spare_capacity(events), timeout) {
-            Ok(n) => {
-                unsafe { events.set_len(n) };
-                Ok(n)
-            }
-            Err(rustix::io::Errno::INTR) => Err(WaitError::Interrupted),
-            Err(err) => Err(WaitError::Io(err.into())),
+        // Event is transparent over libc's native event layout, and capacity
+        // is bounded by Python's i32 maxevents. epoll_wait initializes each
+        // returned element, so the cast and subsequent set_len are valid.
+        let result = unsafe {
+            libc::epoll_wait(
+                epoll.0,
+                events.as_mut_ptr().cast::<libc::epoll_event>(),
+                events.capacity().min(i32::MAX as usize) as i32,
+                timeout,
+            )
+        };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::Interrupted {
+                Err(WaitError::Interrupted)
+            } else {
+                Err(WaitError::Io(error))
+            };
         }
+        let count = result as usize;
+        unsafe { events.set_len(count) };
+        Ok(count)
     }
 }
 

@@ -8,8 +8,6 @@ use crate::fs;
 pub use crate::posix::rename;
 #[cfg(any(unix, target_os = "wasi"))]
 pub use crate::posix_unix_like::rename;
-#[cfg(any(unix, windows))]
-use core::ffi::CStr;
 use core::str::Utf8Error;
 #[cfg(windows)]
 use core::time::Duration;
@@ -74,7 +72,7 @@ pub const AT_EACCESS: i32 = 0x200;
 pub use libc::{ST_NOSUID, ST_RDONLY};
 
 /// `open(2)` flags. libc on hosts that bind them; Darwin/BSD numbers on
-/// `wasm32-unknown-unknown`, matching the guest errno table.
+/// `wasm32-unknown-unknown`. These flags are independent of errno values.
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub use libc::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 
@@ -487,14 +485,34 @@ pub fn device_encoding(_fd: i32) -> Option<String> {
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console;
-        let cp = match _fd {
-            0 => unsafe { Console::GetConsoleCP() },
-            1 | 2 => unsafe { Console::GetConsoleOutputCP() },
-            _ => 0,
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
+            System::Console,
         };
-
-        Some(format!("cp{cp}"))
+        let handle = crate::nt::handle_from_fd(_fd);
+        if handle == INVALID_HANDLE_VALUE || unsafe { GetFileType(handle) } != FILE_TYPE_CHAR {
+            return None;
+        }
+        let mut mode = 0;
+        let cp = unsafe {
+            if Console::GetConsoleMode(handle, &mut mode) == 0 {
+                // Like CPython, an access-denied console handle is assumed to be output.
+                if GetLastError() != ERROR_ACCESS_DENIED {
+                    return None;
+                }
+                Console::GetConsoleOutputCP()
+            } else if Console::GetNumberOfConsoleInputEvents(handle, &mut mode) != 0 {
+                Console::GetConsoleCP()
+            } else {
+                Console::GetConsoleOutputCP()
+            }
+        };
+        match cp {
+            0 => None,
+            65001 => Some("utf-8".to_owned()),
+            _ => Some(format!("cp{cp}")),
+        }
     }
 
     #[cfg(not(any(
@@ -519,8 +537,28 @@ pub fn device_encoding(_fd: i32) -> Option<String> {
     }
 }
 
+/// Terminate the process through the C `exit()`, which runs the C atexit
+/// handlers and flushes C stdio.
 pub fn exit(code: i32) -> ! {
-    std::process::exit(code)
+    cfg_select! {
+        // std::process::exit ends in ExitProcess here, which skips the CRT
+        // atexit handlers and the stdio flush.
+        windows => {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            unsafe { libc::exit(code) }
+        }
+        _ => std::process::exit(code),
+    }
+}
+
+/// Terminate the process through `_exit()`, without running the C atexit
+/// handlers or flushing C stdio.
+pub fn exit_immediately(code: i32) -> ! {
+    cfg_select! {
+        any(unix, windows, target_os = "wasi") => unsafe { libc::_exit(code) },
+        _ => std::process::exit(code),
+    }
 }
 
 /// Wrapper around the C `abort()` call: terminates the process abnormally.
@@ -549,7 +587,13 @@ pub fn isatty(_fd: i32) -> bool {
 }
 
 #[cfg(any(unix, windows))]
-pub fn system(command: &CStr) -> libc::c_int {
+#[cfg(not(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+)))]
+pub fn system(command: &core::ffi::CStr) -> libc::c_int {
     unsafe { libc::system(command.as_ptr()) }
 }
 
@@ -599,6 +643,20 @@ pub fn seek_fd(
     how: i32,
 ) -> io::Result<crt_fd::Offset> {
     unsafe { suppress_iph!(libc::lseek(fd.as_raw(), position, how)) }.check_libc_neg()
+}
+
+#[cfg(windows)]
+pub type FileTimeSeconds = libc::time64_t;
+#[cfg(any(unix, target_os = "wasi"))]
+#[cfg_attr(target_env = "musl", allow(deprecated))]
+pub type FileTimeSeconds = libc::time_t;
+
+/// Seconds and nanoseconds passed to filesystem timestamp operations.
+#[cfg(any(unix, windows, target_os = "wasi"))]
+#[derive(Clone, Copy)]
+pub struct FileTime {
+    pub seconds: FileTimeSeconds,
+    pub nanoseconds: libc::c_long,
 }
 
 #[cfg(windows)]
@@ -680,13 +738,17 @@ impl core::error::Error for CrtErrno {}
 
 /// Build an [`io::Error`] that preserves a raw C runtime `errno`.
 ///
-/// The [`io::ErrorKind`] is derived from the closest Win32 mapping so callers
-/// matching on `kind()` keep working, while the exact `errno` is preserved for
+/// The [`io::ErrorKind`] preserves would-block semantics and otherwise uses the
+/// closest Win32 mapping. The exact `errno` is preserved for
 /// [`ErrorExt::posix_errno`].
 #[cfg(windows)]
 #[must_use]
 pub fn io_error_from_errno(errno: i32) -> io::Error {
-    let kind = io::Error::from_raw_os_error(errno_to_winerror(errno)).kind();
+    let kind = if errno == libc::EAGAIN {
+        io::ErrorKind::WouldBlock
+    } else {
+        io::Error::from_raw_os_error(errno_to_winerror(errno)).kind()
+    };
     io::Error::new(kind, CrtErrno(errno))
 }
 
@@ -808,7 +870,17 @@ pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
     Ok(std::ffi::OsStr::from_bytes(b))
 }
 
-#[cfg(not(any(unix, all(target_os = "wasi", not(target_env = "p2")))))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
+    // SAFETY: this target stores OsStr as an unvalidated byte string.
+    Ok(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b) })
+}
+
+#[cfg(not(any(
+    unix,
+    all(target_os = "wasi", not(target_env = "p2")),
+    all(target_arch = "wasm32", target_os = "unknown"),
+)))]
 pub fn bytes_as_os_str(b: &[u8]) -> Result<&std::ffi::OsStr, Utf8Error> {
     Ok(core::str::from_utf8(b)?.as_ref())
 }
@@ -902,7 +974,7 @@ pub fn errno_to_winerror(errno: i32) -> i32 {
 // errno: https://learn.microsoft.com/cpp/c-runtime-library/errno-constants?view=msvc-170
 #[cfg(windows)]
 #[must_use]
-pub fn winerror_to_errno(winerror: i32) -> i32 {
+pub fn winerror_to_errno(mut winerror: i32) -> i32 {
     use libc::*;
     use windows_sys::Win32::{
         Foundation::*,
@@ -912,9 +984,9 @@ pub fn winerror_to_errno(winerror: i32) -> i32 {
         },
     };
     // Unwrap FACILITY_WIN32 HRESULT errors.
-    // if ((winerror & 0xFFFF0000) == 0x80070000) {
-    //     winerror &= 0x0000FFFF;
-    // }
+    if winerror as u32 & 0xffff_0000 == 0x8007_0000 {
+        winerror &= 0xffff;
+    }
 
     // Winsock error codes (10000-11999) are errno values.
     if (10000..12000).contains(&winerror) {

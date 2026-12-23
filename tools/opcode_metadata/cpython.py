@@ -1,3 +1,4 @@
+import functools
 import os
 import pathlib
 import sys
@@ -18,10 +19,11 @@ from analyzer import SKIP_PROPERTIES, Analysis, Family, Properties, analyze_file
 from stack import get_stack_effect
 
 
+@functools.cache
 def get_analysis() -> Analysis:
     from generators_common import DEFAULT_INPUT
 
     analysis = analyze_files([DEFAULT_INPUT])
-    # Our speration is done at the enum definition
+    # Our separation is done at the enum definition
     analysis.instructions |= analysis.pseudos
     return analysis

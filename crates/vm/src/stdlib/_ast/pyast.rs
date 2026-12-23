@@ -67,24 +67,24 @@ macro_rules! impl_base_node {
     ($name:ident, attributes: [$($attr:expr),* $(,)?], optional_end_location: $optional_end_location:expr) => {
         #[pyclass(flags(HAS_DICT, BASETYPE))]
         impl $name {
+            fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
+                slots
+                    .flags
+                    .remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+            }
+
             #[pymethod]
             fn __reduce__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
                 super::python::_ast::ast_reduce(&zelf, vm)
             }
 
-            #[pymethod]
-            fn __replace__(
-                zelf: PyObjectRef,
-                fields: crate::function::KwArgs<PyObjectRef, crate::function::NameFields>,
-                vm: &VirtualMachine,
-            ) -> PyResult {
-                super::python::_ast::ast_replace(&zelf, fields.into(), vm)
-            }
-
             #[extend_class]
             fn extend_class(ctx: &Context, class: &'static Py<PyType>) {
-                // AST types are mutable (heap types, not IMMUTABLETYPE).
-                class.slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+                class.set_str_attr(
+                    "__replace__",
+                    super::python::_ast::AST_REPLACE.to_proper_method(class, ctx),
+                    ctx,
+                );
                 class.set_attr(
                     identifier!(ctx, _fields),
                     ctx.empty_tuple.clone().into(),
@@ -111,24 +111,24 @@ macro_rules! impl_base_node {
     ($name:ident, fields: [$($field:expr),*], attributes: [$($attr:expr),*]) => {
         #[pyclass(flags(HAS_DICT, BASETYPE))]
         impl $name {
+            fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
+                slots
+                    .flags
+                    .remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+            }
+
             #[pymethod]
             fn __reduce__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
                 super::python::_ast::ast_reduce(&zelf, vm)
             }
 
-            #[pymethod]
-            fn __replace__(
-                zelf: PyObjectRef,
-                fields: crate::function::KwArgs<PyObjectRef, crate::function::NameFields>,
-                vm: &VirtualMachine,
-            ) -> PyResult {
-                super::python::_ast::ast_replace(&zelf, fields.into(), vm)
-            }
-
             #[extend_class]
             fn extend_class_with_fields(ctx: &Context, class: &'static Py<PyType>) {
-                // AST types are mutable (heap types, not IMMUTABLETYPE).
-                class.slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+                class.set_str_attr(
+                    "__replace__",
+                    super::python::_ast::AST_REPLACE.to_proper_method(class, ctx),
+                    ctx,
+                );
                 class.set_attr(
                     identifier!(ctx, _fields),
                     ctx.new_tuple(vec![
@@ -351,14 +351,14 @@ impl_node!(
 impl_node!(
     #[pyclass(module = "ast", name = "Import", base = NodeStmt)]
     pub(crate) struct NodeStmtImport,
-    fields: ["names"],
+    fields: ["names", "is_lazy"],
     attributes: ["lineno", "col_offset", "end_lineno", "end_col_offset"],
 );
 
 impl_node!(
     #[pyclass(module = "ast", name = "ImportFrom", base = NodeStmt)]
     pub(crate) struct NodeStmtImportFrom,
-    fields: ["module", "names", "level"],
+    fields: ["module", "names", "level", "is_lazy"],
     attributes: ["lineno", "col_offset", "end_lineno", "end_col_offset"],
 );
 
@@ -564,13 +564,12 @@ pub(crate) struct NodeExprConstant(NodeExpr);
 
 #[pyclass(flags(HAS_DICT, BASETYPE))]
 impl NodeExprConstant {
+    fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
+        slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+    }
+
     #[extend_class]
     fn extend_class_with_fields(ctx: &Context, class: &'static Py<PyType>) {
-        // AST types are mutable (heap types, not IMMUTABLETYPE).
-        class
-            .slots
-            .flags
-            .remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
         class.set_attr(
             identifier!(ctx, _fields),
             ctx.new_tuple(vec![
@@ -1209,13 +1208,20 @@ const FIELD_TYPES: &[(&str, &[(&str, FieldType)])] = &[
             ("msg", FieldType::Optional("expr")),
         ],
     ),
-    ("Import", &[("names", FieldType::ListOf("alias"))]),
+    (
+        "Import",
+        &[
+            ("names", FieldType::ListOf("alias")),
+            ("is_lazy", FieldType::OptionalBuiltin("int")),
+        ],
+    ),
     (
         "ImportFrom",
         &[
             ("module", FieldType::OptionalBuiltin("str")),
             ("names", FieldType::ListOf("alias")),
             ("level", FieldType::OptionalBuiltin("int")),
+            ("is_lazy", FieldType::OptionalBuiltin("int")),
         ],
     ),
     ("Global", &[("names", FieldType::ListOfBuiltin("str"))]),
@@ -1292,7 +1298,7 @@ const FIELD_TYPES: &[(&str, &[(&str, FieldType)])] = &[
         "DictComp",
         &[
             ("key", FieldType::Node("expr")),
-            ("value", FieldType::Node("expr")),
+            ("value", FieldType::Optional("expr")),
             ("generators", FieldType::ListOf("comprehension")),
         ],
     ),

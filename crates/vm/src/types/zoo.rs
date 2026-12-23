@@ -4,8 +4,8 @@ use crate::{
         asyncgenerator, bool_, builtin_func, bytearray, bytes, capsule, classmethod, code, complex,
         coroutine, descriptor, dict, enumerate, filter, float, frame, frame_locals_proxy, function,
         generator, genericalias, getset, int, interpolation, iter, list, map, mappingproxy, memory,
-        module, namespace, object, property, pystr, range, set, singletons, slice, staticmethod,
-        super_, template, traceback, tuple,
+        module, namespace, object, property, pystr, range, sentinel, set, singletons, slice,
+        staticmethod, super_, template, traceback, tuple,
         type_::{self, PyType},
         union_, weakproxy, weakref, zip,
     },
@@ -40,16 +40,19 @@ pub struct TypeZoo {
     pub float_type: &'static Py<PyType>,
     pub frame_type: &'static Py<PyType>,
     pub frame_locals_proxy_type: &'static Py<PyType>,
+    pub frozendict_type: &'static Py<PyType>,
     pub frozenset_type: &'static Py<PyType>,
     pub generator_type: &'static Py<PyType>,
     pub int_type: &'static Py<PyType>,
     pub iter_type: &'static Py<PyType>,
     pub reverse_iter_type: &'static Py<PyType>,
     pub complex_type: &'static Py<PyType>,
+    pub lazy_import_type: &'static Py<PyType>,
     pub list_type: &'static Py<PyType>,
     pub list_iterator_type: &'static Py<PyType>,
     pub list_reverseiterator_type: &'static Py<PyType>,
     pub str_iterator_type: &'static Py<PyType>,
+    pub str_ascii_iterator_type: &'static Py<PyType>,
     pub dict_keyiterator_type: &'static Py<PyType>,
     pub dict_reversekeyiterator_type: &'static Py<PyType>,
     pub dict_valueiterator_type: &'static Py<PyType>,
@@ -64,6 +67,7 @@ pub struct TypeZoo {
     pub memoryviewiterator_type: &'static Py<PyType>,
     pub tuple_type: &'static Py<PyType>,
     pub tuple_iterator_type: &'static Py<PyType>,
+    pub sentinel_type: &'static Py<PyType>,
     pub set_type: &'static Py<PyType>,
     pub set_iterator_type: &'static Py<PyType>,
     pub staticmethod_type: &'static Py<PyType>,
@@ -120,7 +124,7 @@ impl TypeZoo {
         let weakref_type = weakref::PyWeak::init_manually(hierarchy.weakref_type);
         let int_type = int::PyInt::init_builtin_type();
 
-        // builtin_function_or_method and builtin_method share the same type (CPython behavior)
+        // `builtin_method` is a subclass and is initialized once this base exists.
         let builtin_function_or_method_type = builtin_func::PyNativeFunction::init_builtin_type();
 
         let types = Self {
@@ -138,13 +142,16 @@ impl TypeZoo {
             dict_type: dict::PyDict::init_builtin_type(),
             enumerate_type: enumerate::PyEnumerate::init_builtin_type(),
             float_type: float::PyFloat::init_builtin_type(),
+            frozendict_type: dict::PyFrozenDict::init_builtin_type(),
             frozenset_type: set::PyFrozenSet::init_builtin_type(),
             filter_type: filter::PyFilter::init_builtin_type(),
+            lazy_import_type: crate::lazy_import::PyLazyImport::init_builtin_type(),
             list_type: list::PyList::init_builtin_type(),
             map_type: map::PyMap::init_builtin_type(),
             memoryview_type: memory::PyMemoryView::init_builtin_type(),
             property_type: property::PyProperty::init_builtin_type(),
             range_type: range::PyRange::init_builtin_type(),
+            sentinel_type: sentinel::PySentinel::init_builtin_type(),
             set_type: set::PySet::init_builtin_type(),
             slice_type: slice::PySlice::init_builtin_type(),
             staticmethod_type: staticmethod::PyStaticMethod::init_builtin_type(),
@@ -162,7 +169,7 @@ impl TypeZoo {
             anext_awaitable: asyncgenerator::PyAnextAwaitable::init_builtin_type(),
             bound_method_type: function::PyBoundMethod::init_builtin_type(),
             builtin_function_or_method_type,
-            builtin_method_type: builtin_function_or_method_type,
+            builtin_method_type: builtin_func::PyNativeMethod::init_builtin_type(),
             bytearray_iterator_type: bytearray::PyByteArrayIterator::init_builtin_type(),
             bytes_iterator_type: bytes::PyBytesIterator::init_builtin_type(),
             callable_iterator: iter::PyCallableIterator::init_builtin_type(),
@@ -198,6 +205,7 @@ impl TypeZoo {
             long_range_iterator_type: range::PyLongRangeIterator::init_builtin_type(),
             set_iterator_type: set::PySetIterator::init_builtin_type(),
             str_iterator_type: pystr::PyStrIterator::init_builtin_type(),
+            str_ascii_iterator_type: pystr::PyStrAsciiIterator::init_builtin_type(),
             traceback_type: traceback::PyTraceback::init_builtin_type(),
             tuple_iterator_type: tuple::PyTupleIterator::init_builtin_type(),
             weakproxy_type: weakproxy::PyWeakProxy::init_builtin_type(),
@@ -233,6 +241,7 @@ impl TypeZoo {
         set::init(context);
         tuple::init(context);
         dict::init(context);
+        crate::lazy_import::init_type(context);
         builtin_func::init(context);
         function::init(context);
         staticmethod::init(context);
@@ -265,6 +274,7 @@ impl TypeZoo {
         weakref::init(context);
         weakproxy::init(context);
         singletons::init(context);
+        sentinel::init(context);
         module::init(context);
         namespace::init(context);
         mappingproxy::init(context);

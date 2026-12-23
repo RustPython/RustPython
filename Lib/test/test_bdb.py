@@ -728,7 +728,6 @@ class StateTestCase(BaseTestCase):
         with TracerRun(self) as tracer:
             tracer.runcall(tfunc_main)
 
-    @unittest.skipIf(hasattr(__import__("sys"), "addaudithook"), "TODO: RUSTPYTHON; Currently no conditional tracing toggle")
     @patch_list(sys.meta_path)
     def test_skip(self):
         # Check that tracing is skipped over the import statement in
@@ -965,6 +964,17 @@ class BreakpointTestCase(BaseTestCase):
             ]
             with TracerRun(self) as tracer:
                 tracer.runcall(tfunc_import)
+
+    def test_clear_all_file_breaks_same_line(self):
+        reset_Breakpoint()
+        self.addCleanup(reset_Breakpoint)
+        debugger = Bdb()
+        for _ in range(3):
+            self.assertIsNone(debugger.set_break(__file__, 1))
+        self.assertIsNone(debugger.clear_all_file_breaks(__file__))
+        self.assertEqual(debugger.get_all_breaks(), {})
+        self.assertEqual(_bdb.Breakpoint.bplist, {})
+        self.assertTrue(all(bp is None for bp in _bdb.Breakpoint.bpbynumber))
 
     def test_clear_at_no_bp(self):
         self.expect_set = [

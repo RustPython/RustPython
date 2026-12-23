@@ -161,3 +161,164 @@ except RuntimeError as outer:
     with assert_raises(ValueError) as caught:
         RaisingAttributeHook().absent
     assert caught.exception.__context__ is outer
+
+
+# The descriptor slot calls the raw __get__ attribute without binding it first.
+class RawGetDescriptor:
+    __get__ = staticmethod(lambda *args: args)
+
+
+class RawGetOwner:
+    value = RawGetDescriptor()
+
+
+raw_descriptor = vars(RawGetOwner)["value"]
+raw_instance = RawGetOwner()
+assert raw_instance.value == (raw_descriptor, raw_instance, RawGetOwner)
+assert RawGetOwner.value == (raw_descriptor, None, RawGetOwner)
+
+
+class CallableGet:
+    def __get__(self, instance, owner):
+        raise AssertionError("__get__ must not be bound before the slot call")
+
+    def __call__(self, *args):
+        return args
+
+
+RawGetDescriptor.__get__ = CallableGet()
+assert raw_instance.value == (raw_descriptor, raw_instance, RawGetOwner)
+RawGetDescriptor.__get__ = classmethod(lambda *args: args)
+with assert_raises(TypeError):
+    raw_instance.value
+RawGetDescriptor.__get__ = lambda self, instance, owner: (self, instance, owner)
+assert raw_instance.value == (raw_descriptor, raw_instance, RawGetOwner)
+
+
+# object.__getstate__ reads names from a cached __slotnames__ list
+class NonStrSlotName:
+    __slotnames__ = [1]
+
+
+with assert_raises(TypeError) as caught:
+    NonStrSlotName().__getstate__()
+assert str(caught.exception) == "attribute name must be string, not 'int'"
+
+
+class GrowingSlotNames:
+    __slotnames__ = ["a", "b"]
+
+    def __getattr__(self, name):
+        if name == "a":
+            GrowingSlotNames.__slotnames__.append("c")
+            return 1
+        raise AttributeError(name)
+
+
+with assert_raises(RuntimeError):
+    GrowingSlotNames().__getstate__()
+
+
+class RaisingSlot:
+    __slotnames__ = ["x"]
+
+    def __getattr__(self, name):
+        raise ValueError("boom")
+
+
+with assert_raises(ValueError):
+    RaisingSlot().__getstate__()
+
+
+class MissingSlot:
+    __slotnames__ = ["x", "y"]
+    y = 2
+
+
+assert MissingSlot().__getstate__() == (None, {"y": 2})
+
+
+# deleting __getattr__ from a base must not drop a subclass's __getattribute__
+class _GABase:
+    pass
+
+
+class _GAProxy(_GABase):
+    def __getattribute__(self, name):
+        return "hooked"
+
+
+_GABase.__getattr__ = lambda self, name: "fallback"
+del _GABase.__getattr__
+assert _GAProxy().x == "hooked"
+
+
+class RaisingHashName(str):
+    def __hash__(self):
+        raise ZeroDivisionError
+
+
+with assert_raises(ZeroDivisionError):
+    getattr(MyObject(), RaisingHashName("x"), None)
+with assert_raises(ZeroDivisionError):
+    hasattr(MyObject(), RaisingHashName("x"))
+with assert_raises(ZeroDivisionError):
+    setattr(MyObject(), RaisingHashName("x"), 1)
+assert getattr(object(), RaisingHashName("x"), None) is None
+
+
+class OwnHashName(str):
+    def __hash__(self):
+        return 1
+
+
+obj = MyObject()
+setattr(obj, OwnHashName("x"), 1)
+assert getattr(obj, OwnHashName("x")) == 1
+delattr(obj, OwnHashName("x"))
+assert obj.__dict__ == {}
+
+obj = MyObject()
+obj.x = 1
+with assert_raises(ZeroDivisionError):
+    delattr(obj, RaisingHashName("x"))
+assert obj.__dict__ == {"x": 1}
+
+
+class KeyErrorHashName(str):
+    def __hash__(self):
+        raise KeyError
+
+
+with assert_raises(AttributeError):
+    setattr(MyObject(), KeyErrorHashName("x"), 1)
+obj = MyObject()
+obj.x = 1
+with assert_raises(AttributeError):
+    delattr(obj, KeyErrorHashName("x"))
+assert obj.__dict__ == {"x": 1}
+
+
+class AbstractMethodsAttribute:
+    __abstractmethods__ = frozenset({"f"})
+
+
+assert type(AbstractMethodsAttribute()) is AbstractMethodsAttribute
+
+
+class SetAbstract:
+    pass
+
+
+SetAbstract.__abstractmethods__ = frozenset({"f"})
+with assert_raises(TypeError):
+    SetAbstract()
+
+
+class SetAbstractChild(SetAbstract):
+    pass
+
+
+assert type(SetAbstractChild()) is SetAbstractChild
+del SetAbstract.__abstractmethods__
+assert type(SetAbstract()) is SetAbstract

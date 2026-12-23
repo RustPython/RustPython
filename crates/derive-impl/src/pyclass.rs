@@ -1,16 +1,17 @@
 use super::Diagnostic;
+use crate::item::ItemLike;
+use crate::metadata::{AttributeDoc, NestedMeta, PunctuatedNestedMeta, nested_meta};
 use crate::util::{
     ALL_ALLOWED_NAMES, ClassItemMeta, ContentItem, ContentItemInner, ErrorVec, ExceptionItemMeta,
-    ItemMeta, ItemMetaInner, ItemNursery, SimpleItemMeta, infer_native_call_flags,
-    internal_doc_tokens, pyclass_ident_and_attrs, pyexception_ident_and_attrs,
+    ItemMeta, ItemMetaInner, ItemNursery, SimpleItemMeta, internal_doc_tokens,
+    pyclass_ident_and_attrs, pyexception_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use std::collections::{HashMap, HashSet};
+use syn::Meta;
 use syn::{Attribute, Ident, Item, Result, parse_quote, spanned::Spanned};
-use syn_ext::ext::*;
-use syn_ext::types::*;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum AttrName {
@@ -67,6 +68,7 @@ struct ImplContext {
     method_items: MethodNursery,
     getset_items: GetSetNursery,
     extend_slots_items: ItemNursery,
+    string_slot_docs: Vec<TokenStream>,
     class_extensions: Vec<TokenStream>,
     errors: Vec<syn::Error>,
     /// Set when the impl has no generic parameters, so `Self` in argument
@@ -77,11 +79,26 @@ struct ImplContext {
     self_is_payload: bool,
 }
 
+impl ImplContext {
+    // A slot without an explicit comment still shadows a prior trait's slot.
+    // Keep that distinct from a trait which does not provide the slot at all.
+    fn add_string_slot_doc(&mut self, name: &str, attrs: &[Attribute], cfgs: &[Attribute]) {
+        let doc = attrs.doc().filter(|doc| !doc.is_empty());
+        let doc = match doc {
+            Some(doc) => quote!(Some(concat!(#name, "($self, /)\n--\n\n", #doc))),
+            None => quote!(None),
+        };
+        self.string_slot_docs.push(quote! {
+            #(#cfgs)* #name => Some(#doc),
+        });
+    }
+}
+
 fn extract_items_into_context<'a, Item>(
     context: &mut ImplContext,
     items: impl Iterator<Item = &'a mut Item>,
 ) where
-    Item: ItemLike + ToTokens + GetIdent + syn_ext::ext::ItemAttrExt + 'a,
+    Item: ItemLike + ToTokens + 'a,
 {
     for item in items {
         let r = item.try_split_attr_mut(|attrs, item| {
@@ -118,7 +135,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                         segment.ident == "Py" || segment.ident == "PyRef"
                     })
             );
-            extract_items_into_context(&mut context, imp.items.iter_mut());
 
             let attr_nonempty = !attr.is_empty();
             let (impl_ty, payload_guess, wrapped) = match imp.self_ty.as_ref() {
@@ -181,19 +197,45 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 with_impl,
                 with_method_defs,
                 with_slots,
+                with_string_slot_docs,
                 itemsize,
                 sig_initializer,
                 sig_constructor,
                 sig_structseq,
+                instance_text_signature,
             } = extract_impl_attrs(attr, &impl_ty)?;
             let payload_ty = attr_payload.unwrap_or(payload_guess);
+            if instance_text_signature {
+                imp.items.push(instance_signature_getset(&payload_ty));
+            }
+            extract_items_into_context(&mut context, imp.items.iter_mut());
             let method_def = &context.method_items;
             let getset_impl = &context.getset_items;
             let extend_impl = context.attribute_items.validate()?;
             let slots_impl = context.extend_slots_items.validate()?;
             let class_extensions = &context.class_extensions;
+            let string_slot_docs = &context.string_slot_docs;
+            let has_user_extend_slots = imp
+                .items
+                .iter()
+                .any(|item| matches!(item, syn::ImplItem::Fn(f) if f.sig.ident == "extend_slots"));
+            let call_user_extend_slots = if has_user_extend_slots {
+                quote! {
+                    Self::extend_slots(slots);
+                }
+            } else {
+                quote! {}
+            };
 
             let extra_methods = [
+                parse_quote! {
+                    fn __string_slot_doc(name: &str) -> Option<Option<&'static str>> {
+                        match name {
+                            #(#string_slot_docs)*
+                            _ => None,
+                        }
+                    }
+                },
                 parse_quote! {
                     const __OWN_METHOD_DEFS: &'static [::rustpython_vm::function::PyMethodDef] = &#method_def;
                 },
@@ -217,6 +259,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                         fn __extend_slots(slots: &mut ::rustpython_vm::types::PyTypeSlots) {
                             #itemsize_impl
                             #slots_impl
+                            #call_user_extend_slots
                         }
                     }
                 },
@@ -254,8 +297,28 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                     sig_constructor,
                     sig_structseq,
                 );
+                // The table names `Self`, so it has to be an associated const on the
+                // payload, not a `static` item inside `extend_slots`.
+                let static_c_slots_impl = if sig_constructor {
+                    quote! {
+                        impl ::rustpython_vm::types::HasStaticCSlots for #payload_ty {
+                            const TABLE: ::rustpython_vm::types::StaticCSlots =
+                                ::rustpython_vm::types::StaticCSlots {
+                                    new: Some(::rustpython_vm::types::CSlotPair {
+                                        rust: <#payload_ty as ::rustpython_vm::types::Constructor>::slot_new as _,
+                                        c: ::rustpython_vm::types::c_new_for::<
+                                            ::rustpython_vm::types::ViaConstructor<#payload_ty>,
+                                        > as _,
+                                    }),
+                                };
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
                 quote! {
                     #imp
+                    #static_c_slots_impl
                     impl ::rustpython_vm::class::PyClassImpl for #payload_ty {
                         const TP_FLAGS: ::rustpython_vm::types::PyTypeFlags = #flags;
 
@@ -270,6 +333,12 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                         }
 
                         const METHOD_DEFS: &'static [::rustpython_vm::function::PyMethodDef] = &#method_defs;
+
+                        fn explicit_string_slot_internal_doc(name: &str) -> Option<&'static str> {
+                            #holder::__string_slot_doc(name)
+                                #(.or_else(|| #with_string_slot_docs(name)))*
+                                .flatten()
+                        }
 
                         fn extend_slots(slots: &mut ::rustpython_vm::types::PyTypeSlots) {
                             #with_slots
@@ -300,22 +369,40 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             let ExtractedImplAttrs {
                 with_impl,
                 with_slots,
+                with_string_slot_docs,
+                instance_text_signature,
                 ..
             } = extract_impl_attrs(attr, &trai.ident)?;
+            if instance_text_signature {
+                bail_span!(
+                    trai.ident,
+                    "instance_text_signature requires a concrete class impl"
+                )
+            }
 
             let method_def = &context.method_items;
             let getset_impl = &context.getset_items;
             let extend_impl = &context.attribute_items.validate()?;
             let slots_impl = &context.extend_slots_items.validate()?;
             let class_extensions = &context.class_extensions;
+            let string_slot_docs = &context.string_slot_docs;
+            let trai_ident = &trai.ident;
             let call_extend_slots = if has_extend_slots {
                 quote! {
-                    Self::extend_slots(slots);
+                    <Self as #trai_ident>::extend_slots(slots);
                 }
             } else {
                 quote! {}
             };
             let extra_methods = [
+                parse_quote! {
+                    fn __string_slot_doc(name: &str) -> Option<Option<&'static str>> {
+                        match name {
+                            #(#string_slot_docs)*
+                            _ => None #(.or_else(|| #with_string_slot_docs(name)))*,
+                        }
+                    }
+                },
                 parse_quote! {
                     const __OWN_METHOD_DEFS: &'static [::rustpython_vm::function::PyMethodDef] = &#method_def;
                 },
@@ -579,8 +666,10 @@ fn generate_class_def(
     };
     let is_pystruct = attrs.iter().any(|attr| {
         attr.path().is_ident("derive")
-            && if let Ok(Meta::List(l)) = attr.parse_meta() {
-                l.nested
+            && if let Meta::List(l) = &attr.meta
+                && let Ok(nested) = nested_meta(l)
+            {
+                nested
                     .into_iter()
                     .any(|n| n.get_ident().is_some_and(|p| p == "PyStructSequence"))
             } else {
@@ -591,8 +680,10 @@ fn generate_class_def(
     // generate PySubclass impl (requires same memory layout as base type)
     let is_repr_transparent = attrs.iter().any(|attr| {
         attr.path().is_ident("repr")
-            && if let Ok(Meta::List(l)) = attr.parse_meta() {
-                l.nested
+            && if let Meta::List(l) = &attr.meta
+                && let Ok(nested) = nested_meta(l)
+            {
+                nested
                     .into_iter()
                     .any(|n| n.get_ident().is_some_and(|p| p == "transparent"))
             } else {
@@ -649,7 +740,9 @@ fn generate_class_def(
     let subclass_impl = if !is_pystruct && is_repr_transparent {
         base.as_ref().map(|typ| {
             quote! {
-                impl ::rustpython_vm::class::PySubclass for #ident {
+                // SAFETY: the transparent base field has the same layout as Self;
+                // pyclass also checks the object payload offsets and alignment.
+                unsafe impl ::rustpython_vm::class::PySubclass for #ident {
                     type Base = #typ;
 
                     #[inline]
@@ -976,9 +1069,59 @@ pub(crate) fn impl_pyexception(attr: PunctuatedNestedMeta, item: &Item) -> Resul
 
     // Forward a `traverse` option to the generated `#[pyclass]` so exception
     // payloads with a manual `Traverse` impl are GC-tracked and traversed.
-    let traverse_attr = match class_meta.inner()._optional_str("traverse").ok().flatten() {
-        Some(value) => quote! { , traverse = #value },
-        None => quote! {},
+    // Owned one-field wrappers must expose the base's references when allocated
+    // with their own vtable, rather than through the base's allocation slot.
+    let is_wrapper = matches!(item, Item::Struct(item) if matches!(&item.fields,
+        syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1));
+    // One-field wrappers implement owned construction. Other shapes keep the
+    // trait default, which leaves allocation on slot_new.
+    let owned_constructor_impl = if is_wrapper {
+        quote! {
+            impl ::rustpython_vm::exceptions::PyExceptionOwnedConstructor for #ident {
+                /// Wraps the owned payload returned by the base constructor.
+                fn __pyexception_new<F>(
+                    new_base: F,
+                ) -> ::rustpython_vm::PyResult<Self>
+                where
+                    F: ::core::ops::FnOnce() -> ::rustpython_vm::PyResult<
+                        <Self as ::rustpython_vm::class::PyClassDef>::Base,
+                    >,
+                {
+                    Ok(Self(new_base()?))
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl ::rustpython_vm::exceptions::PyExceptionOwnedConstructor for #ident {}
+        }
+    };
+    let (traverse_attr, traverse_impl) = match class_meta
+        .inner()
+        ._optional_str("traverse")
+        .ok()
+        .flatten()
+    {
+        Some(value) => (quote! { , traverse = #value }, quote! {}),
+        None if is_wrapper => (
+            quote! { , traverse = "manual" },
+            quote! {
+                // SAFETY: The sole field owns all payload references. Forward
+                // to its traversal once without cloning any references.
+                unsafe impl ::rustpython_vm::object::Traverse for #ident {
+                    /// Visits the sole field's Python references without cloning them.
+                    fn traverse(&self, tracer_fn: &mut ::rustpython_vm::object::TraverseFn<'_>) {
+                        ::rustpython_vm::object::MaybeTraverse::try_traverse(&self.0, tracer_fn);
+                    }
+
+                    /// Forwards cycle breaking to the sole field's clear implementation.
+                    fn clear(&mut self, out: &mut ::std::vec::Vec<::rustpython_vm::PyObjectRef>) {
+                        ::rustpython_vm::object::MaybeTraverse::try_clear(&mut self.0, out);
+                    }
+                }
+            },
+        ),
+        None => (quote! {}, quote! {}),
     };
 
     let payload_attr = match class_meta.inner()._optional_str("payload")? {
@@ -994,11 +1137,17 @@ pub(crate) fn impl_pyexception(attr: PunctuatedNestedMeta, item: &Item) -> Resul
     let ret = quote! {
         #[pyclass(#module_attr name = #class_name, base = #base_class_name #traverse_attr #payload_attr)]
         #item
+        #owned_constructor_impl
+        #traverse_impl
         #impl_pyclass
     };
     Ok(ret)
 }
 
+/// Expands exception methods while preserving custom constructors and base allocation slots.
+///
+/// Unless `with(Constructor)` supplies a custom implementation, owned construction
+/// uses the struct-generated helper and Python allocation delegates to the base.
 pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> TokenStream {
     let Item::Impl(imp) = item else {
         return item.into_token_stream();
@@ -1008,7 +1157,12 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
     let mut extra_attrs = Vec::new();
     let mut with_items = vec![];
     for nested in &attr {
-        if let NestedMeta::Meta(Meta::List(MetaList { path, nested, .. })) = nested {
+        if let NestedMeta::Meta(Meta::List(list)) = nested {
+            let path = &list.path;
+            let nested = match nested_meta(list) {
+                Ok(nested) => nested,
+                Err(error) => return error.into_compile_error(),
+            };
             // If we already found the constructor trait, no need to keep looking for it
             if path.is_ident("with") {
                 for meta in nested {
@@ -1016,11 +1170,7 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
                 }
                 continue;
             }
-            extra_attrs.push(NestedMeta::Meta(Meta::List(MetaList {
-                path: path.clone(),
-                paren_token: Default::default(),
-                nested: nested.clone(),
-            })));
+            extra_attrs.push(NestedMeta::Meta(Meta::List(list.clone())));
         }
     }
 
@@ -1051,12 +1201,15 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
                 ) -> ::rustpython_vm::PyResult {
                     <Self as ::rustpython_vm::class::PyClassDef>::Base::slot_new(cls, args, vm)
                 }
+                /// Constructs an owned wrapper through its base payload constructor.
                 fn py_new(
-                    _cls: &::rustpython_vm::Py<::rustpython_vm::builtins::PyType>,
-                    _args: Self::Args,
-                    _vm: &::rustpython_vm::VirtualMachine
+                    cls: &::rustpython_vm::Py<::rustpython_vm::builtins::PyType>,
+                    args: Self::Args,
+                    vm: &::rustpython_vm::VirtualMachine
                 ) -> ::rustpython_vm::PyResult<Self> {
-                    unreachable!("slot_new is defined")
+                    <Self as ::rustpython_vm::exceptions::PyExceptionOwnedConstructor>::__pyexception_new(|| {
+                        <<Self as ::rustpython_vm::class::PyClassDef>::Base as ::rustpython_vm::types::Constructor>::py_new(cls, args, vm)
+                    })
                 }
             }
         }
@@ -1149,6 +1302,55 @@ fn check_object_receiver(sig: &syn::Signature, context: &ImplContext, attr: &str
     }
 }
 
+fn one_type_argument<'a>(ty: &'a syn::Type, name: &str) -> Option<&'a syn::Type> {
+    let syn::Type::Path(ty) = ty else {
+        return None;
+    };
+    let segment = ty.path.segments.last()?;
+    if segment.ident != name {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        syn::GenericArgument::Type(arg) => Some(arg),
+        _ => None,
+    }
+}
+
+fn is_native_slot_named_type(ty: &syn::Type, name: &str) -> bool {
+    matches!(ty, syn::Type::Path(ty)
+    if ty.path.segments.last().is_some_and(|segment| {
+        segment.ident == name && segment.arguments.is_none()
+    }))
+}
+
+fn is_string_slot_ref(ty: &syn::Type) -> bool {
+    is_native_slot_named_type(ty, "PyStrRef")
+        || one_type_argument(ty, "PyRef").is_some_and(|ty| is_native_slot_named_type(ty, "PyStr"))
+}
+
+fn has_native_slot_signature(
+    sig: &syn::Signature,
+    return_matches: impl FnOnce(&syn::Type) -> bool,
+) -> bool {
+    let mut args = sig.inputs.iter();
+    let borrowed = |arg: Option<&syn::FnArg>, name| {
+        matches!(arg, Some(syn::FnArg::Typed(arg)) if matches!(&*arg.ty,
+            syn::Type::Reference(reference) if reference.mutability.is_none()
+                && is_native_slot_named_type(&reference.elem, name)))
+    };
+    borrowed(args.next(), "PyObject")
+        && borrowed(args.next(), "VirtualMachine")
+        && args.next().is_none()
+        && matches!(&sig.output, syn::ReturnType::Type(_, ty)
+            if one_type_argument(ty, "PyResult").is_some_and(return_matches))
+}
+
 struct ImplItemArgs<'a, Item: ItemLike> {
     item: &'a Item,
     attrs: &'a mut Vec<Attribute>,
@@ -1158,14 +1360,14 @@ struct ImplItemArgs<'a, Item: ItemLike> {
 
 trait ImplItem<Item>: ContentItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()>;
 }
 
 impl<Item> ImplItem<Item> for MethodItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         let func = args
@@ -1180,16 +1382,52 @@ where
         let py_name = item_meta.method_name()?;
         let coexist = item_meta.coexist()?;
 
+        // An exact native signature is sugar for #[pyslot]: register the
+        // function itself. Do not change the meaning of ordinary methods.
+        let string_slot = matches!(py_name.as_str(), "__str__" | "__repr__");
+        let native_slot = if string_slot {
+            has_native_slot_signature(func.sig(), is_string_slot_ref)
+        } else {
+            py_name == "__hash__"
+                && has_native_slot_signature(func.sig(), |ty| {
+                    is_native_slot_named_type(ty, "PyHash")
+                })
+        };
+        if native_slot
+            && self.inner.attr_name == AttrName::Method
+            && !coexist
+            && !item_meta.raw()?
+        {
+            let slot = py_name.trim_matches('_');
+            let slot_ident = Ident::new(slot, ident.span());
+            if string_slot {
+                args.context
+                    .add_string_slot_doc(&py_name, args.attrs, args.cfgs);
+            }
+            args.context.extend_slots_items.add_item(
+                ident.clone(),
+                vec![format!("(slot {slot})")],
+                args.cfgs.to_vec(),
+                quote_spanned! { ident.span() => slots.#slot_ident.store(Some(Self::#ident as _)); },
+                2,
+            );
+            return Ok(());
+        }
+
         // Disallow slot methods - they should be defined via trait implementations
-        // These are exposed as wrapper_descriptor via add_operators from SLOT_DEFS
+        // These are exposed as wrapper_descriptor via NativeOperators from SLOT_DEFS
         // unless the method is METH_COEXIST.
         if !args.context.is_trait && !coexist {
+            if py_name == "__repr__" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "`#[pymethod] __repr__` requires `fn(&PyObject, &VirtualMachine) -> PyResult<PyStrRef>` to register the repr slot directly.",
+                ));
+            }
             const FORBIDDEN_SLOT_METHODS: &[(&str, &str)] = &[
                 // Constructor/Initializer traits
                 ("__new__", "Constructor"),
                 ("__init__", "Initializer"),
-                // Representable trait
-                ("__repr__", "Representable"),
                 // ("__str__", "???"), // allow __str__
                 // Hashable trait
                 ("__hash__", "Hashable"),
@@ -1307,9 +1545,6 @@ where
                 _ => None,
             }
         };
-        let drop_first_typed = usize::from(implicit_self.is_some());
-        let call_flags = infer_native_call_flags(func.sig(), drop_first_typed);
-
         // Add #[allow(non_snake_case)] for setter methods like set___name__
         let method_name = ident.to_string();
         if method_name.starts_with("set_") && method_name.contains("__") {
@@ -1329,6 +1564,13 @@ where
             ),
             args.context.self_ty_subst.as_ref(),
             None,
+            item_meta
+                .text_signature(match self.inner.attr_name {
+                    AttrName::Method => Some("$self"),
+                    AttrName::ClassMethod => Some("$type"),
+                    _ => None,
+                })?
+                .as_ref(),
         );
         let doc_body_pending =
             doc_body_pending_expr(args.context.self_ty_subst.as_ref(), &py_name, rust_doc);
@@ -1341,15 +1583,15 @@ where
             raw,
             coexist,
             attr_name: self.inner.attr_name,
-            call_flags,
         });
+
         Ok(())
     }
 }
 
 impl<Item> ImplItem<Item> for GetSetItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         let func = args
@@ -1384,7 +1626,7 @@ where
 
 impl<Item> ImplItem<Item> for SlotItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         let (ident, span) = if let Ok(c) = args.item.constant() {
@@ -1416,6 +1658,11 @@ where
                     slots.#slot_ident.store(Some(Self::#ident as _));
                     slots.has_release_buffer.store(Self::RELEASE_BUFFER);
                 }
+            } else if slot_name == "vectorcall" {
+                quote_spanned! { span =>
+                    slots.#slot_ident.store(Some(Self::#ident as _));
+                    slots.flags.insert(::rustpython_vm::types::PyTypeFlags::HAVE_VECTORCALL);
+                }
             } else if POINTER_SLOTS.contains(&slot_name.as_str()) {
                 quote_spanned! { span =>
                     slots.#slot_ident.store(Some(PointerSlot::from(Self::#ident())));
@@ -1431,6 +1678,10 @@ where
             }
         };
 
+        if matches!(slot_name.as_str(), "str" | "repr") {
+            args.context
+                .add_string_slot_doc(&format!("__{slot_name}__"), args.attrs, args.cfgs);
+        }
         let pyname = format!("(slot {slot_name})");
         args.context.extend_slots_items.add_item(
             ident.clone(),
@@ -1446,7 +1697,7 @@ where
 
 impl<Item> ImplItem<Item> for AttributeItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         let cfgs = args.cfgs.to_vec();
@@ -1492,7 +1743,7 @@ where
 
 impl<Item> ImplItem<Item> for ExtendClassItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         args.attrs.remove(self.index());
@@ -1514,7 +1765,7 @@ where
 
 impl<Item> ImplItem<Item> for MemberItem
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         Err(self.new_syn_error(
@@ -1538,7 +1789,6 @@ struct MethodNurseryItem {
     doc: TokenStream,
     doc_body_pending: TokenStream,
     attr_name: AttrName,
-    call_flags: TokenStream,
 }
 
 impl MethodNursery {
@@ -1578,7 +1828,6 @@ impl ToTokens for MethodNursery {
                 }
                 _ => unreachable!(),
             };
-            let call_flags = &item.call_flags;
             let coexist_flags = if item.coexist {
                 quote! { | rustpython_vm::function::PyMethodFlags::COEXIST.bits() }
             } else {
@@ -1586,7 +1835,7 @@ impl ToTokens for MethodNursery {
             };
             let flags = quote! {
                 rustpython_vm::function::PyMethodFlags::from_bits_retain(
-                    (#binding_flags).bits() | (#call_flags).bits() #coexist_flags
+                    (#binding_flags).bits() #coexist_flags
                 )
             };
             // TODO: intern
@@ -1601,12 +1850,17 @@ impl ToTokens for MethodNursery {
             } else {
                 quote!(new_const)
             };
+            let function = if !item.raw && !matches!(item.attr_name, AttrName::StaticMethod) {
+                quote!(rustpython_vm::function::ReceiverFunction(Self::#ident))
+            } else {
+                quote!(Self::#ident)
+            };
             inner_tokens.extend(quote! [
                 #(#cfgs)*
                 {
                     let mut def = rustpython_vm::function::PyMethodDef::#method_new(
                         #py_name,
-                        Self::#ident,
+                        #function,
                         #flags,
                         #doc,
                     );
@@ -1737,7 +1991,7 @@ impl ToTokens for GetSetNursery {
 struct MethodItemMeta(ItemMetaInner);
 
 impl ItemMeta for MethodItemMeta {
-    const ALLOWED_NAMES: &'static [&'static str] = &["name", "raw", "coexist"];
+    const ALLOWED_NAMES: &'static [&'static str] = &["name", "raw", "coexist", "text_signature"];
 
     fn from_inner(inner: ItemMetaInner) -> Self {
         Self(inner)
@@ -2488,32 +2742,40 @@ struct ExtractedImplAttrs {
     with_impl: TokenStream,
     with_method_defs: Vec<TokenStream>,
     with_slots: TokenStream,
+    with_string_slot_docs: Vec<TokenStream>,
     itemsize: Option<syn::Expr>,
     sig_initializer: bool,
     sig_constructor: bool,
     sig_structseq: bool,
+    instance_text_signature: bool,
 }
 
 fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<ExtractedImplAttrs> {
     let mut withs = Vec::new();
     let mut with_method_defs = Vec::new();
     let mut with_slots = Vec::new();
+    let mut with_string_slot_docs = Vec::new();
     let mut flag_elems = Vec::new();
     let mut payload = None;
     let mut itemsize = None;
     let mut has_initializer = false;
     let mut has_constructor = false;
     let mut has_structseq = false;
+    let mut has_callable = false;
+    let mut instance_text_signature = false;
 
     for attr in attr {
         match attr {
-            NestedMeta::Meta(Meta::List(MetaList { path, nested, .. })) => {
+            NestedMeta::Meta(Meta::List(list)) => {
+                let nested = nested_meta(&list)?;
+                let path = &list.path;
                 if path.is_ident("with") {
                     for meta in nested {
                         let NestedMeta::Meta(Meta::Path(path)) = &meta else {
                             bail_span!(meta, "#[pyclass(with(...))] arguments must be paths")
                         };
-                        let (extend_class, method_defs, extend_slots) = if path.is_ident("PyRef")
+                        let (extend_class, method_defs, extend_slots, string_slot_doc) = if path
+                            .is_ident("PyRef")
                             || path.is_ident("Py")
                         {
                             // special handling for PyRef
@@ -2521,6 +2783,7 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                                 quote!(#path::<Self>::__extend_py_class),
                                 quote!(#path::<Self>::__OWN_METHOD_DEFS),
                                 quote!(#path::<Self>::__extend_slots),
+                                quote!(#path::<Self>::__string_slot_doc),
                             )
                         } else {
                             if path.is_ident("DefaultConstructor") {
@@ -2533,8 +2796,12 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                                 quote!(<Self as #path>::__extend_py_class),
                                 quote!(<Self as #path>::__OWN_METHOD_DEFS),
                                 quote!(<Self as #path>::__extend_slots),
+                                quote!(<Self as #path>::__string_slot_doc),
                             )
                         };
+                        if path.is_ident("Callable") {
+                            has_callable = true;
+                        }
                         if path.is_ident("Initializer") {
                             has_initializer = true;
                         } else if path.is_ident("Constructor") {
@@ -2558,6 +2825,9 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                         } else if path.is_ident("Constructor") {
                             quote_spanned! { item_span =>
                                 slots.new.store(Some(<Self as ::rustpython_vm::types::Constructor>::slot_new as _));
+                                slots.static_c_slots.store(Some(
+                                    &<Self as ::rustpython_vm::types::HasStaticCSlots>::TABLE,
+                                ));
                             }
                         } else {
                             quote_spanned! { item_span =>
@@ -2565,6 +2835,9 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                             }
                         };
                         with_slots.push(slot_code);
+                        if !path.is_ident("Initializer") && !path.is_ident("Constructor") {
+                            with_string_slot_docs.push(string_slot_doc);
+                        }
                     }
                 } else if path.is_ident("flags") {
                     for meta in nested {
@@ -2602,10 +2875,19 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                     bail_span!(path, "Unknown pyimpl attribute")
                 }
             }
+            NestedMeta::Meta(Meta::Path(path)) if path.is_ident("instance_text_signature") => {
+                if instance_text_signature {
+                    bail_span!(path, "duplicate instance_text_signature")
+                }
+                instance_text_signature = true;
+            }
             attr => bail_span!(attr, "Unknown pyimpl attribute"),
         }
     }
 
+    if instance_text_signature && !has_callable {
+        bail_span!(item, "instance_text_signature requires with(Callable)")
+    }
     Ok(ExtractedImplAttrs {
         payload,
         flags: quote! {
@@ -2622,11 +2904,44 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         with_slots: quote! {
             #(#with_slots)*
         },
+        with_string_slot_docs: with_string_slot_docs.into_iter().rev().collect(),
         itemsize,
         sig_initializer: has_initializer,
         sig_constructor: has_constructor,
         sig_structseq: has_structseq,
+        instance_text_signature,
     })
+}
+
+// Render in the concrete payload context: stable Rust cannot size this array
+// from a generic Callable default. Callable metadata excludes its receiver.
+fn instance_signature_getset(payload: &Ident) -> syn::ImplItem {
+    parse_quote! {
+        #[pygetset]
+        fn __text_signature__(_zelf: &::rustpython_vm::Py<#payload>) -> &'static str {
+            const PARAMS: Option<&'static [::rustpython_vm::function::Param]> =
+                <<#payload as ::rustpython_vm::types::Callable>::Args as ::rustpython_vm::function::FromArgs>::PARAMS;
+            const ARGS: &[::rustpython_vm::function::SigArg] = &[
+                ::rustpython_vm::function::SigArg {
+                    name: "",
+                    params: PARAMS,
+                    binding_params: PARAMS,
+                    force_unpack_keywords: false,
+                },
+            ];
+            const N: usize = {
+                assert!(PARAMS.is_some(), "instance_text_signature requires known Callable arguments");
+                ::rustpython_vm::function::signature_prefix_len("", ARGS)
+            };
+            const BYTES: [u8; N] = ::rustpython_vm::function::signature_prefix_bytes::<N>("", ARGS);
+            const PREFIX: &str = match ::core::str::from_utf8(&BYTES) {
+                Ok(text) => text,
+                Err(_) => panic!(),
+            };
+            // The existing renderer appends the five-byte internal-doc separator.
+            &PREFIX[..N - 5]
+        }
+    }
 }
 
 fn class_internal_doc(
@@ -2635,76 +2950,59 @@ fn class_internal_doc(
     has_constructor: bool,
     has_structseq: bool,
 ) -> TokenStream {
-    let init_params = quote!(<<#payload as ::rustpython_vm::types::Initializer>::Args as ::rustpython_vm::function::FromArgs>::PARAMS);
-    let ctor_params = quote!(<<#payload as ::rustpython_vm::types::Constructor>::Args as ::rustpython_vm::function::FromArgs>::PARAMS);
-    let chosen = match (has_initializer, has_constructor) {
-        (true, true) => quote! {
-            ::rustpython_vm::function::choose_class_params(#init_params, #ctor_params)
-        },
-        (true, false) => quote! {
-            ::rustpython_vm::function::real_signature(#init_params)
-        },
-        (false, true) => quote! {
-            ::rustpython_vm::function::real_signature(#ctor_params)
-        },
-        (false, false) => quote!(None),
-    };
-    let chosen = if has_structseq {
+    let metadata = |trait_name: TokenStream| {
         quote! {
-            match #chosen {
-                Some(params) => Some(params),
-                None => ::rustpython_vm::types::STRUCT_SEQUENCE_PARAMS,
-            }
+            (
+                ::rustpython_vm::function::real_signature(
+                    <<#payload as ::rustpython_vm::types::#trait_name>::Args as ::rustpython_vm::function::FromArgs>::PARAMS,
+                ),
+                <<#payload as ::rustpython_vm::types::#trait_name>::Args as ::rustpython_vm::function::FromArgs>::TEXT_SIGNATURE,
+            )
         }
-    } else {
-        chosen
     };
-    quote! {
-        {
-            const CHOSEN: Option<&'static [::rustpython_vm::function::Param]> = #chosen;
-            if CHOSEN.is_none() {
+    let init = if has_initializer {
+        metadata(quote!(Initializer))
+    } else {
+        quote!((None, None))
+    };
+    let ctor = if has_constructor {
+        metadata(quote!(Constructor))
+    } else {
+        quote!((None, None))
+    };
+    let fallback = if has_structseq {
+        quote!(::rustpython_vm::types::STRUCT_SEQUENCE_PARAMS)
+    } else {
+        quote!(None)
+    };
+    crate::util::doc_from_signature_args(
+        &quote!(NAME),
+        quote! {
+            if CHOSEN.is_none() && OVERRIDE.is_none() {
                 ::rustpython_vm::function::ItemDoc::NONE
             } else {
-                const ARGS: &[::rustpython_vm::function::SigArg] = &[
-                    ::rustpython_vm::function::SigArg {
-                        name: "",
-                        params: CHOSEN,
-                    },
-                ];
-                const BASE: ::rustpython_vm::function::ItemDoc =
-                    <#payload as ::rustpython_vm::class::PyClassDef>::DOC;
-                const NAME: &str = <#payload as ::rustpython_vm::class::PyClassDef>::NAME;
-                if BASE.len != 0 {
-                    const N: usize = ::rustpython_vm::function::signature_prefix_len(NAME, ARGS);
-                    const B: [u8; N] =
-                        ::rustpython_vm::function::signature_prefix_bytes::<N>(NAME, ARGS);
-                    const PREFIX: &str = match ::core::str::from_utf8(&B) {
-                        Ok(s) => s,
-                        Err(_) => panic!(),
-                    };
-                    ::rustpython_vm::function::ItemDoc {
-                        text: Some(PREFIX),
-                        offset: BASE.offset,
-                        len: BASE.len,
-                    }
-                } else {
-                    const BODY: &str = match BASE.text {
-                        Some(text) => text,
-                        None => "",
-                    };
-                    const N: usize =
-                        ::rustpython_vm::function::internal_doc_len(NAME, ARGS, BODY);
-                    const B: [u8; N] =
-                        ::rustpython_vm::function::internal_doc_bytes::<N>(NAME, ARGS, BODY);
-                    const FULL: &str = match ::core::str::from_utf8(&B) {
-                        Ok(s) => s,
-                        Err(_) => panic!(),
-                    };
-                    ::rustpython_vm::function::ItemDoc::static_text(FULL)
-                }
+                <#payload as ::rustpython_vm::class::PyClassDef>::DOC
             }
-        }
-    }
+        },
+        quote! {
+            const NAME: &str = <#payload as ::rustpython_vm::class::PyClassDef>::NAME;
+            const INIT: (Option<&[::rustpython_vm::function::Param]>, Option<&str>) = #init;
+            const CTOR: (Option<&[::rustpython_vm::function::Param]>, Option<&str>) = #ctor;
+            const SELECTED: (Option<&[::rustpython_vm::function::Param]>, Option<&str>) =
+                if INIT.0.is_some() || INIT.1.is_some() { INIT } else { CTOR };
+            const CHOSEN: Option<&[::rustpython_vm::function::Param]> = match SELECTED.0 {
+                Some(params) => Some(params), None => #fallback,
+            };
+            const ARGS: &[::rustpython_vm::function::SigArg] = &[
+                ::rustpython_vm::function::SigArg {
+                    name: "", params: CHOSEN, binding_params: CHOSEN, force_unpack_keywords: false,
+                },
+            ];
+            const OVERRIDE: Option<(&str, Option<&str>)> = match SELECTED.1 {
+                Some(text) => Some((text, None)), None => None,
+            };
+        },
+    )
 }
 
 fn impl_item_new<Item>(
@@ -2712,7 +3010,7 @@ fn impl_item_new<Item>(
     attr_name: AttrName,
 ) -> Box<dyn ImplItem<Item, AttrName = AttrName>>
 where
-    Item: ItemLike + ToTokens + GetIdent,
+    Item: ItemLike + ToTokens,
 {
     match attr_name {
         attr_name @ (AttrName::Method | AttrName::ClassMethod | AttrName::StaticMethod) => {
@@ -2752,7 +3050,7 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        if let Some(ident) = attr.get_ident() {
+        if let Some(ident) = attr.path().get_ident() {
             let attr_name = ident.to_string();
             if attr_name == "cfg" {
                 cfgs.push(attr.clone());
@@ -2774,7 +3072,7 @@ where
 
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.get_ident() {
+        let attr_name = if let Some(ident) = attr.path().get_ident() {
             ident.to_string()
         } else {
             // Multi-segment path: if the last segment is a known py* name, the user
@@ -2860,5 +3158,111 @@ mod tests {
             msg.contains("pymethod"),
             "error should mention the unqualified name; got: {msg}"
         );
+    }
+}
+
+mod text_signature_tests {
+    use super::*;
+
+    #[test]
+    fn class_doc_reuses_argument_overrides_and_central_docs() {
+        for (init, ctor) in [(true, false), (false, true), (true, true)] {
+            let tokens = class_internal_doc(&parse_quote!(Example), init, ctor, false).to_string();
+            assert!(tokens.contains("FromArgs > :: TEXT_SIGNATURE"));
+            assert!(tokens.contains("PyClassDef > :: DOC"));
+            assert!(tokens.contains("offset : BASE . offset"));
+            assert!(tokens.contains("text_signature_doc_bytes"));
+            assert!(!tokens.contains("SigArg :: implicit"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod instance_signature_tests {
+    use super::*;
+    use syn::parse::Parser;
+
+    fn expand(attrs: &str, item: &str) -> Result<TokenStream> {
+        impl_pyclass_impl(
+            PunctuatedNestedMeta::parse_terminated.parse_str(attrs)?,
+            syn::parse_str(item)?,
+        )
+    }
+
+    #[test]
+    fn instance_signature_is_explicit_and_concrete() {
+        let ordinary = expand("with(Callable)", "impl Py<Example> {}").unwrap();
+        assert!(!ordinary.to_string().contains("__text_signature__"));
+        for item in ["impl Example {}", "impl Py<Example> {}"] {
+            let generated = expand("with(Callable), instance_text_signature", item).unwrap();
+            syn::parse2::<syn::File>(generated.clone()).unwrap();
+            let generated = generated.to_string();
+            assert!(!generated.contains("compile_error"), "{generated}");
+            assert!(generated.contains("__text_signature__"));
+            assert!(generated.contains("< Example as :: rustpython_vm :: types :: Callable >"));
+            assert!(generated.contains("signature_prefix_bytes"));
+        }
+    }
+
+    #[test]
+    fn instance_signature_rejects_invalid_optins() {
+        for attrs in [
+            "instance_text_signature",
+            "with(Callable), instance_text_signature, instance_text_signature",
+        ] {
+            assert!(expand(attrs, "impl Example {}").is_err());
+        }
+        assert!(
+            expand(
+                "with(Callable), instance_text_signature",
+                "trait Example {}"
+            )
+            .is_err()
+        );
+        assert!(expand(
+            "with(Callable), instance_text_signature",
+            "impl Example { #[pygetset] fn __text_signature__(_zelf: &Py<Self>) -> &'static str { \"()\" } }"
+        ).unwrap().to_string().contains("compile_error"));
+    }
+}
+
+#[cfg(test)]
+mod string_slot_tests {
+    use super::*;
+
+    #[test]
+    fn exact_native_signature_installs_slot_directly() {
+        let tokens = impl_pyclass_impl(
+            parse_quote!(),
+            parse_quote! {
+                impl Py<Example> {
+                    /// Explicit representation documentation.
+                    #[pymethod(name = "__repr__")]
+                    fn display(obj: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("slots . repr . store (Some (Self :: display as _))"));
+        assert!(tokens.contains("Explicit representation documentation."));
+        assert!(!tokens.contains("IntoPyNativeFn"));
+        assert!(!tokens.contains("PyMethodDef :: new_const"));
+
+        let tokens = impl_pyclass_impl(
+            parse_quote!(),
+            parse_quote! {
+                impl Py<Example> {
+                    #[pymethod]
+                    fn __str__(&self) -> String { String::new() }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(!tokens.contains("slots . str . store"));
+        assert!(tokens.contains("PyMethodDef :: new_const"));
     }
 }

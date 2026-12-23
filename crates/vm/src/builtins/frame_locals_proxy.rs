@@ -9,18 +9,22 @@ use crate::{
     atomic_func,
     class::{PyClassDef, PyClassImpl},
     frame::FrameObjectRef,
-    function::{FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
-    types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp,
-        Representable,
-    },
+    types::{AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp},
 };
 use rustpython_common::lock::LazyLock;
 use rustpython_common::wtf8::Wtf8Buf;
 
+/// FrameLocalsProxy($frame)
+/// --
+///
+/// Create a write-through view of the locals dictionary for a frame.
+///
+///   frame
+///     the frame object to wrap.
 #[pyclass(
     module = false,
     name = "FrameLocalsProxy",
@@ -119,15 +123,24 @@ impl FrameLocalsProxy {
                 vm.new_type_error("update() argument must be dict or another FrameLocalsProxy")
             );
         }
-        // CPython deliberately uses the mapping protocol here, including
-        // overridden keys()/__getitem__ on dict subclasses.
-        let keys = other
-            .get_attr(vm.ctx.intern_str("keys"), vm)?
-            .call((), vm)?
-            .get_iter(vm)?;
+        let set = |key: &PyObject| {
+            let value = other.get_item(key, vm)?;
+            self.frame.framelocalsproxy_setitem(key, value, vm)
+        };
+        // PyMapping_Keys returns a snapshot of the keys of an exact dict.
+        // Keep those keys alive until all lookups and frame writes finish.
+        if let Some(dict) = other.downcast_ref_if_exact::<PyDict>(vm) {
+            let keys = dict.keys_vec();
+            for key in &keys {
+                set(key)?;
+            }
+            return Ok(());
+        }
+        // Materialize a subclass's keys() output before fetching values.
+        // The generic mapping helper retains an exact list as-is.
+        let keys = other.mapping_unchecked().keys(vm)?.get_iter(vm)?;
         while let PyIterReturn::Return(key) = keys.next(vm)? {
-            let value = other.get_item(&*key, vm)?;
-            self.frame.framelocalsproxy_setitem(&key, value, vm)?;
+            set(&key)?;
         }
         Ok(())
     }
@@ -145,10 +158,10 @@ impl FrameLocalsProxy {
             return Ok(vm.ctx.not_implemented());
         }
         let result = self.snapshot(vm)?;
-        if other.downcast_ref::<PyDict>().is_some() {
+        if let Some(dict) = other.downcast_ref::<PyDict>() {
             // PyDict_Update reads a dict subclass's stored entries directly;
             // it does not dispatch to overridden mapping methods.
-            result.merge_dict(&other.downcast().unwrap(), true, vm)?;
+            result.merge_dict(dict, true, vm)?;
         } else {
             result.merge_object(other, vm)?;
         }
@@ -165,16 +178,67 @@ impl FrameLocalsProxy {
     }
 }
 
-#[pyclass(with(
-    Constructor,
-    AsMapping,
-    AsSequence,
-    AsNumber,
-    Iterable,
-    Comparable,
-    Representable
-))]
+impl Comparable for FrameLocalsProxy {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        let zelf = zelf.downcast_ref::<Self>().ok_or_else(|| {
+            vm.new_type_error(format!(
+                "unexpected payload for {}",
+                op.method_name(&vm.ctx).as_str()
+            ))
+        })?;
+        if let Some(other) = other.downcast_ref::<Self>() {
+            return op
+                .eq_only(|| Ok(PyComparisonValue::Implemented(zelf.frame.is(&other.frame))))
+                .map(Either::B);
+        }
+        if other.downcastable::<PyDict>() {
+            // CPython compares a fresh dict to the other operand using the
+            // original operation, preserving any reflected result as-is.
+            let snapshot: PyObjectRef = zelf.snapshot(vm)?.into();
+            return snapshot
+                .rich_compare(other.to_owned(), op, vm)
+                .map(Either::A);
+        }
+        Ok(Either::B(PyComparisonValue::NotImplemented))
+    }
+
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
+    }
+}
+
+#[pyclass(
+    with(Constructor, AsMapping, AsSequence, AsNumber, Comparable, Iterable),
+    flags(IMMUTABLETYPE)
+)]
 impl Py<FrameLocalsProxy> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<FrameLocalsProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(FrameLocalsProxy::repr_wtf8(zelf, vm)?))
+    }
+
     #[pymethod]
     fn keys(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         Ok(vm.ctx.new_list(self.keys_vec(vm)?).into())
@@ -325,30 +389,7 @@ impl Iterable for FrameLocalsProxy {
     }
 }
 
-impl Comparable for FrameLocalsProxy {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            if let Some(other) = other.downcast_ref::<Self>() {
-                return Ok(PyComparisonValue::Implemented(zelf.frame.is(&other.frame)));
-            }
-            if other.downcast_ref::<PyDict>().is_none() {
-                return Ok(PyComparisonValue::NotImplemented);
-            }
-            let self_dict: PyObjectRef = zelf.snapshot(vm)?.into();
-            let res = self_dict.rich_compare(other.to_owned(), PyComparisonOp::Eq, vm)?;
-            PyArithmeticValue::from_object(vm, res)
-                .map(|o| o.try_to_bool(vm))
-                .transpose()
-        })
-    }
-}
-
-impl Representable for FrameLocalsProxy {
+impl FrameLocalsProxy {
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
             let dict = zelf.snapshot(vm)?;

@@ -3,7 +3,14 @@
 pub(crate) use _socket::module_def;
 
 #[cfg(feature = "ssl")]
-pub(super) use _socket::{PySocket, SockWaitKind, sock_wait, timeout_error_msg};
+pub(super) use _socket::{PySocket, timeout_error_msg};
+#[cfg(any(
+    feature = "__ssl-rustls",
+    all(feature = "ssl-openssl", not(all(unix, not(target_os = "aix"))))
+))]
+pub(super) use _socket::{SockWaitKind, sock_wait};
+#[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+pub(crate) use _socket::{SocketCloseObserver, SocketIdentity};
 
 #[pymodule]
 mod _socket {
@@ -21,12 +28,13 @@ mod _socket {
         },
         convert::{IntoPyException, ToPyObject, TryFromBorrowedObject, TryFromObject},
         function::{
-            ArgBytesLike, ArgIntoFloat, ArgMemoryBuffer, ArgStrOrBytesLike, Either, FsPath,
-            FuncArgs, OptionalArg,
+            ArgBytesLike, ArgIndex, ArgIntoFloat, ArgMemoryBuffer, ArgSpec, ArgStrOrBytesLike,
+            FsPath, FuncArgs, OptionalArg,
         },
-        types::{Constructor, DefaultConstructor, Destructor, Initializer, Representable},
+        types::{Constructor, DefaultConstructor, Destructor, Initializer},
         utils::ToCString,
     };
+    use rustpython_common::wtf8::wtf8_concat;
     use rustpython_host_env::os::ErrorExt;
     #[cfg(any(unix, windows))]
     use rustpython_host_env::socket as host_socket;
@@ -44,6 +52,10 @@ mod _socket {
         Ok(())
     }
 
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    use alloc::sync::{Arc, Weak};
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    use core::sync::atomic::AtomicBool;
     use core::sync::atomic::{AtomicI32, Ordering};
     use core::{
         mem::ManuallyDrop,
@@ -53,6 +65,8 @@ mod _socket {
     use crossbeam_utils::atomic::AtomicCell;
     use host_socket::raw::Socket;
     use num_traits::ToPrimitive;
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    use std::sync::Mutex;
     use std::{
         ffi,
         io::{self, Read, Write},
@@ -80,19 +94,20 @@ mod _socket {
     // put IPPROTO_MAX later
     use host_socket::{
         AF_INET, AF_INET6, AF_UNSPEC, INADDR_ANY, INADDR_LOOPBACK, INADDR_NONE, IPPROTO_ICMP,
-        IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_TCP as SOL_TCP, IPPROTO_UDP,
-        MSG_CTRUNC, MSG_DONTROUTE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST,
-        NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR,
-        SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR,
-        SO_SNDBUF, SO_TYPE, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
+        IPPROTO_ICMPV6, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_PUP,
+        IPPROTO_RAW, IPPROTO_TCP, IPPROTO_TCP as SOL_TCP, IPPROTO_UDP, MSG_CTRUNC, MSG_DONTROUTE,
+        MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, NI_DGRAM, NI_MAXHOST, NI_NAMEREQD, NI_NOFQDN,
+        NI_NUMERICHOST, NI_NUMERICSERV, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_ERROR,
+        SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
+        SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
     };
 
     #[cfg(not(target_os = "redox"))]
     #[pyattr]
     use host_socket::{
         AF_APPLETALK, AF_DECnet, AF_IPX, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_EGP, IPPROTO_ESP,
-        IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IDP, IPPROTO_IGMP, IPPROTO_IPIP, IPPROTO_NONE,
-        IPPROTO_PIM, IPPROTO_PUP, IPPROTO_RAW, IPPROTO_ROUTING,
+        IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP, IPPROTO_NONE, IPPROTO_PIM,
+        IPPROTO_ROUTING,
     };
 
     #[cfg(unix)]
@@ -100,11 +115,13 @@ mod _socket {
     use host_socket::{AF_UNIX, SO_REUSEPORT};
 
     #[pyattr]
-    use host_socket::{AI_ADDRCONFIG, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE};
+    use host_socket::{
+        AI_ADDRCONFIG, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE, SOCK_RAW, SOCK_SEQPACKET,
+    };
 
     #[cfg(not(target_os = "redox"))]
     #[pyattr]
-    use host_socket::{SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET};
+    use host_socket::SOCK_RDM;
 
     #[cfg(target_os = "android")]
     #[pyattr]
@@ -121,6 +138,10 @@ mod _socket {
         IP_RECVTTL, IP_UNBLOCK_SOURCE, IPPROTO_MAX, IPPROTO_SCTP, MSG_NOSIGNAL,
         TCP_CONNECTION_INFO,
     };
+
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::IPPROTO_MAX;
 
     #[cfg(target_os = "linux")]
     #[pyattr]
@@ -167,7 +188,11 @@ mod _socket {
 
     #[cfg(target_vendor = "apple")]
     #[pyattr]
-    use host_socket::{AF_SYSTEM, PF_SYSTEM, SYSPROTO_CONTROL, TCP_KEEPALIVE};
+    use host_socket::{AF_SYSTEM, PF_SYSTEM, TCP_KEEPALIVE};
+
+    #[cfg(target_os = "macos")]
+    #[pyattr]
+    use host_socket::SYSPROTO_CONTROL;
 
     #[cfg(target_vendor = "apple")]
     #[pyattr]
@@ -428,7 +453,8 @@ mod _socket {
         target_os = "freebsd",
         target_os = "fuchsia",
         target_os = "linux",
-        target_vendor = "apple"
+        target_vendor = "apple",
+        target_os = "redox"
     ))]
     #[pyattr]
     use host_socket::IP_RECVTOS;
@@ -490,6 +516,7 @@ mod _socket {
         target_os = "fuchsia",
         target_os = "linux",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -501,6 +528,7 @@ mod _socket {
         target_os = "netbsd",
         target_os = "openbsd",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -550,7 +578,8 @@ mod _socket {
         target_os = "fuchsia",
         target_os = "linux",
         target_os = "netbsd",
-        target_vendor = "apple"
+        target_vendor = "apple",
+        target_os = "redox"
     ))]
     #[pyattr]
     use host_socket::{TCP_KEEPCNT, TCP_KEEPINTVL};
@@ -584,6 +613,10 @@ mod _socket {
         MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG,
     };
 
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::{EAI_OVERFLOW, MSG_DONTWAIT, SCM_RIGHTS, TCP_MAXSEG};
+
     #[cfg(any(
         target_os = "android",
         target_os = "dragonfly",
@@ -605,6 +638,7 @@ mod _socket {
         target_os = "netbsd",
         target_os = "openbsd",
         target_vendor = "apple",
+        target_os = "redox",
         windows
     ))]
     #[pyattr]
@@ -625,6 +659,13 @@ mod _socket {
     use host_socket::{
         EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY, EAI_MEMORY, EAI_NONAME, EAI_SERVICE,
         EAI_SOCKTYPE, IP_HDRINCL, IP_TOS, IPV6_RECVTCLASS, IPV6_TCLASS, SOMAXCONN,
+    };
+
+    #[cfg(target_os = "redox")]
+    #[pyattr]
+    use host_socket::{
+        EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY, EAI_MEMORY, EAI_NONAME, EAI_SERVICE,
+        EAI_SOCKTYPE, IP_TOS,
     };
 
     #[cfg(not(any(
@@ -1048,13 +1089,81 @@ mod _socket {
     struct SendmsgAfalgArgs {
         #[pyarg(any, default)]
         msg: Vec<ArgBytesLike>,
-        #[pyarg(named)]
-        op: u32,
+        #[pyarg(named, default)]
+        op: OptionalArg<PyObjectRef>,
         #[pyarg(named, default)]
         iv: Option<ArgBytesLike>,
         #[pyarg(named, default)]
-        assoclen: OptionalArg<isize>,
+        assoclen: OptionalArg<PyObjectRef>,
         #[pyarg(named, default)]
+        flags: i32,
+    }
+
+    /// A native-only wakeup. Implementations must not execute Python.
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    pub(crate) trait SocketCloseObserver: Send + Sync {
+        fn socket_closed(&self);
+    }
+
+    /// Identifies one initialization, even when a later socket reuses its fd.
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    #[derive(Debug, Default)]
+    pub(crate) struct SocketIdentity {
+        closed: AtomicBool,
+        observers: Mutex<Vec<Weak<dyn SocketCloseObserver>>>,
+    }
+
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    impl SocketIdentity {
+        pub(crate) fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+
+        /// Register atomically with the closed check, so close-before-wait
+        /// cannot lose a wakeup. The caller retains the strong observer.
+        pub(crate) fn subscribe(&self, observer: Arc<dyn SocketCloseObserver>) -> bool {
+            let mut observers = self.observers.lock().unwrap();
+            if self.is_closed() {
+                return false;
+            }
+            observers.retain(|observer| observer.strong_count() != 0);
+            let observer = Arc::downgrade(&observer);
+            if !observers.iter().any(|current| current.ptr_eq(&observer)) {
+                observers.push(observer);
+            }
+            true
+        }
+
+        pub(crate) fn unsubscribe(&self, observer: Arc<dyn SocketCloseObserver>) {
+            let observer = Arc::downgrade(&observer);
+            self.observers
+                .lock()
+                .unwrap()
+                .retain(|current| !current.ptr_eq(&observer));
+        }
+
+        // The socket write lock is held by the caller. Return weak observers
+        // rather than invoking them while either lock is held.
+        fn invalidate(&self) -> Vec<Weak<dyn SocketCloseObserver>> {
+            let mut observers = self.observers.lock().unwrap();
+            self.closed.store(true, Ordering::Release);
+            core::mem::take(&mut *observers)
+        }
+
+        fn notify_closed(observers: Vec<Weak<dyn SocketCloseObserver>>) {
+            for observer in observers {
+                if let Some(observer) = observer.upgrade() {
+                    observer.socket_closed();
+                }
+            }
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct SendArgs {
+        #[pyarg(positional)]
+        data: ArgBytesLike,
+        #[pyarg(positional, default)]
         flags: i32,
     }
 
@@ -1071,6 +1180,10 @@ mod _socket {
         proto: AtomicI32,
         pub(crate) timeout: AtomicCell<f64>,
         sock: PyRwLock<Option<Socket>>,
+        // Shared access takes `sock` first, in socket -> identity-slot order.
+        // Ordinary sockets never allocate an identity or observer list.
+        #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+        ssl_identity: Mutex<Option<Arc<SocketIdentity>>>,
     }
 
     const _: () = assert!(core::mem::size_of::<Option<Socket>>() == core::mem::size_of::<Socket>());
@@ -1083,6 +1196,19 @@ mod _socket {
                 proto: AtomicI32::new(0),
                 timeout: AtomicCell::new(-1.0),
                 sock: PyRwLock::new(None),
+                #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+                ssl_identity: Mutex::new(None),
+            }
+        }
+    }
+
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    impl Drop for PySocket {
+        fn drop(&mut self) {
+            // Rust destruction must also notify when Python __del__ did not run.
+            // Keep ordinary socket destruction free of additional locking.
+            if self.ssl_identity.get_mut().unwrap().is_some() {
+                drop(self.take_sock());
             }
         }
     }
@@ -1117,6 +1243,64 @@ mod _socket {
         pub fn sock(&self) -> io::Result<PyMappedRwLockReadGuard<'_, Socket>> {
             self.sock_opt()
                 .ok_or_else(|| io::Error::from_raw_os_error(CLOSED_ERR))
+        }
+
+        /// Capture the current initialization under the socket read lock.
+        #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+        pub(crate) fn ssl_identity(&self) -> io::Result<Arc<SocketIdentity>> {
+            let _sock = self.sock()?;
+            let mut identity = self.ssl_identity.lock().unwrap();
+            Ok(identity
+                .get_or_insert_with(|| Arc::new(SocketIdentity::default()))
+                .clone())
+        }
+
+        /// Hold this guard only around a truly nonblocking transport syscall,
+        /// never around SSL processing, Python callbacks, or readiness waits.
+        #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+        pub(crate) fn sock_for_ssl_identity(
+            &self,
+            identity: &Arc<SocketIdentity>,
+        ) -> io::Result<PyMappedRwLockReadGuard<'_, Socket>> {
+            let sock = self.sock()?;
+            let current = self.ssl_identity.lock().unwrap();
+            if !current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, identity) && !identity.is_closed())
+            {
+                return Err(io::Error::from_raw_os_error(CLOSED_ERR));
+            }
+            Ok(sock)
+        }
+
+        // Caller holds the socket write lock. Notifications must be delivered
+        // only after releasing that lock, including on initialization failure.
+        #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+        fn invalidate_ssl_identity_locked(&self) -> Vec<Weak<dyn SocketCloseObserver>> {
+            self.ssl_identity
+                .lock()
+                .unwrap()
+                .take()
+                .map_or_else(Vec::new, |identity| identity.invalidate())
+        }
+
+        fn take_sock(&self) -> Option<Socket> {
+            let mut guard = self.sock.write();
+            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+            let observers = self.invalidate_ssl_identity_locked();
+            let sock = guard.take();
+            drop(guard);
+            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+            SocketIdentity::notify_closed(observers);
+            sock
+        }
+
+        #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+        fn invalidate_failed_ssl_init(&self) {
+            let guard = self.sock.write();
+            let observers = self.invalidate_ssl_identity_locked();
+            drop(guard);
+            SocketIdentity::notify_closed(observers);
         }
 
         /// Snapshot the inner socket without holding `self.sock` across a syscall.
@@ -1171,7 +1355,18 @@ mod _socket {
             self.kind.store(masked_kind, Ordering::Relaxed);
             self.proto.store(proto, Ordering::Relaxed);
             let mut s = self.sock.write();
-            let sock = s.insert(sock);
+            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+            let observers = self.invalidate_ssl_identity_locked();
+            let old_socket = s.replace(sock);
+            // Closing a lingering socket may block. Unlock and wake old SSL
+            // operations first, including if initialization unwinds.
+            let mut s = scopeguard::guard(s, move |s| {
+                drop(s);
+                #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+                SocketIdentity::notify_closed(observers);
+                drop(old_socket);
+            });
+            let sock = s.as_mut().unwrap();
             // If SOCK_NONBLOCK is set, use timeout 0 (non-blocking)
             #[cfg(any(
                 target_os = "android",
@@ -1203,9 +1398,10 @@ mod _socket {
             let timeout = DEFAULT_TIMEOUT.load();
             self.timeout.store(timeout);
             if timeout >= 0.0 {
-                sock.set_nonblocking(true)?;
+                sock.set_nonblocking(true)
+            } else {
+                Ok(())
             }
-            Ok(())
         }
 
         /// returns Err(blocking)
@@ -1444,6 +1640,14 @@ mod _socket {
                     })
                 }
                 #[cfg(target_os = "linux")]
+                c::AF_BLUETOOTH => Ok(extract_bluetooth_address(
+                    addr,
+                    self.proto.load(Ordering::Relaxed),
+                    caller,
+                    vm,
+                )?
+                .to_sockaddr()),
+                #[cfg(target_os = "linux")]
                 c::AF_CAN => {
                     let tuple: PyTupleRef = addr.downcast().map_err(|obj| {
                         vm.new_type_error(format!(
@@ -1473,12 +1677,15 @@ mod _socket {
 
                     let ifindex = if ifname.is_empty() {
                         0
-                    } else if ifname.len() >= 16 {
+                    } else if ifname.len() >= libc::IF_NAMESIZE {
                         return Err(vm.new_os_error("AF_CAN interface name too long").into());
                     } else {
-                        let cstr = alloc::ffi::CString::new(ifname)
+                        let mut buf = [0u8; libc::IF_NAMESIZE];
+                        buf[..ifname.len()].copy_from_slice(ifname.as_bytes());
+                        // IF_NAMESIZE is the max length including NUL, so buf should have a NUL.
+                        let cstr = core::ffi::CStr::from_bytes_with_nul(&buf[..=ifname.len()])
                             .map_err(|_| vm.new_os_error("invalid interface name"))?;
-                        host_socket::if_nametoindex_checked(cstr.as_c_str())? as i32
+                        host_socket::if_nametoindex_checked(cstr)? as i32
                     };
 
                     let mut storage: c::sockaddr_storage = unsafe { core::mem::zeroed() };
@@ -1551,6 +1758,36 @@ mod _socket {
                         host_socket::raw::SockAddr::new(
                             storage,
                             core::mem::size_of::<c::sockaddr_can>() as c::socklen_t,
+                        )
+                    })
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                c::AF_NETLINK => {
+                    let tuple: PyTupleRef = addr.downcast().map_err(|obj| {
+                        vm.new_type_error(format!(
+                            "{caller}(): AF_NETLINK address must be tuple, not {}",
+                            obj.class().name()
+                        ))
+                    })?;
+                    let [pid, groups] = tuple.as_slice() else {
+                        return Err(vm
+                            .new_type_error("AF_NETLINK address must be a pair (pid, groups)")
+                            .into());
+                    };
+                    let pid = pid.clone().try_index(vm)?.as_u32_mask();
+                    let groups = groups.clone().try_index(vm)?.as_u32_mask();
+                    let mut storage = host_socket::raw::SockAddrStorage::zeroed();
+                    // SAFETY: SockAddrStorage has sufficient size and alignment for
+                    // sockaddr_nl; all its fields and padding start initialized to zero.
+                    let netlink_addr = unsafe { storage.view_as::<c::sockaddr_nl>() };
+                    netlink_addr.nl_family = c::AF_NETLINK as c::sa_family_t;
+                    netlink_addr.nl_pid = pid;
+                    netlink_addr.nl_groups = groups;
+                    // SAFETY: The family, address fields, and length describe sockaddr_nl.
+                    Ok(unsafe {
+                        host_socket::raw::SockAddr::new(
+                            storage,
+                            core::mem::size_of::<c::sockaddr_nl>() as c::socklen_t,
                         )
                     })
                 }
@@ -1682,29 +1919,83 @@ mod _socket {
 
     #[cfg(all(unix, not(target_os = "redox")))]
     #[derive(FromArgs)]
-    struct SendmsgAddr {
+    struct SendmsgArgs {
+        #[pyarg(positional)]
+        buffers: PyObjectRef,
+        #[pyarg(positional, default, py_default = "()")]
+        ancdata: OptionalArg<PyObjectRef>,
+        #[pyarg(positional, default = 0)]
+        flags: i32,
         #[pyarg(positional, optional)]
-        addr: Option<PyObjectRef>,
+        address: Option<PyObjectRef>,
+    }
+
+    struct ReceiveIntoArgs {
+        buffer: ArgMemoryBuffer,
+        nbytes: usize,
+        flags: i32,
+    }
+
+    impl ReceiveIntoArgs {
+        fn parse(
+            args: &FuncArgs,
+            name: &'static str,
+            too_small: &'static str,
+            vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            let (buffer, nbytes, flags) = ArgSpec {
+                fname: name,
+                keywords: &["buffer", "nbytes", "flags"],
+                required: 1,
+                max_positional: 3,
+            }
+            .bind(args, vm, |slots| -> PyResult<_> {
+                let buffer = slots.required_as::<ArgMemoryBuffer>(vm)?;
+                let nbytes = slots.optional_as::<isize>(vm)?.unwrap_or(0);
+                let flags = slots.optional_as::<i32>(vm)?.unwrap_or(0);
+                Ok((buffer, nbytes, flags))
+            })?;
+            let nbytes = usize::try_from(nbytes)
+                .map_err(|_| vm.new_value_error(format!("negative buffersize in {name}")))?;
+            let nbytes = if nbytes == 0 { buffer.len() } else { nbytes };
+            if nbytes > buffer.len() {
+                return Err(vm.new_value_error(too_small));
+            }
+            // Keep only the export alive during conversions and I/O, not a
+            // payload lock: index callbacks may write to this same buffer.
+            Ok(Self {
+                buffer,
+                nbytes,
+                flags,
+            })
+        }
     }
 
     impl Initializer for PySocket {
         type Args = SocketInitArgs;
 
         fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            Self::_init(zelf, args, vm).map_err(|e| e.into_pyexception(vm))
+            let result = Self::_init(zelf, args, vm);
+            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+            if result.is_err() {
+                // _init can fail before reaching init_inner, leaving an older
+                // raw socket in place but invalidating its SSL initialization.
+                zelf.invalidate_failed_ssl_init();
+            }
+            result.map_err(|e| e.into_pyexception(vm))
         }
     }
 
-    impl Representable for PySocket {
+    impl PySocket {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!(
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!(
                 "<socket object, fd={}, family={}, type={}, proto={}>",
                 Self::fileno(zelf),
                 zelf.family.load(Ordering::Relaxed),
                 zelf.kind.load(Ordering::Relaxed),
                 zelf.proto.load(Ordering::Relaxed),
-            ))
+            )
         }
     }
 
@@ -1716,12 +2007,9 @@ mod _socket {
                     .as_object()
                     .repr(vm)
                     .unwrap_or_else(|_| vm.ctx.new_str("<socket>"));
-                let msg = format!("unclosed {}", repr.as_wtf8());
-                let _ = crate::vm::warn::warn(
-                    vm.ctx.new_str(msg).into(),
-                    Some(vm.ctx.exceptions.resource_warning.to_owned()),
-                    1,
-                    None,
+                let _ = crate::vm::warn::warn_resource(
+                    format!("unclosed {}", repr.as_wtf8()),
+                    zelf.as_object(),
                     vm,
                 );
             }
@@ -1730,11 +2018,17 @@ mod _socket {
         }
     }
 
-    #[pyclass(
-        with(Constructor, Initializer, Representable, Destructor),
-        flags(BASETYPE, HEAPTYPE)
-    )]
+    #[pyclass(with(Constructor, Initializer, Destructor), flags(BASETYPE, HEAPTYPE))]
     impl PySocket {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         fn _init(
             zelf: &Py<Self>,
             args: <Self as Initializer>::Args,
@@ -1902,65 +2196,98 @@ mod _socket {
             zelf: &Py<Self>,
             vm: &VirtualMachine,
         ) -> Result<(RawSocket, PyObjectRef), IoOrPyException> {
+            #[cfg(target_os = "linux")]
+            if zelf.family.load(Ordering::Relaxed) == c::AF_ALG {
+                // AF_ALG rejects accept when a peer address is requested.
+                let sock = zelf.sock_op(vm, SockWaitKind::Read, || {
+                    let listener = zelf.sock_snapshot()?;
+                    // SAFETY: The listener is a socket descriptor. Null pointers
+                    // request no peer address, and a successful call returns a
+                    // new descriptor owned by the caller.
+                    let fd = unsafe {
+                        c::accept4(
+                            sock_fileno(&listener),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            c::SOCK_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        // SAFETY: accept4 returned a new, valid descriptor.
+                        Ok(unsafe { sock_from_raw_unchecked(fd) })
+                    }
+                })?;
+                return Ok((into_sock_fileno(sock), vm.ctx.none()));
+            }
+
             // Use accept_raw() instead of accept() to avoid socket2's set_common_flags()
             // which tries to set SO_NOSIGPIPE and fails with EINVAL on Unix domain sockets on macOS
             let (sock, addr) = zelf.sock_op(vm, SockWaitKind::Read, || {
                 zelf.sock_snapshot()?.accept_raw()
             })?;
+            let address = get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm)?;
             let fd = into_sock_fileno(sock);
-            Ok((
-                fd,
-                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm),
-            ))
+            Ok((fd, address))
         }
 
         #[pymethod]
         fn recv(
             zelf: &Py<Self>,
-            bufsize: usize,
+            bufsize: isize,
             flags: OptionalArg<i32>,
             vm: &VirtualMachine,
         ) -> Result<Vec<u8>, IoOrPyException> {
             let flags = flags.unwrap_or(0);
-            let mut buffer = Vec::new();
-            buffer
-                .try_reserve_exact(bufsize)
-                .map_err(|_| vm.no_memory_error())?;
+            let bufsize = bufsize
+                .to_usize()
+                .ok_or_else(|| vm.new_value_error("negative buffersize in recv"))?;
+            if bufsize == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buffer = alloc_recv_scratch(bufsize, flags, vm)?;
             let n = zelf.sock_op(vm, SockWaitKind::Read, || {
                 zelf.sock_snapshot()?
-                    .recv_with_flags(buffer.spare_capacity_mut(), flags)
+                    .recv_with_flags(&mut buffer.spare_capacity_mut()[..bufsize], flags)
             })?;
-            unsafe { buffer.set_len(n) };
+            // MSG_TRUNC may report the full datagram length, beyond the buffer.
+            unsafe { buffer.set_len(n.min(bufsize)) };
+            buffer.shrink_to_fit();
             Ok(buffer)
         }
 
         #[pymethod]
         fn recv_into(
             zelf: &Py<Self>,
-            buf: ArgMemoryBuffer,
-            nbytes: OptionalArg<isize>,
-            flags: OptionalArg<i32>,
+            args: FuncArgs,
             vm: &VirtualMachine,
         ) -> Result<usize, IoOrPyException> {
-            let flags = flags.unwrap_or(0);
+            let ReceiveIntoArgs {
+                buffer: buf,
+                nbytes: read_len,
+                flags,
+            } = ReceiveIntoArgs::parse(
+                &args,
+                "recv_into",
+                "buffer too small for requested bytes",
+                vm,
+            )?;
+            // Like recv(), an empty receive does not enter the socket wait.
+            if read_len == 0 {
+                return Ok(0);
+            }
 
-            // Handle nbytes parameter
-            let read_len = if let OptionalArg::Present(nbytes) = nbytes {
-                let nbytes = nbytes
-                    .to_usize()
-                    .ok_or_else(|| vm.new_value_error("negative buffersize in recv_into"))?;
-                nbytes.min(buf.len())
-            } else {
-                buf.len()
-            };
-
-            let mut scratch = alloc_recv_scratch(read_len, vm)?;
+            let mut scratch = alloc_recv_scratch(read_len, flags, vm)?;
             let n = zelf.sock_op(vm, SockWaitKind::Read, || {
                 zelf.sock_snapshot()?
                     .recv_with_flags(&mut scratch.spare_capacity_mut()[..read_len], flags)
             })?;
-            unsafe { scratch.set_len(n) };
-            buf.borrow_buf_mut()[..n].copy_from_slice(&scratch);
+            let written = n.min(read_len);
+            unsafe { scratch.set_len(written) };
+            if !zelf.recv_discards_data(flags) {
+                buf.borrow_buf_mut()[..written].copy_from_slice(&scratch);
+            }
             Ok(n)
         }
 
@@ -1975,65 +2302,57 @@ mod _socket {
             let bufsize = bufsize
                 .to_usize()
                 .ok_or_else(|| vm.new_value_error("negative buffersize in recvfrom"))?;
-            let mut buffer = Vec::new();
-            buffer
-                .try_reserve_exact(bufsize)
-                .map_err(|_| vm.no_memory_error())?;
+            let mut buffer = alloc_recv_scratch(bufsize, flags, vm)?;
             let (n, addr) = zelf.sock_op(vm, SockWaitKind::Read, || {
                 zelf.sock_snapshot()?
-                    .recv_from_with_flags(buffer.spare_capacity_mut(), flags)
+                    .recv_from_with_flags(&mut buffer.spare_capacity_mut()[..bufsize], flags)
             })?;
-            unsafe { buffer.set_len(n) };
+            unsafe { buffer.set_len(n.min(bufsize)) };
+            buffer.shrink_to_fit();
             Ok((
                 buffer,
-                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm),
+                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm)?,
             ))
         }
 
         #[pymethod]
         fn recvfrom_into(
             zelf: &Py<Self>,
-            buf: ArgMemoryBuffer,
-            nbytes: OptionalArg<isize>,
-            flags: OptionalArg<i32>,
+            args: FuncArgs,
             vm: &VirtualMachine,
         ) -> Result<(usize, PyObjectRef), IoOrPyException> {
-            let read_len = match nbytes {
-                OptionalArg::Present(i) => {
-                    let i = i.to_usize().ok_or_else(|| {
-                        vm.new_value_error("negative buffersize in recvfrom_into")
-                    })?;
-                    if i > buf.len() {
-                        return Err(vm
-                            .new_value_error("nbytes is greater than the length of the buffer")
-                            .into());
-                    }
-                    i
-                }
-                OptionalArg::Missing => buf.len(),
-            };
-            let flags = flags.unwrap_or(0);
-            let mut scratch = alloc_recv_scratch(read_len, vm)?;
+            let ReceiveIntoArgs {
+                buffer: buf,
+                nbytes: read_len,
+                flags,
+            } = ReceiveIntoArgs::parse(
+                &args,
+                "recvfrom_into",
+                "nbytes is greater than the length of the buffer",
+                vm,
+            )?;
+            let mut scratch = alloc_recv_scratch(read_len, flags, vm)?;
             let (n, addr) = zelf.sock_op(vm, SockWaitKind::Read, || {
                 zelf.sock_snapshot()?
                     .recv_from_with_flags(&mut scratch.spare_capacity_mut()[..read_len], flags)
             })?;
-            unsafe { scratch.set_len(n) };
-            buf.borrow_buf_mut()[..n].copy_from_slice(&scratch);
+            let written = n.min(read_len);
+            unsafe { scratch.set_len(written) };
+            if !zelf.recv_discards_data(flags) {
+                buf.borrow_buf_mut()[..written].copy_from_slice(&scratch);
+            }
             Ok((
                 n,
-                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm),
+                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm)?,
             ))
         }
 
         #[pymethod]
         fn send(
             zelf: &Py<Self>,
-            bytes: ArgBytesLike,
-            flags: OptionalArg<i32>,
+            SendArgs { data: bytes, flags }: SendArgs,
             vm: &VirtualMachine,
         ) -> Result<usize, IoOrPyException> {
-            let flags = flags.unwrap_or(0);
             let buf = bytes.borrow_buf_unlocked(vm)?;
             let buf = &*buf;
             zelf.sock_op(vm, SockWaitKind::Write, || {
@@ -2044,12 +2363,9 @@ mod _socket {
         #[pymethod]
         fn sendall(
             zelf: &Py<Self>,
-            bytes: ArgBytesLike,
-            flags: OptionalArg<i32>,
+            SendArgs { data: bytes, flags }: SendArgs,
             vm: &VirtualMachine,
         ) -> Result<(), IoOrPyException> {
-            let flags = flags.unwrap_or(0);
-
             let timeout = zelf.get_timeout().ok();
             let mut deadline = None;
 
@@ -2079,20 +2395,34 @@ mod _socket {
                     .new_type_error("sendto() takes no keyword arguments")
                     .into());
             }
-            let n = args.args.len();
-            let (bytes, flags, address) = match n {
-                2 => (args.args[0].clone(), 0, args.args[1].clone()),
-                3 => {
-                    let flags = args.args[1].try_index(vm)?.try_to_primitive::<i32>(vm)?;
-                    (args.args[0].clone(), flags, args.args[2].clone())
-                }
-                _ => {
-                    return Err(vm
-                        .new_type_error(format!("sendto() takes 2 or 3 arguments ({n} given)"))
-                        .into());
-                }
+            // This overload's diagnostic cannot be expressed by the binder's
+            // ordinary minimum/maximum arity messages.
+            let nargs = args.args.len();
+            if !(2..=3).contains(&nargs) {
+                return Err(vm
+                    .new_type_error(format!("sendto() takes 2 or 3 arguments ({nargs} given)"))
+                    .into());
+            }
+            #[expect(
+                clippy::redundant_clone,
+                reason = "Keep original arguments alive through callbacks and the socket operation"
+            )]
+            let (bytes, flags_or_address, address): (
+                ArgBytesLike,
+                PyObjectRef,
+                OptionalArg<PyObjectRef>,
+            ) = args.clone().bind_for(vm, "sendto")?;
+            // Export before converting flags, but defer borrowing its data
+            // until all Python callbacks, including address conversion, finish.
+            let (flags, address) = match address {
+                OptionalArg::Missing => (0, flags_or_address),
+                OptionalArg::Present(address) => (
+                    flags_or_address
+                        .try_index(vm)?
+                        .try_to_primitive::<i32>(vm)?,
+                    address,
+                ),
             };
-            let bytes = ArgBytesLike::try_from_object(vm, bytes)?;
             let addr = zelf.extract_address(address, "sendto", vm)?;
             let buf = bytes.borrow_buf_unlocked(vm)?;
             let buf = &*buf;
@@ -2103,38 +2433,29 @@ mod _socket {
 
         #[cfg(all(unix, not(target_os = "redox")))]
         #[pymethod]
-        fn sendmsg(
-            zelf: &Py<Self>,
-            buffers: PyObjectRef,
-            ancdata: OptionalArg<PyObjectRef>,
-            flags: OptionalArg<i32>,
-            addr: SendmsgAddr,
-            vm: &VirtualMachine,
-        ) -> PyResult<usize> {
-            let flags = flags.unwrap_or(0);
+        fn sendmsg(zelf: &Py<Self>, args: SendmsgArgs, vm: &VirtualMachine) -> PyResult<usize> {
+            let SendmsgArgs {
+                buffers,
+                ancdata,
+                flags,
+                address,
+            } = args;
             let mut msg = host_socket::raw::MsgHdr::new();
 
             let sockaddr;
-            if let Some(addr) = addr.addr {
+            if let Some(addr) = address {
                 sockaddr = zelf
                     .extract_address(addr, "sendmsg", vm)
                     .map_err(|e| e.into_pyexception(vm))?;
                 msg = msg.with_addr(&sockaddr);
             }
 
-            let collect_iterable =
-                |obj: &PyObject, msg: &'static str| -> PyResult<Vec<PyObjectRef>> {
-                    match vm.extract_elements_with(obj, Ok) {
-                        Ok(items) => Ok(items),
-                        Err(e) if e.fast_isinstance(vm.ctx.exceptions.type_error) => {
-                            Err(vm.new_type_error(msg))
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-
-            let buffer_items =
-                collect_iterable(&buffers, "sendmsg() argument 1 must be an iterable")?;
+            let buffer_items = Self::collect_socket_iterable(
+                &buffers,
+                "sendmsg() argument 1 must be an iterable",
+                Some("sendmsg() argument 1 is too long"),
+                vm,
+            )?;
             let buffers = buffer_items
                 .into_iter()
                 .map(|obj| ArgBytesLike::try_from_object(vm, obj))
@@ -2151,21 +2472,15 @@ mod _socket {
 
             let control_buf;
             if let OptionalArg::Present(ancdata) = ancdata {
-                let cmsg_fast =
-                    collect_iterable(&ancdata, "sendmsg() argument 2 must be an iterable")?;
+                let cmsg_fast = Self::collect_socket_iterable(
+                    &ancdata,
+                    "sendmsg() argument 2 must be an iterable",
+                    None,
+                    vm,
+                )?;
                 let cmsgs = cmsg_fast
                     .into_iter()
-                    .map(|item| -> PyResult<(i32, i32, ArgBytesLike)> {
-                        let seq: Vec<PyObjectRef> = item.try_into_value(vm)?;
-                        let [lvl, typ, data]: [PyObjectRef; 3] = seq
-                            .try_into()
-                            .map_err(|_| vm.new_type_error("[sendmsg() ancillary data items]"))?;
-                        Ok((
-                            lvl.try_index(vm)?.try_to_primitive::<i32>(vm)?,
-                            typ.try_index(vm)?.try_to_primitive::<i32>(vm)?,
-                            ArgBytesLike::try_from_object(vm, data)?,
-                        ))
-                    })
+                    .map(|item| Self::parse_sendmsg_cmsg_item(item, vm))
                     .collect::<PyResult<Vec<_>>>()?;
                 control_buf = Self::pack_cmsgs_to_send(&cmsgs, vm)?;
                 if !control_buf.is_empty() {
@@ -2187,33 +2502,57 @@ mod _socket {
             args: SendmsgAfalgArgs,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            use std::os::fd::BorrowedFd;
+            if zelf.family.load(Ordering::Relaxed) != c::AF_ALG {
+                return Err(vm.new_os_error("algset is only supported for AF_ALG"));
+            }
 
-            let msg = args.msg;
-            let op = args.op;
-            let iv = args.iv;
-            let flags = args.flags;
-
-            // Validate assoclen - must be non-negative if provided
-            let assoclen: Option<u32> = match args.assoclen {
-                OptionalArg::Present(val) if val < 0 => {
-                    return Err(vm.new_type_error("assoclen must be non-negative"));
+            let op = match args.op {
+                OptionalArg::Present(obj) => match obj
+                    .try_index(vm)
+                    .and_then(|i| i.try_to_primitive::<i32>(vm))
+                {
+                    Ok(op) if op >= 0 => op as u32,
+                    _ => return Err(vm.new_type_error("Invalid or missing argument 'op'")),
+                },
+                OptionalArg::Missing => {
+                    return Err(vm.new_type_error("Invalid or missing argument 'op'"));
                 }
-                OptionalArg::Present(val) => Some(val as u32),
+            };
+
+            let assoclen = match args.assoclen {
+                OptionalArg::Present(obj) => {
+                    let val = obj.try_index(vm)?.try_to_primitive::<i32>(vm)?;
+                    if val < 0 {
+                        return Err(vm.new_type_error("assoclen must be positive"));
+                    }
+                    Some(val as u32)
+                }
                 OptionalArg::Missing => None,
             };
 
-            let buffers = msg.iter().map(|buf| buf.borrow_buf()).collect::<Vec<_>>();
+            let flags = args.flags;
+            let buffers = args
+                .msg
+                .iter()
+                .map(|buf| buf.borrow_buf_unlocked(vm))
+                .collect::<PyResult<Vec<_>>>()?;
             let buffers = buffers
                 .iter()
                 .map(|buf| io::IoSlice::new(buf))
                 .collect::<Vec<_>>();
-            let iv = iv.map(|iv| iv.borrow_buf().to_vec());
+            let iv = args.iv.map(|iv| iv.borrow_buf().to_vec());
+            let control_buf = host_socket::pack_sendmsg_afalg(op, iv.as_deref(), assoclen)
+                .map_err(|err| err.to_pyexception(vm))?;
+
+            let mut msg = host_socket::raw::MsgHdr::new();
+            msg = msg.with_buffers(&buffers);
+            if !control_buf.is_empty() {
+                msg = msg.with_control(&control_buf);
+            }
 
             zelf.sock_op(vm, SockWaitKind::Write, || {
                 let sock = zelf.sock_snapshot()?;
-                let fd = unsafe { BorrowedFd::borrow_raw(sock_fileno(&sock)) };
-                host_socket::sendmsg_afalg(fd, &buffers, op, iv.as_deref(), assoclen, flags)
+                sock.sendmsg(&msg, flags)
             })
             .map_err(|e| e.into_pyexception(vm))
         }
@@ -2228,18 +2567,14 @@ mod _socket {
             vm: &VirtualMachine,
         ) -> PyResult<PyTupleRef> {
             if bufsize < 0 {
-                return Err(vm.new_value_error("negative buffer size in recvmsg"));
+                return Err(vm.new_value_error("negative buffer size in recvmsg()"));
             }
             let bufsize = bufsize as usize;
 
-            let ancbufsize = ancbufsize.unwrap_or(0);
-            if ancbufsize < 0 {
-                return Err(vm.new_value_error("negative ancillary buffer size in recvmsg"));
-            }
-            let ancbufsize = ancbufsize as usize;
+            let ancbufsize = Self::check_ancbufsize(ancbufsize.unwrap_or(0), vm)?;
             let flags = flags.unwrap_or(0);
 
-            let msg = zelf
+            let mut msg = zelf
                 .sock_op(vm, SockWaitKind::Read, || {
                     let sock = zelf.sock_snapshot()?;
                     let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(sock_fileno(&sock)) };
@@ -2247,19 +2582,15 @@ mod _socket {
                 })
                 .map_err(|e| e.into_pyexception(vm))?;
 
-            // Build ancdata list
-            let ancdata = Self::parse_ancillary_data(&msg.ancdata, vm);
+            msg.data.shrink_to_fit();
 
-            // Build address tuple
-            let address = if let Some(address) = msg.address {
-                let storage: host_socket::raw::SockAddrStorage =
-                    unsafe { core::mem::transmute(address.storage) };
-                let addr = unsafe { host_socket::raw::SockAddr::new(storage, address.len as _) };
-                get_addr_tuple(&addr, zelf.proto.load(Ordering::Relaxed), vm)
-            } else {
-                vm.ctx.none()
-            };
-
+            let (ancdata, address) = Self::recvmsg_ancillary_and_address(
+                msg.ancdata,
+                msg.ancdata_status,
+                msg.address,
+                zelf.proto.load(Ordering::Relaxed),
+                vm,
+            )?;
             Ok(vm.ctx.new_tuple(vec![
                 vm.ctx.new_bytes(msg.data).into(),
                 ancdata,
@@ -2268,14 +2599,218 @@ mod _socket {
             ]))
         }
 
+        #[cfg(all(unix, not(target_os = "redox")))]
+        #[pymethod]
+        fn recvmsg_into(
+            zelf: &Py<Self>,
+            buffers: PyObjectRef,
+            ancbufsize: OptionalArg<isize>,
+            flags: OptionalArg<i32>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyTupleRef> {
+            let buffer_items = Self::collect_socket_iterable(
+                &buffers,
+                "recvmsg_into() argument 1 must be an iterable",
+                Some("recvmsg_into() argument 1 is too long"),
+                vm,
+            )?;
+            let buffers = buffer_items
+                .iter()
+                .map(|obj| ArgMemoryBuffer::try_from_object(vm, obj.clone()))
+                .collect::<PyResult<Vec<_>>>()?;
+            let ancbufsize = Self::check_ancbufsize(ancbufsize.unwrap_or(0), vm)?;
+            let flags = flags.unwrap_or(0);
+            let total = buffers
+                .iter()
+                .try_fold(0usize, |sum, buf| sum.checked_add(buf.len()))
+                .filter(|&total| isize::try_from(total).is_ok())
+                .ok_or_else(|| vm.new_overflow_error("recvmsg_into buffers are too large"))?;
+            let mut scratch = alloc_recv_scratch(total, flags, vm)?;
+            let msg = zelf
+                .sock_op(vm, SockWaitKind::Read, || {
+                    let mut remaining = &mut scratch.spare_capacity_mut()[..total];
+                    let mut slices: Vec<_> = buffers
+                        .iter()
+                        .map(|buf| {
+                            let (part, rest) =
+                                core::mem::take(&mut remaining).split_at_mut(buf.len());
+                            remaining = rest;
+                            part
+                        })
+                        .collect();
+                    let sock = zelf.sock_snapshot()?;
+                    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(sock_fileno(&sock)) };
+                    host_socket::recvmsg_into(fd, &mut slices, ancbufsize, flags)
+                })
+                .map_err(|e| e.into_pyexception(vm))?;
+            // MSG_TRUNC can report a larger datagram or consume TCP data without
+            // writing. alloc_recv_scratch initializes that case before the syscall.
+            unsafe { scratch.set_len(msg.bytes_read.min(total)) };
+            if !zelf.recv_discards_data(flags) {
+                let mut remaining = scratch.as_slice();
+                for buffer in &buffers {
+                    let written = remaining.len().min(buffer.len());
+                    if written == 0 {
+                        continue;
+                    }
+                    buffer.borrow_buf_mut()[..written].copy_from_slice(&remaining[..written]);
+                    remaining = &remaining[written..];
+                }
+            }
+            let (ancdata, address) = Self::recvmsg_ancillary_and_address(
+                msg.ancdata,
+                msg.ancdata_status,
+                msg.address,
+                zelf.proto.load(Ordering::Relaxed),
+                vm,
+            )?;
+            Ok(vm.ctx.new_tuple(vec![
+                vm.ctx.new_int(msg.bytes_read).into(),
+                ancdata,
+                vm.ctx.new_int(msg.msg_flags).into(),
+                address,
+            ]))
+        }
+
+        #[cfg(all(unix, not(target_os = "redox")))]
+        fn check_ancbufsize(ancbufsize: isize, vm: &VirtualMachine) -> PyResult<usize> {
+            if ancbufsize < 0 || ancbufsize as usize > host_socket::SOCKLEN_T_LIMIT {
+                Err(vm.new_value_error("invalid ancillary data buffer length"))
+            } else {
+                Ok(ancbufsize as usize)
+            }
+        }
+
+        #[cfg(all(unix, not(target_os = "redox")))]
+        fn collect_socket_iterable(
+            obj: &PyObject,
+            not_iterable: &'static str,
+            too_long: Option<&'static str>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<PyObjectRef>> {
+            let items = match vm.extract_elements_with(obj, Ok) {
+                Ok(items) => items,
+                Err(_) => return Err(vm.new_type_error(not_iterable)),
+            };
+            if let Some(too_long) = too_long
+                && items.len() > i32::MAX as usize
+            {
+                return Err(vm.new_os_error(too_long));
+            }
+            Ok(items)
+        }
+
+        #[cfg(all(unix, not(target_os = "redox")))]
+        fn parse_sendmsg_cmsg_item(
+            item: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<(i32, i32, ArgBytesLike)> {
+            use crate::vm::builtins::{PyByteArray, PyBytes, PyStr, PyTuple};
+
+            const FNAME: &str = "[sendmsg() ancillary data items]";
+            let type_name = if vm.is_none(&item) {
+                "None".to_owned()
+            } else {
+                item.class().name().to_string()
+            };
+            let bad_type = || {
+                vm.new_type_error(format!(
+                    "{FNAME}() argument 1 must be 3-item tuple, not {type_name}"
+                ))
+            };
+
+            let (lvl, typ, data) = if let Some(tuple) = item.downcast_ref::<PyTuple>() {
+                if tuple.len() != 3 {
+                    return Err(vm.new_type_error(format!(
+                        "{FNAME}() argument 1 must be tuple of length 3, not {}",
+                        tuple.len()
+                    )));
+                }
+                let slice = tuple.as_slice();
+                (slice[0].clone(), slice[1].clone(), slice[2].clone())
+            } else if item.downcast_ref::<PyStr>().is_some()
+                || item.downcast_ref::<PyBytes>().is_some()
+                || item.downcast_ref::<PyByteArray>().is_some()
+            {
+                return Err(bad_type());
+            } else {
+                let seq = vm
+                    .extract_elements_with(&item, Ok)
+                    .map_err(|_| bad_type())?;
+                if seq.len() != 3 {
+                    return Err(vm.new_type_error(format!(
+                        "{FNAME}() argument 1 must be sequence of length 3, not {}",
+                        seq.len()
+                    )));
+                }
+                (seq[0].clone(), seq[1].clone(), seq[2].clone())
+            };
+
+            Ok((
+                lvl.try_index(vm)?.try_to_primitive::<i32>(vm)?,
+                typ.try_index(vm)?.try_to_primitive::<i32>(vm)?,
+                ArgBytesLike::try_from_object(vm, data)?,
+            ))
+        }
+
+        #[cfg(all(unix, not(target_os = "redox")))]
+        fn recvmsg_ancillary_and_address(
+            ancdata: Vec<host_socket::AncillaryMessage>,
+            ancdata_status: host_socket::AncillaryDataStatus,
+            address: Option<host_socket::RawSocketAddress>,
+            proto: i32,
+            vm: &VirtualMachine,
+        ) -> PyResult<(PyObjectRef, PyObjectRef)> {
+            let list = match Self::parse_ancillary_data(&ancdata, ancdata_status, vm) {
+                Ok(list) => list,
+                Err(e) => {
+                    Self::close_ancillary_fds(&ancdata);
+                    return Err(e);
+                }
+            };
+            let address = if let Some(address) = address {
+                // SAFETY: `SocketAddressBytes` and `SockAddrStorage` share the
+                // sockaddr_storage layout filled by recvmsg.
+                let storage: host_socket::raw::SockAddrStorage =
+                    unsafe { core::mem::transmute(address.storage) };
+                // SAFETY: `storage` holds `address.len` bytes of a socket address.
+                let addr = unsafe { host_socket::raw::SockAddr::new(storage, address.len as _) };
+                match get_addr_tuple(&addr, proto, vm) {
+                    Ok(address) => address,
+                    Err(e) => {
+                        Self::close_ancillary_fds(&ancdata);
+                        return Err(e);
+                    }
+                }
+            } else {
+                vm.ctx.none()
+            };
+            Ok((list, address))
+        }
+
         /// Parse ancillary data from a received message header
         #[cfg(all(unix, not(target_os = "redox")))]
         fn parse_ancillary_data(
             control: &[host_socket::AncillaryMessage],
+            status: host_socket::AncillaryDataStatus,
             vm: &VirtualMachine,
-        ) -> PyObjectRef {
+        ) -> PyResult<PyObjectRef> {
+            let warn_malformed = || {
+                crate::vm::stdlib::_warnings::warn(
+                    vm.ctx.exceptions.runtime_warning,
+                    "received malformed or improperly-truncated ancillary data",
+                    1,
+                    vm,
+                )
+            };
             let mut result = Vec::new();
-            for cmsg in control {
+            for (i, cmsg) in control.iter().enumerate() {
+                if status == host_socket::AncillaryDataStatus::Truncated && i + 1 == control.len() {
+                    warn_malformed()?;
+                }
+                if cmsg.data.len() > isize::MAX as usize {
+                    return Err(vm.new_os_error("control message too long"));
+                }
                 let tuple = vm.ctx.new_tuple(vec![
                     vm.ctx.new_int(cmsg.level).into(),
                     vm.ctx.new_int(cmsg.kind).into(),
@@ -2283,8 +2818,32 @@ mod _socket {
                 ]);
                 result.push(tuple.into());
             }
+            if status == host_socket::AncillaryDataStatus::Malformed {
+                warn_malformed()?;
+            }
 
-            vm.ctx.new_list(result).into()
+            Ok(vm.ctx.new_list(result).into())
+        }
+
+        #[cfg(all(unix, not(target_os = "redox")))]
+        fn close_ancillary_fds(control: &[host_socket::AncillaryMessage]) {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            for message in control {
+                if message.level == c::SOL_SOCKET && message.kind == c::SCM_RIGHTS {
+                    for bytes in message
+                        .data
+                        .as_chunks::<{ core::mem::size_of::<i32>() }>()
+                        .0
+                    {
+                        let fd = i32::from_ne_bytes(*bytes);
+                        if fd >= 0 {
+                            // SAFETY: recvmsg transferred these descriptors to
+                            // us, and the failed return has not exposed them.
+                            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                        }
+                    }
+                }
+            }
         }
 
         // based on nix's implementation
@@ -2292,10 +2851,7 @@ mod _socket {
         fn pack_cmsgs_to_send(
             cmsgs: &[(i32, i32, ArgBytesLike)],
             vm: &VirtualMachine,
-        ) -> PyResult<Vec<u8>> {
-            if cmsgs.is_empty() {
-                return Ok(vec![]);
-            }
+        ) -> PyResult<host_socket::ControlBuffer> {
             let data = cmsgs
                 .iter()
                 .map(|(lvl, typ, buf)| {
@@ -2313,7 +2869,7 @@ mod _socket {
 
         #[pymethod]
         fn close(zelf: &Py<Self>) -> io::Result<()> {
-            let sock = zelf.sock.write().take();
+            let sock = zelf.take_sock();
             if let Some(sock) = sock {
                 close_inner(into_sock_fileno(sock))?;
             }
@@ -2323,8 +2879,8 @@ mod _socket {
         #[pymethod]
         #[inline]
         fn detach(zelf: &Py<Self>) -> i64 {
-            let sock = zelf.sock.write().take();
-            sock.map_or(INVALID_SOCKET as i64, |s| into_sock_fileno(s) as i64)
+            let sock = zelf.take_sock();
+            sock.map_or(-1, |s| into_sock_fileno(s) as i64)
         }
 
         #[pymethod]
@@ -2332,35 +2888,46 @@ mod _socket {
             zelf.sock
                 .read()
                 .as_ref()
-                .map_or(INVALID_SOCKET as i64, |s| sock_fileno(s) as i64)
+                .map_or(-1, |s| sock_fileno(s) as i64)
         }
 
         #[pymethod]
-        fn getsockname(zelf: &Py<Self>, vm: &VirtualMachine) -> std::io::Result<PyObjectRef> {
+        fn getsockname(
+            zelf: &Py<Self>,
+            vm: &VirtualMachine,
+        ) -> Result<PyObjectRef, IoOrPyException> {
             let addr = zelf.sock()?.local_addr()?;
 
             Ok(get_addr_tuple(
                 &addr,
                 zelf.proto.load(Ordering::Relaxed),
                 vm,
-            ))
+            )?)
         }
 
         #[pymethod]
-        fn getpeername(zelf: &Py<Self>, vm: &VirtualMachine) -> std::io::Result<PyObjectRef> {
+        fn getpeername(
+            zelf: &Py<Self>,
+            vm: &VirtualMachine,
+        ) -> Result<PyObjectRef, IoOrPyException> {
             let addr = zelf.sock()?.peer_addr()?;
 
             Ok(get_addr_tuple(
                 &addr,
                 zelf.proto.load(Ordering::Relaxed),
                 vm,
-            ))
+            )?)
         }
 
         #[pymethod]
         fn gettimeout(zelf: &Py<Self>) -> Option<f64> {
             let timeout = zelf.timeout.load();
             if timeout >= 0.0 { Some(timeout) } else { None }
+        }
+
+        #[pygetset]
+        fn timeout(zelf: &Py<Self>) -> Option<f64> {
+            Self::gettimeout(zelf)
         }
 
         #[pymethod]
@@ -2428,28 +2995,96 @@ mod _socket {
         #[pymethod]
         fn setsockopt(
             zelf: &Py<Self>,
-            level: i32,
-            name: i32,
-            value: Option<Either<ArgBytesLike, i32>>,
-            optlen: OptionalArg<u32>,
+            args: FuncArgs,
             vm: &VirtualMachine,
         ) -> Result<(), IoOrPyException> {
+            if !args.kwargs.is_empty() {
+                return Err(vm
+                    .new_type_error("setsockopt() takes no keyword arguments")
+                    .into());
+            }
+            let argc = args.args.len();
+            if !(3..=4).contains(&argc) {
+                let (bound, limit) = if argc < 3 { ("least", 3) } else { ("most", 4) };
+                return Err(vm
+                    .new_type_error(format!(
+                        "setsockopt() takes at {bound} {limit} arguments ({argc} given)"
+                    ))
+                    .into());
+            }
+            #[expect(
+                clippy::redundant_clone,
+                reason = "Keep original arguments alive through callbacks and the socket operation"
+            )]
+            let (level, name, value, optlen): (
+                i32,
+                i32,
+                Option<PyObjectRef>,
+                OptionalArg<ArgIndex>,
+            ) = args.clone().bind_for(vm, "setsockopt")?;
+            let optlen = match optlen {
+                OptionalArg::Present(index) => {
+                    OptionalArg::Present(index.as_unsigned_bitfield::<32>(vm)? as u32)
+                }
+                OptionalArg::Missing => OptionalArg::Missing,
+            };
+            enum Value {
+                Int(i32),
+                Buffer(ArgBytesLike),
+                Null(u32),
+            }
+            let value = match (value, optlen) {
+                (Some(value), OptionalArg::Missing) => {
+                    if let Some(index) = value.try_index_opt(vm) {
+                        Value::Int(index?.try_to_primitive::<i32>(vm)?)
+                    } else if value.check_buffer() {
+                        let buffer = ArgBytesLike::try_from_object(vm, value)?;
+                        #[cfg(windows)]
+                        if buffer.len() > i32::MAX as usize {
+                            return Err(vm
+                                .new_overflow_error(format!(
+                                    "socket option is larger than {} bytes",
+                                    i32::MAX
+                                ))
+                                .into());
+                        }
+                        Value::Buffer(buffer)
+                    } else {
+                        return Err(vm
+                            .new_type_error(wtf8_concat!(
+                                "socket option should be int, bytes-like object or None (got ",
+                                value.class().fully_qualified_name(vm)?,
+                                ")"
+                            ))
+                            .into());
+                    }
+                }
+                (None, OptionalArg::Present(optlen)) => Value::Null(optlen),
+                (None, OptionalArg::Missing) => {
+                    return Err(vm
+                        .new_type_error(
+                            "setsockopt() requires 4 arguments when the third argument is None",
+                        )
+                        .into());
+                }
+                (Some(value), OptionalArg::Present(_)) => {
+                    return Err(vm
+                        .new_type_error(wtf8_concat!("setsockopt() only takes 4 arguments when the third argument is None (got ", value.class().fully_qualified_name(vm)?, ")"))
+                        .into());
+                }
+            };
+            // Convert Python values before locking the socket; callbacks may close it.
             let sock = zelf.sock()?;
             let fd = sock_fileno(&sock);
-            match (value, optlen) {
-                (Some(Either::A(b)), OptionalArg::Missing) => {
-                    b.with_ref(|b| host_socket::setsockopt_bytes(fd as _, level, name, b))?
+            match &value {
+                Value::Int(value) => {
+                    host_socket::setsockopt_int(fd as _, level, name, *value)?;
                 }
-                (Some(Either::B(val)), OptionalArg::Missing) => {
-                    host_socket::setsockopt_int(fd as _, level, name, val)?
+                Value::Buffer(buffer) => {
+                    buffer.with_ref(|b| host_socket::setsockopt_bytes(fd as _, level, name, b))?;
                 }
-                (None, OptionalArg::Present(optlen)) => {
-                    host_socket::setsockopt_none(fd as _, level, name, optlen)?
-                }
-                _ => {
-                    return Err(vm
-                        .new_type_error("expected the value arg xor the optlen arg")
-                        .into());
+                Value::Null(optlen) => {
+                    host_socket::setsockopt_none(fd as _, level, name, *optlen)?;
                 }
             }
             Ok(())
@@ -2627,7 +3262,125 @@ mod _socket {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn extract_bluetooth_address(
+        addr: PyObjectRef,
+        protocol: i32,
+        caller: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<host_socket::bluetooth::Address> {
+        use crate::vm::builtins::PyBytes;
+        use host_socket::bluetooth::{self, Address};
+
+        let wrong_format = || vm.new_os_error(format!("{caller}(): wrong format"));
+        let parse_name = |name: &[u8]| {
+            bluetooth::parse_bdaddr(name).ok_or_else(|| vm.new_os_error("bad bluetooth address"))
+        };
+        if protocol == bluetooth::SCO {
+            let (name, nul_error) = if let Some(bytes) = addr.downcast_ref::<PyBytes>() {
+                (bytes.as_bytes().to_vec(), "embedded null byte")
+            } else {
+                let name: PyStrRef = addr.downcast().map_err(|_| wrong_format())?;
+                (
+                    name.try_into_utf8(vm)?.as_str().as_bytes().to_vec(),
+                    "embedded null character",
+                )
+            };
+            if name.contains(&0) {
+                return Err(vm.new_value_error(nul_error));
+            }
+            return Ok(Address::Sco {
+                bdaddr: parse_name(&name)?,
+            });
+        }
+        if protocol == bluetooth::HCI
+            && let Some(index) = addr.try_index_opt(vm)
+        {
+            return Ok(Address::Hci {
+                dev: index?.as_u32_mask() as u16,
+                channel: 0,
+            });
+        }
+        let (min, max) = match protocol {
+            bluetooth::L2CAP => (2, 4),
+            bluetooth::RFCOMM => (2, 2),
+            bluetooth::HCI => (1, 2),
+            _ => return Err(vm.new_os_error(format!("{caller}(): unknown Bluetooth protocol"))),
+        };
+        let tuple: PyTupleRef = addr.downcast().map_err(|_| wrong_format())?;
+        let fields = tuple.as_slice();
+        if !(min..=max).contains(&fields.len()) {
+            return Err(wrong_format());
+        }
+        // PyArg_ParseTuple's H/B formats mask unsigned values rather than
+        // rejecting overflow, including values returned by __index__.
+        let number = |i: usize| -> PyResult<u32> {
+            fields.get(i).map_or(Ok(0), |value| {
+                value
+                    .try_index(vm)
+                    .map(|n| n.as_u32_mask())
+                    .map_err(|_| wrong_format())
+            })
+        };
+        if protocol == bluetooth::HCI {
+            return Ok(Address::Hci {
+                dev: number(0)? as u16,
+                channel: number(1)? as u16,
+            });
+        }
+        let name: PyStrRef = fields[0].clone().downcast().map_err(|_| wrong_format())?;
+        let name = name.try_into_utf8(vm).map_err(|_| wrong_format())?;
+        if name.as_str().contains('\0') {
+            return Err(wrong_format());
+        }
+        let port = number(1)?;
+        let cid = number(2)? as u16;
+        let addr_type = number(3)? as u8;
+        let bdaddr = parse_name(name.as_str().as_bytes())?;
+        Ok(if protocol == bluetooth::L2CAP {
+            Address::L2cap {
+                bdaddr,
+                psm: port as u16,
+                cid,
+                addr_type,
+            }
+        } else {
+            Address::Rfcomm {
+                bdaddr,
+                channel: port as u8,
+            }
+        })
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix filesystem decoding is fallible; keep one return type for shared socket callers"
+        )
+    )]
     fn get_addr_tuple(
+        addr: &host_socket::raw::SockAddr,
+        proto: i32,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        #[cfg(unix)]
+        if addr.is_unix() {
+            use std::os::unix::ffi::OsStrExt;
+            if let Some(abstractpath) = addr.as_abstract_namespace() {
+                return Ok(vm.ctx.new_bytes([b"\0", abstractpath].concat()).into());
+            }
+            // necessary on macos
+            let path =
+                ffi::OsStr::as_bytes(addr.as_pathname().unwrap_or_else(|| "".as_ref()).as_ref());
+            let nul_pos = memchr::memchr(b'\0', path).unwrap_or(path.len());
+            let path = ffi::OsStr::from_bytes(&path[..nul_pos]);
+            return vm.fsdecode(path).map(Into::into);
+        }
+        Ok(get_addr_tuple_non_unix(addr, proto, vm))
+    }
+
+    fn get_addr_tuple_non_unix(
         addr: &host_socket::raw::SockAddr,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] proto: i32,
         vm: &VirtualMachine,
@@ -2635,22 +3388,47 @@ mod _socket {
         if let Some(addr) = addr.as_socket() {
             return get_ip_addr_tuple(&addr, vm);
         }
-        #[cfg(unix)]
-        if addr.is_unix() {
-            use std::os::unix::ffi::OsStrExt;
-            if let Some(abstractpath) = addr.as_abstract_namespace() {
-                return vm.ctx.new_bytes([b"\0", abstractpath].concat()).into();
-            }
-            // necessary on macos
-            let path =
-                ffi::OsStr::as_bytes(addr.as_pathname().unwrap_or_else(|| "".as_ref()).as_ref());
-            let nul_pos = memchr::memchr(b'\0', path).unwrap_or(path.len());
-            let path = ffi::OsStr::from_bytes(&path[..nul_pos]);
-            return vm.fsdecode(path).into();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if addr.family() == c::AF_NETLINK as c::sa_family_t {
+            // SAFETY: Socket addresses supplied by the OS use sockaddr_nl for AF_NETLINK;
+            // SockAddr owns storage with the required size and alignment.
+            let netlink_addr = unsafe { &*addr.as_ptr().cast::<c::sockaddr_nl>() };
+            return (netlink_addr.nl_pid, netlink_addr.nl_groups).to_pyobject(vm);
         }
         #[cfg(target_os = "linux")]
         {
             let family = addr.family();
+            if let Some(addr) = host_socket::bluetooth::Address::from_sockaddr(addr, proto) {
+                use host_socket::bluetooth::{Address, format_bdaddr};
+                return match addr {
+                    Address::L2cap {
+                        bdaddr,
+                        psm,
+                        cid,
+                        addr_type,
+                    } => {
+                        let name = format_bdaddr(bdaddr);
+                        if addr_type != 0 {
+                            (name, psm, cid, addr_type).to_pyobject(vm)
+                        } else if cid != 0 {
+                            (name, psm, cid).to_pyobject(vm)
+                        } else {
+                            (name, psm).to_pyobject(vm)
+                        }
+                    }
+                    Address::Rfcomm { bdaddr, channel } => {
+                        (format_bdaddr(bdaddr), channel).to_pyobject(vm)
+                    }
+                    Address::Hci { dev, channel } => {
+                        if channel == 0 {
+                            dev.to_pyobject(vm)
+                        } else {
+                            (dev, channel).to_pyobject(vm)
+                        }
+                    }
+                    Address::Sco { bdaddr } => format_bdaddr(bdaddr).to_pyobject(vm),
+                };
+            }
             if family == c::AF_CAN as c::sa_family_t {
                 let can_addr = unsafe { &*(addr.as_ptr() as *const c::sockaddr_can) };
                 let ifindex = can_addr.can_ifindex;
@@ -2736,7 +3514,7 @@ mod _socket {
         (String::new(), 0).to_pyobject(vm)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn gethostname(vm: &VirtualMachine) -> PyResult<PyStrRef> {
         vm.audit("socket.gethostname", || ())?;
 
@@ -2822,12 +3600,40 @@ mod _socket {
     /// on a lock never reaches a safepoint — holding it across the wait stops
     /// the world from being stopped at all. The bytes are copied over once
     /// they have arrived.
-    fn alloc_recv_scratch(len: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    fn alloc_recv_scratch(len: usize, flags: i32, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(len)
             .map_err(|_| vm.no_memory_error())?;
+        if i64::from(flags) & i64::from(MSG_TRUNC) != 0 {
+            // Linux TCP can consume bytes without writing them with MSG_TRUNC.
+            // Keep the initialized storage available to the receive syscall.
+            scratch.resize(len, 0);
+            scratch.clear();
+        }
         Ok(scratch)
+    }
+
+    impl PySocket {
+        fn recv_discards_data(&self, flags: i32) -> bool {
+            // Linux TCP treats MSG_TRUNC as a request to discard data. Do not
+            // overwrite the caller's buffer, including changes during the wait.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let family = self.family.load(Ordering::Relaxed);
+                let proto = self.proto.load(Ordering::Relaxed);
+                flags & MSG_TRUNC != 0
+                    && flags & c::MSG_ERRQUEUE == 0
+                    && self.kind.load(Ordering::Relaxed) == SOCK_STREAM
+                    && (family == AF_INET || family == AF_INET6)
+                    && (proto == 0 || proto == IPPROTO_TCP || proto == c::IPPROTO_MPTCP)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let _ = flags;
+                false
+            }
+        }
     }
 
     enum IoOrPyException {
@@ -2878,7 +3684,10 @@ mod _socket {
     }
 
     /// returns Ok(true) on timeout
-    #[cfg(feature = "ssl")]
+    #[cfg(any(
+        feature = "__ssl-rustls",
+        all(feature = "ssl-openssl", not(all(unix, not(target_os = "aix"))))
+    ))]
     pub(crate) fn sock_wait(
         sock: &Socket,
         wait_kind: SockWaitKind,
@@ -2921,12 +3730,12 @@ mod _socket {
         #[pyarg(any)]
         host: Option<ArgStrOrBytesLike>,
         #[pyarg(any)]
-        port: Option<Either<ArgStrOrBytesLike, i32>>,
+        port: Option<PyObjectRef>,
 
         #[pyarg(any, default = c::AF_UNSPEC)]
         family: i32,
-        #[pyarg(any, name = "type", default)]
-        ty: i32,
+        #[pyarg(any, default)]
+        r#type: i32,
         #[pyarg(any, default)]
         proto: i32,
         #[pyarg(any, default)]
@@ -2939,23 +3748,15 @@ mod _socket {
         vm: &VirtualMachine,
     ) -> Result<Vec<PyObjectRef>, IoOrPyException> {
         let hints = host_socket::dns::AddrInfoHints {
-            socktype: opts.ty,
+            socktype: opts.r#type,
             protocol: opts.proto,
             address: opts.family,
             flags: opts.flags,
         };
 
-        // Encode host: str uses IDNA encoding, bytes must be valid UTF-8
+        // Encode non-ASCII hosts with IDNA; bytes must be valid UTF-8.
         let host_encoded: Option<String> = match opts.host.as_ref() {
-            Some(ArgStrOrBytesLike::Str(s)) => {
-                let encoded =
-                    vm.state
-                        .codec_registry
-                        .encode_text(s.to_owned(), "idna", None, vm)?;
-                let host_str = core::str::from_utf8(encoded.as_bytes())
-                    .map_err(|_| vm.new_runtime_error("idna output is not utf8"))?;
-                Some(host_str.to_owned())
-            }
+            Some(ArgStrOrBytesLike::Str(s)) => Some(encode_hostname(s.as_wtf8(), vm)?),
             Some(ArgStrOrBytesLike::Buf(b)) => {
                 let bytes = b.borrow_buf();
                 let host_str = core::str::from_utf8(&bytes).map_err(|e| {
@@ -2973,10 +3774,23 @@ mod _socket {
         };
         let host = host_encoded.as_deref();
 
-        // Encode port: str/bytes as service name, int as port number
-        let port_encoded: Option<String> = match opts.port.as_ref() {
-            Some(Either::A(sb)) => {
-                let port_str = match sb {
+        // Check the index protocol before string/bytes conversion, including for
+        // subclasses, and preserve any exception raised by __index__.
+        let port_index = opts
+            .port
+            .as_ref()
+            .and_then(|port| port.try_index_opt(vm))
+            .transpose()?;
+        let port_encoded: Option<String> = match (port_index, opts.port.as_ref()) {
+            (Some(index), _) => Some(crate::vm::builtins::PyInt::repr_str(&index, vm)?),
+            (None, Some(port)) => {
+                if !port.fast_isinstance(vm.ctx.types.str_type)
+                    && !port.fast_isinstance(vm.ctx.types.bytes_type)
+                {
+                    return Err(vm.new_os_error("Int or String expected").into());
+                }
+                let sb = ArgStrOrBytesLike::try_from_object(vm, port.clone())?;
+                let port_str = match &sb {
                     ArgStrOrBytesLike::Str(s) => {
                         // For str, check for surrogates and raise UnicodeEncodeError if found
                         s.to_str()
@@ -3014,8 +3828,7 @@ mod _socket {
                 };
                 Some(port_str)
             }
-            Some(Either::B(i)) => Some(i.to_string()),
-            None => None,
+            (None, None) => None,
         };
         let port = port_encoded.as_deref();
 
@@ -3029,7 +3842,7 @@ mod _socket {
                         ai.address,
                         ai.socktype,
                         ai.protocol,
-                        ai.canonname,
+                        ai.canonname.unwrap_or_default(),
                         get_ip_addr_tuple(&ai.sockaddr, vm),
                     ))
                     .into()
@@ -3189,12 +4002,12 @@ mod _socket {
         Ok((py_a, py_b))
     }
 
-    #[cfg(all(unix, not(target_os = "redox")))]
+    #[cfg(unix)]
     type IfIndex = c::c_uint;
     #[cfg(windows)]
     type IfIndex = u32; // NET_IFINDEX but windows-sys 0.59 doesn't have it
 
-    #[cfg(not(target_os = "redox"))]
+    #[cfg(any(unix, windows))]
     #[pyfunction]
     fn if_nametoindex(oname: FsPath, vm: &VirtualMachine) -> PyResult<IfIndex> {
         #[cfg(windows)]
@@ -3216,24 +4029,29 @@ mod _socket {
         }
     }
 
-    #[cfg(not(target_os = "redox"))]
+    #[cfg(any(unix, windows))]
     #[pyfunction]
-    fn if_indextoname(if_index: IfIndex, vm: &VirtualMachine) -> PyResult<String> {
+    fn if_indextoname(if_index: IfIndex, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         #[cfg(windows)]
         {
-            host_socket::if_indextoname_checked(if_index).map_err(|_| vm.new_last_errno_error())
+            host_socket::if_indextoname_checked(if_index)
+                .map(|name| vm.ctx.new_str(name))
+                .map_err(|_| vm.new_last_errno_error())
         }
         #[cfg(not(windows))]
         {
             let mut buf = [0; c::IF_NAMESIZE + 1];
             // in case 'if_indextoname' does not set errno
+            let errno = rustpython_host_env::os::get_errno();
             rustpython_host_env::os::set_errno(c::ENXIO);
             let ret = unsafe { c::if_indextoname(if_index, buf.as_mut_ptr()) };
             if ret.is_null() {
                 Err(vm.new_last_errno_error())
             } else {
-                let buf = unsafe { ffi::CStr::from_ptr(buf.as_ptr() as _) };
-                Ok(buf.to_string_lossy().into_owned())
+                use std::os::unix::ffi::OsStrExt;
+                rustpython_host_env::os::set_errno(errno);
+                let buf = unsafe { ffi::CStr::from_ptr(ret) };
+                vm.fsdecode(std::ffi::OsStr::from_bytes(buf.to_bytes()))
             }
         }
     }
@@ -3249,17 +4067,19 @@ mod _socket {
         target_os = "netbsd",
         target_os = "openbsd",
     ))]
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn if_nameindex(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
         #[cfg(not(windows))]
         {
-            let list = host_socket::if_nameindex()
+            use std::os::unix::ffi::OsStringExt;
+            host_socket::if_nameindex_bytes()
                 .map_err(|err| err.into_pyexception(vm))?
                 .into_iter()
-                .map(|tup| tup.to_pyobject(vm))
-                .collect();
-
-            Ok(list)
+                .map(|(index, name)| {
+                    let name = vm.fsdecode(std::ffi::OsString::from_vec(name))?;
+                    Ok((index, name).to_pyobject(vm))
+                })
+                .collect()
         }
         #[cfg(windows)]
         {
@@ -3312,7 +4132,7 @@ mod _socket {
         {
             return Ok(SocketAddr::V4(net::SocketAddrV4::new(addr, 0)));
         }
-        if matches!(af, c::AF_INET | c::AF_UNSPEC)
+        if matches!(af, c::AF_INET6 | c::AF_UNSPEC)
             && !name.contains('%')
             && let Ok(addr) = name.parse::<Ipv6Addr>()
         {
@@ -3322,15 +4142,28 @@ mod _socket {
             address: af,
             ..Default::default()
         };
-        let name = vm
-            .state
-            .codec_registry
-            .encode_text(pyname.into_wtf8(), "idna", None, vm)?;
-        let name = core::str::from_utf8(name.as_bytes())
-            .map_err(|_| vm.new_runtime_error("idna output is not utf8"))?;
-        let mut res = host_socket::dns::getaddrinfo(Some(name), None, Some(hints))
+        let name = encode_hostname(pyname.as_wtf8(), vm)?;
+        let mut res = host_socket::dns::getaddrinfo(Some(&name), None, Some(hints))
             .map_err(|e| convert_socket_error(vm, e, SocketError::GaiError))?;
         Ok(res.next().unwrap().map(|ainfo| ainfo.sockaddr)?)
+    }
+
+    fn encode_hostname(name: &crate::common::wtf8::Wtf8, vm: &VirtualMachine) -> PyResult<String> {
+        // Like CPython's idna_converter, ASCII hostnames need no codec lookup.
+        if let Ok(name) = name.as_str()
+            && name.is_ascii()
+        {
+            return Ok(name.to_owned());
+        }
+        let encoded = vm.state.codec_registry.encode_text(
+            vm.ctx.new_str(name.to_owned()),
+            "idna",
+            None,
+            vm,
+        )?;
+        core::str::from_utf8(encoded.as_bytes())
+            .map(str::to_owned)
+            .map_err(|_| vm.new_runtime_error("idna output is not utf8"))
     }
 
     fn sock_from_raw(fileno: RawSocket, vm: &VirtualMachine) -> PyResult<Socket> {
@@ -3381,16 +4214,8 @@ mod _socket {
         }
     }
 
-    pub(super) const INVALID_SOCKET: RawSocket = {
-        #[cfg(unix)]
-        {
-            -1
-        }
-        #[cfg(windows)]
-        {
-            host_socket::INVALID_RAW_SOCKET as RawSocket
-        }
-    };
+    #[cfg(windows)]
+    pub(super) const INVALID_SOCKET: RawSocket = host_socket::INVALID_RAW_SOCKET as RawSocket;
 
     fn convert_socket_error(
         vm: &VirtualMachine,
@@ -3446,13 +4271,13 @@ mod _socket {
 
     static DEFAULT_TIMEOUT: AtomicCell<f64> = AtomicCell::new(-1.0);
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn getdefaulttimeout() -> Option<f64> {
         let timeout = DEFAULT_TIMEOUT.load();
         if timeout >= 0.0 { Some(timeout) } else { None }
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn setdefaulttimeout(object: Option<ArgIntoFloat>, vm: &VirtualMachine) -> PyResult<()> {
         let val = match object {
             Some(t) => {
@@ -3471,7 +4296,7 @@ mod _socket {
         Ok(())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn dup(object: PyObjectRef, vm: &VirtualMachine) -> Result<RawSocket, IoOrPyException> {
         let sock = get_raw_sock(&object, vm)?;
         let sock = core::mem::ManuallyDrop::new(sock_from_raw(sock, vm)?);
@@ -3482,7 +4307,7 @@ mod _socket {
         Ok(fd)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn close(object: PyObjectRef, vm: &VirtualMachine) -> Result<(), IoOrPyException> {
         Ok(close_inner(get_raw_sock(&object, vm)?)?)
     }
@@ -3510,5 +4335,155 @@ mod _socket {
         let length = length.try_index(vm)?.try_to_primitive_in_range(vm)?;
         host_socket::checked_cmsg_space(length)
             .ok_or_else(|| vm.new_overflow_error("CMSG_SPACE() argument out of range"))
+    }
+
+    #[cfg(test)]
+    mod socket_tests {
+        use super::*;
+
+        #[test]
+        fn closed_socket_descriptors_are_negative_one() {
+            let builder = crate::vm::Interpreter::builder(Default::default());
+            let defs = crate::stdlib_module_defs(&builder.ctx);
+            let interp = builder.add_native_modules(&defs).build();
+            interp.enter(|vm| {
+                vm.import("_socket", 0).unwrap();
+                let socket = PySocket::default().into_ref(&vm.ctx);
+                for _ in 0..2 {
+                    assert_eq!(PySocket::fileno(&socket), -1);
+                    assert_eq!(PySocket::detach(&socket), -1);
+                }
+                assert_eq!(
+                    PySocket::repr_str(&socket, vm),
+                    "<socket object, fd=-1, family=0, type=0, proto=0>",
+                );
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod address_tests {
+        use super::*;
+
+        #[test]
+        fn ascii_hosts_do_not_require_idna() {
+            crate::vm::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                for host in ["localhost", "127.0.0.1", "::1", "fe80::1%1"] {
+                    assert_eq!(encode_hostname(host.into(), vm).unwrap(), host);
+                }
+                let addr = get_addr(vm, vm.ctx.new_utf8_str("::1"), c::AF_INET6)
+                    .map_err(|err| err.into_pyexception(vm))
+                    .unwrap();
+                assert_eq!(addr.ip(), net::IpAddr::V6(Ipv6Addr::LOCALHOST));
+            });
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+    mod ssl_identity_tests {
+        use super::{PySocket, SocketCloseObserver, SocketIdentity};
+        use alloc::sync::{Arc, Weak};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Observer {
+            identity: Weak<SocketIdentity>,
+            notifications: AtomicUsize,
+        }
+
+        impl Observer {
+            fn new(identity: &Arc<SocketIdentity>) -> Arc<Self> {
+                Arc::new(Self {
+                    identity: Arc::downgrade(identity),
+                    notifications: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        impl SocketCloseObserver for Observer {
+            fn socket_closed(&self) {
+                if let Some(identity) = self.identity.upgrade() {
+                    assert!(identity.is_closed());
+                    assert!(identity.observers.try_lock().is_ok());
+                }
+                self.notifications.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        #[test]
+        fn subscribe_before_close_notifies_after_invalidation() {
+            let identity = Arc::new(SocketIdentity::default());
+            let observer = Observer::new(&identity);
+            assert!(identity.subscribe(observer.clone()));
+            assert!(identity.subscribe(observer.clone()));
+            let notifications = identity.invalidate();
+            assert!(identity.is_closed());
+            assert_eq!(observer.notifications.load(Ordering::Relaxed), 0);
+            assert_eq!(notifications.len(), 1);
+            SocketIdentity::notify_closed(notifications);
+            assert_eq!(observer.notifications.load(Ordering::Relaxed), 1);
+            assert!(identity.invalidate().is_empty());
+        }
+
+        #[test]
+        fn close_before_subscribe_rejects_registration() {
+            let identity = Arc::new(SocketIdentity::default());
+            SocketIdentity::notify_closed(identity.invalidate());
+            let observer = Observer::new(&identity);
+            assert!(!identity.subscribe(observer.clone()));
+            assert_eq!(observer.notifications.load(Ordering::Relaxed), 0);
+        }
+
+        #[test]
+        fn registrations_do_not_keep_observers_alive() {
+            let identity = Arc::new(SocketIdentity::default());
+            let observer = Observer::new(&identity);
+            let weak = Arc::downgrade(&observer);
+            assert!(identity.subscribe(observer.clone()));
+            drop(observer);
+            assert!(weak.upgrade().is_none());
+            let next = Observer::new(&identity);
+            assert!(identity.subscribe(next.clone()));
+            let notifications = identity.invalidate();
+            assert_eq!(notifications.len(), 1);
+            SocketIdentity::notify_closed(notifications);
+            assert_eq!(next.notifications.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn uninitialized_socket_keeps_identity_unallocated() {
+            let socket = PySocket::default();
+            assert!(socket.ssl_identity.lock().unwrap().is_none());
+            assert!(socket.ssl_identity().is_err());
+            assert!(socket.ssl_identity.lock().unwrap().is_none());
+        }
+
+        #[test]
+        fn failed_initialization_and_rust_drop_invalidate_identity() {
+            // Exercise lifecycle bookkeeping without creating an OS socket.
+            let socket = PySocket::default();
+            let old = Arc::new(SocketIdentity::default());
+            let old_observer = Observer::new(&old);
+            assert!(old.subscribe(old_observer.clone()));
+            {
+                let _socket = socket.sock.write();
+                *socket.ssl_identity.lock().unwrap() = Some(old.clone());
+            }
+            socket.invalidate_failed_ssl_init();
+            assert!(old.is_closed());
+            assert_eq!(old_observer.notifications.load(Ordering::Relaxed), 1);
+
+            let new = Arc::new(SocketIdentity::default());
+            let new_observer = Observer::new(&new);
+            assert!(new.subscribe(new_observer.clone()));
+            {
+                let _socket = socket.sock.write();
+                *socket.ssl_identity.lock().unwrap() = Some(new.clone());
+            }
+            assert!(!new.is_closed());
+            drop(socket);
+            assert!(new.is_closed());
+            assert_eq!(new_observer.notifications.load(Ordering::Relaxed), 1);
+        }
     }
 }

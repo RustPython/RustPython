@@ -1,4 +1,5 @@
 import struct
+import sys
 
 from testutils import assert_raises
 
@@ -42,6 +43,15 @@ data = struct.pack("B1B", 65, 66)
 with assert_raises(Exception):
     struct.pack("<IH", "14", 12)
 
+with assert_raises(struct.error):
+    struct.pack("d", "a")
+
+with assert_raises(struct.error):
+    struct.pack("<f", None)
+
+with assert_raises(struct.error):
+    struct.pack("e", "a")
+
 assert struct.calcsize("B") == 1
 # assert struct.calcsize("<L4B") == 12
 
@@ -78,20 +88,31 @@ assert struct.error.__module__ == "struct"
 assert struct.error.__name__ == "error"
 
 # Non-ASCII format string: error type matches CPython.
-# str → UnicodeEncodeError (encoding='ascii')
-# bytes → struct.error
+# str and bytes → ValueError
 try:
     struct.Struct("\udc00")
-except UnicodeEncodeError as e:
-    assert e.encoding == "ascii"
+except ValueError as e:
+    assert str(e) == "non-ASCII character in struct format"
 else:
-    raise AssertionError("expected UnicodeEncodeError")
+    raise AssertionError("expected ValueError")
 
-with assert_raises(UnicodeEncodeError):
+with assert_raises(ValueError):
     struct.Struct("한")
 
-with assert_raises(struct.error):
+with assert_raises(ValueError):
     struct.Struct(b"\xff")
+
+with assert_raises(struct.error):
+    struct.pack_into("Z", bytearray(4), 10**100)
+
+with assert_raises(struct.error):
+    struct.unpack_from("Z", b"", 10**100)
+
+with assert_raises(struct.error):
+    struct.unpack("Z", 5)
+
+with assert_raises(struct.error):
+    struct.iter_unpack("Z", 5)
 
 
 # A value the format has no room for names the format and the range it holds.
@@ -100,7 +121,7 @@ for fmt, message in (
     ("b", "'b' format requires -128 <= number <= 127"),
     (">H", "'H' format requires 0 <= number <= 65535"),
     (">i", "'i' format requires -2147483648 <= number <= 2147483647"),
-    ("N", "'N' format requires 0 <= number <= 18446744073709551615"),
+    ("N", f"'N' format requires 0 <= number <= {2 ** (8 * struct.calcsize('N')) - 1}"),
     ("P", "int too large to convert"),
 ):
     try:
@@ -128,7 +149,7 @@ assert s.unpack(b"\x00\x01\x00\x02") == (1, 2)
 
 # A format that cannot be read leaves the Struct as it was.
 for bad in ("\udc00", "$"):
-    with assert_raises((UnicodeEncodeError, struct.error)):
+    with assert_raises((ValueError, struct.error)):
         s.__init__(bad)
     assert s.format == ">hh"
     assert s.pack(1, 2) == b"\x00\x01\x00\x02"
@@ -145,8 +166,9 @@ assert BigShort().pack(12345) == b"\x30\x39"
 # Until __init__ runs there is no format to answer with.
 blank = struct.Struct.__new__(struct.Struct)
 assert blank.size == -1
+with assert_raises(AttributeError):
+    blank.format
 for call in (
-    lambda: blank.format,
     lambda: blank.pack(1),
     lambda: blank.unpack(b"aa"),
     lambda: blank.unpack_from(b"aaaa"),
@@ -159,9 +181,46 @@ for call in (
 
 
 # The buffer a format asks for is sized by the format: one too large to
-# allocate must raise instead of aborting.
-with assert_raises(MemoryError):
+# allocate must raise instead of aborting; an unrepresentable size fails earlier.
+with assert_raises(MemoryError if sys.maxsize >= 2**60 else struct.error):
     struct.pack("%dx" % (2**60))
+
+
+# The module cache keeps the actual string key and uses its hash, but
+# bytes keys are converted to text before lookup.
+class FormatCacheKey(str):
+    def __hash__(self):
+        self.hashed = True
+        return super().__hash__()
+
+
+class BytesFormatCacheKey(bytes):
+    def __hash__(self):
+        raise AssertionError("bytes format was not normalized")
+
+
+def check_format_cache():
+    from _weakref import ref
+    from gc import collect
+
+    struct._clearcache()
+    key = FormatCacheKey(">H")
+    key.hashed = False
+    assert struct.calcsize(key) == 2
+    assert key.hashed
+    assert struct.unpack(BytesFormatCacheKey(b">H"), b"\x00\x2a") == (42,)
+    key_ref = ref(key)
+    del key
+    for padding in range(99):
+        assert struct.calcsize(f"{padding}x") == padding
+    collect()
+    assert key_ref() is not None
+    assert struct.calcsize("99x") == 99
+    collect()
+    assert key_ref() is None
+
+
+check_format_cache()
 
 
 # Clearing or evicting cached formats must not invalidate a live iterator.
@@ -184,3 +243,21 @@ assert struct.pack("<H", ClearFormats()) == b"\x2a\x00"
 buffer = bytearray(2)
 struct.pack_into("<H", buffer, 0, ClearFormats())
 assert buffer == b"\x2a\x00"
+
+
+# Struct's format is positional-or-keyword, including inherited initialization.
+class KeywordStruct(struct.Struct):
+    pass
+
+
+for cls in (struct.Struct, KeywordStruct):
+    for fmt in (">h", b">h"):
+        s = cls(format=fmt)
+        assert s.format == ">h"
+        assert s.pack(7) == b"\x00\x07"
+        s.__init__(format=">hh")
+        assert s.unpack(b"\x00\x01\x00\x02") == (1, 2)
+        with assert_raises(struct.error):
+            s.__init__(format="$")
+        assert s.format == ">hh"
+        assert s.pack(1, 2) == b"\x00\x01\x00\x02"

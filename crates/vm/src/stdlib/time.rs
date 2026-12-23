@@ -5,20 +5,23 @@
 // https://docs.python.org/3/library/time.html
 
 pub use decl::time;
+pub mod pytime;
 
 pub(crate) use decl::module_def;
+pub(crate) use decl::perf_counter_ns as profiler_time;
 
 #[pymodule(name = "time", with(#[cfg(any(unix, windows))] platform))]
 mod decl {
     #![allow(unreachable_pub)]
 
     #[cfg(any(unix, windows))]
-    use crate::builtins::PyBaseExceptionRef;
+    use crate::convert::{ToPyException, ToPyObject};
     use crate::{
-        AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyStr, PyStrRef, PyTypeRef},
-        class::PyClassDef,
-        function::{Either, FuncArgs, OptionalArg, OptionalOption},
+        AsObject, Py, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        builtins::{PyStr, PyStrRef, PyTuple, PyTypeRef},
+        class::{PyClassDef, StaticType},
+        common::wtf8::Wtf8Buf,
+        function::{FuncArgs, OptionalArg, OptionalOption},
         types::{PyStructSequence, PyStructSequenceData, struct_sequence_new},
     };
     #[cfg(target_os = "wasi")]
@@ -26,14 +29,9 @@ mod decl {
         PyRef,
         builtins::{PyNamespace, PyUtf8StrRef},
     };
-    #[cfg(any(unix, windows))]
-    use crate::{
-        common::wtf8::Wtf8Buf,
-        convert::{ToPyException, ToPyObject},
-    };
     use core::time::Duration;
     #[cfg(not(any(unix, windows)))]
-    use jiff::{Timestamp, Zoned, civil::DateTime, tz::TimeZone};
+    use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
     #[cfg(target_os = "wasi")]
     use rustpython_host_env::time::ClockId;
     #[cfg(any(unix, windows))]
@@ -124,25 +122,17 @@ mod decl {
         duration_since_system_now(vm)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn sleep(object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         vm.audit("time.sleep", || (object.clone(),))?;
 
-        let seconds_type_name = object.class().name().to_owned();
-        let dur = object.try_into_value::<Duration>(vm).map_err(|e| {
-            if e.class().is(vm.ctx.exceptions.value_error)
-                && let Some(s) = e.args().as_slice().first().and_then(|arg| arg.str(vm).ok())
-                && s.as_bytes() == b"negative duration"
-            {
-                return vm.new_value_error("sleep length must be non-negative");
-            }
-            if e.class().is(vm.ctx.exceptions.type_error) {
-                return vm.new_type_error(format!(
-                    "'{seconds_type_name}' object cannot be interpreted as an integer or float"
-                ));
-            }
-            e
-        })?;
+        // _PyTime_ROUND_TIMEOUT rounds away from zero.
+        let nanoseconds =
+            super::pytime::from_seconds_object(&object, super::pytime::Round::Up, vm)?;
+        if nanoseconds < 0 {
+            return Err(vm.new_value_error("sleep length must be non-negative"));
+        }
+        let dur = Duration::from_nanos(nanoseconds as u64);
 
         #[cfg(unix)]
         {
@@ -181,12 +171,12 @@ mod decl {
         Ok(())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(duration_since_system_now(vm)?.as_nanos() as u64)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     pub fn time(vm: &VirtualMachine) -> PyResult<f64> {
         _time(vm)
     }
@@ -225,23 +215,23 @@ mod decl {
         Err(vm.new_not_implemented_error("time.time"))
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn monotonic(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_monotonic_time(vm)?.as_secs_f64())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn monotonic_ns(vm: &VirtualMachine) -> PyResult<u128> {
         Ok(get_monotonic_time(vm)?.as_nanos())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn perf_counter(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_perf_time(vm)?.as_secs_f64())
     }
 
-    #[pyfunction]
-    fn perf_counter_ns(vm: &VirtualMachine) -> PyResult<u128> {
+    #[pyfunction(signature_from_flags)]
+    pub(crate) fn perf_counter_ns(vm: &VirtualMachine) -> PyResult<u128> {
         Ok(get_perf_time(vm)?.as_nanos())
     }
 
@@ -324,25 +314,17 @@ mod decl {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn pyobj_to_timestamp(value: Either<f64, i64>, vm: &VirtualMachine) -> PyResult<Timestamp> {
-        let secs = match value {
-            Either::A(float) => {
-                if !float.is_finite() {
-                    return Err(vm.new_value_error("Invalid value for timestamp"));
-                }
-                float.floor() as i64
-            }
-            Either::B(int) => int,
-        };
+    fn pyobj_to_timestamp(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<Timestamp> {
+        let secs = super::pytime::object_to_time_t(&value, super::pytime::Round::Floor, vm)?;
         Timestamp::from_second(secs)
             .map_err(|_| vm.new_overflow_error("timestamp out of range for platform time_t"))
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn naive_or_local(secs: Option<Either<f64, i64>>, vm: &VirtualMachine) -> PyResult<Zoned> {
+    fn naive_or_local(secs: Option<PyObjectRef>, vm: &VirtualMachine) -> PyResult<ZonedDateTime> {
         Ok(match secs {
-            Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned(TimeZone::system()),
-            None => Zoned::now(),
+            Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned_datetime(TimeZone::system()),
+            None => ZonedDateTime::now(),
         })
     }
 
@@ -350,111 +332,10 @@ mod decl {
     fn checked_tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
-        func_name: &'static str,
     ) -> PyResult<host_time::CheckedTm> {
-        let invalid_tuple =
-            || vm.new_type_error(format!("{func_name}(): illegal time tuple argument"));
-        let classify_err = |e: PyBaseExceptionRef| {
-            if e.class().is(vm.ctx.exceptions.overflow_error) {
-                vm.new_overflow_error(format!("{func_name} argument out of range"))
-            } else {
-                invalid_tuple()
-            }
-        };
-
-        let year: i64 = t.tm_year.clone().try_into_value(vm).map_err(|e| {
-            if e.class().is(vm.ctx.exceptions.overflow_error) {
-                vm.new_overflow_error("year out of range")
-            } else {
-                invalid_tuple()
-            }
-        })?;
-        if year < i64::from(i32::MIN) + 1900 || year > i64::from(i32::MAX) {
-            return Err(vm.new_overflow_error("year out of range"));
-        }
-        let year = year as i32;
-        let tm_mon = t
-            .tm_mon
-            .clone()
-            .try_into_value::<i32>(vm)
-            .map_err(classify_err)?
-            - 1;
-        let tm_mday = t.tm_mday.clone().try_into_value(vm).map_err(classify_err)?;
-        let tm_hour = t.tm_hour.clone().try_into_value(vm).map_err(classify_err)?;
-        let tm_min = t.tm_min.clone().try_into_value(vm).map_err(classify_err)?;
-        let tm_sec = t.tm_sec.clone().try_into_value(vm).map_err(classify_err)?;
-        let tm_wday = (t
-            .tm_wday
-            .clone()
-            .try_into_value::<i32>(vm)
-            .map_err(classify_err)?
-            + 1)
-            % 7;
-        let tm_yday = t
-            .tm_yday
-            .clone()
-            .try_into_value::<i32>(vm)
-            .map_err(classify_err)?
-            - 1;
-        let tm_isdst = t
-            .tm_isdst
-            .clone()
-            .try_into_value(vm)
-            .map_err(classify_err)?;
-
-        #[cfg(unix)]
-        {
-            use crate::builtins::PyUtf8StrRef;
-            let zone = if t.tm_zone.is(&vm.ctx.none) {
-                None
-            } else {
-                let zone: PyUtf8StrRef = t
-                    .tm_zone
-                    .clone()
-                    .try_into_value(vm)
-                    .map_err(|_| invalid_tuple())?;
-                Some(zone.as_str().to_owned())
-            };
-            let gmtoff = if t.tm_gmtoff.is(&vm.ctx.none) {
-                None
-            } else {
-                Some(
-                    t.tm_gmtoff
-                        .clone()
-                        .try_into_value::<i64>(vm)
-                        .map_err(classify_err)?,
-                )
-            };
-            host_time::checked_tm_from_parts(host_time::CheckedTmParts {
-                year: year.into(),
-                tm_mon,
-                tm_mday,
-                tm_hour,
-                tm_min,
-                tm_sec,
-                tm_wday,
-                tm_yday,
-                tm_isdst,
-                zone,
-                gmtoff,
-            })
-            .map_err(|err| err.to_pyexception(vm))
-        }
-        #[cfg(windows)]
-        {
-            host_time::checked_tm_from_parts(host_time::CheckedTmParts {
-                year: year.into(),
-                tm_mon,
-                tm_mday,
-                tm_hour,
-                tm_min,
-                tm_sec,
-                tm_wday,
-                tm_yday,
-                tm_isdst,
-            })
-            .map_err(|err| err.to_pyexception(vm))
-        }
+        let mut tm = tm_from_struct_time(t, vm)?;
+        host_time::check_tm(&mut tm.tm).map_err(|err| err.to_pyexception(vm))?;
+        Ok(tm)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -462,17 +343,14 @@ mod decl {
         fn naive_or_local(self, vm: &VirtualMachine) -> PyResult<DateTime> {
             Ok(match self {
                 Self::Present(t) => t.to_date_time(vm)?,
-                Self::Missing => Zoned::now().datetime(),
+                Self::Missing => ZonedDateTime::now().datetime(),
             })
         }
     }
 
     // https://docs.python.org/3/library/time.html?highlight=gmtime#time.gmtime
     #[pyfunction]
-    fn gmtime(
-        secs: OptionalOption<Either<f64, i64>>,
-        vm: &VirtualMachine,
-    ) -> PyResult<StructTimeData> {
+    fn gmtime(secs: OptionalOption<PyObjectRef>, vm: &VirtualMachine) -> PyResult<StructTimeData> {
         // `[seconds]` has no text signature; None is the same as missing.
         let secs = secs.flatten();
         cfg_select! {
@@ -485,8 +363,8 @@ mod decl {
             }
             _ => {
                 let instant = match secs {
-                    Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned(TimeZone::UTC),
-                    None => Zoned::now().with_time_zone(TimeZone::UTC),
+                    Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned_datetime(TimeZone::UTC),
+                    None => ZonedDateTime::now().with_time_zone(TimeZone::UTC),
                 };
                 Ok(StructTimeData::new_utc(vm, instant))
             }
@@ -495,7 +373,7 @@ mod decl {
 
     #[pyfunction]
     fn localtime(
-        secs: OptionalOption<Either<f64, i64>>,
+        secs: OptionalOption<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult<StructTimeData> {
         // `[seconds]` has no text signature; None is the same as missing.
@@ -515,7 +393,7 @@ mod decl {
         }
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn mktime(object: StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
         #[cfg(unix)]
         {
@@ -532,7 +410,7 @@ mod decl {
             let datetime = object.to_date_time(vm)?;
             // mktime interprets struct_time as local time
             let local_dt = datetime
-                .to_zoned(TimeZone::system())
+                .to_zoned_datetime(TimeZone::system())
                 .map_err(|_| vm.new_overflow_error("mktime argument out of range"))?;
             let seconds_since_epoch = local_dt.timestamp().as_second() as f64;
             Ok(seconds_since_epoch)
@@ -547,13 +425,11 @@ mod decl {
         #[cfg(any(unix, windows))]
         {
             let tm = match t {
-                OptionalArg::Present(value) => {
-                    checked_tm_from_struct_time(&value, vm, "asctime")?.tm
-                }
+                OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm)?.tm,
                 OptionalArg::Missing => {
                     let now = current_time_t();
                     let local = localtime_from_timestamp(now, vm)?;
-                    checked_tm_from_struct_time(&local, vm, "asctime")?.tm
+                    checked_tm_from_struct_time(&local, vm)?.tm
                 }
             };
             Ok(vm.ctx.new_str(asctime_from_tm(&tm)).into())
@@ -568,7 +444,7 @@ mod decl {
     }
 
     #[pyfunction]
-    fn ctime(secs: OptionalOption<Either<f64, i64>>, vm: &VirtualMachine) -> PyResult<String> {
+    fn ctime(secs: OptionalOption<PyObjectRef>, vm: &VirtualMachine) -> PyResult<String> {
         // `[seconds]` has no text signature; None is the same as missing.
         let secs = secs.flatten();
         #[cfg(any(unix, windows))]
@@ -578,7 +454,7 @@ mod decl {
                 None => current_time_t(),
             };
             let local = localtime_from_timestamp(ts, vm)?;
-            let tm = checked_tm_from_struct_time(&local, vm, "asctime")?.tm;
+            let tm = checked_tm_from_struct_time(&local, vm)?.tm;
             Ok(asctime_from_tm(&tm))
         }
 
@@ -651,11 +527,11 @@ mod decl {
         #[cfg(any(unix, windows))]
         {
             let checked_tm = match t {
-                OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm, "strftime")?,
+                OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm)?,
                 OptionalArg::Missing => {
                     let now = current_time_t();
                     let local = localtime_from_timestamp(now, vm)?;
-                    checked_tm_from_struct_time(&local, vm, "strftime")?
+                    checked_tm_from_struct_time(&local, vm)?
                 }
             };
             strftime_crt(&format, checked_tm, vm)
@@ -709,12 +585,12 @@ mod decl {
         Err(vm.new_not_implemented_error("thread time unsupported in this system"))
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn thread_time(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_thread_time(vm)?.as_secs_f64())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn thread_time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(get_thread_time(vm)?.as_nanos() as u64)
     }
@@ -752,18 +628,18 @@ mod decl {
         Err(vm.new_not_implemented_error("process time unsupported in this system"))
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn process_time(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_process_time(vm)?.as_secs_f64())
     }
 
-    #[pyfunction]
+    #[pyfunction(signature_from_flags)]
     fn process_time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(get_process_time(vm)?.as_nanos() as u64)
     }
 
     /// Data struct for struct_time
-    #[pystruct_sequence_data(try_from_object)]
+    #[pystruct_sequence_data]
     pub struct StructTimeData {
         pub tm_year: PyObjectRef,
         pub tm_mon: PyObjectRef,
@@ -788,7 +664,7 @@ mod decl {
 
     impl StructTimeData {
         #[cfg(not(any(unix, windows)))]
-        fn new_inner(vm: &VirtualMachine, tm: Zoned, isdst: i32) -> Self {
+        fn new_inner(vm: &VirtualMachine, tm: ZonedDateTime, isdst: i32) -> Self {
             Self {
                 tm_year: vm.ctx.new_int(tm.year()).into(),
                 tm_mon: vm.ctx.new_int(tm.month()).into(),
@@ -806,14 +682,14 @@ mod decl {
 
         /// Create struct_time for UTC (gmtime)
         #[cfg(not(any(unix, windows)))]
-        fn new_utc(vm: &VirtualMachine, tm: Zoned) -> Self {
+        fn new_utc(vm: &VirtualMachine, tm: ZonedDateTime) -> Self {
             Self::new_inner(vm, tm, 0)
         }
 
         /// Create struct_time for local timezone (localtime)
         #[cfg(not(any(unix, windows)))]
         fn new_local(vm: &VirtualMachine, tm: DateTime, isdst: i32) -> PyResult<Self> {
-            tm.to_zoned(TimeZone::system())
+            tm.to_zoned_datetime(TimeZone::system())
                 .map(|tm| Self::new_inner(vm, tm, isdst))
                 .map_err(|_| {
                     vm.new_overflow_error("timestamp is ambiguous for the system timezone")
@@ -857,79 +733,100 @@ mod decl {
         }
     }
 
-    /// Extract fields from StructTimeData into a libc::tm for mktime.
+    impl TryFromObject for StructTimeData {
+        fn try_from_object(vm: &VirtualMachine, object: PyObjectRef) -> PyResult<Self> {
+            let tuple = object
+                .downcast_ref::<PyTuple>()
+                .ok_or_else(|| vm.new_type_error("Tuple or struct_time argument required"))?;
+            let fields = tuple.as_slice();
+            let is_struct_time = object.class().is(PyStructTime::static_type());
+            let expected = if is_struct_time { _STRUCT_TM_ITEMS } else { 9 };
+            if fields.len() != expected {
+                return Err(vm.new_type_error("illegal time tuple argument"));
+            }
+            // Read tuple storage directly, without invoking subclass iteration.
+            // The two hidden fields are only meaningful for time.struct_time.
+            Ok(Self {
+                tm_year: fields[0].clone(),
+                tm_mon: fields[1].clone(),
+                tm_mday: fields[2].clone(),
+                tm_hour: fields[3].clone(),
+                tm_min: fields[4].clone(),
+                tm_sec: fields[5].clone(),
+                tm_wday: fields[6].clone(),
+                tm_yday: fields[7].clone(),
+                tm_isdst: fields[8].clone(),
+                tm_zone: if is_struct_time {
+                    fields[9].clone()
+                } else {
+                    vm.ctx.none()
+                },
+                tm_gmtoff: if is_struct_time {
+                    fields[10].clone()
+                } else {
+                    vm.ctx.none()
+                },
+            })
+        }
+    }
+
+    // Match CPython: convert all nine fields in tuple order, then check the
+    // adjusted year, then read the optional timezone fields. Do not replace
+    // exceptions raised by user-defined __index__ implementations.
     #[cfg(any(unix, windows))]
     pub(super) fn tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
-    ) -> PyResult<libc::tm> {
-        let invalid_tuple = || vm.new_type_error("mktime(): illegal time tuple argument");
-        let classify_err = |e: PyBaseExceptionRef| {
-            if e.class().is(vm.ctx.exceptions.overflow_error) {
-                vm.new_overflow_error("mktime argument out of range")
-            } else {
-                invalid_tuple()
-            }
-        };
-        let year: i32 = t.tm_year.clone().try_into_value(vm).map_err(classify_err)?;
+    ) -> PyResult<host_time::CheckedTm> {
+        let year: i32 = t.tm_year.try_to_value(vm)?;
+        let tm_mon: i32 = t.tm_mon.try_to_value(vm)?;
+        let tm_mday = t.tm_mday.try_to_value(vm)?;
+        let tm_hour = t.tm_hour.try_to_value(vm)?;
+        let tm_min = t.tm_min.try_to_value(vm)?;
+        let tm_sec = t.tm_sec.try_to_value(vm)?;
+        let tm_wday: i32 = t.tm_wday.try_to_value(vm)?;
+        let tm_yday: i32 = t.tm_yday.try_to_value(vm)?;
+        let tm_isdst = t.tm_isdst.try_to_value(vm)?;
         if year < i32::MIN + 1900 {
             return Err(vm.new_overflow_error("year out of range"));
         }
-
-        host_time::mktime_tm_from_parts(host_time::MktimeTmParts {
-            year,
-            tm_sec: t.tm_sec.clone().try_into_value(vm).map_err(classify_err)?,
-            tm_min: t.tm_min.clone().try_into_value(vm).map_err(classify_err)?,
-            tm_hour: t.tm_hour.clone().try_into_value(vm).map_err(classify_err)?,
-            tm_mday: t.tm_mday.clone().try_into_value(vm).map_err(classify_err)?,
-            tm_mon: t
-                .tm_mon
-                .clone()
-                .try_into_value::<i32>(vm)
-                .map_err(classify_err)?,
-            tm_yday: t
-                .tm_yday
-                .clone()
-                .try_into_value::<i32>(vm)
-                .map_err(classify_err)?,
-            tm_isdst: t
-                .tm_isdst
-                .clone()
-                .try_into_value(vm)
-                .map_err(classify_err)?,
+        #[cfg(unix)]
+        let zone = if vm.is_none(&t.tm_zone) {
+            None
+        } else {
+            let zone: crate::builtins::PyUtf8StrRef = t.tm_zone.clone().try_into_value(vm)?;
+            Some(zone.as_str().to_owned())
+        };
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)] // c_long is 32-bit on some Unix targets.
+        let gmtoff = if vm.is_none(&t.tm_gmtoff) {
+            None
+        } else {
+            Some(t.tm_gmtoff.try_to_value::<libc::c_long>(vm)? as i64)
+        };
+        host_time::tm_from_parts(host_time::CheckedTmParts {
+            year: year.into(),
+            tm_mon: tm_mon.wrapping_sub(1),
+            tm_mday,
+            tm_hour,
+            tm_min,
+            tm_sec,
+            tm_wday: tm_wday.wrapping_add(1) % 7,
+            tm_yday: tm_yday.wrapping_sub(1),
+            tm_isdst,
+            #[cfg(unix)]
+            zone,
+            #[cfg(unix)]
+            gmtoff,
         })
-        .map_err(|err| match err {
-            host_time::CheckedTmError::YearOutOfRange => vm.new_overflow_error("year out of range"),
-            _ => vm.new_type_error("mktime(): illegal time tuple argument"),
-        })
+        .map_err(|err| err.to_pyexception(vm))
     }
 
     #[cfg(any(unix, windows))]
     #[cfg_attr(target_env = "musl", allow(deprecated))]
-    fn pyobj_to_time_t(value: Either<f64, i64>, vm: &VirtualMachine) -> PyResult<libc::time_t> {
-        match value {
-            Either::A(float) => {
-                if !float.is_finite() {
-                    return Err(vm.new_value_error("Invalid value for timestamp"));
-                }
-                let secs = float.floor();
-                #[cfg_attr(target_env = "musl", allow(deprecated))]
-                if secs < libc::time_t::MIN as f64 || secs > libc::time_t::MAX as f64 {
-                    return Err(vm.new_overflow_error("timestamp out of range for platform time_t"));
-                }
-                #[cfg_attr(target_env = "musl", allow(deprecated))]
-                Ok(secs as libc::time_t)
-            }
-            Either::B(int) => {
-                // try_into is needed on 32-bit platforms where time_t != i64
-                #[allow(clippy::useless_conversion)]
-                #[cfg_attr(target_env = "musl", allow(deprecated))]
-                let ts: libc::time_t = int.try_into().map_err(|_| {
-                    vm.new_overflow_error("timestamp out of range for platform time_t")
-                })?;
-                Ok(ts)
-            }
-        }
+    fn pyobj_to_time_t(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<host_time::TimeT> {
+        super::pytime::object_to_time_t(&value, super::pytime::Round::Floor, vm)
+            .map(|seconds| seconds as host_time::TimeT)
     }
 
     #[cfg(any(unix, windows))]
@@ -1063,8 +960,10 @@ mod platform {
     }
 
     pub(super) fn unix_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut tm = super::decl::tm_from_struct_time(t, vm)?;
-        let timestamp = host_time::mktime(&mut tm);
+        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
+        let tm = &mut checked.tm;
+        tm.tm_wday = -1;
+        let timestamp = host_time::mktime(tm);
         if timestamp == -1 && tm.tm_wday == -1 {
             return Err(vm.new_overflow_error("mktime argument out of range"));
         }
@@ -1248,6 +1147,7 @@ mod platform {
     use crate::{
         PyRef, PyResult, VirtualMachine,
         builtins::{PyNamespace, PyUtf8StrRef},
+        convert::ToPyException,
     };
     use core::time::Duration;
     use rustpython_host_env::time as host_time;
@@ -1281,8 +1181,8 @@ mod platform {
         when: host_time::TimeT,
         vm: &VirtualMachine,
     ) -> PyResult<StructTimeData> {
-        let tm = host_time::gmtime_from_timestamp(when)
-            .ok_or_else(|| vm.new_overflow_error("timestamp out of range for platform time_t"))?;
+        let tm =
+            host_time::gmtime_from_timestamp(when).map_err(|error| error.to_pyexception(vm))?;
         Ok(struct_time_from_tm(vm, tm, "UTC", 0))
     }
 
@@ -1290,8 +1190,8 @@ mod platform {
         when: host_time::TimeT,
         vm: &VirtualMachine,
     ) -> PyResult<StructTimeData> {
-        let tm = host_time::localtime_from_timestamp(when)
-            .ok_or_else(|| vm.new_overflow_error("timestamp out of range for platform time_t"))?;
+        let tm =
+            host_time::localtime_from_timestamp(when).map_err(|error| error.to_pyexception(vm))?;
 
         // Get timezone info from Windows API
         let info = get_tz_info();
@@ -1301,14 +1201,34 @@ mod platform {
             (info.standard_bias, &info.standard_name)
         };
 
-        let gmtoff = -(info.bias + bias) * 60;
+        let gmtoff = if when < 0 {
+            // FILETIME marks historical DST as unknown. Derive the offset from
+            // the converted wall time rather than treating unknown as standard.
+            let wall_time = jiff::civil::DateTime::new(
+                (tm.tm_year + 1900) as i16,
+                (tm.tm_mon + 1) as i8,
+                tm.tm_mday as i8,
+                tm.tm_hour as i8,
+                tm.tm_min as i8,
+                tm.tm_sec as i8,
+                0,
+            )
+            .and_then(|dt| dt.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+            .map_err(|_| vm.new_overflow_error("timestamp out of range for Windows FILETIME"))?;
+            i32::try_from(wall_time.timestamp().as_second() - when)
+                .map_err(|_| vm.new_overflow_error("timezone offset out of range"))?
+        } else {
+            -(info.bias + bias) * 60
+        };
 
         Ok(struct_time_from_tm(vm, tm, name, gmtoff))
     }
 
     pub(super) fn win_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut tm = super::decl::tm_from_struct_time(t, vm)?;
-        let timestamp = host_time::mktime(&mut tm);
+        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
+        let tm = &mut checked.tm;
+        tm.tm_wday = -1;
+        let timestamp = host_time::mktime(tm);
         if timestamp == -1 && tm.tm_wday == -1 {
             return Err(vm.new_overflow_error("mktime argument out of range"));
         }

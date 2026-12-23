@@ -1,4 +1,7 @@
-use super::{PyDict, PyDictRef, PyList, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8StrRef};
+use super::{
+    PyAnyDict, PyDict, PyDictRef, PyList, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8StrRef,
+    builtin_func::PyNativeFunction, descriptor::PyMethodDescriptor,
+};
 use crate::common::hash::PyHash;
 use crate::types::PyTypeFlags;
 use crate::{
@@ -10,11 +13,12 @@ use crate::{
         PySetterValue,
     },
     types::{Constructor, Initializer, PyComparisonOp},
+    vm::PyMethod,
 };
 use itertools::Itertools;
 
 #[pyclass(module = false, name = "object")]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PyBaseObject;
 
 impl PyPayload for PyBaseObject {
@@ -27,6 +31,9 @@ impl PyPayload for PyBaseObject {
 pub struct ObjectArgs;
 
 impl FromArgs for ObjectArgs {
+    // The constructor slots decide acceptance from the class's __new__/__init__.
+    const BINDING_PARAMS: Option<&'static [Param]> = FuncArgs::BINDING_PARAMS;
+
     const PARAMS: Option<&'static [Param]> = Some(&[]);
 
     fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
@@ -64,7 +71,9 @@ impl Constructor for PyBaseObject {
                 {
                     // Both __new__ and __init__ are object's versions,
                     // so the type accepts no arguments
-                    return Err(vm.new_type_error(format!("{}() takes no arguments", cls.name())));
+                    return Err(
+                        vm.new_type_error(format!("{}() takes no arguments", cls.slot_name()))
+                    );
                 }
                 // If tp_init != object_init, then the type has custom __init__
                 // which might accept arguments, so we allow it
@@ -72,7 +81,9 @@ impl Constructor for PyBaseObject {
         }
 
         // Ensure that all abstract methods are implemented before instantiating instance.
-        if let Some(abs_methods) = cls.get_attr(identifier!(vm, __abstractmethods__)) {
+        if cls.slots.flags.has_feature(PyTypeFlags::IS_ABSTRACT)
+            && let Some(abs_methods) = cls.get_direct_attr(identifier!(vm, __abstractmethods__), vm)
+        {
             let methods: Vec<PyUtf8StrRef> = abs_methods.try_to_value(vm)?;
             let unimplemented_abstract_method_count = methods.len();
             if unimplemented_abstract_method_count > 0 {
@@ -93,7 +104,9 @@ impl Constructor for PyBaseObject {
             }
         }
 
-        generic_alloc(cls, 0, vm)
+        // Every type inherits tp_alloc via set_alloc; object keeps generic_alloc.
+        let alloc = cls.slots.alloc.load().unwrap_or(generic_alloc);
+        alloc(cls, 0, vm)
     }
 
     fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
@@ -101,20 +114,24 @@ impl Constructor for PyBaseObject {
     }
 }
 
-#[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
-pub(crate) fn generic_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+/// Allocate `T::default()` with the same HAS_DICT handling as object tp_alloc.
+pub fn alloc_default<T: PyPayload + Default + core::fmt::Debug>(
+    cls: PyTypeRef,
+    _nitems: usize,
+    vm: &VirtualMachine,
+) -> PyResult {
     // Only create dict if the class has HAS_DICT flag (i.e., __slots__ was not defined
     // or __dict__ is in __slots__)
-    let dict = if cls
-        .slots
-        .flags
-        .has_feature(crate::types::PyTypeFlags::HAS_DICT)
-    {
+    let dict = if cls.slots.flags.has_feature(PyTypeFlags::HAS_DICT) {
         Some(vm.ctx.new_dict())
     } else {
         None
     };
-    Ok(crate::PyRef::new_ref(PyBaseObject, cls, dict).into())
+    Ok(crate::PyRef::new_ref(T::default(), cls, dict).into())
+}
+
+pub(crate) fn generic_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) -> PyResult {
+    alloc_default::<PyBaseObject>(cls, nitems, vm)
 }
 
 impl Initializer for PyBaseObject {
@@ -151,7 +168,7 @@ impl Initializer for PyBaseObject {
         {
             return Err(vm.new_type_error(format!(
                 "{}.__init__() takes exactly one argument (the instance to initialize)",
-                typ.name()
+                typ.slot_name()
             )));
         }
 
@@ -167,7 +184,7 @@ impl Initializer for PyBaseObject {
 // _PyType_GetSlotNames
 fn type_slot_names(typ: &Py<PyType>, vm: &VirtualMachine) -> PyResult<Option<super::PyListRef>> {
     // The class caches its slot names in `__slotnames__`.
-    if let Some(slot_names) = typ.get_direct_attr(identifier!(vm.ctx, __slotnames__)) {
+    if let Some(slot_names) = typ.get_direct_attr(identifier!(vm.ctx, __slotnames__), vm) {
         return match_class!(match slot_names {
             l @ super::PyList => Ok(Some(l)),
             _n @ super::PyNone => Ok(None),
@@ -225,17 +242,43 @@ fn object_getstate_default(obj: &PyObject, required: bool, vm: &VirtualMachine) 
         let slot_names_len = slot_names.__len__();
         if slot_names_len > 0 {
             let slots = vm.ctx.new_dict();
-            for i in 0..slot_names_len {
-                let borrowed_names = slot_names.borrow_vec();
-                // Check if slotnames changed during iteration
-                if borrowed_names.len() != slot_names_len {
-                    return Err(vm.new_runtime_error("__slotnames__ changed size during iteration"));
+            let outcome = (|| {
+                for i in 0..slot_names_len {
+                    // Release the list lock before the attribute lookup: a getter
+                    // or `__getattr__` may mutate `__slotnames__`.
+                    let name = slot_names.borrow_vec().get(i).cloned();
+                    let name = name.ok_or_else(|| {
+                        vm.new_runtime_error("__slotnames__ changed size during iteration")
+                    })?;
+                    let name = name.downcast::<PyStr>().map_err(|name| {
+                        vm.new_type_error(format!(
+                            "attribute name must be string, not '{}'",
+                            name.class().name()
+                        ))
+                    })?;
+                    if let Some(value) = vm.get_attribute_opt(obj, &name)? {
+                        // Keep the original key and both owners through insertion.
+                        let (_value, name) = (value.clone(), name);
+                        let inserted = slots.set_item(name.as_object(), value, vm);
+                        drop(name);
+                        inserted?;
+                    } else {
+                        drop(name);
+                    }
+                    // The list is stored on the class, so it may change while we
+                    // iterate over it, including when the name is released.
+                    if slot_names.borrow_vec().len() != slot_names_len {
+                        return Err(
+                            vm.new_runtime_error("__slotnames__ changed size during iteration")
+                        );
+                    }
                 }
-                let name = borrowed_names[i].downcast_ref::<PyStr>().unwrap();
-                let Ok(value) = obj.get_attr(name, vm) else {
-                    continue;
-                };
-                slots.set_item(name.as_wtf8(), value, vm).unwrap();
+                Ok(())
+            })();
+            if let Err(exc) = outcome {
+                drop(slot_names);
+                drop(slots);
+                return Err(exc);
             }
 
             if !slots.is_empty() {
@@ -246,35 +289,6 @@ fn object_getstate_default(obj: &PyObject, required: bool, vm: &VirtualMachine) 
 
     Ok(state)
 }
-
-// object_getstate
-// fn object_getstate(
-//     obj: &PyObject,
-//     required: bool,
-//     vm: &VirtualMachine,
-// ) -> PyResult {
-//     let getstate = obj.get_attr(identifier!(vm, __getstate__), vm)?;
-//     if vm.is_none(&getstate) {
-//         return Ok(None);
-//     }
-
-//     let getstate = match getstate.downcast_exact::<PyNativeFunction>(vm) {
-//         Ok(getstate)
-//             if getstate
-//                 .get_self()
-//                 .map_or(false, |self_obj| self_obj.is(obj))
-//                 && std::ptr::addr_eq(
-//                     getstate.as_func() as *const _,
-//                     &PyBaseObject::__getstate__ as &dyn crate::function::PyNativeFn as *const _,
-//                 ) =>
-//         {
-//             return object_getstate_default(obj, required, vm);
-//         }
-//         Ok(getstate) => getstate.into_pyref().into(),
-//         Err(getstate) => getstate,
-//     };
-//     getstate.call((), vm)
-// }
 
 #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
 impl PyBaseObject {
@@ -323,7 +337,7 @@ impl PyBaseObject {
         Ok(res)
     }
 
-    // __setattr__ and __delattr__ are added as slot wrappers by add_operators.
+    // __setattr__ and __delattr__ are added as slot wrappers by NativeOperators.
     #[pyslot]
     pub(crate) fn slot_setattro(
         obj: &PyObject,
@@ -383,36 +397,18 @@ impl PyBaseObject {
 
     #[pymethod]
     pub fn __dir__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyList> {
-        let mut names: Vec<PyObjectRef> = Vec::new();
-
-        match zelf.get_attr(identifier!(vm, __dict__), vm) {
-            Ok(obj) => {
-                if let Ok(dict) = obj.downcast::<PyDict>() {
-                    names.extend(
-                        dict.into_iter()
-                            .filter_map(|(k, _)| k.downcast_ref::<PyStr>().is_some().then_some(k)),
-                    );
-                }
-            }
-            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
-            Err(e) => return Err(e),
+        let dict = match vm.get_attribute_opt(&zelf, identifier!(vm, __dict__))? {
+            Some(obj) => match obj.downcast::<PyDict>() {
+                Ok(dict) => PyRef::<PyAnyDict>::from(dict).copy_as_dict(vm)?,
+                Err(_) => PyDict::default(),
+            },
+            None => PyDict::default(),
+        };
+        let class = vm.get_attribute_opt(&zelf, identifier!(vm, __class__))?;
+        if let Some(class) = &class {
+            merge_class_dict(&dict, class, vm)?;
         }
-
-        match zelf.get_attr(identifier!(vm, __class__), vm) {
-            Ok(cls_obj) => {
-                if let Some(cls) = cls_obj.downcast_ref::<PyType>() {
-                    for (name, _) in cls.get_attributes(&vm.ctx) {
-                        names.push(name.to_object());
-                    }
-                }
-            }
-            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
-            Err(e) => return Err(e),
-        }
-
-        let lst = PyList::from(names);
-        lst.sort(Default::default(), vm)?;
-        Ok(lst)
+        Ok(PyList::from(dict.keys_vec()))
     }
 
     #[pymethod]
@@ -438,11 +434,15 @@ impl PyBaseObject {
     #[pygetset(setter)]
     fn set___class__(
         instance: PyObjectRef,
-        value: PyObjectRef,
+        value: PySetterValue,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
+        let value = value.ok_or_else(|| vm.new_type_error("can't delete __class__ attribute"))?;
         match value.downcast::<PyType>() {
             Ok(cls) => {
+                vm.audit("object.__setattr__", || {
+                    (instance.clone(), "__class__", cls.clone())
+                })?;
                 let current_cls = instance.class();
                 let both_module = current_cls.fast_issubclass(vm.ctx.types.module_type)
                     && cls.fast_issubclass(vm.ctx.types.module_type);
@@ -453,7 +453,13 @@ impl PyBaseObject {
                     && !cls.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE);
                 // FIXME(#1979) cls instances might have a payload
                 if both_mutable || both_module {
-                    super::type_::compatible_for_assignment(current_cls, &cls, "__class__", vm)?;
+                    super::type_::compatible_for_assignment(
+                        current_cls,
+                        &cls,
+                        "__class__",
+                        true,
+                        vm,
+                    )?;
                     instance.set_class(cls, vm);
                     crate::stdlib::_testinternalcapi::note_set_class();
                     Ok(())
@@ -475,7 +481,7 @@ impl PyBaseObject {
 
     // Return getattr(self, name).
     //
-    // __getattribute__ is added as a slot wrapper by add_operators.
+    // __getattribute__ is added as a slot wrapper by NativeOperators.
     #[pyslot]
     pub(crate) fn getattro(obj: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         vm_trace!("object.__getattribute__({:?}, {:?})", obj, name);
@@ -488,17 +494,25 @@ impl PyBaseObject {
     }
 
     #[pymethod]
-    fn __reduce_ex__(zelf: PyObjectRef, protocol: usize, vm: &VirtualMachine) -> PyResult {
+    fn __reduce_ex__(zelf: PyObjectRef, protocol: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        // Keep the original argument alive through reducer lookup and dispatch.
+        let protocol_number = protocol
+            .try_index(vm)?
+            .try_to_primitive::<i32>(vm)
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C int"))?;
         let __reduce__ = identifier!(vm, __reduce__);
         if let Some(reduce) = vm.get_attribute_opt(&zelf, __reduce__)? {
             let object_reduce = vm.ctx.types.object_type.get_attr(__reduce__).unwrap();
             let typ_obj: PyObjectRef = zelf.class().to_owned().into();
             let class_reduce = typ_obj.get_attr(__reduce__, vm)?;
-            if !class_reduce.is(&object_reduce) {
+            let overridden = !class_reduce.is(&object_reduce);
+            drop(class_reduce);
+            drop(typ_obj);
+            if overridden {
                 return reduce.call((), vm);
             }
         }
-        common_reduce(zelf, protocol, vm)
+        common_reduce(zelf, protocol_number, vm)
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
@@ -515,6 +529,26 @@ impl PyBaseObject {
             .basicsize
             .saturating_sub(crate::object::SIZEOF_PYOBJECT_HEAD)
     }
+}
+
+pub(crate) fn merge_class_dict(
+    dict: &PyDict,
+    class: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    vm.with_recursion(" while collecting directory entries", || {
+        if let Some(class_dict) = vm.get_attribute_opt(class, identifier!(vm, __dict__))? {
+            dict.merge_mapping(class_dict, vm)?;
+        }
+        if let Some(bases) = vm.get_attribute_opt(class, identifier!(vm, __bases__))? {
+            let sequence = bases.sequence_unchecked();
+            for index in 0..sequence.length(vm)? {
+                let base = sequence.get_item(index as isize, vm)?;
+                merge_class_dict(dict, &base, vm)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub fn object_get_dict(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyDictRef> {
@@ -589,7 +623,9 @@ fn get_new_arguments(
     vm: &VirtualMachine,
 ) -> PyResult<(Option<super::PyTupleRef>, Option<super::PyDictRef>)> {
     // First try __getnewargs_ex__
-    if let Some(getnewargs_ex) = vm.get_special_method(obj, identifier!(vm, __getnewargs_ex__))? {
+    if let Some(getnewargs_ex) =
+        PyMethod::get_special_ex::<false>(obj, identifier!(vm, __getnewargs_ex__), vm, true)?
+    {
         let newargs = getnewargs_ex.invoke((), vm)?;
 
         let newargs_tuple: PyRef<super::PyTuple> = newargs.downcast().map_err(|obj| {
@@ -608,26 +644,39 @@ fn get_new_arguments(
 
         let args = newargs_tuple.as_slice()[0].clone();
         let kwargs = newargs_tuple.as_slice()[1].clone();
+        // Releasing the outer tuple can run Python before its items are checked.
+        drop(newargs_tuple);
 
-        let args_tuple: PyRef<super::PyTuple> = args.downcast().map_err(|obj| {
-            vm.new_type_error(format!(
-                "first item of the tuple returned by __getnewargs_ex__ must be a tuple, not '{}'",
-                obj.class().name()
-            ))
-        })?;
+        let args_tuple = match args.downcast::<super::PyTuple>() {
+            Ok(args) => args,
+            Err(args) => {
+                let exc = vm.new_type_error(format!(
+                    "first item of the tuple returned by __getnewargs_ex__ must be a tuple, not '{}'",
+                    args.class().name()
+                ));
+                return Err(exc);
+            }
+        };
 
-        let kwargs_dict: PyRef<super::PyDict> = kwargs.downcast().map_err(|obj| {
-            vm.new_type_error(format!(
-                "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{}'",
-                obj.class().name()
-            ))
-        })?;
+        let kwargs_dict = match kwargs.downcast::<super::PyDict>() {
+            Ok(kwargs) => kwargs,
+            Err(kwargs) => {
+                let exc = vm.new_type_error(format!(
+                    "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{}'",
+                    kwargs.class().name()
+                ));
+                drop(args_tuple);
+                return Err(exc);
+            }
+        };
 
         return Ok((Some(args_tuple), Some(kwargs_dict)));
     }
 
     // Fall back to __getnewargs__
-    if let Some(getnewargs) = vm.get_special_method(obj, identifier!(vm, __getnewargs__))? {
+    if let Some(getnewargs) =
+        PyMethod::get_special_ex::<false>(obj, identifier!(vm, __getnewargs__), vm, true)?
+    {
         let args = getnewargs.invoke((), vm)?;
 
         let args_tuple: PyRef<super::PyTuple> = args.downcast().map_err(|obj| {
@@ -644,36 +693,32 @@ fn get_new_arguments(
     Ok((None, None))
 }
 
-/// Check if __getstate__ is overridden by comparing with object.__getstate__
-fn is_getstate_overridden(obj: &PyObject, vm: &VirtualMachine) -> bool {
-    let obj_cls = obj.class();
-    let object_type = vm.ctx.types.object_type;
-
-    // If the class is object itself, not overridden
-    if obj_cls.is(object_type) {
-        return false;
-    }
-
-    // Check if __getstate__ in the MRO comes from object or elsewhere
-    // If the type has its own __getstate__, it's overridden
-    if let Some(getstate) = obj_cls.get_attr(identifier!(vm, __getstate__))
-        && let Some(obj_getstate) = object_type.get_attr(identifier!(vm, __getstate__))
-    {
-        return !getstate.is(&obj_getstate);
-    }
-    false
-}
-
 /// object_getstate - calls __getstate__ method or default implementation
 fn object_getstate(obj: &PyObject, required: bool, vm: &VirtualMachine) -> PyResult {
-    // If __getstate__ is not overridden, use the default implementation with required flag
-    if !is_getstate_overridden(obj, vm) {
-        return object_getstate_default(obj, required, vm);
-    }
-
-    // __getstate__ is overridden, call it without required
     let getstate = obj.get_attr(identifier!(vm, __getstate__), vm)?;
-    getstate.call((), vm)
+    // Only the original built-in bound to this object receives `required`.
+    // Instance attributes and custom lookup must run before this distinction.
+    let is_default =
+        getstate
+            .downcast_ref::<PyNativeFunction>()
+            .is_some_and(|method| {
+                method.get_self().is_some_and(|bound| bound.is(obj))
+                    && vm
+                        .ctx
+                        .types
+                        .object_type
+                        .get_attr(identifier!(vm, __getstate__))
+                        .is_some_and(|descriptor| {
+                            descriptor.downcast_ref::<PyMethodDescriptor>().is_some_and(
+                                |descriptor| core::ptr::eq(method.value, descriptor.method),
+                            )
+                        })
+            });
+    if is_default {
+        object_getstate_default(obj, required, vm)
+    } else {
+        getstate.call((), vm)
+    }
 }
 
 /// Get list items iterator if obj is a list (or subclass), None iterator otherwise
@@ -697,46 +742,56 @@ fn get_items_iter(obj: &PyObject, vm: &VirtualMachine) -> PyResult<(PyObjectRef,
 /// reduce_newobj - creates reduce tuple for protocol >= 2
 fn reduce_newobj(obj: &PyObject, vm: &VirtualMachine) -> PyResult {
     // Check if type has tp_new
-    let cls = obj.class();
-    if cls.slots.new.load().is_none() {
-        return Err(vm.new_type_error(format!("cannot pickle '{}' object", cls.name())));
+    if obj.class().slots.new.load().is_none() {
+        return Err(vm.new_type_error(format!("cannot pickle '{}' object", obj.class().name())));
     }
 
     let (args, kwargs) = get_new_arguments(obj, vm)?;
 
-    let copyreg = vm.import("copyreg", 0)?;
+    let copyreg = match vm.import("copyreg", 0) {
+        Ok(copyreg) => copyreg,
+        Err(exc) => {
+            drop(args);
+            return Err(exc);
+        }
+    };
 
     let has_args = args.is_some();
 
-    let (newobj, newargs): (PyObjectRef, PyObjectRef) = if kwargs.is_none()
-        || kwargs.as_ref().is_some_and(|k| k.is_empty())
-    {
-        // Use copyreg.__newobj__
-        let newobj = copyreg.get_attr("__newobj__", vm)?;
-
-        let args_vec: Vec<PyObjectRef> = args.map(|a| a.as_slice().to_vec()).unwrap_or_default();
-
-        // Create (cls, *args) tuple
-        let mut newargs_vec: Vec<PyObjectRef> = vec![cls.to_owned().into()];
-        newargs_vec.extend(args_vec);
-        let newargs = vm.ctx.new_tuple(newargs_vec);
-
-        (newobj, newargs.into())
-    } else {
-        // args == NULL with non-empty kwargs is BadInternalCall
-        let Some(args) = args else {
-            return Err(vm.new_system_error("bad internal call"));
-        };
-        // Use copyreg.__newobj_ex__
-        let newobj = copyreg.get_attr("__newobj_ex__", vm)?;
-        let args_tuple: PyObjectRef = args.into();
-        let kwargs_dict: PyObjectRef =
-            kwargs.map_or_else(|| vm.ctx.new_dict().into(), |k| k.into());
-
-        let newargs = vm
-            .ctx
-            .new_tuple(vec![cls.to_owned().into(), args_tuple, kwargs_dict]);
-        (newobj, newargs.into())
+    let (newobj, newargs): (PyObjectRef, PyObjectRef) = match kwargs {
+        Some(kwargs) if !kwargs.is_empty() => {
+            // args == NULL with non-empty kwargs is BadInternalCall
+            let Some(args) = args else {
+                drop(copyreg);
+                drop(kwargs);
+                return Err(vm.new_system_error("bad internal call"));
+            };
+            // Use copyreg.__newobj_ex__
+            let newobj = copyreg.get_attr("__newobj_ex__", vm);
+            drop(copyreg);
+            let newobj = newobj?;
+            let newargs = vm.ctx.new_tuple(vec![
+                obj.class().to_owned().into(),
+                args.into(),
+                kwargs.into(),
+            ]);
+            (newobj, newargs.into())
+        }
+        kwargs => {
+            // Empty kwargs are released before looking up copyreg.__newobj__.
+            drop(kwargs);
+            let newobj = copyreg.get_attr("__newobj__", vm);
+            drop(copyreg);
+            let newobj = newobj?;
+            // Create (cls, *args) after callbacks, but before releasing args.
+            let mut newargs_vec = vec![obj.class().to_owned().into()];
+            if let Some(args) = &args {
+                newargs_vec.extend_from_slice(args.as_slice());
+            }
+            let newargs = vm.ctx.new_tuple(newargs_vec);
+            drop(args);
+            (newobj, newargs.into())
+        }
     };
 
     // Determine if state is required
@@ -745,9 +800,22 @@ fn reduce_newobj(obj: &PyObject, vm: &VirtualMachine) -> PyResult {
     let is_dict = obj.fast_isinstance(vm.ctx.types.dict_type);
     let required = !(has_args || is_list || is_dict);
 
-    let state = object_getstate(obj, required, vm)?;
+    let state = match object_getstate(obj, required, vm) {
+        Ok(state) => state,
+        Err(exc) => {
+            drop(newobj);
+            return Err(exc);
+        }
+    };
 
-    let (listitems, dictitems) = get_items_iter(obj, vm)?;
+    let (listitems, dictitems) = match get_items_iter(obj, vm) {
+        Ok(items) => items,
+        Err(exc) => {
+            drop(newobj);
+            drop(newargs);
+            return Err(exc);
+        }
+    };
 
     let result = vm
         .ctx
@@ -755,7 +823,7 @@ fn reduce_newobj(obj: &PyObject, vm: &VirtualMachine) -> PyResult {
     Ok(result.into())
 }
 
-fn common_reduce(obj: PyObjectRef, proto: usize, vm: &VirtualMachine) -> PyResult {
+fn common_reduce(obj: PyObjectRef, proto: i32, vm: &VirtualMachine) -> PyResult {
     if proto >= 2 {
         reduce_newobj(&obj, vm)
     } else {

@@ -6,9 +6,10 @@ use crate::{
     AsObject, Py, PyExact, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, PyStackRef,
     TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseException, PyBaseExceptionRef, PyBaseObject, PyCode, PyCoroutine, PyDict, PyDictRef,
-        PyFloat, PyFrozenSet, PyGenerator, PyInt, PyInterpolation, PyList, PyModule, PyProperty,
-        PySet, PySlice, PyStr, PyStrInterned, PyTemplate, PyTraceback, PyType, PyUtf8Str,
+        PyAnyDict, PyBaseException, PyBaseExceptionRef, PyBaseObject, PyBytes, PyCode, PyCoroutine,
+        PyDict, PyDictRef, PyFloat, PyFrozenSet, PyGenerator, PyInt, PyInterpolation, PyList,
+        PyModule, PyProperty, PySet, PySlice, PyStr, PyStrInterned, PyTemplate, PyTraceback,
+        PyType, PyUtf8Str,
         builtin_func::PyNativeFunction,
         descriptor::{PyMemberDescriptor, PyMethodDescriptor},
         frame::stack_analysis,
@@ -18,12 +19,14 @@ use crate::{
         tuple::{PyTuple, PyTupleIterator, PyTupleRef},
     },
     bytecode::{
-        self, ADAPTIVE_COOLDOWN_VALUE, Instruction, LoadAttr, LoadSuperAttr, Opcode, SpecialMethod,
+        self, ADAPTIVE_COOLDOWN_VALUE, Instruction, LoadAttr, LoadGlobal, LoadSuperAttr, Opcode,
+        SpecialMethod,
+        oparg::{ResumeContext, ResumeLocation},
     },
     convert::{ToPyObject, ToPyResult},
     coroutine::Coro,
     exceptions::ExceptionCtor,
-    function::{ArgMapping, Callee, Either, FuncArgs, KwArgs, PyMethodFlags},
+    function::{ArgMapping, Callee, Either, FuncArgs, PyMethodFlags},
     object::PyAtomicBorrow,
     object::{Traverse, TraverseFn},
     protocol::{PyIter, PyIterReturn},
@@ -43,16 +46,36 @@ use core::ptr::NonNull;
 use core::sync::atomic;
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
+use rustpython_bigint::BigInt;
 use rustpython_common::atomic::{PyAtomic, Radium};
 use rustpython_common::{
     lock::{OnceCell, PyMutex},
-    wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
+    wtf8::{Wtf8Buf, wtf8_concat},
 };
 use rustpython_compiler_core::{OneIndexed, SourceLocation};
 
 pub type FrameObjectRef = PyRef<FrameObject>;
+
+// CALL_FUNCTION_EX keeps its original containers until a non-Python callable
+// returns. Exact Python functions instead transfer their arguments to locals.
+// A converted iterable needs only its value storage, not a new tuple object.
+struct ExCallOwners {
+    kwargs: Option<PyObjectRef>,
+    positional: Either<PyObjectRef, Vec<PyObjectRef>>,
+}
+
+impl ExCallOwners {
+    fn release(self) {
+        // Close kwargs before callargs. Tuple elements are released
+        // in reverse order, including the values of a normalized *iterable.
+        drop(self.kwargs);
+        match self.positional {
+            Either::A(tuple) => drop(tuple),
+            Either::B(values) => values.into_iter().rev().for_each(drop),
+        }
+    }
+}
 
 // -- Frame chain utilities --
 // The frame chain is a singly-linked list of `*const InterpreterFrame` stored
@@ -104,10 +127,44 @@ pub fn current_thread_frame_materialize(vm: &VirtualMachine) -> Option<FrameObje
     Some(iframe.materialize(vm).to_owned())
 }
 
+/// `_PyFrame_GetFirstComplete`: the first complete frame on a live raw
+/// execution chain.
+///
+/// # Safety
+/// Every non-null pointer traversed must belong to a live active frame chain
+/// on the current thread, or the caller must hold the owning thread stopped.
+/// The returned pointer is valid only while that chain remains alive.
+pub(crate) unsafe fn first_complete_iframe(
+    mut current: *const InterpreterFrame,
+) -> *const InterpreterFrame {
+    while !current.is_null() {
+        // SAFETY: the caller guarantees the chain remains alive.
+        let frame = unsafe { &*current };
+        if !frame.is_incomplete() {
+            break;
+        }
+        current = frame.previous();
+    }
+    current
+}
+
+/// Resolve the active frame for a legacy trace/profile callback, skipping
+/// incomplete generator-creation frames before materializing a frame object.
+/// Raw execution-chain users deliberately keep seeing the actual active frame.
+pub(crate) fn current_complete_frame_for_trace(vm: &VirtualMachine) -> Option<FrameObjectRef> {
+    // SAFETY: synchronous inspection of the current thread's active chain.
+    let current = unsafe { first_complete_iframe(crate::vm::thread::get_current_frame()) };
+    if current.is_null() {
+        return None;
+    }
+    // SAFETY: the selected frame is alive on this thread's execution chain.
+    Some(unsafe { (*current).materialize(vm).to_owned() })
+}
+
 /// Read the globals dict from the topmost frame on this thread's chain.
 /// Returns `None` if the chain is empty.
 #[must_use]
-pub fn current_globals() -> Option<PyDictRef> {
+pub fn current_globals() -> Option<PyRef<PyAnyDict>> {
     let ptr = crate::vm::thread::get_current_frame();
     if ptr.is_null() {
         return None;
@@ -136,12 +193,13 @@ pub fn current_builtins() -> Option<PyObjectRef> {
     Some(unsafe { (*ptr).builtins().to_owned() })
 }
 
-/// The frame `offset` positions below the current thread's top frame (offset 0
-/// is the top), or `None` if the stack is not that deep.
+/// The complete frame `offset` positions below the current thread's first
+/// complete frame, or `None` if the stack is not that deep.
 /// Materializes the FrameObject on demand for stack-allocated frames.
 #[must_use]
 pub fn frame_at_offset(offset: usize, vm: &VirtualMachine) -> Option<FrameObjectRef> {
-    let mut cur = crate::vm::thread::get_current_frame();
+    // SAFETY: synchronous inspection of this thread's active chain.
+    let mut cur = unsafe { first_complete_iframe(crate::vm::thread::get_current_frame()) };
     let mut remaining = offset;
     while !cur.is_null() {
         if remaining == 0 {
@@ -149,7 +207,8 @@ pub fn frame_at_offset(offset: usize, vm: &VirtualMachine) -> Option<FrameObject
             return Some(iframe.materialize(vm).to_owned());
         }
         remaining -= 1;
-        cur = unsafe { (*cur).previous.load(Relaxed) as *const InterpreterFrame };
+        // SAFETY: `cur` and its predecessors remain alive on this chain.
+        cur = unsafe { first_complete_iframe((*cur).previous()) };
     }
     None
 }
@@ -419,9 +478,8 @@ impl LocalsPlus {
         let dst = self.fastlocals_mut();
         let source = src.fastlocals();
         for i in 0..n {
-            let old = dst[i].take();
+            let _old = dst[i].take();
             dst[i].clone_from(&source[i]);
-            drop(old);
         }
     }
 
@@ -890,6 +948,11 @@ pub(crate) struct FrameColdData {
     /// pointer: reading it can never chase freed memory, so it stays usable
     /// as the gate for frames that belong to another thread.
     pub attached_tid: atomic::AtomicU64,
+    /// Address of the live `InterpreterFrame` this object was materialized
+    /// from, or 0. The pointee is freed when that frame returns, so a reader
+    /// may dereference it only while the world is stopped and `attached_tid`
+    /// is still non-zero: `detach()` clears both before the source is released.
+    pub source_iframe: atomic::AtomicUsize,
 }
 
 impl Default for FrameColdData {
@@ -905,6 +968,7 @@ impl Default for FrameColdData {
             pending_stack_pops: Default::default(),
             pending_unwind_from_stack: Default::default(),
             attached_tid: atomic::AtomicU64::new(0),
+            source_iframe: atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -922,7 +986,7 @@ pub struct InterpreterFrame {
     // Borrowed pointers — owned by FrameObject or by PyFunction on caller's stack.
     pub(crate) code: *const Py<PyCode>,
     pub(crate) func_obj: *const PyObject, // nullable
-    pub(crate) globals: *const Py<PyDict>,
+    pub(crate) globals: *const PyAnyDict,
     pub(crate) builtins: *const PyObject,
 
     /// Unified storage for local variables and evaluation stack.
@@ -982,7 +1046,7 @@ impl InterpreterFrame {
     #[inline(always)]
     pub(crate) unsafe fn new(
         code: &Py<PyCode>,
-        globals: &Py<PyDict>,
+        globals: &PyAnyDict,
         builtins: &PyObject,
         func_obj: Option<&PyObject>,
         localsplus: LocalsPlus,
@@ -1026,7 +1090,7 @@ impl InterpreterFrame {
                 Some(obj) => obj as *const PyObject,
                 None => core::ptr::null(),
             },
-            globals: globals as *const Py<PyDict>,
+            globals: globals as *const PyAnyDict,
             builtins: builtins as *const PyObject,
             localsplus,
             locals,
@@ -1059,7 +1123,7 @@ impl InterpreterFrame {
     #[inline(always)]
     pub(crate) unsafe fn new_on_datastack<'a>(
         code: &Py<PyCode>,
-        globals: &Py<PyDict>,
+        globals: &PyAnyDict,
         builtins: &PyObject,
         func_obj: Option<&PyObject>,
         locals: FrameLocals,
@@ -1154,6 +1218,19 @@ impl InterpreterFrame {
         Some((base, total_bytes))
     }
 
+    /// `_PyFrame_IsIncomplete`. A generator frame is complete even before its
+    /// first resume. Its owner is temporarily Thread while it executes, so the
+    /// owning generator's back-reference is checked too.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        if FrameOwner::from_i8(self.owner.load(atomic::Ordering::Acquire)) == FrameOwner::Generator
+            || self.generator.load().is_some()
+        {
+            return false;
+        }
+        // lasti is one past the in-flight instruction.
+        (self.lasti.load(Relaxed) as usize) <= self.code().first_traceable
+    }
+
     /// Get the last instruction index.
     #[inline(always)]
     pub fn get_lasti(&self) -> u32 {
@@ -1189,36 +1266,12 @@ impl InterpreterFrame {
         self.materialize_slow(vm)
     }
 
-    /// Take a standalone copy of this frame, values included, for a thread
-    /// that does not own it.
-    ///
-    /// Nothing links the copy back to this frame: the owning thread will not
-    /// find it at `exit_iframe` and so never writes into it once the world
-    /// restarts. That is the whole point — a linked copy is a buffer the owner
-    /// rewrites slot by slot while the reader clones out of it.
-    ///
-    /// # Safety
-    /// Caller must hold the world stopped, so the owning thread is parked and
-    /// its fast locals are not moving while they are read.
-    #[cfg(feature = "threading")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) unsafe fn materialize_detached(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        // Deliberately not `materialize_chain`: that hands back an existing
-        // linked copy when the owning thread has already made one.
-        let fo = self.materialize_slow_chain(vm);
-        unsafe {
-            fo.iframe_mut()
-                .localsplus
-                .sync_fastlocals_from(&self.localsplus)
-        };
-        fo
-    }
-
-    /// Copy this frame and everything it was called from for a thread that
-    /// does not own them, linking `f_back` along the way, and return the copy
-    /// of this frame. The links are `retained_back`, so the chain keeps
-    /// resolving once the world restarts and the real frames return.
+    /// Materialize this frame and its complete callers for a thread that does
+    /// not own them, linking `f_back` through `retained_back`, and return this
+    /// frame's object. Each object is the same one `materialize` would hand the
+    /// owner: fast locals stay empty until `exit_iframe`, so a reader cannot
+    /// clone the owner's running localsplus. `f_lineno`/`f_lasti` read the live
+    /// instruction index through `source_iframe`.
     ///
     /// # Safety
     /// Caller must hold the world stopped, so the owning thread is parked and
@@ -1226,13 +1279,29 @@ impl InterpreterFrame {
     #[cfg(feature = "threading")]
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn materialize_detached_chain(&self, vm: &VirtualMachine) -> FrameObjectRef {
-        let top = unsafe { self.materialize_detached(vm) };
+    pub(crate) unsafe fn materialize_complete_detached_chain(
+        &self,
+        vm: &VirtualMachine,
+        owner_tid: u64,
+    ) -> FrameObjectRef {
+        let owner_tid = if owner_tid != 0 {
+            owner_tid
+        } else {
+            owner_tid_of_iframe(vm, self as *const Self)
+        };
+        let top = self.materialize(vm).to_owned();
+        adopt_for_owner(&top, owner_tid);
         let mut child = top.clone();
         let mut cur = self.previous();
-        while !cur.is_null() {
+        loop {
+            // SAFETY: the caller holds the owning thread stopped.
+            cur = unsafe { first_complete_iframe(cur) };
+            if cur.is_null() {
+                break;
+            }
             let caller = unsafe { &*cur };
-            let caller_fo = unsafe { caller.materialize_detached(vm) };
+            let caller_fo = caller.materialize(vm).to_owned();
+            adopt_for_owner(&caller_fo, owner_tid);
             {
                 let mut guard = child.iframe().cold().retained_back.lock();
                 if guard.is_none() {
@@ -1265,7 +1334,7 @@ impl InterpreterFrame {
         // Create a full FrameObject with its own InterpreterFrame copy.
         // The FrameObject owns references to the same objects (code, globals, etc).
         let code: PyRef<PyCode> = self.code().to_owned();
-        let globals: PyDictRef = self.globals().to_owned();
+        let globals = self.globals().to_owned();
         let builtins: PyObjectRef = self.builtins().to_owned();
         let func_obj: Option<PyObjectRef> = self.func_obj().map(|o| o.to_owned());
 
@@ -1313,6 +1382,7 @@ impl InterpreterFrame {
             materialized: Radium::new(0),
             cold: OnceCell::from(Box::new(FrameColdData {
                 attached_tid: atomic::AtomicU64::new(current_thread_ident()),
+                source_iframe: atomic::AtomicUsize::new(self as *const Self as usize),
                 ..FrameColdData::default()
             })),
         };
@@ -1361,7 +1431,7 @@ impl InterpreterFrame {
     #[cold]
     fn materialize_slow_chain(&self, vm: &VirtualMachine) -> FrameObjectRef {
         let code: PyRef<PyCode> = self.code().to_owned();
-        let globals: PyDictRef = self.globals().to_owned();
+        let globals = self.globals().to_owned();
         let builtins: PyObjectRef = self.builtins().to_owned();
         let func_obj: Option<PyObjectRef> = self.func_obj().map(|o| o.to_owned());
 
@@ -1418,7 +1488,7 @@ impl InterpreterFrame {
 
     /// Borrowed globals dict.
     #[inline(always)]
-    pub fn globals(&self) -> &Py<PyDict> {
+    pub fn globals(&self) -> &PyAnyDict {
         // SAFETY: established by `new` / `init_iframe_ptrs`.
         unsafe { &*self.globals }
     }
@@ -1519,6 +1589,7 @@ impl InterpreterFrame {
     pub(crate) fn detach(&self) {
         if let Some(cold) = self.cold_opt() {
             cold.attached_tid.store(0, atomic::Ordering::Release);
+            cold.source_iframe.store(0, atomic::Ordering::Release);
         }
     }
 }
@@ -1527,13 +1598,13 @@ impl InterpreterFrame {
 #[pyclass(module = false, name = "frame", traverse = "manual")]
 pub struct FrameObject {
     // The executing iframe reads this when it points at the frame object.
-    #[pymember(name = "f_trace_lines", writable)]
+    #[pymember(writable)]
     pub(crate) f_trace_lines: core::sync::atomic::AtomicBool,
     // Owned references — keep the pointed-to objects alive for InterpreterFrame's
     // raw pointers. Wrapped in Option so Traverse::clear can release them,
     // allowing GC cycle collection to reclaim referenced objects.
     pub(crate) owned_code: Option<PyRef<PyCode>>,
-    pub(crate) owned_globals: Option<PyDictRef>,
+    pub(crate) owned_globals: Option<PyRef<PyAnyDict>>,
     pub(crate) owned_builtins: Option<PyObjectRef>,
     pub(crate) owned_func_obj: Option<PyObjectRef>,
 
@@ -1755,6 +1826,7 @@ pub enum ExecutionResult {
 ///             CACHE              <- the parked frame's lasti is here + 1
 ///             YIELD_VALUE 1
 /// resumed_at: RESUME
+///             CACHE
 ///             JUMP_BACKWARD_NO_INTERRUPT -> send_idx
 ///       exit: END_SEND
 /// ```
@@ -1816,7 +1888,7 @@ impl FrameObject {
         let locals = match scope.locals {
             Some(locals) => FrameLocals::with_locals(locals),
             None if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) => FrameLocals::lazy(),
-            None => FrameLocals::with_locals(ArgMapping::from_dict_exact(scope.globals.clone())),
+            None => FrameLocals::with_locals(ArgMapping::from_anydict_exact(scope.globals.clone())),
         };
 
         // Pointers are initially set from owned fields' references but will be
@@ -1852,7 +1924,7 @@ impl FrameObject {
     fn init_iframe_ptrs(self_: &Py<Self>) {
         let iframe = unsafe { self_.iframe_mut() };
         iframe.code = &**self_.owned_code.as_ref().unwrap() as *const Py<PyCode>;
-        iframe.globals = &**self_.owned_globals.as_ref().unwrap() as *const Py<PyDict>;
+        iframe.globals = &**self_.owned_globals.as_ref().unwrap() as *const PyAnyDict;
         iframe.builtins = &**self_.owned_builtins.as_ref().unwrap() as *const PyObject;
         iframe.func_obj = match &self_.owned_func_obj {
             Some(obj) => &**obj as *const PyObject,
@@ -1945,8 +2017,7 @@ impl FrameObject {
         if localsplus.stack_is_empty() {
             return;
         }
-        let refs = localsplus.take_stack_object_refs();
-        drop(refs);
+        let _refs = localsplus.take_stack_object_refs();
     }
 
     /// Clear locals and stack after generator/coroutine close.
@@ -2127,11 +2198,120 @@ impl FrameObject {
             .code()
             .flags
             .contains(bytecode::CodeFlags::OPTIMIZED);
-        if !is_optimized && !self.has_hidden_local_slots() {
+        // Constructing an optimized frame's proxy need not inspect its live
+        // slots. The proxy still checks thread ownership when used.
+        if is_optimized {
+            return Ok(true);
+        }
+        if !self.has_hidden_local_slots() {
             return Ok(false);
         }
         self.check_locals_access(vm)?;
-        Ok(is_optimized || self.has_active_hidden_locals())
+        Ok(self.has_active_hidden_locals())
+    }
+
+    /// True when this frame is executing on a thread other than the caller.
+    ///
+    /// Covers both a FrameObject linked to another thread's stack iframe
+    /// (`attached_tid`) and a thread-owned heap frame whose iframe is not on
+    /// this thread's chain.
+    pub(crate) fn is_executing_on_other_thread(&self) -> bool {
+        let attached = self.iframe().attached_tid();
+        if attached != 0 && attached != current_thread_ident() {
+            return true;
+        }
+        let owner = FrameOwner::from_i8(self.iframe().owner.load(atomic::Ordering::Acquire));
+        if owner != FrameOwner::Thread {
+            return false;
+        }
+        !self.is_on_current_thread_chain()
+    }
+
+    fn is_on_current_thread_chain(&self) -> bool {
+        let self_iframe = self.iframe() as *const InterpreterFrame;
+        let self_py_ptr = unsafe { Py::<Self>::from_payload_ptr(self) } as usize;
+        let mut cur = crate::vm::thread::get_current_frame();
+        while !cur.is_null() {
+            if core::ptr::eq(cur, self_iframe) {
+                return true;
+            }
+            let materialized = unsafe { (*cur).materialized.load(Relaxed) };
+            if materialized == self_py_ptr {
+                return true;
+            }
+            cur = unsafe { (*cur).previous.load(Relaxed) as *const InterpreterFrame };
+        }
+        false
+    }
+
+    /// Live source iframe if this object is still attached, otherwise this
+    /// object's own iframe. The pointer is only valid while the world is
+    /// stopped: `detach()` clears `source_iframe` before the source is freed.
+    #[cfg(feature = "threading")]
+    fn source_iframe_for_locals_snapshot(&self) -> *const InterpreterFrame {
+        if self.iframe().attached_tid() != 0 {
+            let src = self
+                .iframe()
+                .cold_opt()
+                .map_or(0, |c| c.source_iframe.load(Relaxed));
+            if src != 0 {
+                return src as *const InterpreterFrame;
+            }
+        }
+        self.iframe() as *const InterpreterFrame
+    }
+
+    /// Copy Python-visible fast locals (and extra locals) from the live
+    /// source iframe. The world must be stopped so the owner is parked.
+    #[cfg(feature = "threading")]
+    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+        let (items, extra) = with_stopped_world(vm, || {
+            let iframe = self.source_iframe_for_locals_snapshot();
+            // SAFETY: the world is stopped, so the owner is parked. A
+            // non-zero `source_iframe` is valid until `detach()`; otherwise
+            // this object's own iframe holds the slots.
+            let fastlocals = unsafe { (*iframe).localsplus.fastlocals() };
+            let code = self.iframe().code();
+            let mut items = Vec::new();
+            for i in 0..code.localspluskinds.len() {
+                if let Some(value) = visible_fastlocal(code, fastlocals, i) {
+                    items.push((i, value));
+                }
+            }
+            let extra = self
+                .iframe()
+                .cold_opt()
+                .and_then(|c| c.f_extra_locals.lock().clone());
+            (items, extra)
+        });
+        let dict = vm.ctx.new_dict();
+        let code = self.iframe().code();
+        for (i, value) in items {
+            let key: PyObjectRef = localsplus_name(code, i).to_owned().into();
+            dict.set_item(&*key, value, vm)?;
+        }
+        if let Some(extra) = extra {
+            dict.merge_object_if_missing(extra.into(), vm)?;
+        }
+        Ok(dict)
+    }
+
+    /// Locals of a frame still running on another thread: a dict of fast
+    /// locals copied with the world stopped, or the frame's namespace mapping.
+    #[cfg(feature = "threading")]
+    pub(crate) fn snapshot_other_thread_locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
+        if self
+            .iframe()
+            .code()
+            .flags
+            .contains(bytecode::CodeFlags::OPTIMIZED)
+            || self.has_hidden_local_slots()
+        {
+            self.snapshot_fastlocals_dict(vm)
+                .map(ArgMapping::from_dict_exact)
+        } else {
+            Ok(self.iframe().locals.clone_mapping(vm))
+        }
     }
 
     /// Reject locals access for a frame that is executing on another thread.
@@ -2143,42 +2323,20 @@ impl FrameObject {
     /// builtin, trace callbacks) is fine: the frame sits on the current
     /// thread's frame chain and is at a bytecode boundary.
     pub(crate) fn check_locals_access(&self, vm: &VirtualMachine) -> PyResult<()> {
-        // A frame object materialized from a running data stack frame is
-        // FrameObject-owned, so the owner test below cannot speak for it: the
-        // thread running that frame fills these slots when it returns.
-        let attached = self.iframe().attached_tid();
-        if attached != 0 && attached != current_thread_ident() {
-            return Err(vm.new_runtime_error(
+        if self.is_executing_on_other_thread() {
+            Err(vm.new_runtime_error(
                 "cannot access frame locals while the frame is executing in another thread",
-            ));
+            ))
+        } else {
+            Ok(())
         }
-        let owner = FrameOwner::from_i8(self.iframe().owner.load(atomic::Ordering::Acquire));
-        if owner != FrameOwner::Thread {
-            return Ok(());
-        }
-        let self_iframe = self.iframe() as *const InterpreterFrame;
-        // Get the Py<FrameObject> address from &FrameObject (payload).
-        // materialized stores a *const Py<FrameObject>.
-        let self_py_ptr = unsafe { Py::<Self>::from_payload_ptr(self) } as usize;
-        let mut cur = crate::vm::thread::get_current_frame();
-        while !cur.is_null() {
-            if core::ptr::eq(cur, self_iframe) {
-                return Ok(());
-            }
-            // Also match if this FrameObject is the materialized version
-            // of a stack-allocated frame in the chain.
-            let materialized = unsafe { (*cur).materialized.load(Relaxed) };
-            if materialized == self_py_ptr {
-                return Ok(());
-            }
-            cur = unsafe { (*cur).previous.load(Relaxed) as *const InterpreterFrame };
-        }
-        Err(vm.new_runtime_error(
-            "cannot access frame locals while the frame is executing in another thread",
-        ))
     }
 
     pub fn locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
+        #[cfg(feature = "threading")]
+        if self.is_executing_on_other_thread() {
+            return self.snapshot_other_thread_locals(vm);
+        }
         if self.uses_locals_proxy(vm)? {
             Ok(ArgMapping::from_dict_exact(
                 self.framelocalsproxy_snapshot(vm)?,
@@ -2198,27 +2356,10 @@ impl FrameObject {
     /// Read a fast-local slot's visible value, dereferencing cells. `None` if
     /// the slot is empty or its cell holds no value.
     fn framelocalsproxy_getval(&self, i: usize) -> Option<PyObjectRef> {
-        use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE};
         // SAFETY: callers first pass through `check_locals_access`, so the
         // frame is not executing on another thread.
         let fastlocals = unsafe { self.live_fastlocals() };
-        let obj = fastlocals.get(i)?.as_ref()?;
-        let kind = self
-            .iframe()
-            .code()
-            .localspluskinds
-            .get(i)
-            .copied()
-            .unwrap_or(0);
-        if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
-            if let Some(cell) = obj.downcast_ref::<PyCell>() {
-                cell.get()
-            } else {
-                Some(obj.clone())
-            }
-        } else {
-            Some(obj.clone())
-        }
+        visible_fastlocal(self.iframe().code(), fastlocals, i)
     }
 
     /// Write `value` into fast-local slot `i`, routing through the cell when
@@ -2496,7 +2637,7 @@ impl Py<FrameObject> {
                 },
             )
         };
-        let builtins_dict = if globals.class().is(vm.ctx.types.dict_type) {
+        let builtins_dict = if globals.as_object().class().is(vm.ctx.types.dict_type) {
             builtins
                 .downcast_ref_if_exact::<PyDict>(vm)
                 // SAFETY: downcast_ref_if_exact already verified exact type
@@ -2526,6 +2667,18 @@ impl Py<FrameObject> {
     // #[cfg_attr(feature = "flame-it", flame("FrameObject"))]
     pub fn run(&self, vm: &VirtualMachine) -> PyResult<ExecutionResult> {
         self.with_exec(vm, |mut exec| exec.run(vm))
+    }
+
+    /// Execute the eager generator preamble and suspend immediately after
+    /// RETURN_GENERATOR. The caller links this frame with `vm.with_generator_frame`.
+    /// The first resume supplies the value consumed by the following POP_TOP.
+    pub(crate) fn prepare_generator(&self, vm: &VirtualMachine) -> PyResult<()> {
+        self.with_exec(vm, |mut exec| match exec.run_until::<true>(vm)? {
+            None => Ok(()),
+            Some(_) => {
+                Err(vm.new_runtime_error("generator preamble did not reach RETURN_GENERATOR"))
+            }
+        })
     }
 
     /// Resume a suspended generator or coroutine body, pushing `value` as the
@@ -2568,45 +2721,14 @@ impl Py<FrameObject> {
         self.with_exec(vm, |mut exec| exec.gen_throw(vm, exc_type, exc_val, exc_tb))
     }
 
-    pub fn yield_from_target(&self) -> Option<PyObjectRef> {
-        // If the frame is currently executing (owned by thread), it has no
-        // yield-from target to report.
-        let owner = FrameOwner::from_i8(self.iframe().owner.load(atomic::Ordering::Acquire));
-        if owner == FrameOwner::Thread {
-            return None;
-        }
-        // SAFETY: FrameObject is not executing, so UnsafeCell access is safe.
-        let iframe = unsafe { self.iframe_mut() };
-        // SAFETY: established by `new` / `init_iframe_ptrs`.
-        let (code, globals, builtins, func_obj) = unsafe {
-            (
-                &*iframe.code,
-                &*iframe.globals,
-                &*iframe.builtins,
-                if iframe.func_obj.is_null() {
-                    None
-                } else {
-                    Some(&*iframe.func_obj)
-                },
-            )
-        };
-        let iframe_ptr = iframe as *const InterpreterFrame;
-        let exec = ExecutingFrame {
-            code,
-            localsplus: &mut iframe.localsplus,
-            locals: &iframe.locals,
-            globals,
-            builtins,
-            builtins_dict: None,
-            lasti: &iframe.lasti,
-            iframe: iframe_ptr,
-            func_obj,
-            prev_line: &iframe.prev_line,
-            monitoring_mask: 0,
-            flatten: Flatten::Nothing,
-            call_traced: false,
-        };
-        exec.yield_from_target().map(PyObject::to_owned)
+    /// Read the delegate without constructing a mutable executing-frame view.
+    ///
+    /// # Safety
+    /// Caller must hold the owning Coro's inspection claim and verify it is not
+    /// closed. This excludes execution and retirement while the stack is read.
+    pub(crate) unsafe fn yield_from_target(&self) -> Option<PyObjectRef> {
+        let iframe = self.iframe();
+        suspended_delegate(iframe.code(), &iframe.localsplus, self.lasti()).map(PyObject::to_owned)
     }
 
     pub fn is_internal_frame(&self) -> bool {
@@ -2628,11 +2750,30 @@ impl Py<FrameObject> {
     }
 }
 
+/// Run `f` with every other thread parked. Nested calls from a thread that
+/// already stopped the world do not stop it again.
+#[cfg(feature = "threading")]
+pub(crate) fn with_stopped_world<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
+    let stw = &vm.state.stop_the_world;
+    let started = if stw.stopped_by_current_thread() {
+        false
+    } else {
+        stw.stop_the_world(&vm.state);
+        true
+    };
+    let _guard = started.then(|| {
+        scopeguard::guard((), |_| {
+            vm.state.stop_the_world.start_the_world(&vm.state);
+        })
+    });
+    f()
+}
+
 /// Identity of the calling thread, or 0 where there is only one thread to be.
 /// 0 doubles as "no thread", which is what `attached_tid` wants for a build
 /// that cannot have a frame running anywhere else.
 #[inline]
-fn current_thread_ident() -> u64 {
+pub(crate) fn current_thread_ident() -> u64 {
     #[cfg(feature = "threading")]
     {
         crate::stdlib::_thread::get_ident()
@@ -2641,6 +2782,44 @@ fn current_thread_ident() -> u64 {
     {
         0
     }
+}
+
+/// Rebind a just-created frame object from the materializing thread onto the
+/// thread that is actually running the source iframe. An existing object that
+/// already belongs to the owner, or that has already detached, is left alone.
+#[cfg(feature = "threading")]
+fn adopt_for_owner(fo: &Py<FrameObject>, owner_tid: u64) {
+    if owner_tid == 0 {
+        return;
+    }
+    let cold = fo.iframe().cold();
+    let attached = cold.attached_tid.load(atomic::Ordering::Acquire);
+    if attached == current_thread_ident() && attached != owner_tid {
+        cold.attached_tid
+            .store(owner_tid, atomic::Ordering::Release);
+    }
+}
+
+/// Thread whose published chain currently contains `iframe`, or 0.
+///
+/// The world must be stopped so the chain cannot be popped during the walk.
+#[cfg(feature = "threading")]
+fn owner_tid_of_iframe(vm: &VirtualMachine, iframe: *const InterpreterFrame) -> u64 {
+    let registry = vm.state.thread_frames.lock();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "lookup by pointer, iteration order does not matter"
+    )]
+    for (&id, slot) in registry.iter() {
+        let mut cur = slot.top_iframe.load(atomic::Ordering::Relaxed) as *const InterpreterFrame;
+        while !cur.is_null() {
+            if core::ptr::eq(cur, iframe) {
+                return id;
+            }
+            cur = unsafe { (*cur).previous() };
+        }
+    }
+    0
 }
 
 /// Byte offset from the start of a datastack allocation to the LocalsPlus data,
@@ -2738,7 +2917,7 @@ fn exec_iframe<'a>(
             },
         )
     };
-    let builtins_dict = if globals.class().is(vm.ctx.types.dict_type) {
+    let builtins_dict = if globals.as_object().class().is(vm.ctx.types.dict_type) {
         builtins
             .downcast_ref_if_exact::<PyDict>(vm)
             .map(|d| unsafe { PyExact::ref_unchecked(d) })
@@ -2787,10 +2966,10 @@ pub(crate) fn gen_collapse_allowed(vm: &VirtualMachine) -> bool {
 /// delegating to, if the trampoline can resume it in this frame's place.
 ///
 /// Recognizes the shape documented on [`GenCont`] — `lasti` at the `RESUME`
-/// that follows the delegating `YIELD_VALUE`, with the delegate on top of the
-/// stack — and requires the `SEND` to have already specialized to `SendGen`,
-/// so that a `Send` still collecting specialization feedback keeps running
-/// normally. The frame is left untouched; `park_at_send` commits to it.
+/// that follows the delegating `YIELD_VALUE`, with the delegate below its
+/// index-or-NULL stack slot — and requires the `SEND` to have already
+/// specialized to `SendGen`, so that a `Send` still collecting feedback keeps
+/// running normally. The frame is left untouched; `park_at_send` commits to it.
 pub(crate) fn yield_from_delegate(
     iframe: &InterpreterFrame,
     vm: &VirtualMachine,
@@ -2823,10 +3002,11 @@ pub(crate) fn yield_from_delegate(
     {
         return None;
     }
-    let delegate = match iframe.localsplus.stack_last() {
-        Some(Some(top)) => top.as_object(),
-        _ => return None,
-    };
+    let stack = iframe.localsplus.stack_as_slice();
+    let delegate = stack
+        .get(stack.len().checked_sub(2)?)?
+        .as_ref()?
+        .as_object();
     // The same guards `SendGen` applies before resuming a generator itself.
     if delegate.downcast_ref_if_exact::<PyGenerator>(vm).is_none()
         && delegate.downcast_ref_if_exact::<PyCoroutine>(vm).is_none()
@@ -2930,7 +3110,7 @@ pub(crate) struct ExecutingFrame<'a> {
     code: &'a Py<PyCode>,
     localsplus: &'a mut LocalsPlus,
     locals: &'a FrameLocals,
-    globals: &'a Py<PyDict>,
+    globals: &'a PyAnyDict,
     builtins: &'a PyObject,
     /// Cached downcast of builtins to PyDict for fast LOAD_GLOBAL.
     /// Only set when both globals and builtins are exact dict types (not
@@ -3013,6 +3193,27 @@ fn localsplus_name(code: &Py<PyCode>, idx: usize) -> &'static PyStrInterned {
     code.localsplus_name(idx)
 }
 
+/// Visible value of fast-local slot `i`. `None` if the slot is empty or its
+/// cell holds no value.
+fn visible_fastlocal(
+    code: &Py<PyCode>,
+    fastlocals: &[Option<PyObjectRef>],
+    i: usize,
+) -> Option<PyObjectRef> {
+    use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE};
+    let obj = fastlocals.get(i)?.as_ref()?;
+    let kind = code.localspluskinds.get(i).copied().unwrap_or(0);
+    if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
+        if let Some(cell) = obj.downcast_ref::<PyCell>() {
+            cell.get()
+        } else {
+            Some(obj.clone())
+        }
+    } else {
+        Some(obj.clone())
+    }
+}
+
 /// Free a finished call frame's data stack storage.
 ///
 /// When the caller holds the only reference to the frame, the locals and
@@ -3071,7 +3272,8 @@ pub(crate) fn release_datastack_frame(frame: &Py<FrameObject>, vm: &VirtualMachi
     {
         let mut guard = frame.iframe().cold().retained_back.lock();
         if guard.is_none() {
-            let prev = frame.previous_iframe();
+            // SAFETY: this frame is returning into its still-active caller.
+            let prev = unsafe { first_complete_iframe(frame.previous_iframe()) };
             *guard = unsafe { owned_chain_frame(prev) };
         }
     }
@@ -3098,7 +3300,7 @@ pub(crate) fn release_datastack_frame(frame: &Py<FrameObject>, vm: &VirtualMachi
 }
 
 type BinaryOpExtendGuard = fn(&PyObject, &PyObject, &VirtualMachine) -> bool;
-type BinaryOpExtendAction = fn(&PyObject, &PyObject, &VirtualMachine) -> Option<PyObjectRef>;
+type BinaryOpExtendAction = fn(&PyObject, &PyObject, &VirtualMachine) -> Option<PyResult>;
 
 struct BinaryOpExtendSpecializationDescr {
     oparg: bytecode::BinaryOperator,
@@ -3159,10 +3361,10 @@ struct FusedBoolJump {
 macro_rules! bitwise_longs_action {
     ($name:ident, $op:tt) => {
         #[inline]
-        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyObjectRef> {
+        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
             let lhs_val = compact_int_from_obj(lhs, vm)?;
             let rhs_val = compact_int_from_obj(rhs, vm)?;
-            Some(vm.ctx.new_int(lhs_val $op rhs_val).into())
+            Some(Ok(vm.ctx.new_int(lhs_val $op rhs_val).into()))
         }
     };
 }
@@ -3184,10 +3386,10 @@ fn nonzero_float_compactlong_guard(lhs: &PyObject, rhs: &PyObject, vm: &VirtualM
 macro_rules! float_long_action {
     ($name:ident, $op:tt) => {
         #[inline]
-        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyObjectRef> {
+        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
             let lhs_val = exact_float_from_obj(lhs, vm)?;
             let rhs_val = compact_int_from_obj(rhs, vm)?;
-            Some(vm.ctx.new_float(lhs_val $op rhs_val as f64).into())
+            Some(Ok(vm.ctx.new_float(lhs_val $op rhs_val as f64).into()))
         }
     };
 }
@@ -3210,10 +3412,10 @@ fn nonzero_compactlong_float_guard(lhs: &PyObject, rhs: &PyObject, vm: &VirtualM
 macro_rules! long_float_action {
     ($name:ident, $op:tt) => {
         #[inline]
-        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyObjectRef> {
+        fn $name(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
             let lhs_val = compact_int_from_obj(lhs, vm)?;
             let rhs_val = exact_float_from_obj(rhs, vm)?;
-            Some(vm.ctx.new_float(lhs_val as f64 $op rhs_val).into())
+            Some(Ok(vm.ctx.new_float(lhs_val as f64 $op rhs_val).into()))
         }
     };
 }
@@ -3222,7 +3424,108 @@ long_float_action!(compactlong_float_subtract, -);
 long_float_action!(compactlong_float_multiply, *);
 long_float_action!(compactlong_float_true_div, /);
 
+fn sequence_int_guard(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> bool {
+    (lhs.downcast_ref_if_exact::<PyStr>(vm).is_some()
+        || lhs.downcast_ref_if_exact::<PyBytes>(vm).is_some()
+        || lhs.downcast_ref_if_exact::<PyTuple>(vm).is_some())
+        && rhs.downcast_ref_if_exact::<PyInt>(vm).is_some()
+}
+
+fn int_sequence_guard(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> bool {
+    sequence_int_guard(rhs, lhs, vm)
+}
+
+fn exact_sequence_int_guard<T: PyPayload>(
+    lhs: &PyObject,
+    rhs: &PyObject,
+    vm: &VirtualMachine,
+) -> bool {
+    lhs.downcast_ref_if_exact::<T>(vm).is_some() && rhs.downcast_ref_if_exact::<PyInt>(vm).is_some()
+}
+
+fn exact_int_sequence_guard<T: PyPayload>(
+    lhs: &PyObject,
+    rhs: &PyObject,
+    vm: &VirtualMachine,
+) -> bool {
+    exact_sequence_int_guard::<T>(rhs, lhs, vm)
+}
+
+fn sequence_int_multiply(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
+    let count = rhs.downcast_ref_if_exact::<PyInt>(vm)?;
+    // CPython 3.15's specialized repetition uses PyLong_AsSsize_t, unlike
+    // the generic sequence dispatch's PyNumber_AsSsize_t conversion.
+    Some(match count.as_bigint().to_isize() {
+        Some(count) => lhs.sequence_unchecked().repeat(count, vm),
+        None => Err(vm.new_overflow_error("Python int too large to convert to C ssize_t")),
+    })
+}
+
+fn int_sequence_multiply(lhs: &PyObject, rhs: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
+    sequence_int_multiply(rhs, lhs, vm)
+}
+
 static BINARY_OP_EXTEND_DESCRIPTORS: &[BinaryOpExtendSpecializationDescr] = &[
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_sequence_int_guard::<PyStr>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_int_sequence_guard::<PyStr>,
+        action: int_sequence_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_sequence_int_guard::<PyStr>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_int_sequence_guard::<PyStr>,
+        action: int_sequence_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_sequence_int_guard::<PyBytes>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_int_sequence_guard::<PyBytes>,
+        action: int_sequence_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_sequence_int_guard::<PyBytes>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_int_sequence_guard::<PyBytes>,
+        action: int_sequence_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_sequence_int_guard::<PyTuple>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::Multiply,
+        guard: exact_int_sequence_guard::<PyTuple>,
+        action: int_sequence_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_sequence_int_guard::<PyTuple>,
+        action: sequence_int_multiply,
+    },
+    BinaryOpExtendSpecializationDescr {
+        oparg: bytecode::BinaryOperator::InplaceMultiply,
+        guard: exact_int_sequence_guard::<PyTuple>,
+        action: int_sequence_multiply,
+    },
     // long-long arithmetic
     BinaryOpExtendSpecializationDescr {
         oparg: bytecode::BinaryOperator::Or,
@@ -3338,7 +3641,11 @@ impl ExecutingFrame<'_> {
     /// (COPY_FREE_VARS / RETURN_GENERATOR that precede it are not a 'call',
     /// and later RESUMEs in a SEND loop are not a new call either).
     fn trace_call_from_resume(&mut self, vm: &VirtualMachine, resume_type: u32) -> PyResult<()> {
-        if self.call_traced {
+        // RESUME_AT_GEN_EXPR_START runs before the frame is complete. The
+        // first traceable instruction is the ordinary RESUME after creation.
+        if resume_type & ResumeContext::LOCATION_MASK == ResumeLocation::AtGenExprStart.as_u32()
+            || self.call_traced
+        {
             return Ok(());
         }
         self.call_traced = true;
@@ -3458,6 +3765,16 @@ impl ExecutingFrame<'_> {
         }
     }
 
+    /// Resume at a target selected by a LINE callback, without tracing the
+    /// target line again. CPython redispatches with frame->instr_ptr already
+    /// pointing there, so the target is also instrumentation's previous line.
+    #[cold]
+    fn apply_line_event_jump(&mut self, vm: &VirtualMachine) {
+        self.apply_pending_lineno_jump(vm);
+        let line = self.code.addr2line(self.lasti() as i32 * 2);
+        self.prev_line.set(line.max(0) as u32);
+    }
+
     /// `_YIELD_VALUE_EVENT`: fire PY_YIELD while the value is still on the
     /// stack. If the tracer assigned `f_lineno`, continue at the new lasti
     /// instead of suspending.
@@ -3524,7 +3841,22 @@ impl ExecutingFrame<'_> {
     /// Matches `_PyEval_MonitorRaise` → `PY_MONITORING_EVENT_RAISE` →
     /// `sys_trace_exception_func` in legacy_tracing.c.
     fn fire_exception_trace(&self, exc: &Py<PyBaseException>, vm: &VirtualMachine) -> PyResult<()> {
-        if vm.use_tracing.get() && self.trace_is_set(vm) {
+        if !vm.use_tracing.get() {
+            return Ok(());
+        }
+        let trace_is_set = if self.iframe().is_incomplete() {
+            // Legacy tracing resolves PyEval_GetFrame to the first complete
+            // caller while sys.monitoring continues to use this code object.
+            current_complete_frame_for_trace(vm).is_some_and(|frame| {
+                frame
+                    .iframe()
+                    .cold_opt()
+                    .is_some_and(|cold| cold.trace.lock().is_some())
+            })
+        } else {
+            self.trace_is_set(vm)
+        };
+        if trace_is_set {
             let exc_type: PyObjectRef = exc.class().to_owned().into();
             let exc_value: PyObjectRef = exc.to_owned().into();
             let exc_tb: PyObjectRef = exc
@@ -3537,6 +3869,14 @@ impl ExecutingFrame<'_> {
     }
 
     fn run(&mut self, vm: &VirtualMachine) -> PyResult<ExecutionResult> {
+        self.run_until::<false>(vm)
+            .map(|result| result.expect("ordinary execution cannot stop at a generator preamble"))
+    }
+
+    fn run_until<const PREPARE_GENERATOR: bool>(
+        &mut self,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<ExecutionResult>> {
         flame_guard!(format!(
             "FrameObject::run({obj_name})",
             obj_name = self.code.obj_name
@@ -3579,7 +3919,7 @@ impl ExecutingFrame<'_> {
             // principle toggle it, because we refresh `tracing` below right
             // after that call returns (that cold path is only taken when
             // tracing was already on, so it costs nothing on the hot path).
-            let mut tracing = vm.use_tracing.get();
+            let mut tracing = !PREPARE_GENERATOR && vm.use_tracing.get();
 
             // Fire 'line' trace event when line number changes.
             // Only fire if this frame has a per-frame trace function set
@@ -3593,7 +3933,9 @@ impl ExecutingFrame<'_> {
                 && self.trace_lines_is_set()
                 && !matches!(
                     self.code.instructions.read_op(idx),
-                    Instruction::Resume { .. } | Instruction::InstrumentedResume
+                    Instruction::Resume { .. }
+                        | Instruction::ResumeCheck
+                        | Instruction::InstrumentedResume
                 )
             {
                 let line = self.code.addr2line(idx as i32 * 2);
@@ -3624,7 +3966,7 @@ impl ExecutingFrame<'_> {
                                     idx = lasti_cell.load(Relaxed) as usize;
                                     continue;
                                 }
-                                Ok(Some(value)) => break Ok(value),
+                                Ok(Some(value)) => break Ok(Some(value)),
                                 Err(e) => break Err(e),
                             }
                         }
@@ -3632,18 +3974,13 @@ impl ExecutingFrame<'_> {
                     // The trace callback may have toggled tracing (e.g. via
                     // sys.settrace(None)); refresh before the opcode-trace check
                     // below reuses this flag.
-                    tracing = vm.use_tracing.get();
+                    tracing = !PREPARE_GENERATOR && vm.use_tracing.get();
                     // Trace callback may have changed lasti via set_f_lineno.
                     // Re-read and restart the loop from the new position.
                     if lasti_cell.load(Relaxed) != (idx as u32 + 1) {
                         // set_f_lineno defers stack unwinding because we hold
                         // the state mutex.  Perform it now.
-                        let pops = self.pending_stack_pops();
-                        if pops > 0 {
-                            let from_stack = self.pending_unwind_from_stack();
-                            self.unwind_stack_for_lineno(pops as usize, from_stack, vm);
-                            self.set_pending_stack_pops(0);
-                        }
+                        self.apply_line_event_jump(vm);
                         arg_state.reset();
                         idx = lasti_cell.load(Relaxed) as usize;
                         continue;
@@ -3679,7 +4016,10 @@ impl ExecutingFrame<'_> {
                     && self.trace_opcodes_is_set()
                     && !matches!(
                         op.into(),
-                        Opcode::Resume | Opcode::InstrumentedResume | Opcode::ExtendedArg
+                        Opcode::Resume
+                            | Opcode::ResumeCheck
+                            | Opcode::InstrumentedResume
+                            | Opcode::ExtendedArg
                     )
                 {
                     vm.trace_event(crate::protocol::TraceEvent::Opcode, None)?;
@@ -3699,19 +4039,26 @@ impl ExecutingFrame<'_> {
                 // the allocation that tripped the threshold.
                 #[cfg(feature = "threading")]
                 vm.run_scheduled_gc();
-                Ok(())
+                vm.raise_async_exception()
             }
             if vm.eval_breaker_tripped()
-                && let Err(exception) = eval_breaker_work(vm)
+                && let Err(exception) = {
+                    let result = eval_breaker_work(vm);
+                    // Signal handlers and scheduled GC callbacks may change
+                    // profiling before this instruction is dispatched.
+                    tracing = !PREPARE_GENERATOR && vm.use_tracing.get();
+                    result
+                }
             {
                 #[cold]
                 fn handle_signal_exception(
                     frame: &mut ExecutingFrame<'_>,
                     exception: PyBaseExceptionRef,
                     idx: usize,
+                    complete_frame: bool,
                     vm: &VirtualMachine,
                 ) -> FrameResult {
-                    if let Some((loc, _end_loc)) = frame.code.locations.get(idx) {
+                    if complete_frame && let Some((loc, _end_loc)) = frame.code.locations.get(idx) {
                         let next = exception.traceback();
                         let new_traceback = PyTraceback::new(
                             next,
@@ -3730,10 +4077,10 @@ impl ExecutingFrame<'_> {
                         },
                     )
                 }
-                match handle_signal_exception(self, exception, idx, vm) {
+                match handle_signal_exception(self, exception, idx, !PREPARE_GENERATOR, vm) {
                     Ok(None) => {}
                     Ok(Some(value)) => {
-                        break Ok(value);
+                        break Ok(Some(value));
                     }
                     Err(exception) => {
                         break Err(exception);
@@ -3757,7 +4104,31 @@ impl ExecutingFrame<'_> {
                 crate::opcode_histogram::record(prev_op, op_byte);
                 prev_op = op_byte;
             }
-            let result = self.execute_instruction(op, arg, &mut do_extend_arg, vm);
+            if PREPARE_GENERATOR && matches!(op, Instruction::ReturnGenerator) {
+                // The generator takes over the frame with its instruction
+                // pointer advanced to POP_TOP. The iterator pair a generator
+                // expression pushed must outlive this execution borrow.
+                self.localsplus.promote_stack();
+                break Ok(None);
+            }
+            // Native-call specializations bypass PyCallable's legacy profile
+            // events. Use the generic call only while tracing, without rewriting
+            // shared bytecode or touching the specialization's inline caches.
+            let result = if tracing
+                && matches!(
+                    op,
+                    Instruction::CallListAppend
+                        | Instruction::CallLen
+                        | Instruction::CallIsinstance
+                        | Instruction::CallMethodDescriptorNoargs
+                        | Instruction::CallMethodDescriptorO
+                        | Instruction::CallMethodDescriptorFast
+                        | Instruction::CallMethodDescriptorFastWithKeywords
+                ) {
+                self.execute_call_vectorcall(arg.into(), vm)
+            } else {
+                self.execute_instruction(op, arg, &mut do_extend_arg, vm)
+            };
             // Skip inline cache entries if instruction fell through (no jump).
             // `cache_entries()` is a table lookup, so it is done here rather
             // than before dispatch: computing it up front kept the count live
@@ -3772,70 +4143,64 @@ impl ExecutingFrame<'_> {
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => {
-                    break Ok(value);
+                    break Ok(Some(value));
                 }
                 // Instruction raised an exception
                 Err(exception) => {
                     #[cold]
-                    fn handle_exception(
-                        frame: &mut ExecutingFrame<'_>,
-                        exception: PyBaseExceptionRef,
+                    fn prepare_exception(
+                        frame: &ExecutingFrame<'_>,
+                        exception: &Py<PyBaseException>,
                         idx: usize,
-                        is_reraise: bool,
                         is_new_raise: bool,
+                        complete_frame: bool,
                         vm: &VirtualMachine,
-                    ) -> FrameResult {
-                        // 1. Extract traceback from exception's '__traceback__' attr.
-                        // 2. Add new entry with current execution position (filename, lineno, code_object) to traceback.
-                        // 3. First, try to find handler in exception table
+                    ) {
+                        // Check if the exception already has traceback entries before
+                        // we add ours. If it does, it was propagated from a callee
+                        // function and we should not re-contextualize it.
+                        let had_prior_traceback = exception.traceback().is_some();
 
-                        // RERAISE instructions should not add traceback entries - they're just
-                        // re-raising an already-processed exception
-                        if !is_reraise {
-                            // Check if the exception already has traceback entries before
-                            // we add ours. If it does, it was propagated from a callee
-                            // function and we should not re-contextualize it.
-                            let had_prior_traceback = exception.traceback().is_some();
+                        // PyTraceBack_Here always adds a new entry without
+                        // checking for duplicates. Each time an exception passes through
+                        // a frame (e.g., in a loop with repeated raise statements),
+                        // a new traceback entry is added.
+                        if complete_frame
+                            && let Some((loc, _end_loc)) = frame.code.locations.get(idx)
+                        {
+                            let next = exception.traceback();
 
-                            // PyTraceBack_Here always adds a new entry without
-                            // checking for duplicates. Each time an exception passes through
-                            // a frame (e.g., in a loop with repeated raise statements),
-                            // a new traceback entry is added.
-                            if let Some((loc, _end_loc)) = frame.code.locations.get(idx) {
-                                let next = exception.traceback();
-
-                                let new_traceback = PyTraceback::new(
-                                    next,
-                                    frame.frame_object(vm),
-                                    idx as i32 * 2,
-                                    loc.line,
-                                );
-                                vm_trace!(
-                                    "Adding to traceback: {:?} {:?}",
-                                    new_traceback,
-                                    loc.line
-                                );
-                                exception.set_traceback(Some(new_traceback.into_ref(&vm.ctx)));
-                            }
-
-                            // _PyErr_SetObject sets __context__ only when the exception
-                            // is first raised. When an exception propagates through frames,
-                            // __context__ must not be overwritten. We contextualize when:
-                            // - It's an explicit raise (raise/raise from)
-                            // - The exception had no prior traceback (originated here)
-                            if is_new_raise || !had_prior_traceback {
-                                vm.contextualize_exception(&exception);
-                            }
+                            let new_traceback = PyTraceback::new(
+                                next,
+                                frame.frame_object(vm),
+                                idx as i32 * 2,
+                                loc.line,
+                            );
+                            vm_trace!("Adding to traceback: {:?} {:?}", new_traceback, loc.line);
+                            exception.set_traceback(Some(new_traceback.into_ref(&vm.ctx)));
                         }
 
-                        // Use exception table for zero-cost exception handling
-                        frame.unwind_blocks(
-                            vm,
-                            UnwindReason::Raising {
-                                exception,
-                                offset: idx as u32,
-                            },
-                        )
+                        // _PyErr_SetObject sets __context__ only when the exception
+                        // is first raised. When an exception propagates through frames,
+                        // __context__ must not be overwritten. We contextualize when:
+                        // - It's an explicit raise (raise/raise from)
+                        // - The exception had no prior traceback (originated here)
+                        if is_new_raise || !had_prior_traceback {
+                            vm.contextualize_exception(exception);
+                        }
+                    }
+
+                    #[cold]
+                    fn contextualize_observer_error(
+                        exception: PyBaseExceptionRef,
+                        vm: &VirtualMachine,
+                    ) -> PyBaseExceptionRef {
+                        // A callback can fail while binding its arguments, before
+                        // any Python frame has established the exception chain.
+                        if exception.traceback().is_none() && exception.__context__().is_none() {
+                            vm.contextualize_exception(&exception);
+                        }
+                        exception
                     }
 
                     // Check if this is a RERAISE instruction
@@ -3865,6 +4230,19 @@ impl ExecutingFrame<'_> {
                             )
                     );
 
+                    // CPython's error path attaches the original traceback before
+                    // notifying monitoring tools, then unwinds the resulting exception.
+                    if !is_reraise {
+                        prepare_exception(
+                            self,
+                            &exception,
+                            idx,
+                            is_new_raise,
+                            !PREPARE_GENERATOR && !self.iframe().is_incomplete(),
+                            vm,
+                        );
+                    }
+
                     // Fire RAISE or RERAISE monitoring event.
                     // If the callback raises, replace the original exception.
                     let exception = {
@@ -3885,26 +4263,43 @@ impl ExecutingFrame<'_> {
                             let exc_obj: PyObjectRef = exception.clone().into();
                             match monitoring::fire_raise(vm, self.code, offset, &exc_obj) {
                                 Ok(()) => exception,
-                                Err(monitor_exc) => monitor_exc,
+                                Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
                             }
                         } else {
                             exception
                         }
                     };
 
-                    // Fire 'exception' trace event for sys.settrace.
-                    // Only for new raises, not re-raises (matching the
-                    // `error` label that calls _PyEval_MonitorRaise).
-                    if !is_reraise {
-                        self.fire_exception_trace(&exception, vm)?;
-                    }
+                    // Like monitoring, a failing trace callback replaces the
+                    // original exception without appending this frame a second time.
+                    let exception = if !is_reraise {
+                        match self.fire_exception_trace(&exception, vm) {
+                            Ok(()) => exception,
+                            Err(trace_exc) => contextualize_observer_error(trace_exc, vm),
+                        }
+                    } else {
+                        exception
+                    };
 
-                    match handle_exception(self, exception, idx, is_reraise, is_new_raise, vm) {
+                    // Keep instruction unwinding out of the dispatch loop, as
+                    // before traceback preparation moved ahead of callbacks.
+                    #[cold]
+                    #[inline(never)]
+                    fn unwind_instruction_exception(
+                        frame: &mut ExecutingFrame<'_>,
+                        exception: PyBaseExceptionRef,
+                        offset: u32,
+                        vm: &VirtualMachine,
+                    ) -> FrameResult {
+                        frame.unwind_blocks(vm, UnwindReason::Raising { exception, offset })
+                    }
+                    match unwind_instruction_exception(self, exception, idx as u32, vm) {
                         // The handler unwound to a new position, so the next
                         // index is whatever it left in the frame.
                         Ok(None) => next_idx = lasti_cell.load(Relaxed),
-                        Ok(Some(result)) => break Ok(result),
+                        Ok(Some(result)) => break Ok(Some(result)),
                         Err(exception) => {
+                            monitoring::reset_reraise_pending();
                             // Fire PY_UNWIND: exception escapes this frame
                             let exception = if vm.state.monitoring_events.load()
                                 & MonitoringEvent::PyUnwind.mask()
@@ -3933,43 +4328,7 @@ impl ExecutingFrame<'_> {
     }
 
     fn yield_from_target(&self) -> Option<&PyObject> {
-        // checks gi_frame_state == FRAME_SUSPENDED_YIELD_FROM
-        // which is set when YIELD_VALUE with oparg >= 1 is executed.
-        // In RustPython, we check:
-        // 1. lasti points to RESUME (after YIELD_VALUE)
-        // 2. The previous instruction was YIELD_VALUE with arg >= 1
-        // 3. Stack top is the delegate (receiver)
-        //
-        // First check if stack is empty - if so, we can't be in yield-from
-        if self.localsplus.stack_is_empty() {
-            return None;
-        }
-        let lasti = self.lasti() as usize;
-        if let Some(unit) = self.code.instructions.get(lasti) {
-            match &unit.op {
-                Instruction::Send { .. } => return Some(self.top_value()),
-                Instruction::Resume { .. } | Instruction::InstrumentedResume => {
-                    // Check if previous instruction was YIELD_VALUE with arg >= 1
-                    // This indicates yield-from/await context
-                    if lasti > 0
-                        && let Some(prev_unit) = self.code.instructions.get(lasti - 1)
-                        && matches!(
-                            &prev_unit.op.into(),
-                            Opcode::YieldValue | Opcode::InstrumentedYieldValue
-                        )
-                    {
-                        // YIELD_VALUE arg: 0 = direct yield, >= 1 = yield-from/await
-                        // OpArgByte.0 is the raw byte value
-                        if u8::from(prev_unit.arg) >= 1 {
-                            // In yield-from/await context, delegate is on top of stack
-                            return Some(self.top_value());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        suspended_delegate(self.code, self.localsplus, self.lasti())
     }
 
     /// Handle throw() on a generator/coroutine.
@@ -4141,7 +4500,9 @@ impl ExecutingFrame<'_> {
         let exception = {
             let mon_events = vm.state.monitoring_events.load();
             let exception = if mon_events & MonitoringEvent::PyThrow.mask() != 0 {
-                let offset = idx as u32 * 2;
+                // CPython reports the continuation instruction, not the
+                // preceding YIELD_VALUE used for the traceback and RAISE.
+                let offset = self.lasti() * 2;
                 let exc_obj: PyObjectRef = exception.clone().into();
                 match monitoring::fire_py_throw(vm, self.code, offset, &exc_obj) {
                     Ok(()) => exception,
@@ -4186,6 +4547,7 @@ impl ExecutingFrame<'_> {
             }
             Ok(Some(result)) => Ok(result),
             Err(exception) => {
+                monitoring::reset_reraise_pending();
                 // Fire PY_UNWIND: exception escapes the generator frame.
                 let exception =
                     if vm.state.monitoring_events.load() & MonitoringEvent::PyUnwind.mask() != 0 {
@@ -4215,15 +4577,14 @@ impl ExecutingFrame<'_> {
             .get(localsplus_idx)
             .copied()
             .unwrap_or(0);
+        let name = self.localsplus_name(localsplus_idx);
         if kind & CO_FAST_FREE != 0 {
-            let name = self.localsplus_name(localsplus_idx);
             vm.new_name_error(
                 format!("cannot access free variable '{name}' where it is not associated with a value in enclosing scope"),
                 name.to_owned(),
             )
         } else {
             // Both merged cells (LOCAL|CELL) and non-merged cells get unbound local error
-            let name = self.localsplus_name(localsplus_idx);
             vm.new_unbound_local_error(format!(
                 "local variable '{name}' referenced before assignment"
             ))
@@ -4400,9 +4761,12 @@ impl ExecutingFrame<'_> {
                     vm.ctx.empty_str.to_owned()
                 };
 
-                let expression = self.pop_value().downcast::<PyStr>().map_err(|_| {
-                    vm.new_type_error("BUILD_INTERPOLATION expected str for expression")
-                })?;
+                let expression = self.pop_value();
+                if !vm.is_none(&expression) && expression.downcast_ref::<PyStr>().is_none() {
+                    return Err(vm.new_type_error(
+                        "BUILD_INTERPOLATION expected str or None for expression",
+                    ));
+                }
                 let value = self.pop_value();
 
                 // conversion: 0=None, 1=Str, 2=Repr, 3=Ascii
@@ -4433,8 +4797,7 @@ impl ExecutingFrame<'_> {
             }
             Instruction::CallFunctionEx => {
                 // Stack: [callable, self_or_null, args_tuple, kwargs_or_null]
-                let args = self.collect_ex_args(vm)?;
-                self.execute_call(args, vm)
+                self.execute_call_ex::<false>(vm)
             }
             Instruction::CallIntrinsic1 { func } => {
                 let value = self.pop_value();
@@ -4452,6 +4815,8 @@ impl ExecutingFrame<'_> {
             Instruction::CheckEgMatch => {
                 let match_type = self.pop_value();
                 let exc_value = self.pop_value();
+                let naked = !vm.is_none(&exc_value)
+                    && !exc_value.fast_isinstance(vm.ctx.exceptions.base_exception_group);
                 let (rest, matched) =
                     crate::exceptions::exception_group_match(&exc_value, &match_type, vm)?;
 
@@ -4460,6 +4825,21 @@ impl ExecutingFrame<'_> {
                 if !vm.is_none(&matched)
                     && let Some(exc) = matched.downcast_ref::<PyBaseException>()
                 {
+                    if naked {
+                        // CPython gives a newly wrapped exception its own
+                        // traceback at the except* handler, not the child's
+                        // original traceback.
+                        let idx = self.lasti().saturating_sub(1) as usize;
+                        if let Some((loc, _)) = self.code.locations.get(idx) {
+                            let tb = PyTraceback::new(
+                                None,
+                                self.frame_object(vm),
+                                idx as i32 * 2,
+                                loc.line,
+                            );
+                            exc.set_traceback(Some(tb.into_ref(&vm.ctx)));
+                        }
+                    }
                     vm.set_exception(Some(exc.to_owned()));
                 }
 
@@ -4537,7 +4917,7 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::DeleteGlobal { namei: idx } => {
-                let name = self.code.names[idx.get(arg) as usize];
+                let name = self.code.names[idx.get(arg)];
                 match self.globals.del_item(name, vm) {
                     Ok(()) => {}
                     Err(e) if e.fast_isinstance(vm.ctx.exceptions.key_error) => {
@@ -4548,16 +4928,11 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::DeleteName { namei: idx } => {
-                let name = self.code.names[idx.get(arg) as usize];
-                let res = self.locals.mapping(vm).ass_subscript(name, None, vm);
-
-                match res {
-                    Ok(()) => {}
-                    Err(e) if e.fast_isinstance(vm.ctx.exceptions.key_error) => {
-                        return Err(name_error(name, vm));
-                    }
-                    Err(e) => return Err(e),
-                }
+                let name = self.code.names[idx.get(arg)];
+                self.locals
+                    .mapping(vm)
+                    .ass_subscript(name, None, vm)
+                    .map_err(|_| name_error(name, vm))?;
                 Ok(None)
             }
             Instruction::DeleteSubscr => self.execute_delete_subscript(vm),
@@ -4610,65 +4985,71 @@ impl ExecutingFrame<'_> {
 
                 let dict: &Py<PyDict> = unsafe { dict_ref.downcast_unchecked_ref() };
 
-                // Get callable for error messages
-                // Stack: [callable, self_or_null, args_tuple, kwargs_dict]
-                let callable = self.nth_value(idx + 2);
-                let func_str = Self::object_function_str(callable, vm);
-
-                // Fast path: source is an exact dict (not a subclass, which may
-                // override `keys`/`__getitem__`). Iterate its entries natively
-                // instead of going through the mapping protocol, mirroring
-                // CPython's `PyDict_Merge` fast path for `PyDict_Check(other)`.
-                let source = if source.class().is(vm.ctx.types.dict_type) {
-                    let src_dict = source
-                        .downcast_ref::<PyDict>()
-                        .expect("exact dict must have a PyDict payload");
-                    // Snapshot under a single read lock so a mutation of `source`
-                    // triggered by `dict.set_item` (e.g. via a target subclass, or
-                    // aliasing) can't be observed mid-iteration.
-                    for (key, value) in src_dict.items_vec() {
-                        if dict.contains_key(&*key, vm) {
-                            let key_str = key.str(vm)?;
-                            return Err(vm.new_type_error(format!(
-                                "{} got multiple values for keyword argument '{}'",
-                                func_str,
-                                key_str.as_wtf8()
-                            )));
+                let merge_result = (|| -> PyResult<Option<PyObjectRef>> {
+                    // Fast path: source is an exact dict (not a subclass, which may
+                    // override `keys`/`__getitem__`). Iterate its entries natively
+                    // instead of going through the mapping protocol, mirroring
+                    // CPython's `PyDict_Merge` fast path for `PyDict_Check(other)`.
+                    if source.class().is(vm.ctx.types.dict_type) {
+                        let src_dict = source
+                            .downcast_ref::<PyDict>()
+                            .expect("exact dict must have a PyDict payload");
+                        // Preserve stored hashes: copying an exact dict must not call
+                        // a key's __hash__ before the callable receives its arguments.
+                        // Snapshot under one lock before any equality callbacks run.
+                        for (key, value, hash) in src_dict.items_with_hashes_vec() {
+                            if dict.contains_known_hash(&key, hash, vm)? {
+                                return Ok(Some(key));
+                            }
+                            dict.set_item_known_hash(&key, hash, value, vm)?;
                         }
+                        return Ok(None);
+                    }
+
+                    // Merge keys, checking for duplicates.
+                    let keys = source.mapping_unchecked().keys(vm)?;
+                    let keys_iter = PyIter::try_from_object(vm, keys)?;
+                    while let PyIterReturn::Return(key) = keys_iter.next(vm)? {
+                        let hash = PyDict::hash_or_unhashable(&*key, vm)?;
+                        if dict.entries.contains(vm, &*key, hash)? {
+                            return Ok(Some(key));
+                        }
+                        let value = source.get_item(&*key, vm)?;
                         dict.set_item(&*key, value, vm)?;
                     }
-                    return Ok(None);
-                } else {
-                    source
-                };
+                    Ok(None)
+                })();
 
-                // Check if source is a mapping
-                if vm
-                    .get_method(source.clone(), vm.ctx.intern_str("keys"))
-                    .is_none()
-                {
-                    return Err(vm.new_type_error(format!(
-                        "{} argument after ** must be a mapping, not {}",
-                        func_str,
-                        source.class().name()
-                    )));
-                }
-
-                // Merge keys, checking for duplicates
-                let keys_iter = vm.call_method(&source, "keys", ())?;
-                for key in keys_iter.try_to_value::<Vec<PyObjectRef>>(vm)? {
-                    if dict.contains_key(&*key, vm) {
+                match merge_result {
+                    Ok(Some(key)) => {
+                        // Stack: [callable, self_or_null, args_tuple, kwargs_dict]
+                        let callable = self.nth_value(idx + 2);
+                        let func_str = Self::object_function_str(callable, vm);
                         let key_str = key.str(vm)?;
-                        return Err(vm.new_type_error(format!(
+                        Err(vm.new_type_error(format!(
                             "{} got multiple values for keyword argument '{}'",
                             func_str,
                             key_str.as_wtf8()
-                        )));
+                        )))
                     }
-                    let value = vm.call_method(&source, "__getitem__", (key.clone(),))?;
-                    dict.set_item(&*key, value, vm)?;
+                    Ok(None) => Ok(None),
+                    Err(error) if error.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
+                        // Only missing keys make this a non-mapping. Preserve callback
+                        // errors, chaining a failed recheck as _PyEval_FormatKwargsError does.
+                        match vm.get_attribute_opt(&source, identifier!(vm, keys)) {
+                            Ok(None) => Err(vm.new_type_error(wtf8_concat!(
+                                "Value after ** must be a mapping, not ",
+                                source.class().fully_qualified_name(vm)?
+                            ))),
+                            Ok(Some(_)) => Err(error),
+                            Err(lookup_error) => {
+                                lookup_error.set_context(Some(error));
+                                Err(lookup_error)
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(None)
             }
             Instruction::EndAsyncFor => {
                 // Pops (awaitable, exc) from stack.
@@ -4702,10 +5083,12 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::FormatSimple => {
-                let value = self.pop_value();
-                let formatted = vm.format(&value, vm.ctx.new_str(""))?;
-                self.push_value(formatted.into());
-
+                // An exact str is already the result; its stack reference stays in place.
+                if !self.top_value().class().is(vm.ctx.types.str_type) {
+                    let value = self.pop_value();
+                    let formatted = vm.format(&value, vm.ctx.new_str(""))?;
+                    self.push_value(formatted.into());
+                }
                 Ok(None)
             }
             Instruction::FormatWithSpec => {
@@ -4806,11 +5189,7 @@ impl ExecutingFrame<'_> {
 
                 // Check if coroutine is already being awaited
                 if let Some(coro) = iter.downcast_ref::<PyCoroutine>()
-                    && coro
-                        .as_coro()
-                        .frame_opt()
-                        .and_then(|f| f.yield_from_target())
-                        .is_some()
+                    && coro.as_coro().yield_from_target().is_some()
                 {
                     return Err(vm.new_runtime_error("coroutine is being awaited already"));
                 }
@@ -4818,36 +5197,23 @@ impl ExecutingFrame<'_> {
                 self.push_value(iter);
                 Ok(None)
             }
-            Instruction::GetIter => {
-                let iterated_obj = self.pop_value();
-                let iter_obj = PyIter::try_from_object(vm, iterated_obj)?;
-                self.push_value(iter_obj.into());
-                Ok(None)
-            }
-            Instruction::GetYieldFromIter => {
-                // GET_YIELD_FROM_ITER: prepare iterator for yield from
-                // If iterable is a coroutine, ensure we're in a coroutine context
-                // If iterable is a generator, use it directly
-                // Otherwise, call iter() on it
+            Instruction::GetIter { mode } => {
+                // _PyEval_GetIter
                 let iterable = self.pop_value();
-                let iter = if iterable.class().is(vm.ctx.types.coroutine_type) {
-                    // Coroutine requires CO_COROUTINE or CO_ITERABLE_COROUTINE flag
-                    if !self.code.flags.intersects(
-                        bytecode::CodeFlags::COROUTINE | bytecode::CodeFlags::ITERABLE_COROUTINE,
-                    ) {
+                let yield_from = mode.get(arg);
+                debug_assert_ne!(yield_from, bytecode::oparg::GET_ITER_YIELD_FROM);
+                let iter = if yield_from != 0 && iterable.class().is(vm.ctx.types.coroutine_type) {
+                    if yield_from == bytecode::oparg::GET_ITER_YIELD_FROM_CORO_CHECK {
                         return Err(vm.new_type_error(
                             "cannot 'yield from' a coroutine object in a non-coroutine generator",
                         ));
                     }
                     iterable
-                } else if iterable.class().is(vm.ctx.types.generator_type) {
-                    // Generator can be used directly
-                    iterable
                 } else {
-                    // Otherwise, get iterator
-                    PyIter::try_from_object(vm, iterable)?.into()
+                    iterable.get_iter(vm)?.into()
                 };
                 self.push_value(iter);
+                self.push_null();
                 Ok(None)
             }
             Instruction::GetLen => {
@@ -4863,7 +5229,8 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::ImportName { namei: idx } => {
-                self.import(vm, Some(self.code.names[idx.get(arg) as usize]))?;
+                let namei = idx.get(arg);
+                self.import(vm, self.code.names[namei.name_idx()], namei.flags())?;
                 Ok(None)
             }
             Instruction::IsOp { invert } => {
@@ -4909,7 +5276,7 @@ impl ExecutingFrame<'_> {
                     // SAFETY: trust compiler
                     obj.downcast_unchecked_ref()
                 };
-                list.append(item);
+                list.append(item, vm)?;
                 Ok(None)
             }
             Instruction::ListExtend { i } => {
@@ -4984,7 +5351,7 @@ impl ExecutingFrame<'_> {
                 let name = self.localsplus_name(idx);
                 let value = self.mapping_get_optional(&class_dict, name, vm)?;
                 self.push_value(match value {
-                    Some(v) => v,
+                    Some(v) => crate::lazy_import::reify_value(v, name, &class_dict, vm)?,
                     None => self
                         .cell_ref(idx)
                         .get()
@@ -4995,29 +5362,17 @@ impl ExecutingFrame<'_> {
             Instruction::LoadFromDictOrGlobals { i: idx } => {
                 // PEP 649: Pop dict from stack (classdict), check there first, then globals
                 let dict = self.pop_value();
-                let name = self.code.names[idx.get(arg) as usize];
+                let name = self.code.names[idx.get(arg)];
                 let value = self.mapping_get_optional(&dict, name, vm)?;
 
                 self.push_value(match value {
-                    Some(v) => v,
+                    Some(v) => crate::lazy_import::reify_value(v, name, &dict, vm)?,
                     None => self.load_global_or_builtin(name, vm)?,
                 });
                 Ok(None)
             }
             Instruction::LoadConst { consti } => {
                 self.push_value(self.code.constants[consti.get(arg)].clone().into());
-                // Mirror CPython's LOAD_CONST family transition. RustPython does
-                // not currently distinguish immortal constants at runtime.
-                let instr_idx = self.lasti() as usize - 1;
-                unsafe {
-                    self.code
-                        .instructions
-                        .replace_op(instr_idx, Instruction::LoadConstMortal);
-                }
-                Ok(None)
-            }
-            Instruction::LoadConstMortal | Instruction::LoadConstImmortal => {
-                self.push_value(self.code.constants[u32::from(arg).into()].clone().into());
                 Ok(None)
             }
             Instruction::LoadCommonConstant { idx } => {
@@ -5042,6 +5397,11 @@ impl ExecutingFrame<'_> {
                         .expect("builtin_any not initialized"),
                     CommonConstant::BuiltinList => vm.ctx.types.list_type.to_owned().into(),
                     CommonConstant::BuiltinSet => vm.ctx.types.set_type.to_owned().into(),
+                    CommonConstant::None => vm.ctx.none(),
+                    CommonConstant::EmptyStr => vm.ctx.empty_str.to_owned().into(),
+                    CommonConstant::True => vm.ctx.new_bool(true).into(),
+                    CommonConstant::False => vm.ctx.new_bool(false).into(),
+                    CommonConstant::MinusOne => vm.ctx.new_int(-1).into(),
                 };
                 self.push_value(value);
                 Ok(None)
@@ -5138,24 +5498,27 @@ impl ExecutingFrame<'_> {
             Instruction::LoadGlobal { namei: idx } => {
                 let oparg = idx.get(arg);
                 self.adaptive(|s, ii, cb| s.specialize_load_global(vm, oparg, ii, cb));
-                let name = &self.code.names[(oparg >> 1) as usize];
+                let name = &self.code.names[oparg.name_idx()];
                 let x = self.load_global_or_builtin(name, vm)?;
                 self.push_value(x);
-                if (oparg & 1) != 0 {
+                if oparg.push_null() {
                     self.push_value_opt(None);
                 }
                 Ok(None)
             }
             Instruction::LoadName { namei: idx } => {
-                let name = self.code.names[idx.get(arg) as usize];
+                let name = self.code.names[idx.get(arg)];
                 let result = self.locals.mapping(vm).subscript(name, vm);
-                match result {
-                    Ok(x) => self.push_value(x),
+                let value = match result {
+                    Ok(x) => {
+                        crate::lazy_import::reify_value(x, name, self.locals.as_object(vm), vm)?
+                    }
                     Err(e) if e.fast_isinstance(vm.ctx.exceptions.key_error) => {
-                        self.push_value(self.load_global_or_builtin(name, vm)?);
+                        self.load_name_global_or_builtin(name, vm)?
                     }
                     Err(e) => return Err(e),
-                }
+                };
+                self.push_value(value);
                 Ok(None)
             }
             Instruction::LoadSpecial { method } => {
@@ -5518,8 +5881,8 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::PopTop => {
-                // Pop value from stack and ignore.
-                self.pop_stackref();
+                // Loop unwinding also uses POP_TOP for index-or-NULL slots.
+                self.pop_stackref_opt();
                 Ok(None)
             }
             Instruction::EndFor => {
@@ -5528,7 +5891,8 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::PopIter => {
-                // Pop the iterator from stack (end of for loop)
+                // Discard the iterator's index-or-NULL slot and the iterator.
+                self.pop_stackref_opt();
                 self.pop_stackref();
                 Ok(None)
             }
@@ -5558,14 +5922,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute this instruction (it may now be INSTRUMENTED_RESUME)
                     self.update_lasti(|i| *i -= 1);
                 } else {
@@ -5587,10 +5944,10 @@ impl ExecutingFrame<'_> {
             Instruction::SetAdd { i } => {
                 let item = self.pop_value();
                 let obj = self.nth_value(i.get(arg) - 1);
-                let set: &Py<PySet> = unsafe {
-                    // SAFETY: trust compiler
-                    obj.downcast_unchecked_ref()
-                };
+                // Annotation tracking can load a user-rebound global here.
+                let set = obj.downcast_ref_if_exact::<PySet>(vm).ok_or_else(|| {
+                    vm.new_type_error(format!("'{}' object is not a set", obj.class().name()))
+                })?;
                 set.add(item, vm)?;
                 Ok(None)
             }
@@ -5724,11 +6081,11 @@ impl ExecutingFrame<'_> {
             Instruction::StoreGlobal { namei: idx } => {
                 let value = self.pop_value();
                 self.globals
-                    .set_item(self.code.names[idx.get(arg) as usize], value, vm)?;
+                    .set_item(self.code.names[idx.get(arg)], value, vm)?;
                 Ok(None)
             }
             Instruction::StoreName { namei: idx } => {
-                let name = self.code.names[idx.get(arg) as usize];
+                let name = self.code.names[idx.get(arg)];
                 let value = self.pop_value();
                 self.locals
                     .mapping(vm)
@@ -5833,10 +6190,10 @@ impl ExecutingFrame<'_> {
                 Ok(Some(ExecutionResult::Yield(self.pop_value())))
             }
             Instruction::Send { .. } => {
-                // (receiver, v -- receiver, retval)
+                // (receiver, null_or_index, v -- receiver, null_or_index, retval)
                 self.adaptive(|s, ii, cb| s.specialize_send(vm, ii, cb));
                 let exit_label = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                let receiver = self.nth_value(1);
+                let receiver = self.nth_value(2);
                 let can_fast_send = !self.specialization_eval_frame_active(vm)
                     && (receiver.downcast_ref_if_exact::<PyGenerator>(vm).is_some()
                         || receiver.downcast_ref_if_exact::<PyCoroutine>(vm).is_some())
@@ -5844,7 +6201,7 @@ impl ExecutingFrame<'_> {
                         .builtin_coro(receiver)
                         .is_some_and(|coro| !coro.running() && !coro.closed());
                 let val = self.pop_value();
-                let receiver = self.top_value();
+                let receiver = self.nth_value(1);
                 let ret = if can_fast_send {
                     let coro = self.builtin_coro(receiver).unwrap();
                     if vm.is_none(&val) {
@@ -5861,7 +6218,12 @@ impl ExecutingFrame<'_> {
                         Ok(None)
                     }
                     PyIterReturn::StopIteration(value) => {
-                        if vm.use_tracing.get() && self.trace_is_set(vm) {
+                        // CPython's INSTRUMENTED_END_SEND synthesizes this event
+                        // only for generator/coroutine receivers, not other awaitables.
+                        if vm.use_tracing.get()
+                            && self.trace_is_set(vm)
+                            && self.builtin_coro(receiver).is_some()
+                        {
                             let stop_exc = vm.new_stop_iteration(value.clone());
                             self.fire_exception_trace(&stop_exc, vm)?;
                         }
@@ -5874,8 +6236,8 @@ impl ExecutingFrame<'_> {
             }
             Instruction::SendGen => {
                 let exit_label = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                // Stack: [receiver, val] — peek receiver before popping
-                let receiver = self.nth_value(1);
+                // Stack: [receiver, null_or_index, val] — peek before popping
+                let receiver = self.nth_value(2);
                 let mut started = false;
                 let can_fast_send = !self.specialization_eval_frame_active(vm)
                     && (receiver.downcast_ref_if_exact::<PyGenerator>(vm).is_some()
@@ -5887,7 +6249,7 @@ impl ExecutingFrame<'_> {
                 let val = self.pop_value();
 
                 if can_fast_send {
-                    let receiver = self.top_value();
+                    let receiver = self.nth_value(1);
                     // Hand an already-suspended generator to the trampoline,
                     // which runs its frame in this same eval loop and re-yields
                     // for this frame — no Rust frame and no instruction per
@@ -5922,14 +6284,19 @@ impl ExecutingFrame<'_> {
                         }
                     }
                 }
-                let receiver = self.top_value();
+                let receiver = self.nth_value(1);
                 match self._send(receiver, val, vm)? {
                     PyIterReturn::Return(value) => {
                         self.push_value(value);
                         Ok(None)
                     }
                     PyIterReturn::StopIteration(value) => {
-                        if vm.use_tracing.get() && self.trace_is_set(vm) {
+                        // CPython's INSTRUMENTED_END_SEND synthesizes this event
+                        // only for generator/coroutine receivers, not other awaitables.
+                        if vm.use_tracing.get()
+                            && self.trace_is_set(vm)
+                            && self.builtin_coro(receiver).is_some()
+                        {
                             let stop_exc = vm.new_stop_iteration(value.clone());
                             self.fire_exception_trace(&stop_exc, vm)?;
                         }
@@ -5941,9 +6308,9 @@ impl ExecutingFrame<'_> {
                 }
             }
             Instruction::EndSend => {
-                // Stack: (receiver, value) -> (value)
-                // Pops receiver, leaves value
+                // (receiver, null_or_index, value) -> (value)
                 let value = self.pop_value();
+                self.pop_stackref_opt(); // discard index-or-NULL
                 self.pop_stackref(); // discard receiver
                 self.push_value(value);
                 Ok(None)
@@ -5960,39 +6327,24 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::CleanupThrow => {
-                // CLEANUP_THROW: (sub_iter, last_sent_val, exc) -> (None, value) OR re-raise
-                // If StopIteration: pop all 3, extract value, push (None, value)
-                // Otherwise: pop all 3, return Err(exc) for unwind_blocks to handle
-                //
-                // Unlike CPython where exception_unwind pops the triple as part of
-                // stack cleanup to handler depth, RustPython pops here explicitly
-                // and lets unwind_blocks find outer handlers.
-                // Compiler sets handler_depth = base + 2 (before exc is pushed).
-
-                // First peek at exc_value (top of stack) without popping
+                // (sub_iter, null_in, last_sent_val, exc) -> (None, null_out, value)
+                // Leave nonmatching exceptions and their stack for unwinding.
                 let exc = self.top_value();
-
-                // Check if it's a StopIteration
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>()
                     && exc_ref.fast_isinstance(vm.ctx.exceptions.stop_iteration)
                 {
-                    // Extract value from StopIteration
                     let value = exc_ref.get_arg(0).unwrap_or_else(|| vm.ctx.none());
-                    // Now pop all three
                     self.pop_stackref(); // exc
                     self.pop_stackref(); // last_sent_val
+                    let index_or_null = self.pop_stackref_opt();
                     self.pop_stackref(); // sub_iter
                     self.push_value(vm.ctx.none());
+                    self.push_stackref_opt(index_or_null);
                     self.push_value(value);
                     return Ok(None);
                 }
-
-                // Re-raise other exceptions: pop all three and return Err(exc)
-                let exc = self.pop_value(); // exc
-                self.pop_stackref(); // last_sent_val
-                self.pop_stackref(); // sub_iter
-
                 let exc = exc
+                    .to_owned()
                     .downcast::<PyBaseException>()
                     .map_err(|_| vm.new_type_error("exception expected"))?;
                 Err(exc)
@@ -6058,7 +6410,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadAttrMethodWithValues => {
                 let oparg = LoadAttr::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                let attr_name = self.code.names[oparg.name_idx() as usize];
+                let attr_name = self.code.names[oparg.name_idx()];
 
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
@@ -6087,7 +6439,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadAttrInstanceValue => {
                 let oparg = LoadAttr::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                let attr_name = self.code.names[oparg.name_idx() as usize];
+                let attr_name = self.code.names[oparg.name_idx()];
 
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
@@ -6110,7 +6462,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadAttrWithHint => {
                 let oparg = LoadAttr::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                let attr_name = self.code.names[oparg.name_idx() as usize];
+                let attr_name = self.code.names[oparg.name_idx()];
 
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
@@ -6133,11 +6485,9 @@ impl ExecutingFrame<'_> {
                             }
                         }
                         self.pop_stackref();
+                        self.push_value(value);
                         if oparg.is_method() {
-                            self.push_value(value);
                             self.push_value_opt(None);
-                        } else {
-                            self.push_value(value);
                         }
                         return Ok(None);
                     }
@@ -6148,7 +6498,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadAttrModule => {
                 let oparg = LoadAttr::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                let attr_name = self.code.names[oparg.name_idx() as usize];
+                let attr_name = self.code.names[oparg.name_idx()];
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_ptr(cache_base + 6);
                 let keys_version = self.code.instructions.read_cache_ptr(cache_base + 7);
@@ -6162,13 +6512,14 @@ impl ExecutingFrame<'_> {
                         module
                             .dict()
                             .get_cached_module_attr(attr_name, keys_version, index, vm)
+                    && value
+                        .downcast_ref_if_exact::<crate::lazy_import::PyLazyImport>(vm)
+                        .is_none()
                 {
                     self.pop_stackref();
+                    self.push_value(value);
                     if oparg.is_method() {
-                        self.push_value(value);
                         self.push_value_opt(None);
-                    } else {
-                        self.push_value(value);
                     }
                     return Ok(None);
                 }
@@ -6186,11 +6537,9 @@ impl ExecutingFrame<'_> {
                     && let Some(attr) = self.try_read_cached_descriptor(cache_base, type_version)
                 {
                     self.pop_stackref();
+                    self.push_value(attr);
                     if oparg.is_method() {
-                        self.push_value(attr);
                         self.push_value_opt(None);
-                    } else {
-                        self.push_value(attr);
                     }
                     return Ok(None);
                 }
@@ -6199,7 +6548,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadAttrNondescriptorWithValues => {
                 let oparg = LoadAttr::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                let attr_name = self.code.names[oparg.name_idx() as usize];
+                let attr_name = self.code.names[oparg.name_idx()];
 
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
@@ -6209,11 +6558,9 @@ impl ExecutingFrame<'_> {
                     // Instance dict has priority — check if attr is shadowed
                     if let Some(value) = self.shadowing_instance_attr(cache_base, attr_name, vm)? {
                         self.pop_stackref();
+                        self.push_value(value);
                         if oparg.is_method() {
-                            self.push_value(value);
                             self.push_value_opt(None);
-                        } else {
-                            self.push_value(value);
                         }
                         return Ok(None);
                     }
@@ -6223,11 +6570,9 @@ impl ExecutingFrame<'_> {
                         return self.load_attr_slow(vm, oparg);
                     };
                     self.pop_stackref();
+                    self.push_value(attr);
                     if oparg.is_method() {
-                        self.push_value(attr);
                         self.push_value_opt(None);
-                    } else {
-                        self.push_value(attr);
                     }
                     return Ok(None);
                 }
@@ -6246,11 +6591,9 @@ impl ExecutingFrame<'_> {
                     && let Some(attr) = self.try_read_cached_descriptor(cache_base, type_version)
                 {
                     self.pop_stackref();
+                    self.push_value(attr);
                     if oparg.is_method() {
-                        self.push_value(attr);
                         self.push_value_opt(None);
-                    } else {
-                        self.push_value(attr);
                     }
                     return Ok(None);
                 }
@@ -6272,11 +6615,9 @@ impl ExecutingFrame<'_> {
                     && let Some(attr) = self.try_read_cached_descriptor(cache_base, type_version)
                 {
                     self.pop_stackref();
+                    self.push_value(attr);
                     if oparg.is_method() {
-                        self.push_value(attr);
                         self.push_value_opt(None);
-                    } else {
-                        self.push_value(attr);
                     }
                     return Ok(None);
                 }
@@ -6302,7 +6643,7 @@ impl ExecutingFrame<'_> {
                 {
                     debug_assert!(func.has_exact_argcount(2));
                     let owner = self.pop_value();
-                    let attr_name = self.code.names[oparg.name_idx() as usize].to_owned().into();
+                    let attr_name = self.code.names[oparg.name_idx()].to_owned().into();
                     let result =
                         func.invoke_exact_args_slots(&mut [Some(owner), Some(attr_name)], vm)?;
                     self.push_value(result);
@@ -6323,11 +6664,9 @@ impl ExecutingFrame<'_> {
                         self.code.instructions.read_cache_u32(cache_base + 3) as i32 as isize;
                     if let Some(value) = owner.get_slot(slot_offset) {
                         self.pop_stackref();
+                        self.push_value(value);
                         if oparg.is_method() {
-                            self.push_value(value);
                             self.push_value_opt(None);
-                        } else {
-                            self.push_value(value);
                         }
                         return Ok(None);
                     }
@@ -6359,10 +6698,10 @@ impl ExecutingFrame<'_> {
                 self.load_attr_slow(vm, oparg)
             }
             Instruction::StoreAttrInstanceValue => {
-                let attr_idx = u32::from(arg);
+                let attr_idx = bytecode::NameIdx::from_u32(u32::from(arg));
                 let instr_idx = self.lasti() as usize - 1;
                 let cache_base = instr_idx + 1;
-                let attr_name = self.code.names[attr_idx as usize];
+                let attr_name = self.code.names[attr_idx];
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
 
@@ -6381,10 +6720,10 @@ impl ExecutingFrame<'_> {
                 self.store_attr(vm, attr_idx)
             }
             Instruction::StoreAttrWithHint => {
-                let attr_idx = u32::from(arg);
+                let attr_idx = bytecode::NameIdx::from_u32(u32::from(arg));
                 let instr_idx = self.lasti() as usize - 1;
                 let cache_base = instr_idx + 1;
-                let attr_name = self.code.names[attr_idx as usize];
+                let attr_name = self.code.names[attr_idx];
                 let owner = self.top_value();
                 let type_version = self.code.instructions.read_cache_u32(cache_base + 1);
 
@@ -6416,7 +6755,7 @@ impl ExecutingFrame<'_> {
                     owner.set_slot(slot_offset, Some(value));
                     return Ok(None);
                 }
-                let attr_idx = u32::from(arg);
+                let attr_idx = bytecode::NameIdx::from_u32(u32::from(arg));
                 self.store_attr(vm, attr_idx)
             }
             Instruction::StoreSubscrListInt => {
@@ -6430,7 +6769,10 @@ impl ExecutingFrame<'_> {
                 {
                     let mut vec = list.borrow_vec_mut();
                     if i < vec.len() {
-                        vec[i] = value;
+                        // Unlock before dropping the replaced element; its
+                        // finalizer may access this list.
+                        let _old = core::mem::replace(&mut vec[i], value);
+                        drop(vec);
                         return Ok(None);
                     }
                 }
@@ -6444,11 +6786,10 @@ impl ExecutingFrame<'_> {
                 let value = self.pop_value();
                 if let Some(dict) = obj.downcast_ref_if_exact::<PyDict>(vm) {
                     dict.set_item(idx.as_object(), value, vm)?;
-                    Ok(None)
                 } else {
                     obj.set_item(idx.as_object(), value, vm)?;
-                    Ok(None)
                 }
+                Ok(None)
             }
             // Specialized BINARY_OP opcodes
             Instruction::BinaryOpAddInt => {
@@ -6518,7 +6859,7 @@ impl ExecutingFrame<'_> {
                 {
                     self.pop_stackref();
                     self.pop_stackref();
-                    self.push_value(result);
+                    self.push_value(result?);
                     Ok(None)
                 } else {
                     self.execute_bin_op(vm, op)
@@ -7016,7 +7357,7 @@ impl ExecutingFrame<'_> {
                         if let Some(list_obj) = self_or_null.as_ref()
                             && let Some(list) = list_obj.downcast_ref::<PyList>()
                         {
-                            list.append(item);
+                            list.append(item, vm)?;
                             // CALL_LIST_APPEND fuses the following POP_TOP.
                             self.jump_relative_forward(
                                 1,
@@ -7032,132 +7373,20 @@ impl ExecutingFrame<'_> {
                 self.execute_call_vectorcall(nargs, vm)
             }
             Instruction::CallMethodDescriptorNoargs => {
-                let nargs: u32 = arg.into();
-                let stack_len = self.localsplus.stack_len();
-                let self_or_null_is_some = self
-                    .localsplus
-                    .stack_index(stack_len - nargs as usize - 1)
-                    .is_some();
-                let total_nargs = nargs + u32::from(self_or_null_is_some);
-                if total_nargs == 1 {
-                    let callable = self.nth_value(nargs + 1);
-                    let self_index =
-                        stack_len - nargs as usize - 1 + usize::from(!self_or_null_is_some);
-                    if let Some(descr) = callable.downcast_ref_if_exact::<PyMethodDescriptor>(vm)
-                        && (descr.method.flags
-                            & (PyMethodFlags::VARARGS
-                                | PyMethodFlags::FASTCALL
-                                | PyMethodFlags::NOARGS
-                                | PyMethodFlags::O
-                                | PyMethodFlags::KEYWORDS))
-                            == PyMethodFlags::NOARGS
-                        && self
-                            .localsplus
-                            .stack_index(self_index)
-                            .as_ref()
-                            .is_some_and(|self_obj| self_obj.class().is(descr.common.typ))
-                    {
-                        let func = descr.method.func;
-                        let callee = Callee::named(descr.method.name).with_instance_arg(true);
-                        let (_callable, all_args) = self.take_call_args(nargs as usize);
-                        debug_assert_eq!(all_args.len(), total_nargs as usize);
-                        let args = FuncArgs {
-                            args: all_args,
-                            kwargs: Default::default(),
-                        };
-                        let result = func(vm, args, callee)?;
-                        self.push_value(result);
-                        return Ok(None);
-                    }
-                }
-                self.execute_call_vectorcall(nargs, vm)
+                self.execute_call_method_descriptor(arg.into(), PyMethodFlags::NOARGS, Some(1), vm)
             }
             Instruction::CallMethodDescriptorO => {
-                let nargs: u32 = arg.into();
-                let stack_len = self.localsplus.stack_len();
-                let self_or_null_is_some = self
-                    .localsplus
-                    .stack_index(stack_len - nargs as usize - 1)
-                    .is_some();
-                let total_nargs = nargs + u32::from(self_or_null_is_some);
-                if total_nargs == 2 {
-                    let callable = self.nth_value(nargs + 1);
-                    let self_index =
-                        stack_len - nargs as usize - 1 + usize::from(!self_or_null_is_some);
-                    if let Some(descr) = callable.downcast_ref_if_exact::<PyMethodDescriptor>(vm)
-                        && (descr.method.flags
-                            & (PyMethodFlags::VARARGS
-                                | PyMethodFlags::FASTCALL
-                                | PyMethodFlags::NOARGS
-                                | PyMethodFlags::O
-                                | PyMethodFlags::KEYWORDS))
-                            == PyMethodFlags::O
-                        && self
-                            .localsplus
-                            .stack_index(self_index)
-                            .as_ref()
-                            .is_some_and(|self_obj| self_obj.class().is(descr.common.typ))
-                    {
-                        let func = descr.method.func;
-                        let callee = Callee::named(descr.method.name).with_instance_arg(true);
-                        let (_callable, all_args) = self.take_call_args(nargs as usize);
-                        debug_assert_eq!(all_args.len(), total_nargs as usize);
-                        let args = FuncArgs {
-                            args: all_args,
-                            kwargs: Default::default(),
-                        };
-                        let result = func(vm, args, callee)?;
-                        self.push_value(result);
-                        return Ok(None);
-                    }
-                }
-                self.execute_call_vectorcall(nargs, vm)
+                self.execute_call_method_descriptor(arg.into(), PyMethodFlags::O, Some(2), vm)
             }
             Instruction::CallMethodDescriptorFast => {
-                let nargs: u32 = arg.into();
-                let stack_len = self.localsplus.stack_len();
-                let self_or_null_is_some = self
-                    .localsplus
-                    .stack_index(stack_len - nargs as usize - 1)
-                    .is_some();
-                let total_nargs = nargs + u32::from(self_or_null_is_some);
-                let callable = self.nth_value(nargs + 1);
-                let self_index =
-                    stack_len - nargs as usize - 1 + usize::from(!self_or_null_is_some);
-                if total_nargs > 0
-                    && let Some(descr) = callable.downcast_ref_if_exact::<PyMethodDescriptor>(vm)
-                    && (descr.method.flags
-                        & (PyMethodFlags::VARARGS
-                            | PyMethodFlags::FASTCALL
-                            | PyMethodFlags::NOARGS
-                            | PyMethodFlags::O
-                            | PyMethodFlags::KEYWORDS))
-                        == PyMethodFlags::FASTCALL
-                    && self
-                        .localsplus
-                        .stack_index(self_index)
-                        .as_ref()
-                        .is_some_and(|self_obj| self_obj.class().is(descr.common.typ))
-                {
-                    let func = descr.method.func;
-                    let callee = Callee::named(descr.method.name).with_instance_arg(true);
-                    let (_callable, all_args) = self.take_call_args(nargs as usize);
-                    debug_assert_eq!(all_args.len(), total_nargs as usize);
-                    let args = FuncArgs {
-                        args: all_args,
-                        kwargs: Default::default(),
-                    };
-                    let result = func(vm, args, callee)?;
-                    self.push_value(result);
-                    return Ok(None);
-                }
-                self.execute_call_vectorcall(nargs, vm)
+                self.execute_call_method_descriptor(arg.into(), PyMethodFlags::FASTCALL, None, vm)
             }
             Instruction::CallBuiltinClass => {
                 let nargs: u32 = arg.into();
                 let callable = self.nth_value(nargs + 1);
                 if let Some(cls) = callable.downcast_ref::<PyType>()
-                    && cls.slots().vectorcall.load().is_some()
+                    && cls.slots().constructor_vectorcall.load().is_some()
+                    && callable.vectorcall_func().is_some()
                 {
                     let (callable, args_vec) = self.take_call_args(nargs as usize);
                     let effective_nargs = args_vec.len();
@@ -7220,44 +7449,12 @@ impl ExecutingFrame<'_> {
             }
             Instruction::CallMethodDescriptorFastWithKeywords => {
                 // Native function interface is uniform regardless of keyword support
-                let nargs: u32 = arg.into();
-                let stack_len = self.localsplus.stack_len();
-                let self_or_null_is_some = self
-                    .localsplus
-                    .stack_index(stack_len - nargs as usize - 1)
-                    .is_some();
-                let total_nargs = nargs + u32::from(self_or_null_is_some);
-                let callable = self.nth_value(nargs + 1);
-                let self_index =
-                    stack_len - nargs as usize - 1 + usize::from(!self_or_null_is_some);
-                if total_nargs > 0
-                    && let Some(descr) = callable.downcast_ref_if_exact::<PyMethodDescriptor>(vm)
-                    && (descr.method.flags
-                        & (PyMethodFlags::VARARGS
-                            | PyMethodFlags::FASTCALL
-                            | PyMethodFlags::NOARGS
-                            | PyMethodFlags::O
-                            | PyMethodFlags::KEYWORDS))
-                        == (PyMethodFlags::FASTCALL | PyMethodFlags::KEYWORDS)
-                    && self
-                        .localsplus
-                        .stack_index(self_index)
-                        .as_ref()
-                        .is_some_and(|self_obj| self_obj.class().is(descr.common.typ))
-                {
-                    let func = descr.method.func;
-                    let callee = Callee::named(descr.method.name).with_instance_arg(true);
-                    let (_callable, all_args) = self.take_call_args(nargs as usize);
-                    debug_assert_eq!(all_args.len(), total_nargs as usize);
-                    let args = FuncArgs {
-                        args: all_args,
-                        kwargs: Default::default(),
-                    };
-                    let result = func(vm, args, callee)?;
-                    self.push_value(result);
-                    return Ok(None);
-                }
-                self.execute_call_vectorcall(nargs, vm)
+                self.execute_call_method_descriptor(
+                    arg.into(),
+                    PyMethodFlags::FASTCALL | PyMethodFlags::KEYWORDS,
+                    None,
+                    vm,
+                )
             }
             Instruction::CallBuiltinFastWithKeywords => {
                 // Native function interface is uniform regardless of keyword support
@@ -7459,7 +7656,7 @@ impl ExecutingFrame<'_> {
             }
             Instruction::LoadSuperAttrAttr => {
                 let oparg = u32::from(arg);
-                let attr_name = self.code.names[(oparg >> 2) as usize];
+                let attr_name = self.code.names[LoadSuperAttr::from_u32(oparg).name_idx()];
                 // Stack: [global_super, class, self]
                 let self_obj = self.top_value();
                 let class_obj = self.nth_value(1);
@@ -7481,7 +7678,7 @@ impl ExecutingFrame<'_> {
                             }
                             continue;
                         }
-                        if let Some(descr) = cls.get_direct_attr(attr_name) {
+                        if let Some(descr) = cls.get_direct_attr(attr_name, vm) {
                             // Call descriptor __get__ if available
                             // Pass None for obj when self IS its own type (classmethod)
                             let obj_arg = if self_obj.is(start_type.as_object()) {
@@ -7513,7 +7710,7 @@ impl ExecutingFrame<'_> {
             }
             Instruction::LoadSuperAttrMethod => {
                 let oparg = u32::from(arg);
-                let attr_name = self.code.names[(oparg >> 2) as usize];
+                let attr_name = self.code.names[LoadSuperAttr::from_u32(oparg).name_idx()];
                 // Stack: [global_super, class, self]
                 let self_obj = self.top_value();
                 let class_obj = self.nth_value(1);
@@ -7536,7 +7733,7 @@ impl ExecutingFrame<'_> {
                             }
                             continue;
                         }
-                        if let Some(descr) = cls.get_direct_attr(attr_name) {
+                        if let Some(descr) = cls.get_direct_attr(attr_name, vm) {
                             let descr_cls = descr.class();
                             if descr_cls
                                 .slots()
@@ -7654,13 +7851,12 @@ impl ExecutingFrame<'_> {
                         self.pop_stackref();
                         self.take_fused_bool_jump(jump, result);
                     }
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ToBoolInt => {
                 let obj = self.top_value();
@@ -7668,26 +7864,24 @@ impl ExecutingFrame<'_> {
                     let result = !int_val.as_bigint().is_zero();
                     self.pop_stackref();
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ToBoolNone => {
                 let obj = self.top_value();
                 if obj.class().is(vm.ctx.types.none_type) {
                     self.pop_stackref();
                     self.push_bool_or_fused_jump(instruction.cache_entries(), false, vm);
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ToBoolList => {
                 let obj = self.top_value();
@@ -7695,13 +7889,12 @@ impl ExecutingFrame<'_> {
                     let result = !list.borrow_vec().is_empty();
                     self.pop_stackref();
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ToBoolStr => {
                 let obj = self.top_value();
@@ -7709,13 +7902,12 @@ impl ExecutingFrame<'_> {
                     let result = !s.is_empty();
                     self.pop_stackref();
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ToBoolAlwaysTrue => {
                 // Objects without __bool__ or __len__ are always True.
@@ -7729,13 +7921,12 @@ impl ExecutingFrame<'_> {
                 {
                     self.pop_stackref();
                     self.push_bool_or_fused_jump(instruction.cache_entries(), true, vm);
-                    Ok(None)
                 } else {
                     let obj = self.pop_stackref();
                     let result = obj.try_to_bool(vm)?;
                     self.push_bool_or_fused_jump(instruction.cache_entries(), result, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ContainsOpDict => {
                 let b = self.top_value(); // haystack
@@ -7751,7 +7942,6 @@ impl ExecutingFrame<'_> {
                         bytecode::Invert::Yes => !found,
                     };
                     self.push_bool_or_fused_jump(instruction.cache_entries(), value, vm);
-                    Ok(None)
                 } else {
                     let b = self.pop_value();
                     let a = self.pop_value();
@@ -7762,8 +7952,8 @@ impl ExecutingFrame<'_> {
                         bytecode::Invert::Yes => self._not_in(vm, &a, &b)?,
                     };
                     self.push_bool_or_fused_jump(instruction.cache_entries(), value, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ContainsOpSet => {
                 let b = self.top_value(); // haystack
@@ -7781,7 +7971,6 @@ impl ExecutingFrame<'_> {
                         bytecode::Invert::Yes => !found,
                     };
                     self.push_bool_or_fused_jump(instruction.cache_entries(), value, vm);
-                    Ok(None)
                 } else {
                     let b = self.pop_value();
                     let a = self.pop_value();
@@ -7792,8 +7981,8 @@ impl ExecutingFrame<'_> {
                         bytecode::Invert::Yes => self._not_in(vm, &a, &b)?,
                     };
                     self.push_bool_or_fused_jump(instruction.cache_entries(), value, vm);
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::UnpackSequenceTwoTuple => {
                 let obj = self.top_value();
@@ -7846,52 +8035,49 @@ impl ExecutingFrame<'_> {
             }
             Instruction::ForIterRange => {
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                let iter = self.top_value();
+                let iter = self.nth_value(1);
                 if let Some(range_iter) = iter.downcast_ref_if_exact::<PyRangeIterator>(vm) {
                     if let Some(value) = range_iter.fast_next() {
                         self.push_value(vm.ctx.new_int(value).into());
                     } else {
                         self.for_iter_jump_on_exhausted(target);
                     }
-                    Ok(None)
                 } else {
                     self.execute_for_iter(vm, target)?;
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ForIterList => {
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                let iter = self.top_value();
+                let iter = self.nth_value(1);
                 if let Some(list_iter) = iter.downcast_ref_if_exact::<PyListIterator>(vm) {
                     if let Some(value) = list_iter.fast_next() {
                         self.push_value(value);
                     } else {
                         self.for_iter_jump_on_exhausted(target);
                     }
-                    Ok(None)
                 } else {
                     self.execute_for_iter(vm, target)?;
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ForIterTuple => {
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                let iter = self.top_value();
+                let iter = self.nth_value(1);
                 if let Some(tuple_iter) = iter.downcast_ref_if_exact::<PyTupleIterator>(vm) {
                     if let Some(value) = tuple_iter.fast_next() {
                         self.push_value(value);
                     } else {
                         self.for_iter_jump_on_exhausted(target);
                     }
-                    Ok(None)
                 } else {
                     self.execute_for_iter(vm, target)?;
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::ForIterGen => {
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
-                let iter = self.top_value();
+                let iter = self.nth_value(1);
                 if self.specialization_eval_frame_active(vm) {
                     self.execute_for_iter(vm, target)?;
                     return Ok(None);
@@ -7924,78 +8110,104 @@ impl ExecutingFrame<'_> {
                         }
                         Err(e) => return Err(e),
                     }
-                    Ok(None)
                 } else {
                     self.execute_for_iter(vm, target)?;
-                    Ok(None)
                 }
+                Ok(None)
             }
             Instruction::LoadGlobalModule => {
-                let oparg = u32::from(arg);
+                let oparg = LoadGlobal::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
                 // Keep specialized opcode on guard miss (JUMP_TO_PREDICTED behavior).
                 let cached_version = self.code.instructions.read_cache_u16(cache_base + 1);
                 let cached_index = self.code.instructions.read_cache_u16(cache_base + 3);
                 if cached_version != 0
-                    && let Some(x) = self
-                        .globals
-                        .get_item_by_index_and_keys_version(cached_version, cached_index)
+                    && let Some(globals) = self.globals.as_mutable()
+                    && let Some(x) =
+                        globals.get_item_by_index_and_keys_version(cached_version, cached_index)
                 {
+                    let name = self.code.names[oparg.name_idx()];
+                    let x = crate::lazy_import::reify_value(x, name, self.globals.as_object(), vm)?;
                     self.push_value(x);
-                    if (oparg & 1) != 0 {
+                    if oparg.push_null() {
                         self.push_value_opt(None);
                     }
                     return Ok(None);
                 }
-                let name = self.code.names[(oparg >> 1) as usize];
+                let name = self.code.names[oparg.name_idx()];
                 let x = self.load_global_or_builtin(name, vm)?;
                 self.push_value(x);
-                if (oparg & 1) != 0 {
+                if oparg.push_null() {
                     self.push_value_opt(None);
                 }
                 Ok(None)
             }
             Instruction::LoadGlobalBuiltin => {
-                let oparg = u32::from(arg);
+                let oparg = LoadGlobal::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
                 let cached_globals_ver = self.code.instructions.read_cache_u16(cache_base + 1);
                 let cached_builtins_ver = self.code.instructions.read_cache_u16(cache_base + 2);
                 let cached_index = self.code.instructions.read_cache_u16(cache_base + 3);
                 if cached_globals_ver != 0
                     && cached_builtins_ver != 0
-                    && let Ok(current_globals_ver) = u16::try_from(self.globals.keys_version())
+                    && let Some(globals) = self.globals.as_mutable()
+                    && let Ok(current_globals_ver) = u16::try_from(globals.keys_version())
                     && cached_globals_ver == current_globals_ver
                     && let Some(builtins_dict) = self.builtins.downcast_ref_if_exact::<PyDict>(vm)
                     && let Some(x) = builtins_dict
                         .get_item_by_index_and_keys_version(cached_builtins_ver, cached_index)
                 {
+                    let name = self.code.names[oparg.name_idx()];
+                    let x = crate::lazy_import::reify_value(x, name, self.builtins, vm)?;
                     self.push_value(x);
-                    if (oparg & 1) != 0 {
+                    if oparg.push_null() {
                         self.push_value_opt(None);
                     }
                     return Ok(None);
                 }
-                let name = self.code.names[(oparg >> 1) as usize];
+                let name = self.code.names[oparg.name_idx()];
                 let x = self.load_global_or_builtin(name, vm)?;
                 self.push_value(x);
-                if (oparg & 1) != 0 {
+                if oparg.push_null() {
                     self.push_value_opt(None);
                 }
                 Ok(None)
             }
             // All INSTRUMENTED_* opcodes delegate to a cold function to keep
             // the hot instruction loop free of monitoring overhead.
-            _ => self.execute_instrumented(instruction, arg, vm),
+            _ => {
+                let (result, do_extend_arg) = self.execute_instrumented(instruction, arg, vm);
+                *extend_arg = do_extend_arg;
+                result
+            }
         }
     }
 
     /// Handle all INSTRUMENTED_* opcodes. This function is cold — it only
     /// runs when sys.monitoring has rewritten the bytecode.
     #[cold]
+    #[inline(never)]
     fn execute_instrumented(
         &mut self,
         instruction: Instruction,
         arg: bytecode::OpArg,
+        vm: &VirtualMachine,
+    ) -> (FrameResult, bool) {
+        // Keep the mutable flag inside this cold function so its address does
+        // not escape the dispatch loop and force a stack access for every opcode.
+        let mut do_extend_arg = false;
+        let result =
+            self.execute_instrumented_from(instruction, arg, false, &mut do_extend_arg, vm);
+        (result, do_extend_arg)
+    }
+
+    #[cold]
+    fn execute_instrumented_from(
+        &mut self,
+        instruction: Instruction,
+        arg: bytecode::OpArg,
+        wrapper_dispatch: bool,
+        do_extend_arg: &mut bool,
         vm: &VirtualMachine,
     ) -> FrameResult {
         debug_assert!(
@@ -8033,14 +8245,7 @@ impl ExecutingFrame<'_> {
                     .instrumentation_version
                     .load(atomic::Ordering::Acquire);
                 if code_ver != global_ver {
-                    let events = {
-                        let state = vm.state.monitoring.lock();
-                        state.events_for_code(self.code.get_id())
-                    };
-                    monitoring::instrument_code(self.code, events);
-                    self.code
-                        .instrumentation_version
-                        .store(global_ver, atomic::Ordering::Release);
+                    monitoring::refresh_code_instrumentation(vm, self.code);
                     // Re-execute (may have been de-instrumented to base Resume)
                     self.update_lasti(|i| *i -= 1);
                     return Ok(None);
@@ -8095,10 +8300,7 @@ impl ExecutingFrame<'_> {
                 let args = self.collect_keyword_args(u32::from(arg));
                 self.execute_call_instrumented(args, vm)
             }
-            Instruction::InstrumentedCallFunctionEx => {
-                let args = self.collect_ex_args(vm)?;
-                self.execute_call_instrumented(args, vm)
-            }
+            Instruction::InstrumentedCallFunctionEx => self.execute_call_ex::<true>(vm),
             Instruction::InstrumentedLoadSuperAttr => {
                 let oparg = bytecode::LoadSuperAttr::from(u32::from(arg));
                 let offset = (self.lasti() - 1) * 2;
@@ -8172,7 +8374,13 @@ impl ExecutingFrame<'_> {
                 if continued {
                     if self.monitoring_mask & MonitoringEvent::BranchLeft.mask() != 0 {
                         let dest_offset = (self.lasti() + 1) * 2; // after caches
-                        monitoring::fire_branch_left(vm, self.code, src_offset, dest_offset)?;
+                        monitoring::fire_branch_left(
+                            vm,
+                            self.code,
+                            src_offset,
+                            src_offset,
+                            dest_offset,
+                        )?;
                     }
                 } else if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                     // INSTRUMENTED_POP_ITER: dest is the instruction after
@@ -8183,10 +8391,10 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::InstrumentedEndFor => {
-                // Stack: [value, receiver(iter), ...]
+                // Stack: [..., receiver(iter), null_or_index, value]
                 // PyGen_Check: only fire STOP_ITERATION for generators
                 let is_gen = self
-                    .nth_value(1)
+                    .nth_value(2)
                     .downcast_ref::<crate::builtins::PyGenerator>()
                     .is_some();
                 let value = self.pop_value();
@@ -8198,6 +8406,7 @@ impl ExecutingFrame<'_> {
             }
             Instruction::InstrumentedEndSend => {
                 let value = self.pop_value();
+                self.pop_stackref_opt();
                 let receiver = self.pop_value();
                 // PyGen_Check || PyCoro_CheckExact
                 let is_gen_or_coro = receiver
@@ -8278,14 +8487,20 @@ impl ExecutingFrame<'_> {
                     {
                         branch_idx -= 1;
                     }
-                    let src_offset = (branch_idx as u32) * 2;
+                    let site = not_taken_idx as u32 * 2;
+                    let src_offset = if wrapper_dispatch {
+                        site
+                    } else {
+                        (branch_idx as u32) * 2
+                    };
                     let dest_offset = self.lasti() * 2;
-                    monitoring::fire_branch_left(vm, self.code, src_offset, dest_offset)?;
+                    monitoring::fire_branch_left(vm, self.code, site, src_offset, dest_offset)?;
                 }
                 Ok(None)
             }
             Instruction::InstrumentedPopIter => {
                 // BRANCH_RIGHT is fired by InstrumentedForIter, not here.
+                self.pop_stackref_opt();
                 self.pop_stackref();
                 Ok(None)
             }
@@ -8310,92 +8525,82 @@ impl ExecutingFrame<'_> {
                     Err(exc)
                 }
             }
-            Instruction::InstrumentedLine => {
+            Instruction::InstrumentedLine | Instruction::InstrumentedInstruction => {
                 let idx = self.lasti() as usize - 1;
                 let offset = idx as u32 * 2;
 
-                // Read the full side-table chain before firing any events,
-                // because a callback may de-instrument and clear the tables.
-                let (real_op_byte, also_instruction) = {
+                // Fetch the wrapper and its displaced opcode under the writer's
+                // lock. The opcode fetched by the eval loop may have been
+                // replaced and its side-table entry cleared in the meantime.
+                // Snapshot before invoking callbacks, which can re-instrument.
+                let (original_op, line, instruction_event) = {
                     let data = self.code.monitoring_data.lock();
-                    let line_op = data.as_ref().map_or(0, |d| d.line_opcodes[idx]);
-                    if line_op == u8::from(Instruction::InstrumentedInstruction) {
-                        // LINE wraps INSTRUCTION: resolve the INSTRUCTION side-table too
-                        let inst_op = data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx]);
-                        (inst_op, true)
-                    } else {
-                        (line_op, false)
+                    let mut op = self.code.instructions.read_op(idx);
+                    let line = matches!(op, Instruction::InstrumentedLine);
+                    if line {
+                        let raw = data.as_ref().expect("missing LINE side table").line_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_LINE without stored opcode");
+                        op = Instruction::try_from(raw).expect("invalid opcode in LINE side table");
                     }
+                    let instruction_event = matches!(op, Instruction::InstrumentedInstruction);
+                    if instruction_event {
+                        let raw = data
+                            .as_ref()
+                            .expect("missing INSTRUCTION side table")
+                            .per_instruction_opcodes[idx];
+                        debug_assert_ne!(raw, 0, "INSTRUMENTED_INSTRUCTION without stored opcode");
+                        op = Instruction::try_from(raw)
+                            .expect("invalid opcode in INSTRUCTION side table");
+                    }
+                    (op, line, instruction_event)
                 };
-                debug_assert!(
-                    real_op_byte != 0,
-                    "INSTRUMENTED_LINE at {idx} without stored opcode"
-                );
+                let wrapper_dispatch = (line
+                    && monitoring::is_event_active_at(
+                        vm,
+                        self.code,
+                        offset,
+                        MonitoringEvent::Line,
+                    ))
+                    || (instruction_event
+                        && monitoring::is_event_active_at(
+                            vm,
+                            self.code,
+                            offset,
+                            MonitoringEvent::Instruction,
+                        ));
 
                 // Fire LINE event only if line changed
-                if let Some((loc, _)) = self.code.locations.get(idx) {
+                if line && let Some((loc, _)) = self.code.locations.get(idx) {
                     let line = loc.line.get() as u32;
                     if line != self.prev_line.get() && line > 0 {
                         self.prev_line.set(line);
                         monitoring::fire_line(vm, self.code, offset, line)?;
+                        if self.lasti() != idx as u32 + 1 {
+                            self.apply_line_event_jump(vm);
+                            // Restart at the callback's target without executing the
+                            // old opcode or carrying its EXTENDED_ARG prefix there.
+                            *do_extend_arg = false;
+                            return Ok(None);
+                        }
                     }
                 }
 
-                // If the LINE position also had INSTRUCTION, fire that event too
-                if also_instruction {
+                // Disabling LINE does not disable a nested INSTRUCTION event.
+                if instruction_event {
                     monitoring::fire_instruction(vm, self.code, offset)?;
                 }
 
-                // NOTE: prev_line is already up to date here -- the
-                // dedup check above (`if line != self.prev_line.get() ...`)
-                // reads the same `idx`/`loc` and, when the line changed,
-                // already set `prev_line` to that same value; no further
-                // write is needed (a prior unconditional re-write here was
-                // a dead duplicate of that one, and also isn't needed for
-                // `f_lineno`, which is derived lazily from `lasti`).
-
-                // Re-dispatch to the real original opcode
-                let original_op = Instruction::try_from(real_op_byte)
-                    .expect("invalid opcode in side-table chain");
                 let lasti_before_dispatch = self.lasti();
                 let result = if original_op.to_base().is_some() {
-                    self.execute_instrumented(original_op, arg, vm)
+                    self.execute_instrumented_from(
+                        original_op,
+                        arg,
+                        wrapper_dispatch,
+                        do_extend_arg,
+                        vm,
+                    )
                 } else {
-                    let mut do_extend_arg = false;
-                    self.execute_instruction(original_op, arg, &mut do_extend_arg, vm)
-                };
-                let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
-                if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
-                    self.update_lasti(|i| *i += orig_caches as u32);
-                }
-                result
-            }
-            Instruction::InstrumentedInstruction => {
-                let idx = self.lasti() as usize - 1;
-                let offset = idx as u32 * 2;
-
-                // Get original opcode from side-table
-                let original_op_byte = {
-                    let data = self.code.monitoring_data.lock();
-                    data.as_ref().map_or(0, |d| d.per_instruction_opcodes[idx])
-                };
-                debug_assert!(
-                    original_op_byte != 0,
-                    "INSTRUMENTED_INSTRUCTION at {idx} without stored opcode"
-                );
-
-                // Fire INSTRUCTION event
-                monitoring::fire_instruction(vm, self.code, offset)?;
-
-                // Re-dispatch to original opcode
-                let original_op = Instruction::try_from(original_op_byte)
-                    .expect("invalid opcode in instruction side-table");
-                let lasti_before_dispatch = self.lasti();
-                let result = if original_op.to_base().is_some() {
-                    self.execute_instrumented(original_op, arg, vm)
-                } else {
-                    let mut do_extend_arg = false;
-                    self.execute_instruction(original_op, arg, &mut do_extend_arg, vm)
+                    self.execute_instruction(original_op, arg, do_extend_arg, vm)
                 };
                 let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
                 if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
@@ -8435,34 +8640,58 @@ impl ExecutingFrame<'_> {
         if let Some(builtins_dict) = self.builtins_dict {
             // Fast path: both globals and builtins are exact dicts
             // SAFETY: builtins_dict is only set when globals is also exact dict
-            let globals_exact = unsafe { PyExact::ref_unchecked(self.globals) };
-            globals_exact
-                .get_chain_exact(builtins_dict, name, vm)?
-                .ok_or_else(|| {
-                    vm.new_name_error(format!("name '{name}' is not defined"), name.to_owned())
-                })
+            let globals = self
+                .globals
+                .as_object()
+                .downcast_ref::<PyDict>()
+                .expect("exact dict globals");
+            if let Some(value) = globals.get_item_opt(name, vm)? {
+                return crate::lazy_import::reify_value(value, name, globals.as_object(), vm);
+            }
+            let value = builtins_dict.get_item_opt(name, vm)?.ok_or_else(|| {
+                vm.new_name_error(format!("name '{name}' is not defined"), name.to_owned())
+            })?;
+            crate::lazy_import::reify_value(value, name, builtins_dict.as_object(), vm)
         } else {
             // Slow path: builtins is not a dict, use generic __getitem__
             if let Some(value) = self.globals.get_item_opt(name, vm)? {
-                return Ok(value);
+                return crate::lazy_import::reify_value(value, name, self.globals.as_object(), vm);
             }
-            self.builtins.get_item(name, vm).map_err(|e| {
-                if e.fast_isinstance(vm.ctx.exceptions.key_error) {
-                    vm.new_name_error(format!("name '{name}' is not defined"), name.to_owned())
-                } else {
-                    e
-                }
-            })
+            self.load_builtin(name, vm)
         }
     }
 
+    fn load_name_global_or_builtin(&self, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+        // LOAD_NAME reads the stored global entries even for dict subclasses;
+        // LOAD_GLOBAL instead honors their __getitem__ implementation.
+        if let Some(value) = self.globals.inner_getitem_opt(name, vm)? {
+            return crate::lazy_import::reify_value(value, name, self.globals.as_object(), vm);
+        }
+        self.load_builtin(name, vm)
+    }
+
+    fn load_builtin(&self, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+        let value = self.builtins.get_item(name, vm).map_err(|e| {
+            if e.fast_isinstance(vm.ctx.exceptions.key_error) {
+                vm.new_name_error(format!("name '{name}' is not defined"), name.to_owned())
+            } else {
+                e
+            }
+        })?;
+        crate::lazy_import::reify_value(value, name, self.builtins, vm)
+    }
+
     #[cfg_attr(feature = "flame-it", flame("FrameObject"))]
-    fn import(&mut self, vm: &VirtualMachine, module_name: Option<&Py<PyStr>>) -> PyResult<()> {
-        let module_name = module_name.unwrap_or(vm.ctx.empty_str);
+    fn import(
+        &mut self,
+        vm: &VirtualMachine,
+        module_name: &Py<PyStr>,
+        policy: u32,
+    ) -> PyResult<()> {
         let from_list = self.pop_value();
         let level = usize::try_from_object(vm, self.pop_value())?;
 
-        let module = vm.import_from(module_name, from_list, level)?;
+        let module = crate::lazy_import::import_name(module_name, from_list, level, policy, vm)?;
 
         self.push_value(module);
         Ok(())
@@ -8471,109 +8700,13 @@ impl ExecutingFrame<'_> {
     #[cfg_attr(feature = "flame-it", flame("FrameObject"))]
     fn import_from(&mut self, vm: &VirtualMachine, idx: bytecode::NameIdx) -> PyResult {
         let module = self.top_value();
-        let name = self.code.names[idx as usize];
+        let name = self.code.names[idx];
 
-        // Load attribute, and transform any error into import error.
-        if let Some(obj) = vm.get_attribute_opt(module, name)? {
-            return Ok(obj);
+        if let Some(deferred) = module.downcast_ref_if_exact::<crate::lazy_import::PyLazyImport>(vm)
+        {
+            return crate::lazy_import::import_from(deferred, name, vm);
         }
-        // fallback to importing '{module.__name__}.{name}' from sys.modules
-        let fallback_module = (|| {
-            let mod_name = module.get_attr(identifier!(vm, __name__), vm).ok()?;
-            let mod_name = mod_name.downcast_ref::<PyUtf8Str>()?;
-            let full_mod_name = vm.ctx.new_utf8_str(format!("{}.{name}", mod_name.as_str()));
-            let sys_modules = vm.sys_module.get_attr("modules", vm).ok()?;
-            sys_modules.get_item(&*full_mod_name, vm).ok()
-        })();
-
-        if let Some(sub_module) = fallback_module {
-            return Ok(sub_module);
-        }
-
-        use crate::import::{
-            get_spec_file_origin, is_possibly_shadowing_path, is_stdlib_module_name,
-        };
-
-        // Get module name for the error message
-        let mod_name_obj = module.get_attr(identifier!(vm, __name__), vm).ok();
-        let mod_name = mod_name_obj
-            .as_ref()
-            .and_then(|n| n.downcast_ref::<PyUtf8Str>());
-        let module_name = mod_name.map_or("<unknown module name>", |s| s.as_str());
-
-        let spec = module
-            .get_attr("__spec__", vm)
-            .ok()
-            .filter(|s| !vm.is_none(s));
-
-        let origin = get_spec_file_origin(spec.as_deref(), vm);
-
-        let is_possibly_shadowing = origin
-            .as_ref()
-            .is_some_and(|o| is_possibly_shadowing_path(o, vm));
-        let is_possibly_shadowing_stdlib = if is_possibly_shadowing {
-            if let Some(ref mod_name) = mod_name_obj {
-                is_stdlib_module_name(mod_name, vm)?
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let msg = if is_possibly_shadowing_stdlib {
-            let origin = origin.as_ref().unwrap();
-            format!(
-                "cannot import name '{name}' from '{module_name}' \
-                 (consider renaming '{origin}' since it has the same \
-                 name as the standard library module named '{module_name}' \
-                 and prevents importing that standard library module)"
-            )
-        } else {
-            let is_init = is_module_initializing(module, vm);
-            if is_init {
-                if is_possibly_shadowing {
-                    let origin = origin.as_ref().unwrap();
-                    format!(
-                        "cannot import name '{name}' from '{module_name}' \
-                         (consider renaming '{origin}' if it has the same name \
-                         as a library you intended to import)"
-                    )
-                } else if let Some(ref path) = origin {
-                    format!(
-                        "cannot import name '{name}' from partially initialized module \
-                         '{module_name}' (most likely due to a circular import) ({path})"
-                    )
-                } else {
-                    format!(
-                        "cannot import name '{name}' from partially initialized module \
-                         '{module_name}' (most likely due to a circular import)"
-                    )
-                }
-            } else if let Some(ref path) = origin {
-                format!("cannot import name '{name}' from '{module_name}' ({path})")
-            } else {
-                format!("cannot import name '{name}' from '{module_name}' (unknown location)")
-            }
-        };
-        let err = vm.new_import_error(
-            msg,
-            match mod_name {
-                Some(s) => s.to_owned().into_wtf8(),
-                None => vm.ctx.new_utf8_str("<unknown module name>").into_wtf8(),
-            },
-        );
-
-        if let Some(ref path) = origin {
-            let _ignore = err
-                .as_object()
-                .set_attr("path", vm.ctx.new_str(path.as_str()), vm);
-        }
-
-        // name_from = the attribute name that failed to import (best-effort metadata)
-        let _ignore = err.as_object().set_attr("name_from", name.to_owned(), vm);
-
-        Err(err)
+        crate::import::import_from_attribute(module, name, vm)
     }
 
     #[cfg_attr(feature = "flame-it", flame("FrameObject"))]
@@ -8639,6 +8772,7 @@ impl ExecutingFrame<'_> {
                 if let Some(entry) =
                     bytecode::find_exception_handler(&self.code.exceptiontable, offset)
                 {
+                    monitoring::reset_reraise_pending();
                     // Fire EXCEPTION_HANDLED before setting up handler.
                     // If the callback raises, the handler is NOT set up and the
                     // new exception propagates instead.
@@ -8778,50 +8912,118 @@ impl ExecutingFrame<'_> {
         FuncArgs::with_kwargs_names(args, kwarg_names)
     }
 
-    fn collect_ex_args(&mut self, vm: &VirtualMachine) -> PyResult<FuncArgs> {
+    fn execute_call_ex<const INSTRUMENTED: bool>(&mut self, vm: &VirtualMachine) -> FrameResult {
         let kwargs_or_null = self.pop_value_opt();
-        let mut kwargs = KwArgs::default();
-        if let Some(kw_obj) = kwargs_or_null {
+        // Only uninstrumented exact Python calls consume containers before
+        // executing the body. Other calls retain them through CALL/RETURN hooks.
+        let keep_owners = INSTRUMENTED
+            || self
+                .nth_value(2)
+                .downcast_ref_if_exact::<PyFunction>(vm)
+                .is_none();
+        let mut kwnames = Vec::new();
+        let mut keyword_values = Vec::new();
+        if let Some(kw_obj) = &kwargs_or_null {
             // Stack: [callable, self_or_null, args_tuple]
             let callable = self.nth_value(2);
-            let func_str = Self::object_function_str(callable, vm);
-
-            Self::iterate_mapping_keys(vm, &kw_obj, &func_str, |key, value| {
+            Self::iterate_mapping_keys(vm, kw_obj, callable, |key, value| {
                 // `PyStr`, not `PyUtf8Str`: CPython only checks that the key is a
                 // `str`, not that it is valid UTF-8, so surrogate keys are accepted.
-                let key_str = key
-                    .downcast_ref::<PyStr>()
+                key.downcast_ref::<PyStr>()
                     .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
-                kwargs.insert(key_str.as_wtf8().to_owned(), value);
+                // Preserve string-subclass identity until the callee binds or merges keywords.
+                kwnames.push(key);
+                keyword_values.push(value);
                 Ok(())
             })?
         };
 
         let args_obj = self.pop_value();
-        let args = if let Some(tuple) = args_obj.downcast_ref::<PyTuple>() {
-            tuple.as_slice().to_vec()
-        } else {
-            // Single *arg passed directly; convert to sequence at runtime.
-            // Stack: [callable, self_or_null]
-            let callable = self.nth_value(1);
-            let func_str = Self::object_function_str(callable, vm);
-            let not_iterable = args_obj.class().slots().iter.load().is_none()
-                && args_obj
-                    .get_class_attr(vm.ctx.intern_str("__getitem__"))
-                    .is_none();
-            args_obj.try_to_value::<Vec<PyObjectRef>>(vm).map_err(|e| {
-                if not_iterable && e.class().is(vm.ctx.exceptions.type_error) {
-                    vm.new_type_error(format!(
-                        "{} argument after * must be an iterable, not {}",
-                        func_str,
-                        args_obj.class().slot_name()
-                    ))
+        let (mut args, positional_owner) =
+            if let Some(tuple) = args_obj.downcast_ref_if_exact::<PyTuple>(vm) {
+                let mut values = Vec::with_capacity(tuple.len() + keyword_values.len());
+                values.extend_from_slice(tuple.as_slice());
+                (values, keep_owners.then_some(Either::A(args_obj)))
+            } else {
+                // Single *arg passed directly; convert to sequence at runtime.
+                let not_iterable = args_obj.class().slots().iter.load().is_none()
+                    && args_obj
+                        .get_class_attr(vm.ctx.intern_str("__getitem__"))
+                        .is_none();
+                let values = args_obj.try_to_value::<Vec<PyObjectRef>>(vm).map_err(|e| {
+                    if not_iterable && e.class().is(vm.ctx.exceptions.type_error) {
+                        vm.new_type_error(format!(
+                            "Value after * must be an iterable, not {}",
+                            args_obj.class().slot_name()
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
+                // Normalization releases tuple subclasses and iterables before the
+                // call, but the resulting positional values still have an owner.
+                drop(args_obj);
+                if keep_owners {
+                    let mut call_values = Vec::with_capacity(values.len() + keyword_values.len());
+                    call_values.extend_from_slice(&values);
+                    (call_values, Some(Either::B(values)))
                 } else {
-                    e
+                    (values, None)
                 }
-            })?
+            };
+        args.extend(keyword_values);
+        let owners = positional_owner.map(|positional| ExCallOwners {
+            kwargs: kwargs_or_null,
+            positional,
+        });
+        // Stack: [callable, self_or_null]
+        let self_or_null = self.pop_value_opt();
+        let callable = self.pop_value();
+        if let Some(self_val) = self_or_null {
+            args.insert(0, self_val);
+        }
+        let nargs = args.len() - kwnames.len();
+        let arg0 = if INSTRUMENTED {
+            args[..nargs].first().cloned()
+        } else {
+            None
         };
-        Ok(FuncArgs { args, kwargs })
+        let invoke = || {
+            // CPython CALL_FUNCTION_EX profiles the original callable, not the
+            // native function wrapped by a method. Bypass only that dispatch's
+            // profile events; Python callbacks and their native calls still trace.
+            if vm.use_tracing.get()
+                && let Some(method) = callable.downcast_ref::<PyBoundMethod>()
+                && method
+                    .function_obj()
+                    .downcast_ref::<PyNativeFunction>()
+                    .is_some()
+            {
+                let function = method.function_obj();
+                let native = function.to_callable().expect("native function is callable");
+                args.insert(0, method.self_obj().to_owned());
+                if let Some(vectorcall) = native.vectorcall {
+                    vectorcall(function, args, nargs + 1, Some(&kwnames), vm)
+                } else {
+                    let args = FuncArgs::from_vectorcall_owned(args, nargs + 1, Some(&kwnames));
+                    (native.call)(function, args, vm)
+                }
+            } else {
+                callable.vectorcall(args, nargs, Some(&kwnames), vm)
+            }
+        };
+        let result = if INSTRUMENTED {
+            self.execute_call_instrumented_inner::<true>(&callable, arg0, invoke, vm)
+        } else {
+            invoke().map(|value| {
+                self.push_value(value);
+                None
+            })
+        };
+        if let Some(owners) = owners {
+            owners.release();
+        }
+        result
     }
 
     /// Returns a display string for a callable object for use in error messages.
@@ -8854,7 +9056,7 @@ impl ExecutingFrame<'_> {
     fn iterate_mapping_keys<F>(
         vm: &VirtualMachine,
         mapping: &PyObject,
-        func_str: &Wtf8,
+        callable: &PyObject,
         mut key_handler: F,
     ) -> PyResult<()>
     where
@@ -8878,17 +9080,77 @@ impl ExecutingFrame<'_> {
         let Some(keys_method) = vm.get_method(mapping.to_owned(), vm.ctx.intern_str("keys")) else {
             return Err(vm.new_type_error(format!(
                 "{} argument after ** must be a mapping, not {}",
-                func_str,
+                Self::object_function_str(callable, vm),
                 mapping.class().name()
             )));
         };
 
-        let keys = PyIter::try_from_object(vm, keys_method?.call((), vm)?)?;
+        let keys = mapping.mapping_unchecked().collect_method_output(
+            identifier!(vm, keys),
+            keys_method?.call((), vm)?,
+            vm,
+        )?;
+        let keys = PyIter::try_from_object(vm, keys)?;
         while let PyIterReturn::Return(key) = keys.next(vm)? {
             let value = mapping.get_item(&*key, vm)?;
             key_handler(key, value)?;
         }
         Ok(())
+    }
+
+    // Keep descriptor-only argument handling out of the main opcode dispatch.
+    #[inline(never)]
+    fn execute_call_method_descriptor(
+        &mut self,
+        nargs: u32,
+        expected_flags: PyMethodFlags,
+        expected_nargs: Option<u32>,
+        vm: &VirtualMachine,
+    ) -> FrameResult {
+        let stack_len = self.localsplus.stack_len();
+        let has_bound_receiver = self
+            .localsplus
+            .stack_index(stack_len - nargs as usize - 1)
+            .is_some();
+        let total_nargs = nargs + u32::from(has_bound_receiver);
+        if total_nargs == 0 || expected_nargs.is_some_and(|expected| total_nargs != expected) {
+            return self.execute_call_vectorcall(nargs, vm);
+        }
+        let callable = self.nth_value(nargs + 1);
+        let receiver_index = stack_len - nargs as usize - 1 + usize::from(!has_bound_receiver);
+        if let Some(descr) = callable.downcast_ref_if_exact::<PyMethodDescriptor>(vm)
+            && (descr.method.flags
+                & (PyMethodFlags::VARARGS
+                    | PyMethodFlags::FASTCALL
+                    | PyMethodFlags::NOARGS
+                    | PyMethodFlags::O
+                    | PyMethodFlags::KEYWORDS))
+                == expected_flags
+            && self
+                .localsplus
+                .stack_index(receiver_index)
+                .as_ref()
+                .is_some_and(|receiver| receiver.class().is(descr.common.typ))
+        {
+            let func = descr.method.func;
+            let callee = Callee::named(descr.method.name);
+            let (_callable, receiver, args) =
+                self.take_native_method_args(nargs as usize, has_bound_receiver);
+            debug_assert_eq!(args.len() + 1, total_nargs as usize);
+            let result = func(
+                vm,
+                Some(&receiver),
+                FuncArgs {
+                    args,
+                    kwargs: Default::default(),
+                },
+                callee,
+            )?;
+            self.push_value(result);
+            Ok(None)
+        } else {
+            self.execute_call_vectorcall(nargs, vm)
+        }
     }
 
     /// Vectorcall dispatch for Instruction::Call (positional args only).
@@ -9012,30 +9274,24 @@ impl ExecutingFrame<'_> {
         Ok(None)
     }
 
-    #[inline]
-    fn execute_call(&mut self, args: FuncArgs, vm: &VirtualMachine) -> FrameResult {
-        // Stack: [callable, self_or_null, ...]
-        let self_or_null = self.pop_value_opt(); // Option<PyObjectRef>
-        let callable = self.pop_value();
-
-        let final_args = if let Some(self_val) = self_or_null {
-            let mut args = args;
-            args.prepend_arg(self_val);
-            args
-        } else {
-            args
-        };
-
-        let value = callable.call(final_args, vm)?;
-        self.push_value(value);
-        Ok(None)
-    }
-
     /// Instrumented version of execute_call: fires CALL, C_RETURN, and C_RAISE events.
     fn execute_call_instrumented(&mut self, args: FuncArgs, vm: &VirtualMachine) -> FrameResult {
         let self_or_null = self.pop_value_opt();
         let callable = self.pop_value();
 
+        // Match CPython's _MAYBE_EXPAND_METHOD[_KW] before monitoring CALL.
+        // Calls that already carry a receiver must keep the original callable.
+        let (callable, self_or_null) = if self_or_null.is_none()
+            && let Some(method) = callable.downcast_ref_if_exact::<PyBoundMethod>(vm)
+        {
+            (
+                method.function_obj().to_owned(),
+                Some(method.self_obj().to_owned()),
+            )
+        } else {
+            (callable, self_or_null)
+        };
+
         let final_args = if let Some(self_val) = self_or_null {
             let mut args = args;
             args.prepend_arg(self_val);
@@ -9044,29 +9300,43 @@ impl ExecutingFrame<'_> {
             args
         };
 
-        let is_python_call = callable.downcast_ref_if_exact::<PyFunction>(vm).is_some();
+        let arg0 = final_args.args.first().cloned();
+        self.execute_call_instrumented_inner::<false>(
+            &callable,
+            arg0,
+            || callable.call(final_args, vm),
+            vm,
+        )
+    }
+
+    fn execute_call_instrumented_inner<const EX: bool>(
+        &mut self,
+        callable: &PyObject,
+        arg0: Option<PyObjectRef>,
+        invoke: impl FnOnce() -> PyResult,
+        vm: &VirtualMachine,
+    ) -> FrameResult {
+        // CALL_FUNCTION_EX does not unwrap bound methods for C_RETURN/C_RAISE.
+        let is_python_call = callable.downcast_ref_if_exact::<PyFunction>(vm).is_some()
+            || (EX && callable.downcast_ref::<PyBoundMethod>().is_some());
 
         // Fire CALL event
         let call_arg0 = if self.monitoring_mask & MonitoringEvent::Call.mask() != 0 {
-            let arg0 = final_args
-                .args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| monitoring::get_missing(vm));
+            let arg0 = arg0.unwrap_or_else(|| monitoring::get_missing(vm));
             let offset = (self.lasti() - 1) * 2;
-            monitoring::fire_call(vm, self.code, offset, &callable, arg0.clone())?;
+            monitoring::fire_call(vm, self.code, offset, callable, arg0.clone())?;
             Some(arg0)
         } else {
             None
         };
 
-        match callable.call(final_args, vm) {
+        match invoke() {
             Ok(value) => {
                 if let Some(arg0) = call_arg0
                     && !is_python_call
                 {
                     let offset = (self.lasti() - 1) * 2;
-                    monitoring::fire_c_return(vm, self.code, offset, &callable, arg0)?;
+                    monitoring::fire_c_return(vm, self.code, offset, callable, arg0)?;
                 }
                 self.push_value(value);
                 Ok(None)
@@ -9076,7 +9346,7 @@ impl ExecutingFrame<'_> {
                     && !is_python_call
                 {
                     let offset = (self.lasti() - 1) * 2;
-                    match monitoring::fire_c_raise(vm, self.code, offset, &callable, arg0) {
+                    match monitoring::fire_c_raise(vm, self.code, offset, callable, arg0) {
                         Ok(()) => exc,
                         Err(monitor_exc) => monitor_exc,
                     }
@@ -9353,7 +9623,7 @@ impl ExecutingFrame<'_> {
         value: Option<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let iter = self.top_value();
+        let iter = self.nth_value(1);
         if iter.downcast_ref_if_exact::<PyListIterator>(vm).is_some()
             || iter.downcast_ref_if_exact::<PyRangeIterator>(vm).is_some()
             || iter.downcast_ref_if_exact::<PyTupleIterator>(vm).is_some()
@@ -9377,14 +9647,14 @@ impl ExecutingFrame<'_> {
         Ok(())
     }
 
-    /// Advance the iterator on top of stack.
+    /// Advance the iterator below its index-or-NULL stack slot.
     /// Returns `true` if iteration continued (item pushed), `false` if exhausted (jumped).
     fn execute_for_iter(
         &mut self,
         vm: &VirtualMachine,
         target: bytecode::Label,
     ) -> Result<bool, PyBaseExceptionRef> {
-        let top = self.top_value();
+        let top = self.nth_value(1);
 
         // FOR_ITER_RANGE: bypass generic iterator protocol for range iterators
         if let Some(range_iter) = top.downcast_ref_if_exact::<PyRangeIterator>(vm) {
@@ -9415,10 +9685,7 @@ impl ExecutingFrame<'_> {
                 self.jump(self.for_iter_jump_target(target));
                 Ok(false)
             }
-            Err(next_error) => {
-                self.pop_stackref();
-                Err(next_error)
-            }
+            Err(next_error) => Err(next_error),
         }
     }
 
@@ -9965,7 +10232,6 @@ impl ExecutingFrame<'_> {
         {
             Some(cloned)
         } else {
-            drop(cloned);
             None
         }
     }
@@ -10102,7 +10368,7 @@ impl ExecutingFrame<'_> {
             return;
         }
 
-        let attr_name = self.code.names[oparg.name_idx() as usize];
+        let attr_name = self.code.names[oparg.name_idx()];
 
         // Match CPython: only specialize module attribute loads when the
         // current module dict has no __getattr__ override and the attribute is
@@ -10356,7 +10622,7 @@ impl ExecutingFrame<'_> {
     ) {
         let obj = self.top_value();
         let owner_type = obj.downcast_ref::<PyType>().unwrap();
-        let attr_name = self.code.names[oparg.name_idx() as usize];
+        let attr_name = self.code.names[oparg.name_idx()];
 
         // Check metaclass: ensure no data descriptor on metaclass for this name
         let mcl = obj.class();
@@ -10444,7 +10710,7 @@ impl ExecutingFrame<'_> {
     }
 
     fn load_attr_slow(&mut self, vm: &VirtualMachine, oparg: LoadAttr) -> FrameResult {
-        let attr_name = self.code.names[oparg.name_idx() as usize];
+        let attr_name = self.code.names[oparg.name_idx()];
 
         if !oparg.is_method() {
             // Regular attribute access: `get_attr` reads through the receiver,
@@ -10657,6 +10923,11 @@ impl ExecutingFrame<'_> {
                     && b.downcast_ref_if_exact::<PyFloat>(vm).is_some()
                 {
                     Some(Instruction::BinaryOpMultiplyFloat)
+                } else if (sequence_int_guard(a, b, vm) || int_sequence_guard(a, b, vm))
+                    && let Some(descr) = self.binary_op_extended_specialization(op, a, b, vm)
+                {
+                    cached_extend_descr = Some(descr);
+                    Some(Instruction::BinaryOpExtend)
                 } else {
                     None
                 }
@@ -11105,7 +11376,9 @@ impl ExecutingFrame<'_> {
                         return;
                     }
                 }
-                if cls.slots().vectorcall.load().is_some() {
+                if cls.slots().constructor_vectorcall.load().is_some()
+                    && callable.vectorcall_func().is_some()
+                {
                     self.specialize_at(instr_idx, cache_base, Instruction::CallBuiltinClass);
                     return;
                 }
@@ -11315,8 +11588,8 @@ impl ExecutingFrame<'_> {
         ) {
             return;
         }
-        // Stack: [receiver, val] — receiver is at position 1
-        let receiver = self.nth_value(1);
+        // Stack: [receiver, null_or_index, val] — receiver is at position 2
+        let receiver = self.nth_value(2);
         let is_exact_gen_or_coro = receiver.downcast_ref_if_exact::<PyGenerator>(vm).is_some()
             || receiver.downcast_ref_if_exact::<PyCoroutine>(vm).is_some();
         if is_exact_gen_or_coro && !self.specialization_eval_frame_active(vm) {
@@ -11582,7 +11855,7 @@ impl ExecutingFrame<'_> {
         ) {
             return;
         }
-        let iter = self.top_value();
+        let iter = self.nth_value(1);
 
         let new_op = if iter.downcast_ref_if_exact::<PyRangeIterator>(vm).is_some() {
             Some(Instruction::ForIterRange)
@@ -11675,7 +11948,7 @@ impl ExecutingFrame<'_> {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             FrameLocals::lazy()
         } else {
-            FrameLocals::with_locals(crate::function::ArgMapping::from_dict_exact(
+            FrameLocals::with_locals(crate::function::ArgMapping::from_anydict_exact(
                 func.globals.clone(),
             ))
         };
@@ -11741,7 +12014,7 @@ impl ExecutingFrame<'_> {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             FrameLocals::lazy()
         } else {
-            FrameLocals::with_locals(crate::function::ArgMapping::from_dict_exact(
+            FrameLocals::with_locals(crate::function::ArgMapping::from_anydict_exact(
                 func.globals.clone(),
             ))
         };
@@ -11817,7 +12090,7 @@ impl ExecutingFrame<'_> {
     fn specialize_load_global(
         &mut self,
         vm: &VirtualMachine,
-        oparg: u32,
+        oparg: LoadGlobal,
         instr_idx: usize,
         cache_base: usize,
     ) {
@@ -11827,8 +12100,11 @@ impl ExecutingFrame<'_> {
         ) {
             return;
         }
-        let name = self.code.names[(oparg >> 1) as usize];
-        let Ok(globals_version @ 1..) = u16::try_from(self.globals.assign_keys_version(vm)) else {
+        let Some(globals) = self.globals.as_mutable() else {
+            return;
+        };
+        let name = self.code.names[oparg.name_idx()];
+        let Ok(globals_version @ 1..) = u16::try_from(globals.assign_keys_version(vm)) else {
             unsafe {
                 self.code.instructions.write_adaptive_counter(
                     cache_base,
@@ -11840,7 +12116,7 @@ impl ExecutingFrame<'_> {
             return;
         };
 
-        if let Ok(Some(globals_hint)) = self.globals.hint_for_key(name, vm) {
+        if let Ok(Some(globals_hint)) = globals.hint_for_key(name, vm) {
             unsafe {
                 self.code
                     .instructions
@@ -12024,12 +12300,11 @@ impl ExecutingFrame<'_> {
             return;
         }
 
-        let attr_name = self.code.names[attr_idx as usize];
+        let attr_name = self.code.names[attr_idx];
         let cls_attr = cls.get_attr(attr_name);
         let has_data_descr = cls_attr.as_ref().is_some_and(|descr| {
-            let descr_cls = descr.class();
-            descr_cls.slots().descr_get.load().is_some()
-                && descr_cls.slots().descr_set.load().is_some()
+            // Assignment must honor __set__ even without __get__.
+            descr.class().slots().descr_set.load().is_some()
         });
 
         if has_data_descr {
@@ -12107,7 +12382,7 @@ impl ExecutingFrame<'_> {
     }
 
     fn load_super_attr(&mut self, vm: &VirtualMachine, oparg: LoadSuperAttr) -> FrameResult {
-        let attr_name = self.code.names[oparg.name_idx() as usize];
+        let attr_name = self.code.names[oparg.name_idx()];
 
         // Stack layout (bottom to top): [super, class, self]
         // Pop in LIFO order: self, class, super
@@ -12145,7 +12420,7 @@ impl ExecutingFrame<'_> {
     }
 
     fn store_attr(&mut self, vm: &VirtualMachine, attr: bytecode::NameIdx) -> FrameResult {
-        let attr_name = self.code.names[attr as usize];
+        let attr_name = self.code.names[attr];
         let parent = self.pop_stackref();
         let value = self.pop_value();
         parent.set_attr(attr_name, value, vm)?;
@@ -12153,7 +12428,7 @@ impl ExecutingFrame<'_> {
     }
 
     fn delete_attr(&mut self, vm: &VirtualMachine, attr: bytecode::NameIdx) -> FrameResult {
-        let attr_name = self.code.names[attr as usize];
+        let attr_name = self.code.names[attr];
         let parent = self.pop_stackref();
         parent.del_attr(attr_name, vm)?;
         Ok(None)
@@ -12280,8 +12555,9 @@ impl ExecutingFrame<'_> {
             bytecode::IntrinsicFunction1::Print => {
                 let displayhook = vm
                     .sys_module
-                    .get_attr("displayhook", vm)
-                    .map_err(|_| vm.new_runtime_error("lost sys.displayhook"))?;
+                    .dict()
+                    .get_item_opt("displayhook", vm)?
+                    .ok_or_else(|| vm.new_runtime_error("lost sys.displayhook"))?;
                 displayhook.call((arg,), vm)
             }
             bytecode::IntrinsicFunction1::ImportStar => {
@@ -12470,6 +12746,44 @@ impl ExecutingFrame<'_> {
         (callable, args)
     }
 
+    // A checked native method's receiver stays out of the argument vector.
+    // Bound calls keep it in self_or_null; unbound calls pass it as arg1.
+    fn take_native_method_args(
+        &mut self,
+        nargs: usize,
+        has_bound_receiver: bool,
+    ) -> (PyObjectRef, PyObjectRef, Vec<PyObjectRef>) {
+        let stack_len = self.localsplus.stack_len();
+        debug_assert!(stack_len >= nargs + 2);
+        debug_assert!(has_bound_receiver || nargs > 0);
+        let callable_idx = stack_len - nargs - 2;
+        let receiver_idx = callable_idx + 1 + usize::from(!has_bound_receiver);
+        let receiver = self
+            .localsplus
+            .stack_index_mut(receiver_idx)
+            .take()
+            .expect("native method receiver was checked")
+            .to_pyobj();
+        let mut args = Vec::with_capacity(stack_len - receiver_idx - 1);
+        for stack_idx in receiver_idx + 1..stack_len {
+            args.push(
+                self.localsplus
+                    .stack_index_mut(stack_idx)
+                    .take()
+                    .unwrap()
+                    .to_pyobj(),
+            );
+        }
+        let callable = self
+            .localsplus
+            .stack_index_mut(callable_idx)
+            .take()
+            .unwrap()
+            .to_pyobj();
+        self.localsplus.stack_truncate(callable_idx);
+        (callable, receiver, args)
+    }
+
     /// Pop multiple values from the stack. Panics if any slot is NULL.
     fn pop_multiple(&mut self, count: usize) -> impl ExactSizeIterator<Item = PyObjectRef> + '_ {
         let stack_len = self.localsplus.stack_len();
@@ -12636,23 +12950,60 @@ fn get_special_method_error_msg(
     }
 }
 
-fn is_module_initializing(module: &PyObject, vm: &VirtualMachine) -> bool {
-    let Ok(spec) = module.get_attr(&vm.ctx.new_str("__spec__"), vm) else {
-        return false;
-    };
-    if vm.is_none(&spec) {
-        return false;
-    }
-    let Ok(initializing_attr) = spec.get_attr(&vm.ctx.new_str("_initializing"), vm) else {
-        return false;
-    };
-    initializing_attr.try_to_bool(vm).unwrap_or(false)
-}
-
 fn expect_unchecked<T: fmt::Debug>(optional: Option<T>, err_msg: &'static str) -> T {
     if cfg!(debug_assertions) {
         optional.expect(err_msg)
     } else {
         unsafe { optional.unwrap_unchecked() }
     }
+}
+
+fn suspended_delegate<'a>(
+    code: &PyCode,
+    localsplus: &'a LocalsPlus,
+    lasti: u32,
+) -> Option<&'a PyObject> {
+    // checks gi_frame_state == FRAME_SUSPENDED_YIELD_FROM
+    // which is set when YIELD_VALUE with oparg >= 1 is executed.
+    // In RustPython, we check:
+    // 1. lasti points to RESUME (after YIELD_VALUE)
+    // 2. The previous instruction was YIELD_VALUE with arg >= 1
+    // 3. The delegate (receiver) is below its index-or-NULL slot
+    //
+    // First check if stack is empty - if so, we can't be in yield-from
+    if localsplus.stack_len() < 2 {
+        return None;
+    }
+    let lasti = lasti as usize;
+    if let Some(unit) = code.instructions.get(lasti) {
+        match &unit.op {
+            Instruction::Send { .. } | Instruction::SendGen => {
+                return localsplus
+                    .stack_index(localsplus.stack_len() - 2)
+                    .map(|value| value.as_object());
+            }
+            Instruction::Resume { .. } | Instruction::InstrumentedResume => {
+                // Check if previous instruction was YIELD_VALUE with arg >= 1
+                // This indicates yield-from/await context
+                if lasti > 0
+                    && let Some(prev_unit) = code.instructions.get(lasti - 1)
+                    && matches!(
+                        &prev_unit.op.into(),
+                        Opcode::YieldValue | Opcode::InstrumentedYieldValue
+                    )
+                {
+                    // YIELD_VALUE arg: 0 = direct yield, >= 1 = yield-from/await
+                    // OpArgByte.0 is the raw byte value
+                    if u8::from(prev_unit.arg) >= 1 {
+                        // The iterator pair remains after YIELD_VALUE.
+                        return localsplus
+                            .stack_index(localsplus.stack_len() - 2)
+                            .map(|value| value.as_object());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

@@ -125,4 +125,29 @@ mod tests {
 
         assert_eq!(fib(10), Ok(89));
     }
+
+    #[test]
+    fn recursive_call_argument_order() {
+        let order = jit_function! { order(a: i64, b: i64) -> i64 => r##"
+        def order(a: int, b: int) -> int:
+            if a + b <= 0:
+                return a * 10 + b
+            return order(a - 1, b - 2)
+    "## };
+
+        assert_eq!(order(2, 3), Ok(-1));
+        assert_eq!(order(3, 2), Ok(8));
+    }
+
+    #[test]
+    fn recursive_call_mixed_argument_types() {
+        let scale = jit_function! { scale(n: i64, x: f64) -> f64 => r##"
+        def scale(n: int, x: float) -> float:
+            if n <= 0:
+                return x
+            return scale(n - 1, x * 2.0)
+    "## };
+
+        assert_eq!(scale(3, 1.5), Ok(12.0));
+    }
 }

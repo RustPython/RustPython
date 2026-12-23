@@ -5,17 +5,19 @@ mod _functools {
     use crate::{
         Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{
-            PyBoundMethod, PyDict, PyDictRef, PyGenericAlias, PyTuple, PyType, PyTypeRef, object,
+            PyBoundMethod, PyDict, PyDictRef, PyGenericAlias, PyStr, PyTuple, PyType, PyTypeRef,
+            object,
         },
         common::{hash::PyHash, lock::PyRwLock},
         function::{
-            Either, FuncArgs, KwArgs, OptionalOption, PosArgs, PyComparisonValue, PySetterValue,
+            ArgIntoBool, Callee, Either, FuncArgs, KwArgs, OptionalOption, PosArgs,
+            PyComparisonValue, PySetterValue,
         },
         object::{AsObject, PyAtomicRef, TraverseFn},
         protocol::PyIter,
         pyclass,
         recursion::ReprGuard,
-        types::{Callable, Constructor, GetDescriptor, PyComparisonOp, Representable},
+        types::{Callable, Constructor, GetDescriptor, PyComparisonOp},
     };
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use parking_lot::lock_api::RawReentrantMutex as GenericRawReentrantMutex;
@@ -33,7 +35,7 @@ mod _functools {
         function: PyObjectRef,
         #[pyarg(positional)]
         iterable: PyIter,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "functools._initial_missing")]
         initial: OptionalOption<PyObjectRef>,
     }
 
@@ -81,6 +83,7 @@ mod _functools {
 
     #[derive(FromArgs)]
     struct KeyWrapperCallArgs {
+        #[pyarg(any)]
         obj: PyObjectRef,
     }
 
@@ -112,7 +115,11 @@ mod _functools {
         }
     }
 
-    #[pyclass(with(Callable), flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    #[pyclass(
+        with(Callable),
+        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
+        instance_text_signature
+    )]
     impl Py<PyKeyWrapper> {
         #[pygetset]
         fn obj(&self, vm: &VirtualMachine) -> PyObjectRef {
@@ -125,13 +132,7 @@ mod _functools {
                 PySetterValue::Assign(v) => Some(v),
                 PySetterValue::Delete => None,
             };
-            let old = core::mem::replace(&mut *self.object.write(), value);
-            drop(old);
-        }
-
-        #[pygetset]
-        fn __text_signature__(&self) -> &'static str {
-            "(obj)"
+            let _old = core::mem::replace(&mut *self.object.write(), value);
         }
 
         #[pyslot]
@@ -178,16 +179,19 @@ mod _functools {
         }
     }
 
-    // Placeholder singleton for partial arguments
-    // The singleton is stored as _instance on the type class
+    // Keep identity in interpreter state, not on the shared static type.
     #[pyattr]
     #[allow(non_snake_case)]
     fn Placeholder(vm: &VirtualMachine) -> PyObjectRef {
+        let cell = &vm.state.functools_placeholder;
+        if let Some(placeholder) = cell.get() {
+            return placeholder.clone();
+        }
+        // Allocate outside the cell initializer: allocation may trigger GC.
+        // Another thread can publish first; always return the published winner.
         let placeholder = PyPlaceholderType.into_pyobject(vm);
-        // Store the singleton on the type class for slot_new to find
-        let typ = placeholder.class();
-        typ.set_attr(vm.ctx.intern_str("_instance"), placeholder.clone());
-        placeholder
+        let _ = cell.set(placeholder);
+        cell.get().expect("Placeholder was initialized").clone()
     }
 
     #[pyattr]
@@ -198,16 +202,11 @@ mod _functools {
     impl Constructor for PyPlaceholderType {
         type Args = FuncArgs;
 
-        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        fn slot_new(_cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             if !args.args.is_empty() || !args.kwargs.is_empty() {
                 return Err(vm.new_type_error("_PlaceholderType takes no arguments"));
             }
-            // Return the singleton stored on the type class
-            if let Some(instance) = cls.get_attr(vm.ctx.intern_str("_instance")) {
-                return Ok(instance);
-            }
-            // Fallback: create a new instance (shouldn't happen for base type after module init)
-            Ok(Self.into_pyobject(vm))
+            Ok(Placeholder(vm))
         }
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
@@ -216,8 +215,20 @@ mod _functools {
         }
     }
 
-    #[pyclass(with(Constructor, Representable))]
+    #[pyclass(with(Constructor))]
     impl Py<PyPlaceholderType> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyPlaceholderType>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyPlaceholderType::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn __reduce__(&self) -> &'static str {
             "Placeholder"
@@ -229,15 +240,15 @@ mod _functools {
         }
     }
 
-    impl Representable for PyPlaceholderType {
+    impl PyPlaceholderType {
         #[inline]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("Placeholder".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "Placeholder".to_owned()
         }
     }
 
     fn is_placeholder(obj: &PyObject) -> bool {
-        &*obj.class().name() == "_PlaceholderType"
+        obj.downcast_ref::<PyPlaceholderType>().is_some()
     }
 
     fn count_placeholders(args: &[PyObjectRef]) -> usize {
@@ -273,10 +284,122 @@ mod _functools {
     }
 
     #[pyclass(
-        with(Constructor, Callable, GetDescriptor, Representable),
+        with(Constructor, Callable, GetDescriptor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl PyPartial {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+
+        #[pyslot]
+        fn vectorcall(
+            zelf: &PyObject,
+            args: Vec<PyObjectRef>,
+            nargs: usize,
+            kwnames: Option<&[PyObjectRef]>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            let zelf = zelf.downcast_ref::<Self>().unwrap();
+            // Keep the call's state alive before keyword lookups can execute
+            // __hash__/__eq__ and replace it through __setstate__.
+            let func = zelf.func.load_owned();
+            let stored_args = zelf.args.load_owned();
+            let keywords = zelf.keywords.load_owned();
+            let phcount = zelf.phcount.load(Ordering::Relaxed);
+
+            // Check if we have enough args to fill placeholders
+            if nargs < phcount {
+                return Err(vm.new_type_error(format!(
+                    "missing positional arguments in 'partial' call; expected at least {phcount}, got {nargs}"
+                )));
+            }
+
+            // Build combined args, replacing placeholders
+            let mut combined_args = Vec::with_capacity(stored_args.as_slice().len() + args.len());
+            let mut new_args_iter = args[..nargs].iter();
+
+            for stored_arg in stored_args.as_slice() {
+                if is_placeholder(stored_arg) {
+                    // Replace placeholder with next new arg
+                    if let Some(new_arg) = new_args_iter.next() {
+                        combined_args.push(new_arg.clone());
+                    } else {
+                        // This shouldn't happen if phcount check passed
+                        combined_args.push(stored_arg.clone());
+                    }
+                } else {
+                    combined_args.push(stored_arg.clone());
+                }
+            }
+            // Append remaining new args
+            combined_args.extend(new_args_iter.cloned());
+            let combined_nargs = combined_args.len();
+
+            let kwnames = kwnames.unwrap_or_default();
+            if func.vectorcall_func().is_none() {
+                // FuncArgs callables retain their existing keyword binding path.
+                // In particular, do not introduce vectorcall's hash callbacks
+                // when the wrapped callable does not support vectorcall.
+                let mut kwargs = KwArgs::default();
+                for (key, value) in keywords.items_vec() {
+                    let key = key
+                        .downcast_ref::<PyStr>()
+                        .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
+                    kwargs.insert(key.as_wtf8().to_owned(), value);
+                }
+                for (key, value) in kwnames.iter().zip(&args[nargs..]) {
+                    let key = key
+                        .downcast_ref::<PyStr>()
+                        .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
+                    kwargs.insert(key.as_wtf8().to_owned(), value.clone());
+                }
+                return func.call(FuncArgs::new(combined_args, kwargs), vm);
+            }
+            if keywords.is_empty() {
+                combined_args.extend_from_slice(&args[nargs..]);
+                return func.vectorcall(combined_args, combined_nargs, Some(kwnames), vm);
+            }
+
+            // Like partial_vectorcall, copy stored keywords only when an incoming
+            // key replaces one. New keys remain a tail, preserving their identity
+            // and avoiding extra hash callbacks from an intermediate dictionary.
+            let mut merged_keywords = None;
+            let mut tail_names = Vec::new();
+            let mut tail_values = Vec::new();
+            for (key, value) in kwnames.iter().zip(&args[nargs..]) {
+                let hash = PyDict::hash_or_unhashable(&**key, vm)?;
+                if keywords.entries.contains(vm, &**key, hash)? {
+                    let merged = merged_keywords.get_or_insert_with(|| keywords.copy());
+                    merged.inner_setitem(&**key, value.clone(), vm)?;
+                } else {
+                    tail_names.push(key.clone());
+                    tail_values.push(value.clone());
+                }
+            }
+
+            let merged = merged_keywords.as_ref().unwrap_or(&keywords);
+            let mut combined_names = Vec::with_capacity(merged.__len__() + tail_names.len());
+            for (key, value) in merged.items_vec() {
+                key.downcast_ref::<PyStr>()
+                    .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
+                combined_names.push(key);
+                combined_args.push(value);
+            }
+            combined_names.extend(tail_names);
+            combined_args.extend(tail_values);
+
+            func.vectorcall(combined_args, combined_nargs, Some(&combined_names), vm)
+        }
+
         #[pygetset]
         fn __dict__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyDictRef {
             zelf.as_object()
@@ -300,9 +423,9 @@ mod _functools {
             let keywords = zelf.keywords.load_owned();
             let partial_type = zelf.class();
 
-            // Get __dict__ if it exists and is not empty
+            // Preserve the difference between an absent and an allocated empty dict.
             let dict_obj = match zelf.as_object().dict() {
-                Some(dict) if !dict.is_empty() => dict.into(),
+                Some(dict) => dict.into(),
                 _ => vm.ctx.none(),
             };
 
@@ -320,94 +443,71 @@ mod _functools {
 
         #[pymethod]
         fn __setstate__(zelf: &Py<Self>, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            let state = object;
-            let state_tuple = state
-                .downcast::<PyTuple>()
-                .map_err(|_| vm.new_type_error("argument to __setstate__ must be a tuple"))?;
-
-            if state_tuple.as_slice().len() != 4 {
-                return Err(vm.new_type_error(format!(
-                    "expected 4 items in state, got {}",
-                    state_tuple.as_slice().len()
-                )));
-            }
-
-            let func = &state_tuple.as_slice()[0];
-            let args = &state_tuple.as_slice()[1];
-            let kwds = &state_tuple.as_slice()[2];
-            let dict = &state_tuple.as_slice()[3];
-
+            let invalid_state = || vm.new_type_error("invalid partial state");
+            let state = object.downcast::<PyTuple>().map_err(|_| invalid_state())?;
+            let [func, args, keywords, dict] = state.as_slice() else {
+                return Err(invalid_state());
+            };
             if !func.is_callable() {
-                return Err(vm.new_type_error("invalid partial state"));
+                return Err(invalid_state());
             }
-
-            // Validate that args is a tuple (or subclass)
-            if !args.fast_isinstance(vm.ctx.types.tuple_type) {
-                return Err(vm.new_type_error("invalid partial state"));
-            }
-            // Always convert to base tuple, even if it's a subclass
-            let args_tuple = match args.clone().downcast::<PyTuple>() {
-                Ok(tuple) if tuple.class().is(vm.ctx.types.tuple_type) => tuple,
-                _ => {
-                    // It's a tuple subclass, convert to base tuple
-                    let elements: Vec<PyObjectRef> = args.try_to_value(vm)?;
-                    vm.ctx.new_tuple(elements)
-                }
-            };
-
-            let keywords_dict = if kwds.is(&vm.ctx.none) {
-                vm.ctx.new_dict()
+            let args = args
+                .clone()
+                .downcast::<PyTuple>()
+                .map_err(|_| invalid_state())?;
+            let keywords = if vm.is_none(keywords) {
+                None
             } else {
-                // Always convert to base dict, even if it's a subclass
-                let dict = kwds
-                    .clone()
-                    .downcast::<PyDict>()
-                    .map_err(|_| vm.new_type_error("invalid partial state"))?;
-                if dict.class().is(vm.ctx.types.dict_type) {
-                    // It's already a base dict
-                    dict
-                } else {
-                    // It's a dict subclass, convert to base dict
-                    let new_dict = vm.ctx.new_dict();
-                    for (key, value) in dict {
-                        new_dict.set_item(&*key, value, vm)?;
-                    }
-                    new_dict
-                }
+                Some(
+                    keywords
+                        .clone()
+                        .downcast::<PyDict>()
+                        .map_err(|_| invalid_state())?,
+                )
+            };
+            let dict = if vm.is_none(dict) {
+                None
+            } else {
+                Some(
+                    dict.clone()
+                        .downcast::<PyDict>()
+                        .map_err(|_| invalid_state())?,
+                )
             };
 
-            // Validate no trailing placeholders
-            let args_slice = args_tuple.as_slice();
-            if !args_slice.is_empty() && is_placeholder(args_slice.last().unwrap()) {
+            // Reject invalid state before tuple conversion can execute Python code
+            // or any of the partial's existing fields are replaced.
+            if args
+                .as_slice()
+                .last()
+                .is_some_and(|arg| is_placeholder(arg))
+            {
                 return Err(vm.new_type_error("trailing Placeholders are not allowed"));
             }
-            let phcount = count_placeholders(args_slice);
-
-            zelf.func.store(func.clone());
-            zelf.args.store(args_tuple);
-            zelf.keywords.store(keywords_dict);
-            zelf.phcount.store(phcount, Ordering::Relaxed);
-
-            // Update __dict__ if provided
-            let Some(instance_dict) = zelf.as_object().dict() else {
-                return Ok(());
+            let phcount = count_placeholders(args.as_slice());
+            let args = if args.class().is(vm.ctx.types.tuple_type) {
+                args
+            } else {
+                let elements: Vec<PyObjectRef> = args.as_object().try_to_value(vm)?;
+                vm.ctx.new_tuple(elements)
+            };
+            let keywords = match keywords {
+                None => vm.ctx.new_dict(),
+                Some(dict) if dict.class().is(vm.ctx.types.dict_type) => dict,
+                // Copy the stored entries, including their hashes, without invoking
+                // a dict subclass's protocol or rehashing its keys.
+                Some(dict) => dict.copy().into_ref(&vm.ctx),
             };
 
-            if dict.is(&vm.ctx.none) {
-                // If dict is None, clear the instance dict
-                instance_dict.clear();
-                return Ok(());
-            }
-
-            let dict_obj = dict
-                .clone()
-                .downcast::<PyDict>()
-                .map_err(|_| vm.new_type_error("invalid partial state"))?;
-
-            // Clear existing dict and update with new values
-            instance_dict.clear();
-            for (key, value) in dict_obj {
-                instance_dict.set_item(&*key, value, vm)?;
+            zelf.func.store(func.clone());
+            zelf.args.store(args);
+            zelf.keywords.store(keywords);
+            zelf.phcount.store(phcount, Ordering::Relaxed);
+            // The supplied instance dictionary is installed by identity. Clearing
+            // and updating the old dictionary would mutate external references,
+            // lose an absent dictionary, and erase a state dictionary aliased to it.
+            if let Some(instance_dict) = zelf.as_object().instance_dict() {
+                instance_dict.set(dict);
             }
 
             Ok(())
@@ -437,87 +537,86 @@ mod _functools {
         type Args = PartialSig;
 
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-            let zelf = Self::py_new_funcargs(args, vm)?;
-            zelf.into_ref_with_type(vm, cls).map(Into::into)
+            let args = args.bind_for(vm, Callee::of::<Self>(vm))?;
+            let payload = Self::py_new(&cls, args, vm)?;
+            // An absent instance dictionary permits nested partial flattening;
+            // allocating even an empty dictionary changes that behavior.
+            payload
+                .into_ref_with_type_lazy_dict(vm, cls)
+                .map(Into::into)
         }
 
-        fn py_new(
-            _cls: &crate::Py<crate::builtins::PyType>,
-            _args: Self::Args,
-            vm: &VirtualMachine,
-        ) -> PyResult<Self> {
-            let Self::Args {
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+            let PartialSig {
                 func,
                 args,
                 keywords,
-            } = _args;
-            let _ = (func, args, keywords);
-            Err(vm.new_type_error("use slot_new"))
-        }
-    }
-
-    impl PyPartial {
-        fn py_new_funcargs(args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
-            let (func, args_slice) = args
-                .args
-                .split_first()
-                .ok_or_else(|| vm.new_type_error("partial expected at least 1 argument, got 0"))?;
+            } = args;
+            let args_slice = args.as_ref();
 
             if !func.is_callable() {
                 return Err(vm.new_type_error("the first argument must be callable"));
             }
 
-            // Check for placeholders in kwargs
-            for (key, value) in &args.kwargs {
+            // Check the arguments supplied to this constructor before flattening:
+            // a trailing placeholder is invalid even if the inner partial would
+            // supply a later non-placeholder argument.
+            if args_slice.last().is_some_and(|arg| is_placeholder(arg)) {
+                return Err(vm.new_type_error("trailing Placeholders are not allowed"));
+            }
+            for value in keywords.values() {
                 if is_placeholder(value) {
-                    return Err(vm.new_type_error(format!(
-                        "Placeholder cannot be passed as a keyword argument to partial(). \
-                         Did you mean partial(..., {key}=Placeholder, ...)(value)?"
-                    )));
+                    return Err(
+                        vm.new_type_error("Placeholder cannot be passed as a keyword argument")
+                    );
                 }
             }
 
             // Handle nested partial objects
-            let (final_func, final_args, final_keywords) =
-                if let Some(partial) = func.downcast_ref::<Self>() {
-                    let stored_args_obj = partial.args.load_owned();
-                    let stored_func = partial.func.load_owned();
-                    let stored_keywords = partial.keywords.load_owned();
-                    let stored_args = stored_args_obj.as_slice();
+            let (final_func, final_args, final_keywords) = if let Some(partial) = func
+                .downcast_ref::<Self>()
+                .filter(|_| !func.has_instance_dict())
+            {
+                let stored_args_obj = partial.args.load_owned();
+                let stored_func = partial.func.load_owned();
+                let stored_keywords = partial.keywords.load_owned();
+                let stored_args = stored_args_obj.as_slice();
 
-                    // Merge placeholders: replace placeholders in stored_args with new args
-                    let mut merged_args = Vec::with_capacity(stored_args.len() + args_slice.len());
-                    let mut new_args_iter = args_slice.iter();
+                // Merge placeholders: replace placeholders in stored_args with new args
+                let mut merged_args = Vec::with_capacity(stored_args.len() + args_slice.len());
+                let mut new_args_iter = args_slice.iter();
 
-                    for stored_arg in stored_args {
-                        if is_placeholder(stored_arg) {
-                            // Replace placeholder with next new arg, or keep placeholder
-                            if let Some(new_arg) = new_args_iter.next() {
-                                merged_args.push(new_arg.clone());
-                            } else {
-                                merged_args.push(stored_arg.clone());
-                            }
+                for stored_arg in stored_args {
+                    if is_placeholder(stored_arg) {
+                        // Replace placeholder with next new arg, or keep placeholder
+                        if let Some(new_arg) = new_args_iter.next() {
+                            merged_args.push(new_arg.clone());
                         } else {
                             merged_args.push(stored_arg.clone());
                         }
+                    } else {
+                        merged_args.push(stored_arg.clone());
                     }
-                    // Append remaining new args
-                    merged_args.extend(new_args_iter.cloned());
+                }
+                // Append remaining new args
+                merged_args.extend(new_args_iter.cloned());
 
-                    (stored_func, merged_args, stored_keywords)
-                } else {
-                    (func.clone(), args_slice.to_vec(), vm.ctx.new_dict())
-                };
-
-            // Trailing placeholders are not allowed
-            if !final_args.is_empty() && is_placeholder(final_args.last().unwrap()) {
-                return Err(vm.new_type_error("trailing Placeholders are not allowed"));
-            }
+                // Each partial owns its keyword mapping. Sharing the inner
+                // mapping would make both construction and later mutation of
+                // the outer partial change the inner partial's calls.
+                (
+                    stored_func,
+                    merged_args,
+                    stored_keywords.copy().into_ref(&vm.ctx),
+                )
+            } else {
+                (func, args_slice.to_vec(), vm.ctx.new_dict())
+            };
 
             let phcount = count_placeholders(&final_args);
 
             // Add new keywords
-            for (key, value) in args.kwargs {
+            for (key, value) in keywords {
                 final_keywords.set_item(vm.ctx.intern_str(key), value, vm)?;
             }
 
@@ -534,60 +633,14 @@ mod _functools {
         type Args = FuncArgs;
 
         fn call(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-            // Clone and release lock before calling Python code to prevent deadlock
-            let func = zelf.func.load_owned();
-            let stored_args = zelf.args.load_owned();
-            let keywords = zelf.keywords.load_owned();
-            let phcount = zelf.phcount.load(Ordering::Relaxed);
-
-            // Check if we have enough args to fill placeholders
-            if phcount > 0 && args.args.len() < phcount {
-                return Err(vm.new_type_error(format!(
-                    "missing positional arguments in 'partial' call; expected at least {}, got {}",
-                    phcount,
-                    args.args.len()
-                )));
-            }
-
-            // Build combined args, replacing placeholders
-            let mut combined_args =
-                Vec::with_capacity(stored_args.as_slice().len() + args.args.len());
-            let mut new_args_iter = args.args.iter();
-
-            for stored_arg in stored_args.as_slice() {
-                if is_placeholder(stored_arg) {
-                    // Replace placeholder with next new arg
-                    if let Some(new_arg) = new_args_iter.next() {
-                        combined_args.push(new_arg.clone());
-                    } else {
-                        // This shouldn't happen if phcount check passed
-                        combined_args.push(stored_arg.clone());
-                    }
-                } else {
-                    combined_args.push(stored_arg.clone());
-                }
-            }
-            // Append remaining new args
-            combined_args.extend(new_args_iter.cloned());
-
-            // Merge keywords from self.keywords and args.kwargs
-            let mut final_kwargs = crate::function::KwArgsMap::default();
-
-            // Add keywords from self.keywords
-            for (key, value) in &*keywords {
-                // `expect_str()` would panic on surrogate keys; keep them as WTF-8.
-                let key_str = key
-                    .downcast_ref::<crate::builtins::PyStr>()
-                    .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
-                final_kwargs.insert(key_str.as_wtf8().to_owned(), value);
-            }
-
-            // Add keywords from args.kwargs (these override self.keywords)
+            let nargs = args.args.len();
+            let mut values = args.args;
+            let mut kwnames = Vec::with_capacity(args.kwargs.len());
             for (key, value) in args.kwargs {
-                final_kwargs.insert(key, value);
+                kwnames.push(vm.ctx.new_str(key).into());
+                values.push(value);
             }
-
-            func.call(FuncArgs::new(combined_args, KwArgs::new(final_kwargs)), vm)
+            Self::vectorcall(zelf.as_object(), values, nargs, Some(&kwnames), vm)
         }
     }
 
@@ -608,7 +661,7 @@ mod _functools {
         }
     }
 
-    impl Representable for PyPartial {
+    impl PyPartial {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             // Check for recursive repr
@@ -719,11 +772,11 @@ mod _functools {
         hits: AtomicU64,
         misses: AtomicU64,
         /// Entries are kept in least-to-most-recently-used order: a hit moves its
-        /// entry to the end by removing and reinserting it, so the front of the dict
-        /// is always the next eviction candidate. Ordering is only maintained (at the
-        /// cost of the extra reinsert on a hit) when `maxsize` is `Some`.
+        /// entry to the end atomically, so the front of the dict is always the next
+        /// eviction candidate. Moving an entry preserves the original key and does
+        /// not invoke additional equality callbacks.
         /// Unbounded caches store results directly, without an LRU entry wrapper.
-        cache: PyRwLock<PyDictRef>,
+        cache: PyDictRef,
         /// Coarse-grained reentrant lock guarding the cache lookup/insert critical
         /// sections (not held while calling the user function), matching CPython.
         lock: RawRMutex,
@@ -747,14 +800,15 @@ mod _functools {
     }
 
     #[derive(FromArgs)]
+    #[from_args(legacy, fname = "lru_cache")]
     pub(super) struct LruCacheWrapperArgs {
-        #[pyarg(positional)]
-        function: PyObjectRef,
-        #[pyarg(positional)]
-        maxsize: Option<isize>,
-        #[pyarg(positional)]
-        typed: bool,
-        #[pyarg(positional)]
+        #[pyarg(any)]
+        user_function: PyObjectRef,
+        #[pyarg(any)]
+        maxsize: PyObjectRef,
+        #[pyarg(any)]
+        typed: ArgIntoBool,
+        #[pyarg(any)]
         cache_info_type: PyObjectRef,
     }
 
@@ -762,23 +816,33 @@ mod _functools {
         type Args = LruCacheWrapperArgs;
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            if !args.function.is_callable() {
+            if !args.user_function.is_callable() {
                 return Err(vm.new_type_error("the first argument must be callable"));
             }
-            // Negative maxsize is normalized to 0 by `functools.lru_cache` before
-            // reaching here, but clamp defensively to match that behavior exactly.
-            let maxsize = args.maxsize.map(|n| n.max(0) as usize);
+            // The binder has already converted typed's truthiness. Only now
+            // invoke __index__, after the callable check, as in CPython's OOpO
+            // constructor. Keep maxsize raw until then to preserve that order.
+            let maxsize = if vm.is_none(&args.maxsize) {
+                None
+            } else {
+                let size = args
+                    .maxsize
+                    .try_index_opt(vm)
+                    .ok_or_else(|| vm.new_type_error("maxsize should be integer or None"))??
+                    .try_to_primitive::<isize>(vm)?;
+                Some(size.max(0) as usize)
+            };
             Ok(Self {
-                func: args.function,
+                func: args.user_function,
                 maxsize,
-                typed: args.typed,
+                typed: args.typed.into_bool(),
                 keyword_marker: vm
                     .ctx
                     .new_base_object(vm.ctx.types.object_type.to_owned(), None),
                 cache_info_type: args.cache_info_type,
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
-                cache: PyRwLock::new(vm.ctx.new_dict()),
+                cache: vm.ctx.new_dict(),
                 lock: RawRMutex::INIT,
             })
         }
@@ -787,6 +851,14 @@ mod _functools {
     impl PyLruCacheWrapper {
         /// Build the cache key for a call, following `functools._make_key`.
         fn make_key(&self, args: &FuncArgs, vm: &VirtualMachine) -> PyObjectRef {
+            // CPython deliberately uses scalar keys only for exact int and str.
+            // In particular, (1.0,) and (True,) must not alias the scalar key 1.
+            if !self.typed && args.kwargs.is_empty() && args.args.len() == 1 {
+                let arg = &args.args[0];
+                if arg.class().is(vm.ctx.types.int_type) || arg.class().is(vm.ctx.types.str_type) {
+                    return arg.clone();
+                }
+            }
             let mut elements: Vec<PyObjectRef> = args.args.clone();
             if !args.kwargs.is_empty() {
                 elements.push(self.keyword_marker.clone());
@@ -807,49 +879,18 @@ mod _functools {
             }
             vm.ctx.new_tuple(elements).into()
         }
-
-        /// Refresh `key`'s recency by moving it to the end of `cache`'s insertion
-        /// order (removing then reinserting it). `hash` is the already-computed
-        /// hash of `key`, so `__hash__` is not called again.
-        fn touch_key(
-            key: &PyObject,
-            hash: PyHash,
-            value: &PyObject,
-            cache: &Py<PyDict>,
-            vm: &VirtualMachine,
-        ) -> PyResult<()> {
-            cache.del_item_known_hash(key, hash, vm)?;
-            cache.set_item_known_hash(key, hash, value.to_owned(), vm)?;
-            Ok(())
-        }
-
-        /// Evict the least-recently-used entry (the first item in `cache`'s
-        /// insertion order) if `cache` grew past `maxsize`.
-        fn evict_if_full(maxsize: usize, cache: &Py<PyDict>, vm: &VirtualMachine) -> PyResult<()> {
-            if cache.__len__() <= maxsize {
-                return Ok(());
-            }
-            let oldest = cache.into_iter().next();
-            if let Some((oldest_key, oldest_val)) = oldest {
-                let Some(elem) = oldest_val.downcast_ref::<PyLruListElem>() else {
-                    return Err(vm.new_type_error("lru cache entry is corrupted"));
-                };
-                cache.del_item_known_hash(oldest_key.as_object(), elem.hash, vm)?;
-            }
-            Ok(())
-        }
     }
 
     #[pyclass(
         with(Constructor, Callable, GetDescriptor),
-        flags(HAS_DICT, HAS_WEAKREF)
+        flags(HAS_DICT, HAS_WEAKREF, METHOD_DESCRIPTOR)
     )]
     impl Py<PyLruCacheWrapper> {
         #[pymethod]
         fn cache_info(&self, vm: &VirtualMachine) -> PyResult {
             let hits = self.hits.load(Ordering::Relaxed);
             let misses = self.misses.load(Ordering::Relaxed);
-            let currsize = self.cache.read().__len__();
+            let currsize = self.cache.__len__();
             let maxsize: PyObjectRef = match self.maxsize {
                 Some(n) => vm.ctx.new_int(n).into(),
                 None => vm.ctx.none(),
@@ -859,16 +900,14 @@ mod _functools {
         }
 
         #[pymethod]
-        fn cache_clear(&self, vm: &VirtualMachine) {
-            let new_cache = vm.ctx.new_dict();
-            let old_cache = {
-                let _guard = RMutexGuard::acquire(&self.lock);
-                let old_cache = core::mem::replace(&mut *self.cache.write(), new_cache);
-                self.hits.store(0, Ordering::Relaxed);
-                self.misses.store(0, Ordering::Relaxed);
-                old_cache
-            };
-            drop(old_cache);
+        fn cache_clear(&self) {
+            let _guard = RMutexGuard::acquire(&self.lock);
+            self.hits.store(0, Ordering::Relaxed);
+            self.misses.store(0, Ordering::Relaxed);
+            // Keep the dict identity: an equality callback can clear the cache
+            // while a lookup is in progress. DictContent restarts that lookup
+            // against the empty table and releases entries outside its own lock.
+            self.cache.clear();
         }
 
         #[pymethod]
@@ -877,12 +916,12 @@ mod _functools {
         }
 
         #[pymethod]
-        fn __copy__(zelf: PyObjectRef) -> PyObjectRef {
+        fn __copy__(zelf: PyObjectRef, _args: PosArgs) -> PyObjectRef {
             zelf
         }
 
         #[pymethod]
-        fn __deepcopy__(zelf: PyObjectRef, _memo: PyObjectRef) -> PyObjectRef {
+        fn __deepcopy__(zelf: PyObjectRef, _args: PosArgs) -> PyObjectRef {
             zelf
         }
 
@@ -910,20 +949,22 @@ mod _functools {
 
             {
                 let _guard = RMutexGuard::acquire(&zelf.lock);
-                let cache = zelf.cache.read().clone();
-                if let Some(value) = cache.get_item_known_hash(key.as_object(), hash, vm)? {
+                let cache = &zelf.cache;
+                let value = if zelf.maxsize.is_some() {
+                    cache.entries.move_to_end(vm, key.as_object(), hash)?
+                } else {
+                    cache.entries.get_reentrant(vm, key.as_object(), hash)?
+                };
+                if let Some(value) = value {
                     let result = if zelf.maxsize.is_some() {
                         let Some(elem) = value.downcast_ref::<PyLruListElem>() else {
                             return Err(vm.new_type_error("lru cache entry is corrupted"));
                         };
                         elem.result.clone()
                     } else {
-                        value.clone()
+                        value
                     };
                     zelf.hits.fetch_add(1, Ordering::Relaxed);
-                    if zelf.maxsize.is_some() {
-                        Self::touch_key(&key, hash, &value, &cache, vm)?;
-                    }
                     return Ok(result);
                 }
                 zelf.misses.fetch_add(1, Ordering::Relaxed);
@@ -935,25 +976,62 @@ mod _functools {
 
             {
                 let _guard = RMutexGuard::acquire(&zelf.lock);
-                let cache = zelf.cache.read().clone();
-                // A reentrant or concurrent call may have already inserted this key
-                // (e.g. recursive lookups, or another thread finishing first); in that
-                // case keep the existing entry instead of creating orphan eviction
-                // links (see CPython issue gh-35780).
-                if !cache.contains_known_hash(key.as_object(), hash, vm)? {
-                    let entry = if zelf.maxsize.is_some() {
-                        PyLruListElem {
+                let cache = &zelf.cache;
+                if let Some(maxsize) = zelf.maxsize {
+                    // Only bounded caches preserve a result inserted by a
+                    // recursive call while the user function was running.
+                    // Revalidate equality callbacks here too, without moving
+                    // an existing entry or changing its recency.
+                    if cache
+                        .entries
+                        .get_reentrant(vm, key.as_object(), hash)?
+                        .is_none()
+                    {
+                        let entry = PyLruListElem {
                             hash,
                             result: result.clone(),
                         }
-                        .into_pyobject(vm)
-                    } else {
-                        result.clone()
-                    };
-                    cache.set_item_known_hash(key.as_object(), hash, entry, vm)?;
-                    if let Some(maxsize) = zelf.maxsize {
-                        Self::evict_if_full(maxsize, &cache, vm)?;
+                        .into_pyobject(vm);
+                        let _evicted = if cache.__len__() >= maxsize {
+                            if let Some((oldest_key, oldest_value)) = cache.into_iter().next() {
+                                let Some(elem) = oldest_value.downcast_ref::<PyLruListElem>()
+                                else {
+                                    return Err(vm.new_type_error("lru cache entry is corrupted"));
+                                };
+                                // Pop can run equality for colliding keys. A
+                                // callback may clear the cache before it finds
+                                // the eviction candidate, leaving no entry.
+                                if cache
+                                    .entries
+                                    .pop_reentrant(vm, &*oldest_key, elem.hash)?
+                                    .is_none()
+                                {
+                                    return Ok(result);
+                                }
+                                Some((oldest_key, oldest_value))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Err(error) =
+                            cache.set_item_known_hash(key.as_object(), hash, entry, vm)
+                        {
+                            // CPython releases the failed new entry before the
+                            // evicted key/result. Any of their finalizers can
+                            // reenter and inspect or repopulate the cache.
+                            drop(key);
+                            drop(result);
+                            return Err(error);
+                        }
+                        // Neither keys nor results may be finalized between
+                        // eviction and insertion into the now-consistent cache.
                     }
+                } else {
+                    // An unbounded cache always installs the newly computed
+                    // result, including after a recursive call for this key.
+                    cache.set_item_known_hash(key.as_object(), hash, result.clone(), vm)?;
                 }
             }
 

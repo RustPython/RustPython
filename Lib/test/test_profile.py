@@ -4,12 +4,16 @@ import sys
 import pstats
 import unittest
 import os
+import warnings
 from difflib import unified_diff
 from io import StringIO
 from test.support.os_helper import TESTFN, unlink, temp_dir, change_cwd
 from contextlib import contextmanager, redirect_stdout
 
-import profile
+# Suppress deprecation warning for profile module (PEP 799)
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    import profile
 from test.profilee import testfunc, timer
 from test.support.script_helper import assert_python_failure, assert_python_ok
 
@@ -48,7 +52,6 @@ class ProfileTest(unittest.TestCase):
             results.append('\n'.join(output))
         return results
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; print_callees output differs from CPython
     def test_cprofile(self):
         results = self.do_profiling()
         expected = self.get_expected_output()

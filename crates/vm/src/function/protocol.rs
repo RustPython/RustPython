@@ -1,7 +1,7 @@
 use super::IntoFuncArgs;
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-    builtins::{PyDictRef, iter::PySequenceIterator},
+    AsObject, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
+    builtins::{PyAnyDict, PyDictRef, iter::PySequenceIterator},
     convert::ToPyObject,
     object::{Traverse, TraverseFn},
     protocol::{PyIter, PyIterIter, PyMapping},
@@ -97,10 +97,12 @@ impl<T> ArgIterable<T> {
     /// This operation may fail if an exception is raised while invoking the
     /// `__iter__` method of the iterable object.
     fn get_iter(&self, vm: &VirtualMachine) -> PyResult<PyIter> {
-        Ok(PyIter::new(match self.iter_fn {
-            Some(f) => f(self.iterable.clone(), vm)?,
-            None => PySequenceIterator::new(self.iterable.clone(), vm)?.into_pyobject(vm),
-        }))
+        match self.iter_fn {
+            Some(_) => PyIter::try_from_object(vm, self.iterable.clone()),
+            None => Ok(PyIter::new(
+                PySequenceIterator::new(self.iterable.clone(), vm)?.into_pyobject(vm),
+            )),
+        }
     }
 
     /// Returns an iterator over this sequence of objects. See [`PyIter::iter`]
@@ -112,10 +114,18 @@ impl<T> ArgIterable<T> {
         Ok(self.get_iter(vm)?.into_iter(vm))
     }
 
-    /// [`Self::iter`] for a caller that fills a sized container from the
-    /// iterator, the way `PySequence_Fast()` does.
-    pub fn iter_sized<'a>(&self, vm: &'a VirtualMachine) -> PyResult<PyIterIter<'a, T>> {
-        self.get_iter(vm)?.into_iter_sized(vm)
+    /// Collects the items into a sized container, the way `PySequence_Fast()`
+    /// does.
+    pub fn collect_sized(&self, vm: &VirtualMachine) -> PyResult<Vec<T>>
+    where
+        T: TryFromObject,
+    {
+        // Drain `iter()` of the iterator, as `list(iter(obj))` would, and keep
+        // the iterator alive until that is done.
+        let iter = self.get_iter(vm)?;
+        let items = iter.as_object().get_iter(vm)?;
+        let length_hint = vm.length_hint_opt_ref(iter.as_object())?;
+        PyIterIter::<T>::new(vm, items.into(), length_hint).collect()
     }
 }
 
@@ -152,6 +162,12 @@ impl ArgMapping {
     #[inline(always)]
     #[must_use]
     pub fn from_dict_exact(dict: PyDictRef) -> Self {
+        Self { obj: dict.into() }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn from_anydict_exact(dict: PyRef<PyAnyDict>) -> Self {
         Self { obj: dict.into() }
     }
 

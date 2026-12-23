@@ -6,6 +6,7 @@ use crate::{
 };
 use core::borrow::Borrow;
 use core::ops::Deref;
+use rustpython_common::wtf8::wtf8_concat;
 
 /// [Iterator Protocol](https://docs.python.org/3/c-api/iter.html).
 #[derive(Debug, Clone)]
@@ -75,8 +76,8 @@ impl PyIter<PyObjectRef> {
     }
 
     /// [`Self::into_iter`] for a caller that fills a sized container from the
-    /// iterator, the way `PySequence_Fast()` does. It asks how much room that
-    /// takes and answers with whatever asking raised.
+    /// iterator. It asks how much room that takes and answers with whatever
+    /// asking raised.
     pub fn into_iter_sized<U>(
         self,
         vm: &VirtualMachine,
@@ -138,13 +139,14 @@ impl TryFromObject for PyIter<PyObjectRef> {
     fn try_from_object(vm: &VirtualMachine, iter_target: PyObjectRef) -> PyResult<Self> {
         let get_iter = iter_target.class().slots().iter.load();
         if let Some(get_iter) = get_iter {
-            let iter = get_iter(iter_target, vm)?;
+            let iter = get_iter(iter_target.clone(), vm)?;
             if Self::check(&iter) {
                 Ok(Self(iter))
             } else {
-                Err(vm.new_type_error(format!(
-                    "iter() returned non-iterator of type '{}'",
-                    iter.class().slot_name()
+                Err(vm.new_type_error(wtf8_concat!(
+                    iter_target.class().fully_qualified_name(vm)?,
+                    ".__iter__() must return an iterator, not ",
+                    iter.class().fully_qualified_name(vm)?
                 )))
             }
         } else if let Ok(seq_iter) = PySequenceIterator::new(iter_target.clone(), vm) {

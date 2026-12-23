@@ -7,7 +7,10 @@
 use std::{
     ffi::OsString,
     io,
-    os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
     path::Path,
 };
 
@@ -22,7 +25,8 @@ use crate::{
     windows::{CheckWin32Bool, CheckWin32Handle, CheckWin32Sentinel, HandleToOwned},
 };
 use libc::intptr_t;
-use widestring::WideCString;
+
+use widestring::{WideCStr, WideCString};
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -74,6 +78,33 @@ pub use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM,
     FILE_ATTRIBUTE_TEMPORARY, FILE_ATTRIBUTE_VIRTUAL,
 };
+
+pub fn get_blocking(fd: crt_fd::Borrowed<'_>) -> io::Result<bool> {
+    get_blocking_raw(fd.as_raw())
+}
+
+pub fn get_blocking_raw(fd: crt_fd::Raw) -> io::Result<bool> {
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
+    Ok(mode & windows_sys::Win32::System::Pipes::PIPE_NOWAIT == 0)
+}
+
+pub fn set_blocking(fd: crt_fd::Borrowed<'_>, blocking: bool) -> io::Result<()> {
+    set_blocking_raw(fd.as_raw(), blocking)
+}
+
+pub fn set_blocking_raw(fd: crt_fd::Raw, blocking: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
+
+    let handle = crt_fd::raw_handle(fd)?;
+    let mode = crate::winapi::get_named_pipe_handle_state(handle)?;
+    let mode = if blocking {
+        mode & !PIPE_NOWAIT
+    } else {
+        mode | PIPE_NOWAIT
+    };
+    crate::winapi::set_named_pipe_handle_state(handle, Some(mode), None, None)
+}
 
 pub type Handle = HANDLE;
 pub const MAX_PATH_USIZE: usize = MAX_PATH as usize;
@@ -129,16 +160,16 @@ struct FileAttributeTagInfo {
     reparse_tag: u32,
 }
 
-const fn win32_large_integer_to_time(li: i64) -> (libc::time_t, i32) {
+const fn win32_large_integer_to_time(li: i64) -> (crate::time::TimeT, i32) {
     let nsec = ((li % 10_000_000) * 100) as i32;
-    let sec = (li / 10_000_000 - crate::fileutils::windows::SECS_BETWEEN_EPOCHS) as libc::time_t;
+    let sec = li / 10_000_000 - crate::fileutils::windows::SECS_BETWEEN_EPOCHS;
     (sec, nsec)
 }
 
-const fn win32_filetime_to_time(ft_low: u32, ft_high: u32) -> (libc::time_t, i32) {
+const fn win32_filetime_to_time(ft_low: u32, ft_high: u32) -> (crate::time::TimeT, i32) {
     let ticks = ((ft_high as i64) << 32) | (ft_low as i64);
     let nsec = ((ticks % 10_000_000) * 100) as i32;
-    let sec = (ticks / 10_000_000 - crate::fileutils::windows::SECS_BETWEEN_EPOCHS) as libc::time_t;
+    let sec = ticks / 10_000_000 - crate::fileutils::windows::SECS_BETWEEN_EPOCHS;
     (sec, nsec)
 }
 
@@ -228,8 +259,8 @@ fn win32_attribute_data_to_stat(
     }
 }
 
-pub fn visible_env_vars() -> impl Iterator<Item = (String, String)> {
-    crate::os::vars().filter(|(key, _)| !key.starts_with('='))
+pub fn visible_env_vars() -> impl Iterator<Item = (OsString, OsString)> {
+    crate::os::vars_os().filter(|(key, _)| key.encode_wide().next() != Some(u16::from(b'=')))
 }
 
 #[derive(Debug)]
@@ -245,11 +276,8 @@ pub enum ReadConsoleError {
     BufferTooSmall { available: usize, required: usize },
 }
 
-pub fn access(path: &Path, mode: u8) -> bool {
-    let Ok(wide) = WideCString::from_os_str(path.as_os_str()) else {
-        return false;
-    };
-    let attr = unsafe { GetFileAttributesW(wide.as_ptr()) };
+pub fn access(path: &WideCStr, mode: libc::c_int) -> bool {
+    let attr = unsafe { GetFileAttributesW(path.as_ptr()) };
     attr != INVALID_FILE_ATTRIBUTES
         && (mode & 2 == 0
             || attr & FILE_ATTRIBUTE_READONLY == 0
@@ -326,7 +354,6 @@ pub fn symlink(
             if src.len() >= max_path {
                 return false;
             }
-            resolved.extend_from_slice(src);
         } else {
             let separator_len = usize::from(!parent.is_empty());
             if parent.len() + separator_len + src.len() >= max_path {
@@ -336,8 +363,8 @@ pub fn symlink(
             if !parent.is_empty() {
                 resolved.push(b'\\' as u16);
             }
-            resolved.extend_from_slice(src);
         }
+        resolved.extend_from_slice(src);
         resolved.push(0);
 
         let mut info: WIN32_FILE_ATTRIBUTE_DATA = unsafe { core::mem::zeroed() };
@@ -564,6 +591,11 @@ impl ScandirEntry {
             && self.reserved0 == IO_REPARSE_TAG_SYMLINK
     }
 
+    pub fn is_junction(&self) -> bool {
+        self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reserved0 == IO_REPARSE_TAG_MOUNT_POINT
+    }
+
     pub fn is_file(&self) -> bool {
         !self.is_directory() && !self.is_symlink()
     }
@@ -591,10 +623,10 @@ impl ScandirEntry {
         if reparse_tag == IO_REPARSE_TAG_SYMLINK {
             mode = (mode & !libc::S_IFMT) | S_IFLNK;
         }
-        let to_time = |ticks: u64| -> (libc::time_t, i32) {
+        let to_time = |ticks: u64| -> (crate::time::TimeT, i32) {
             let ticks = ticks as i64;
             (
-                (ticks / 10_000_000 - SECS_BETWEEN_EPOCHS) as libc::time_t,
+                ticks / 10_000_000 - SECS_BETWEEN_EPOCHS,
                 ((ticks % 10_000_000) * 100) as i32,
             )
         };
@@ -645,7 +677,20 @@ impl core::fmt::Debug for Scandir {
 /// `rposix_scandir.opendir`: join `*.*` onto the directory and open the walk.
 pub fn scandir(path: &widestring::WideCStr) -> io::Result<Scandir> {
     let dir = path.as_slice().to_vec();
-    let mut mask = join_path_filename(&dir, &[b'*' as u16, b'.' as u16, b'*' as u16]);
+    // Normalize before appending the wildcard, as CPython does. Otherwise a
+    // trailing space becomes an interior path component and is not stripped.
+    // Extended paths deliberately retain their literal spelling.
+    let normalized;
+    let search_dir = if !dir.is_empty()
+        && !dir.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+    {
+        use std::os::windows::ffi::OsStrExt;
+        normalized = getfullpathname(path)?.encode_wide().collect::<Vec<_>>();
+        &normalized
+    } else {
+        &dir
+    };
+    let mut mask = join_path_filename(search_dir, &[b'*' as u16, b'.' as u16, b'*' as u16]);
     mask.push(0);
     let mut data: WIN32_FIND_DATAW = unsafe { core::mem::zeroed() };
     let handle = unsafe { FindFirstFileW(mask.as_ptr(), &mut data) };
@@ -1879,6 +1924,14 @@ pub fn path_skip_root(path: &widestring::WideCStr) -> Option<usize> {
     }
 }
 
+pub fn get_terminal_size_fd(fd: libc::c_int) -> io::Result<(usize, usize)> {
+    let handle = handle_from_fd(fd);
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(crate::os::errno_io_error());
+    }
+    get_terminal_size_handle(handle)
+}
+
 pub fn get_terminal_size_handle(h: HANDLE) -> io::Result<(usize, usize)> {
     let mut csbi = core::mem::MaybeUninit::uninit();
     let ret = unsafe { Console::GetConsoleScreenBufferInfo(h, csbi.as_mut_ptr()) };
@@ -2476,6 +2529,24 @@ pub fn execve(
         Err(crate::os::errno_io_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scandir_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_space_is_normalized_except_in_extended_paths() {
+        let mut path = getfullpathname(widestring::widecstr!(".")).unwrap();
+        path.push(" ");
+        let wide = WideCString::from_os_str(&path).unwrap();
+        assert!(scandir(&wide).is_ok());
+
+        let mut extended = OsString::from("\\\\?\\");
+        extended.push(path);
+        let wide = WideCString::from_os_str(&extended).unwrap();
+        assert!(scandir(&wide).is_err());
     }
 }
 

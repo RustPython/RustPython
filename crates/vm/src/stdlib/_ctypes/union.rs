@@ -3,12 +3,11 @@ use super::{PyCData, PyCField, StgInfo};
 use crate::builtins::{PyList, PyStr, PyTuple, PyType, PyTypeRef, PyUtf8Str};
 use crate::convert::ToPyObject;
 use crate::function::{ArgBytesLike, ArgStrictInt, FuncArgs, OptionalArg, PySetterValue};
-use crate::protocol::{BufferDescriptor, PyBuffer};
+use crate::protocol::{BufferDescriptor, PyBuffer, PySequenceMethods};
 use crate::stdlib::_warnings;
-use crate::types::{AsBuffer, Constructor, Initializer, SetAttr};
+use crate::types::{AsBuffer, AsSequence, Constructor, Initializer, SetAttr};
 use crate::{AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 use alloc::borrow::Cow;
-use num_traits::ToPrimitive;
 
 /// Calculate Union type size from _fields_ (max field size)
 pub(super) fn calculate_union_size(cls: &Py<PyType>, vm: &VirtualMachine) -> PyResult<usize> {
@@ -53,7 +52,7 @@ impl Constructor for PyCUnionType {
 
         // 4. Initialize StgInfo for the new type (initialized=false, to be set in init)
         let stg_info = StgInfo::default();
-        let _ = new_type.init_type_data(stg_info);
+        let _ = new_type.init_traced_type_data(stg_info);
 
         // Note: _fields_ processing moved to Initializer::init()
         Ok(new_class)
@@ -76,7 +75,7 @@ impl Initializer for PyCUnionType {
 
         // Check for _abstract_ attribute - skip initialization if present
         if new_type
-            .get_direct_attr(vm.ctx.intern_str("_abstract_"))
+            .get_direct_attr(vm.ctx.intern_str("_abstract_"), vm)
             .is_some()
         {
             return Ok(());
@@ -86,7 +85,7 @@ impl Initializer for PyCUnionType {
 
         // Process _fields_ if defined directly on this class (not inherited)
         // Use set_attr to trigger setattro
-        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = new_type.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             new_type
                 .as_object()
                 .set_attr(vm.ctx.intern_str("_fields_"), fields_attr, vm)?;
@@ -258,7 +257,7 @@ impl PyCUnionType {
                     has_bitfield = true;
                 }
                 // Collect the call layout for this field
-                field_layouts.push(super::base::type_layout(type_obj, &field_stg, vm));
+                field_layouts.push(super::base::type_layout(&field_stg));
             }
 
             // Mark field type as finalized (using type as field finalizes it)
@@ -269,7 +268,7 @@ impl PyCUnionType {
                     // Create StgInfo with FINAL flag if it doesn't exist
                     let mut stg_info = StgInfo::new(size, field_align);
                     stg_info.flags |= StgInfoFlags::DICTFLAG_FINAL;
-                    let _ = type_obj.init_type_data(stg_info);
+                    let _ = type_obj.init_traced_type_data(stg_info);
                 }
             }
 
@@ -282,11 +281,8 @@ impl PyCUnionType {
             // For unions, each field starts fresh (CPython: _layout.py)
             let c_field = if field_tuple.as_slice().len() > 2 {
                 let bit_size_obj = field_tuple.as_slice().get(2).expect("len checked");
-                let bit_size = bit_size_obj
-                    .try_int(vm)?
-                    .as_bigint()
-                    .to_u16()
-                    .ok_or_else(|| vm.new_value_error("number of bits invalid for bit field"))?;
+                let bit_size =
+                    PyCField::checked_bitfield_size(&name, &field_type_ref, bit_size_obj, vm)?;
                 has_bitfield = true;
 
                 // Union fields all start at offset 0, so bit_offset = 0
@@ -356,61 +352,25 @@ impl PyCUnionType {
     }
 }
 
-#[pyclass(flags(BASETYPE), with(Constructor, Initializer, SetAttr))]
+#[pyclass(flags(BASETYPE), with(AsSequence, Constructor, Initializer, SetAttr))]
 impl PyCUnionType {
-    #[pygetset(name = "__pointer_type__")]
-    fn pointer_type(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
+    #[pygetset]
+    fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
     }
 
-    #[pygetset(name = "__pointer_type__", setter)]
-    fn set_pointer_type(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    #[pygetset(setter)]
+    fn set___pointer_type__(
+        zelf: PyTypeRef,
+        value: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         super::base::pointer_type_set(&zelf, value, vm)
     }
 
     #[pymethod]
-    fn from_param(zelf: PyObjectRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // zelf is the union type class that from_param was called on
-        let cls = zelf
-            .downcast::<PyType>()
-            .map_err(|_| vm.new_type_error("from_param: expected a type"))?;
-
-        // 1. If already an instance of the requested type, return it
-        if value.is_instance(cls.as_object(), vm)? {
-            return Ok(value);
-        }
-
-        // 2. Check for CArgObject (PyCArg_CheckExact)
-        if let Some(carg) = value.downcast_ref::<super::_ctypes::CArgObject>() {
-            // Check against proto (for pointer types)
-            if let Some(stg_info) = cls.stg_info_opt()
-                && let Some(ref proto) = stg_info.proto
-                && carg.obj.is_instance(proto.as_object(), vm)?
-            {
-                return Ok(value);
-            }
-            // Fallback: check if the wrapped object is an instance of the requested type
-            if carg.obj.is_instance(cls.as_object(), vm)? {
-                return Ok(value); // Return the CArgObject as-is
-            }
-            // CArgObject but wrong type
-            return Err(vm.new_type_error(format!(
-                "expected {} instance instead of pointer to {}",
-                cls.name(),
-                carg.obj.class().name()
-            )));
-        }
-
-        // 3. Check for _as_parameter_ attribute
-        if let Ok(as_parameter) = value.get_attr("_as_parameter_", vm) {
-            return Self::from_param(cls.as_object().to_owned(), as_parameter, vm);
-        }
-
-        Err(vm.new_type_error(format!(
-            "expected {} instance instead of {}",
-            cls.name(),
-            value.class().name()
-        )))
+    fn from_param(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        PyCData::from_param(zelf, value, vm)
     }
 
     // CDataType methods - delegated to PyCData implementations
@@ -472,7 +432,7 @@ impl PyCUnionType {
         cls.mark_bases_final();
 
         // Check if _fields_ is defined
-        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = cls.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             Self::process_fields(&cls, &fields_attr, vm)?;
         }
         Ok(())
@@ -534,9 +494,25 @@ impl SetAttr for PyCUnionType {
     }
 }
 
-#[pyclass(module = "_ctypes", name = "Union", base = PyCData, metaclass = "PyCUnionType")]
+#[pyclass(
+    module = "_ctypes",
+    name = "Union",
+    base = PyCData,
+    metaclass = "PyCUnionType",
+    traverse = "manual"
+)]
 #[repr(transparent)]
 pub(crate) struct PyCUnion(pub PyCData);
+
+// SAFETY: this transparent wrapper owns exactly the references in its base.
+unsafe impl crate::object::Traverse for PyCUnion {
+    fn traverse(&self, tracer: &mut crate::object::TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        self.0.clear(out);
+    }
+}
 
 impl core::fmt::Debug for PyCUnion {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -606,7 +582,7 @@ impl PyCUnion {
         }
 
         // 2. Process this class's _fields_
-        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_")) {
+        if let Some(fields_attr) = type_obj.get_direct_attr(vm.ctx.intern_str("_fields_"), vm) {
             let fields: Vec<PyObjectRef> = fields_attr.try_to_value(vm)?;
 
             for field in &fields {
@@ -684,16 +660,22 @@ impl AsBuffer for PyCUnion {
         // Union: ndim=0, shape=(), itemsize=union_size
         let buf = PyBuffer::new(
             zelf.to_owned().into(),
-            BufferDescriptor {
-                offset: 0,
-                len: buffer_len,
-                readonly: false,
-                itemsize: buffer_len,
-                format: Cow::Owned(format),
-                dim_desc: vec![], // ndim=0 means empty dim_desc
-            },
+            BufferDescriptor::from_dim_desc(
+                buffer_len,
+                0,
+                false,
+                buffer_len,
+                Cow::Owned(format),
+                vec![], // ndim=0 means empty dim_desc
+            ),
             &CDATA_BUFFER_METHODS,
         );
         Ok(buf)
+    }
+}
+
+impl AsSequence for PyCUnionType {
+    fn as_sequence() -> &'static PySequenceMethods {
+        &super::array::CTYPE_SEQUENCE_METHODS
     }
 }

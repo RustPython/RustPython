@@ -27,29 +27,74 @@ pub(crate) fn note_func_modification() {
 #[pymodule]
 mod _testinternalcapi {
     use super::*;
+    use crate::vm::crossinterp::test_support::CrossinterpData;
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        atomic_func,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
+        VirtualMachine, atomic_func,
         builtins::{
-            PyBytesRef, PyCode, PyDict, PyDictRef, PyStrRef, PyType, PyTypeRef,
-            descriptor::PyWrapper,
+            PyBytesRef, PyCapsule, PyCode, PyDict, PyDictRef, PyStrRef, PyType, PyTypeRef,
+            PyUtf8StrRef, descriptor::PyWrapper,
         },
         common::{hash::PyHash, lock::LazyLock},
         dict_inner,
         frame::FrameObject,
-        function::{OptionalArg, PyComparisonValue},
+        function::{ArgIntoBool, FuncArgs, OptionalArg, PyComparisonValue},
         object::{Traverse, TraverseFn},
         protocol::{PyIterReturn, PyMappingMethods, PySequenceMethods},
+        stdlib::time::pytime::{self, Round},
         types::{
-            AsMapping, AsSequence, Comparable, IterNext, Iterable, PyComparisonOp, PyTypeFlags,
-            SelfIter,
+            AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp,
+            PyTypeFlags, SelfIter,
         },
     };
+    use alloc::borrow::Cow;
     use std::collections::HashMap;
 
     // ADAPTIVE_WARMUP_VALUE + 1
     #[pyattr]
     const SPECIALIZATION_THRESHOLD: usize = 2;
+
+    #[pyattr]
+    #[pyclass(name, module = "_testcapi")]
+    #[derive(Debug, PyPayload)]
+    struct SelfInterruptingContextManager {
+        within: core::sync::atomic::AtomicBool,
+    }
+
+    impl Constructor for SelfInterruptingContextManager {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                within: core::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
+    impl SelfInterruptingContextManager {
+        #[pymethod]
+        fn __enter__(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+            zelf.within.store(true, Ordering::Relaxed);
+            let Some(_old) = vm.replace_async_exception(Some(
+                vm.ctx.exceptions.keyboard_interrupt.to_owned().into(),
+            )) else {
+                return Err(vm.new_runtime_error("the current thread state is being cleared"));
+            };
+            vm.notify_async_exception();
+            Ok(zelf)
+        }
+
+        #[pymethod]
+        fn within(zelf: &Py<Self>) -> bool {
+            zelf.within.load(Ordering::Relaxed)
+        }
+
+        #[pymethod]
+        fn __exit__(zelf: &Py<Self>, _args: crate::function::PosArgs<PyObjectRef>) {
+            zelf.within.store(false, Ordering::Relaxed);
+        }
+    }
 
     // ADAPTIVE_COOLDOWN_VALUE + 1
     #[pyattr]
@@ -69,7 +114,8 @@ mod _testinternalcapi {
     const SIZEOF_PYOBJECT: usize = core::mem::size_of::<crate::PyObject>();
 
     #[pyattr]
-    const SIZEOF_TIME_T: usize = 8;
+    #[cfg_attr(target_env = "musl", allow(deprecated))]
+    const SIZEOF_TIME_T: usize = core::mem::size_of::<pytime::TimeT>();
 
     // JUMP_BACKWARD_INITIAL_VALUE + 1
     #[pyattr]
@@ -146,6 +192,66 @@ mod _testinternalcapi {
     #[pyfunction]
     fn code_returns_only_none(code: PyRef<PyCode>, _vm: &VirtualMachine) -> bool {
         crate::vm::crossinterp::code_returns_only_none(&code)
+    }
+
+    static CROSSINTERP_DATA_TAG: u8 = 0;
+
+    fn crossinterp_data_tag() -> *mut core::ffi::c_void {
+        core::ptr::from_ref(&CROSSINTERP_DATA_TAG).cast_mut().cast()
+    }
+
+    unsafe extern "C" fn release_crossinterp_data(obj: *mut PyObject) {
+        // SAFETY: this is installed only as a PyCapsule destructor; the object
+        // remains alive for the duration of the call.
+        let Some(capsule) = (unsafe { &*obj }).downcast_ref::<PyCapsule>() else {
+            return;
+        };
+        if capsule.context() != crossinterp_data_tag() {
+            return;
+        }
+        let data = capsule.pointer().cast::<CrossinterpData>();
+        capsule.set_pointer(core::ptr::null_mut());
+        if !data.is_null() {
+            // SAFETY: get_crossinterp_data transferred this Box to the capsule.
+            // Clearing the pointer above prevents a second release.
+            drop(unsafe { Box::from_raw(data) });
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct GetCrossinterpDataArgs {
+        obj: PyObjectRef,
+        #[pyarg(any, optional)]
+        mode: OptionalArg<PyObjectRef>,
+    }
+
+    #[pyfunction]
+    fn get_crossinterp_data(args: GetCrossinterpDataArgs, vm: &VirtualMachine) -> PyResult {
+        let mode = args.mode.into_option();
+        let data = CrossinterpData::from_object(&args.obj, mode.as_deref(), vm)?;
+        let data = Box::into_raw(Box::new(data)).cast();
+        let capsule = vm
+            .ctx
+            .new_capsule(data, None, Some(release_crossinterp_data));
+        capsule.set_context(crossinterp_data_tag());
+        Ok(capsule.into())
+    }
+
+    #[pyfunction]
+    fn restore_crossinterp_data(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        let invalid =
+            || vm.new_value_error("PyCapsule_GetPointer called with invalid PyCapsule object");
+        let capsule = obj.downcast_ref::<PyCapsule>().ok_or_else(invalid)?;
+        if capsule.name().is_some()
+            || capsule.context() != crossinterp_data_tag()
+            || capsule.pointer().is_null()
+        {
+            return Err(invalid());
+        }
+        // SAFETY: only get_crossinterp_data creates capsules with this context.
+        // `obj` owns the capsule during the clone, so the payload cannot be freed.
+        let data = unsafe { &*capsule.pointer().cast::<CrossinterpData>() }.clone();
+        data.into_object(vm)
     }
 
     #[pyfunction]
@@ -231,13 +337,14 @@ mod _testinternalcapi {
 
     #[pyfunction]
     fn normalize_path(filename: PyStrRef, _vm: &VirtualMachine) -> String {
-        normpath(filename.to_str().unwrap_or(""))
+        let normalized = crate::getpath::normpath(filename.to_str().unwrap_or("").as_bytes());
+        String::from_utf8(normalized).expect("only ASCII separators and dots are rewritten")
     }
 
     #[pyfunction(name = "EncodeLocaleEx")]
     fn encode_locale_ex(
         text: PyStrRef,
-        _current_locale: OptionalArg<i32>,
+        current_locale: OptionalArg<i32>,
         errors: OptionalArg<PyStrRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
@@ -246,6 +353,7 @@ mod _testinternalcapi {
             "encode",
             errors.into_option(),
             "encode error",
+            current_locale.unwrap_or(0) != 0,
             vm,
         )
     }
@@ -253,7 +361,7 @@ mod _testinternalcapi {
     #[pyfunction(name = "DecodeLocaleEx")]
     fn decode_locale_ex(
         encoded: PyBytesRef,
-        _current_locale: OptionalArg<i32>,
+        current_locale: OptionalArg<i32>,
         errors: OptionalArg<PyStrRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
@@ -262,39 +370,99 @@ mod _testinternalcapi {
             "decode",
             errors.into_option(),
             "decode error",
+            current_locale.unwrap_or(0) != 0,
             vm,
         )
     }
 
+    // PyArg_ParseTuple's "s" conversion must precede later arguments' callbacks.
+    // Keep a typed string without allocating a second copy of its UTF-8 data.
+    struct InterpreterSource(PyUtf8StrRef);
+
+    impl TryFromObject for InterpreterSource {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let source = PyUtf8StrRef::try_from_object(vm, obj)?;
+            if source.as_str().contains('\0') {
+                return Err(vm.new_value_error("embedded null character"));
+            }
+            Ok(Self(source))
+        }
+    }
+
+    // The fixture parses whence as C long, including on Windows and 32-bit hosts.
+    struct InterpreterWhenceArg(core::ffi::c_long);
+
+    impl TryFromObject for InterpreterWhenceArg {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            obj.try_index(vm)?
+                .as_bigint()
+                .try_into()
+                .map(Self)
+                .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct RunInSubinterpArgs {
+        #[pyarg(any)]
+        code: InterpreterSource,
+        #[pyarg(any)]
+        config: PyObjectRef,
+        #[pyarg(named, default = false)]
+        xi: ArgIntoBool,
+    }
+
     #[pyfunction]
     fn run_in_subinterp_with_config(
-        code: PyStrRef,
-        config: PyObjectRef,
-        xi: OptionalArg<bool>,
+        args: RunInSubinterpArgs,
         vm: &VirtualMachine,
     ) -> PyResult<i32> {
-        if xi.unwrap_or(false) {
-            return Err(vm.new_runtime_error("cross-interpreter execution is not supported"));
-        }
-        let config = crate::stdlib::_interpreters::config_from_pyobject(&config, vm)?;
-        let source = code
-            .to_str()
-            .ok_or_else(|| vm.new_value_error("surrogates not allowed in interpreter source"))?;
+        let config = crate::stdlib::_interpreters::config_from_pyobject(&args.config, vm)?;
+        let source = args.code.0.as_str();
+        let whence = if args.xi.into_bool() {
+            crate::vm::InterpreterWhence::Xi
+        } else {
+            crate::vm::InterpreterWhence::Capi
+        };
         #[cfg(feature = "threading")]
         {
-            run_string_in_new_subinterp(source, config, vm)
+            run_string_in_new_subinterp(source, config, whence, vm)
         }
         #[cfg(not(feature = "threading"))]
         {
-            let _ = (source, config);
+            let _ = (source, config, whence);
             Err(vm.new_runtime_error("isolated interpreters require threading"))
         }
     }
 
     /// C implementation of inspect.cleandoc().
     #[pyfunction]
-    fn compiler_cleandoc(doc: PyStrRef) -> String {
-        clean_doc(doc.to_str().unwrap_or(""))
+    fn compiler_cleandoc(doc: PyStrRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let expanded = vm.call_method(doc.as_object(), "expandtabs", ())?;
+        let expanded = expanded
+            .downcast::<PyStr>()
+            .map_err(|_| vm.new_type_error("bad argument type for built-in operation"))?;
+        let text = match expanded.to_str() {
+            Some(text) => text,
+            None => {
+                let mut points = expanded.as_wtf8().code_points();
+                let start = points
+                    .position(|point| point.to_char().is_none())
+                    .expect("invalid UTF-8 in a Python string contains a surrogate");
+                let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+                return Err(vm.new_unicode_encode_error(
+                    identifier!(vm, utf_8).to_owned(),
+                    expanded,
+                    start,
+                    end,
+                    vm.ctx.new_str("surrogates not allowed"),
+                ));
+            }
+        };
+        match rustpython_compiler_core::strip_docstring_indent(text) {
+            Cow::Borrowed(_) => Ok(expanded),
+            Cow::Owned(text) => Ok(vm.ctx.new_str(text)),
+        }
     }
 
     #[pyfunction]
@@ -393,7 +561,7 @@ mod _testinternalcapi {
                 continue;
             }
             out.push(cls.clone().into());
-            for weak in cls.subclasses.read().iter() {
+            for weak in cls.subclass_list(vm).read().iter() {
                 if let Some(sub) = weak.upgrade()
                     && let Ok(sub) = sub.downcast::<PyType>()
                 {
@@ -408,7 +576,7 @@ mod _testinternalcapi {
     fn identify_type_slot_wrappers(vm: &VirtualMachine) -> Vec<PyObjectRef> {
         let object = vm.ctx.types.object_type;
         object
-            .get_attributes(&vm.ctx)
+            .get_attributes(vm)
             .into_iter()
             .filter(|(_, value)| value.downcastable::<PyWrapper>())
             .map(|(name, _)| name.to_owned().into())
@@ -421,9 +589,14 @@ mod _testinternalcapi {
         let global = vm.ctx.new_dict();
         global.set_item("isolated", vm.ctx.new_bool(settings.isolated).into(), vm)?;
         global.set_item("dev_mode", vm.ctx.new_bool(settings.dev_mode).into(), vm)?;
+        global.set_item(
+            "code_debug_ranges",
+            vm.ctx.new_bool(settings.code_debug_ranges).into(),
+            vm,
+        )?;
         global.set_item("verbose", vm.ctx.new_int(settings.verbose).into(), vm)?;
         global.set_item("quiet", vm.ctx.new_bool(settings.quiet).into(), vm)?;
-        global.set_item("inspect", vm.ctx.new_bool(settings.inspect).into(), vm)?;
+        global.set_item("inspect", vm.ctx.new_bool(vm.config_inspect()).into(), vm)?;
         global.set_item(
             "interactive",
             vm.ctx.new_bool(settings.interactive).into(),
@@ -461,49 +634,276 @@ mod _testinternalcapi {
         Ok(settings)
     }
 
-    #[pyfunction]
-    fn create_interpreter(
+    #[derive(FromArgs)]
+    struct CreateInterpreterArgs {
+        #[pyarg(any, optional)]
         config: OptionalArg<PyObjectRef>,
-        _whence: OptionalArg<i32>,
-        vm: &VirtualMachine,
-    ) -> PyResult<i64> {
-        let cfg = match config.into_option() {
-            Some(obj) if !vm.is_none(&obj) => {
-                crate::stdlib::_interpreters::config_from_pyobject(&obj, vm)?
+        #[pyarg(named, default = InterpreterWhenceArg(4), py_default = "4")]
+        whence: InterpreterWhenceArg,
+    }
+
+    #[pyfunction]
+    fn create_interpreter(args: CreateInterpreterArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        use crate::vm::{InterpreterConfig, InterpreterWhence};
+        let config = args.config.into_option().filter(|obj| !vm.is_none(obj));
+        let cfg = if matches!(args.whence.0, 0 | 2) {
+            if config.is_some() {
+                return Err(vm.new_value_error("got unexpected config"));
             }
-            _ => crate::vm::InterpreterConfig::ISOLATED,
+            InterpreterConfig::LEGACY
+        } else if let Some(config) = config {
+            crate::stdlib::_interpreters::config_from_pyobject(&config, vm)?
+        } else {
+            InterpreterConfig::ISOLATED
+        };
+        // CPython resolves the config before _new_interpreter validates whence.
+        let whence = match args.whence.0 {
+            0 => InterpreterWhence::Unknown,
+            2 => InterpreterWhence::LegacyCapi,
+            3 => InterpreterWhence::Capi,
+            4 => InterpreterWhence::Xi,
+            value => return Err(vm.new_value_error(format!("unsupported whence {value}"))),
         };
         #[cfg(feature = "threading")]
         {
-            let interp = crate::Interpreter::create_subinterpreter_from_vm(vm, cfg)
-                .map_err(|msg| crate::stdlib::_interpreters::interpreter_error(vm, msg))?;
+            let interp =
+                crate::Interpreter::create_subinterpreter_from_vm_with_whence(vm, cfg, whence)
+                    .map_err(|msg| crate::stdlib::_interpreters::interpreter_error(vm, msg))?;
             Ok(crate::vm::runtime::store_owned_interpreter(interp))
         }
         #[cfg(not(feature = "threading"))]
         {
-            let _ = cfg;
+            let _ = (cfg, whence);
             Err(vm.new_runtime_error("isolated interpreters require threading"))
         }
     }
 
+    #[pyfunction]
+    fn next_interpreter_id() -> i64 {
+        crate::vm::runtime::next_interpreter_id()
+    }
+
+    #[derive(FromArgs)]
+    struct DestroyInterpreterArgs {
+        #[pyarg(any)]
+        id: PyObjectRef,
+        #[pyarg(any, default = false)]
+        basic: ArgIntoBool,
+    }
+
+    #[pyfunction]
+    fn destroy_interpreter(args: DestroyInterpreterArgs, vm: &VirtualMachine) -> PyResult<()> {
+        use crate::stdlib::_interpreters::{interpreter_error, interpreter_not_found};
+        use crate::vm::{crossinterp, runtime};
+        let id = crate::stdlib::_interpreters::parse_id(&args.id, vm)?;
+        runtime::lookup_interpreter(id).ok_or_else(|| interpreter_not_found(vm, id))?;
+        if id == vm.state.interpreter_id {
+            return Err(interpreter_error(
+                vm,
+                "cannot destroy the current interpreter",
+            ));
+        }
+        if crossinterp::is_running(id) {
+            return Err(interpreter_error(vm, "interpreter running"));
+        }
+        #[cfg(feature = "threading")]
+        {
+            let interp =
+                runtime::take_owned_interpreter(id).ok_or_else(|| interpreter_not_found(vm, id))?;
+            if args.basic.into_bool() && interp.global_state.ready.load(Ordering::Acquire) {
+                // Exercise out-of-order VM-state destruction before ending the
+                // interpreter, as the basic C-API fixture does with thread states.
+                let first = interp.new_thread();
+                let second = interp.new_thread();
+                second.run(|_| drop(first));
+                drop(second);
+            }
+            let _ = interp.finalize(None);
+            Ok(())
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            let _ = args.basic;
+            Err(vm.new_runtime_error("isolated interpreters require threading"))
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct ExecInterpreterArgs {
+        #[pyarg(any)]
+        id: PyObjectRef,
+        #[pyarg(any)]
+        code: InterpreterSource,
+        #[pyarg(named, default = false)]
+        main: ArgIntoBool,
+    }
+
+    #[pyfunction]
+    fn exec_interpreter(args: ExecInterpreterArgs, vm: &VirtualMachine) -> PyResult<i32> {
+        let source = args.code.0.as_str();
+        let id = crate::stdlib::_interpreters::parse_id(&args.id, vm)?;
+        let state = crate::vm::runtime::lookup_interpreter(id)
+            .ok_or_else(|| crate::stdlib::_interpreters::interpreter_not_found(vm, id))?;
+        if !state.ready.load(Ordering::Acquire) {
+            return Err(crate::stdlib::_interpreters::interpreter_error(
+                vm,
+                "interpreter not ready",
+            ));
+        }
+        #[cfg(feature = "threading")]
+        {
+            if args.main.into_bool() {
+                crate::vm::crossinterp::with_interpreter(id, vm, |target| {
+                    Ok(run_interpreter_source(source, target))
+                })
+            } else if id == vm.state.interpreter_id {
+                Ok(vm
+                    .new_thread()
+                    .run(|target| run_interpreter_source(source, target)))
+            } else {
+                let thread = crate::vm::runtime::new_interpreter_thread(id)
+                    .ok_or_else(|| crate::stdlib::_interpreters::interpreter_not_found(vm, id))?;
+                Ok(thread.run(|target| run_interpreter_source(source, target)))
+            }
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            let _ = (source, args.main);
+            Err(vm.new_runtime_error("isolated interpreters require threading"))
+        }
+    }
+
+    fn pytime_args<'a, const N: usize>(
+        args: &'a FuncArgs,
+        name: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<&'a [PyObjectRef; N]> {
+        // These CPython test helpers use METH_VARARGS, not keyword parsing.
+        if !args.kwargs.is_empty() {
+            return Err(vm.new_type_error(format!("{name}() takes no keyword arguments")));
+        }
+        args.args.as_slice().try_into().map_err(|_| {
+            vm.new_type_error(format!(
+                "function takes exactly {} argument{} ({} given)",
+                N,
+                if N == 1 { "" } else { "s" },
+                args.args.len()
+            ))
+        })
+    }
+
+    // PyArg_ParseTuple's "i" first converts to C long, then checks C int bounds.
+    fn pytime_c_int(object: &PyObject, vm: &VirtualMachine) -> PyResult<i32> {
+        let value: core::ffi::c_long = object
+            .try_index(vm)?
+            .as_bigint()
+            .try_into()
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
+        num_traits::ToPrimitive::to_i32(&value).ok_or_else(|| {
+            vm.new_overflow_error(if value < 0 {
+                "signed integer is less than minimum"
+            } else {
+                "signed integer is greater than maximum"
+            })
+        })
+    }
+
+    fn pytime_i64(object: &PyObject, vm: &VirtualMachine) -> PyResult<i64> {
+        object
+            .try_index(vm)?
+            .as_bigint()
+            .try_into()
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C int64_t"))
+    }
+
+    #[pyfunction(name = "_PyTime_FromSeconds")]
+    fn pytime_from_seconds(args: FuncArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        let [seconds] = pytime_args::<1>(&args, "_PyTime_FromSeconds", vm)?;
+        Ok(pytime::from_seconds(pytime_c_int(seconds, vm)?))
+    }
+
+    #[pyfunction(name = "_PyTime_FromSecondsObject")]
+    fn pytime_from_seconds_object(args: FuncArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        let [object, round] = pytime_args::<2>(&args, "_PyTime_FromSecondsObject", vm)?;
+        let round = Round::from_int(pytime_c_int(round, vm)?, vm)?;
+        pytime::from_seconds_object(object, round, vm)
+    }
+
+    fn pytime_as_subseconds(
+        args: FuncArgs,
+        name: &str,
+        divisor: i64,
+        vm: &VirtualMachine,
+    ) -> PyResult<i64> {
+        let [ns, round] = pytime_args::<2>(&args, name, vm)?;
+        let round = pytime_c_int(round, vm)?;
+        // These two C wrappers convert the timestamp before validating the mode.
+        let ns = pytime_i64(ns, vm)?;
+        Ok(Round::from_int(round, vm)?.divide(ns, divisor))
+    }
+
+    #[pyfunction(name = "_PyTime_AsMilliseconds")]
+    fn pytime_as_milliseconds(args: FuncArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        pytime_as_subseconds(args, "_PyTime_AsMilliseconds", 1_000_000, vm)
+    }
+
+    #[pyfunction(name = "_PyTime_AsMicroseconds")]
+    fn pytime_as_microseconds(args: FuncArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        pytime_as_subseconds(args, "_PyTime_AsMicroseconds", 1_000, vm)
+    }
+
     #[pyfunction(name = "_PyTime_AsTimespec")]
-    fn pytime_as_timespec(ns: i64) -> (i64, i64) {
-        let sec = ns.div_euclid(1_000_000_000);
-        let nsec = ns.rem_euclid(1_000_000_000);
-        (sec, nsec)
+    fn pytime_as_timespec(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        let [ns] = pytime_args::<1>(&args, "_PyTime_AsTimespec", vm)?;
+        pytime::as_timespec(pytime_i64(ns, vm)?, false, vm)
     }
 
     #[pyfunction(name = "_PyTime_AsTimespec_clamp")]
-    fn pytime_as_timespec_clamp(ns: i64) -> (i64, i64) {
-        pytime_as_timespec(ns)
+    fn pytime_as_timespec_clamp(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        let [ns] = pytime_args::<1>(&args, "_PyTime_AsTimespec_clamp", vm)?;
+        pytime::as_timespec(pytime_i64(ns, vm)?, true, vm)
+    }
+
+    #[pyfunction(name = "_PyTime_AsTimeval")]
+    fn pytime_as_timeval(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        let [ns, round] = pytime_args::<2>(&args, "_PyTime_AsTimeval", vm)?;
+        let round = Round::from_int(pytime_c_int(round, vm)?, vm)?;
+        pytime::as_timeval(pytime_i64(ns, vm)?, round, false, vm)
     }
 
     #[pyfunction(name = "_PyTime_AsTimeval_clamp")]
-    fn pytime_as_timeval_clamp(ns: i64, _rnd: OptionalArg<i32>) -> (i64, i64) {
-        let us = ns.div_euclid(1000);
-        let sec = us.div_euclid(1_000_000);
-        let usec = us.rem_euclid(1_000_000);
-        (sec, usec)
+    fn pytime_as_timeval_clamp(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        let [ns, round] = pytime_args::<2>(&args, "_PyTime_AsTimeval_clamp", vm)?;
+        let round = Round::from_int(pytime_c_int(round, vm)?, vm)?;
+        pytime::as_timeval(pytime_i64(ns, vm)?, round, true, vm)
+    }
+
+    #[pyfunction(name = "_PyTime_ObjectToTime_t")]
+    fn pytime_object_to_time_t(args: FuncArgs, vm: &VirtualMachine) -> PyResult<i64> {
+        let [object, round] = pytime_args::<2>(&args, "_PyTime_ObjectToTime_t", vm)?;
+        let round = Round::from_int(pytime_c_int(round, vm)?, vm)?;
+        pytime::object_to_time_t(object, round, vm)
+    }
+
+    fn pytime_object_to_denominator(
+        args: FuncArgs,
+        name: &str,
+        denominator: i64,
+        vm: &VirtualMachine,
+    ) -> PyResult<(i64, i64)> {
+        let [object, round] = pytime_args::<2>(&args, name, vm)?;
+        let round = Round::from_int(pytime_c_int(round, vm)?, vm)?;
+        pytime::object_to_denominator(object, denominator, round, vm)
+    }
+
+    #[pyfunction(name = "_PyTime_ObjectToTimeval")]
+    fn pytime_object_to_timeval(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        pytime_object_to_denominator(args, "_PyTime_ObjectToTimeval", 1_000_000, vm)
+    }
+
+    #[pyfunction(name = "_PyTime_ObjectToTimespec")]
+    fn pytime_object_to_timespec(args: FuncArgs, vm: &VirtualMachine) -> PyResult<(i64, i64)> {
+        pytime_object_to_denominator(args, "_PyTime_ObjectToTimespec", 1_000_000_000, vm)
     }
 
     #[pyfunction]
@@ -611,7 +1011,18 @@ mod _testinternalcapi {
         }
     }
 
-    #[pyclass(flags(HAS_WEAKREF), with(AsMapping, AsSequence, Comparable, Iterable))]
+    impl Constructor for Hamt {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self::default())
+        }
+    }
+
+    #[pyclass(
+        flags(HAS_WEAKREF),
+        with(Constructor, AsMapping, AsSequence, Comparable, Iterable)
+    )]
     impl Py<Hamt> {
         #[pymethod]
         fn set(
@@ -837,13 +1248,17 @@ mod _testinternalcapi {
             ..rustpython_codegen::CompileOpts::default()
         };
         opts.future_features |= rustpython_codegen::preprocess::future_features(&converted.ast);
-        let output = rustpython_codegen::compile::compile_codegen(
-            converted.ast,
-            converted.source_file,
+        let output = rustpython_codegen::compile::compile_codegen_ast(
+            rustpython_codegen::compile::AstInput {
+                ast: converted.ast,
+                source_file: converted.source_file,
+                locations: converted.locations,
+            },
             mode,
             opts,
+            None,
         )
-        .map_err(|err| vm.new_syntax_error(&crate::compiler::CompileError::from(err), None))?;
+        .map_err(|err| crate::stdlib::_ast::codegen_exception(vm, err, None))?;
         let seq = PyInstructionSequence::from_rust(output.seq, vm);
         let metadata = vm.ctx.new_dict();
         metadata.set_item("argcount", vm.ctx.new_int(output.argcount).into(), vm)?;
@@ -950,7 +1365,28 @@ mod _testinternalcapi {
     }
 
     #[cfg(feature = "codegen")]
-    #[pyclass(with(Py))]
+    impl Constructor for PyInstructionSequence {
+        type Args = FuncArgs;
+
+        fn py_new(cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            if cls.is(Self::class(&vm.ctx)) {
+                if !args.args.is_empty() {
+                    return Err(vm.new_type_error(
+                        "InstructionSequenceType() takes no positional arguments",
+                    ));
+                }
+                if !args.kwargs.is_empty() {
+                    return Err(
+                        vm.new_type_error("InstructionSequenceType() takes no keyword arguments")
+                    );
+                }
+            }
+            Ok(Self::empty())
+        }
+    }
+
+    #[cfg(feature = "codegen")]
+    #[pyclass(with(Constructor, Py))]
     impl PyInstructionSequence {}
 
     #[cfg(feature = "codegen")]
@@ -1059,6 +1495,8 @@ mod _testinternalcapi {
     }
 }
 
+#[cfg(feature = "codegen")]
+use crate::convert::ToPyObject;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
     builtins::{PyCode, PyDict, PyDictRef, PyFunction, PySet, PyStr, PyStrInterned, PyStrRef},
@@ -1066,70 +1504,20 @@ use crate::{
         CO_FAST_ARG, CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL, CO_FAST_FREE,
         CO_FAST_HIDDEN, Instruction,
     },
-    convert::ToPyObject,
     function::OptionalArg,
 };
 use std::collections::HashSet;
 
-fn clean_doc(doc: &str) -> String {
-    let doc = expandtabs(doc, 8);
-    let margin = doc
-        .split('\n')
-        .skip(1)
-        .filter(|line| line.chars().any(|c| c != ' '))
-        .map(|line| line.chars().take_while(|c| *c == ' ').count())
-        .min()
-        .unwrap_or(0);
-
-    let mut cleaned = String::with_capacity(doc.len());
-    if let Some(first_line) = doc.split('\n').next() {
-        let trimmed = first_line.trim_start();
-        if trimmed.len() == first_line.len() && margin == 0 {
-            return doc.to_owned();
-        }
-        cleaned.push_str(trimmed);
-    }
-    for line in doc.split('\n').skip(1) {
-        cleaned.push('\n');
-        let skip = line.chars().take(margin).take_while(|c| *c == ' ').count();
-        cleaned.push_str(&line[skip..]);
-    }
-    cleaned
-}
-
-fn expandtabs(input: &str, tab_size: usize) -> String {
-    let mut expanded = String::with_capacity(input.len());
-    let mut col = 0usize;
-    let mut next_stop = tab_size;
-    for ch in input.chars() {
-        match ch {
-            '\t' => {
-                let n = next_stop - col;
-                col += n;
-                expanded.extend(core::iter::repeat_n(' ', n));
-            }
-            '\r' | '\n' => {
-                expanded.push(ch);
-                col = 0;
-                next_stop = 0;
-            }
-            _ => {
-                expanded.push(ch);
-                col += 1;
-            }
-        }
-        if col >= next_stop {
-            next_stop += tab_size;
-        }
-    }
-    expanded
-}
-
-type CodeNamespaces = (PyRef<PyCode>, Option<PyRef<PyDict>>, Option<PyRef<PyDict>>);
+type CodeNamespaces = (
+    PyRef<PyCode>,
+    Option<PyRef<crate::builtins::PyAnyDict>>,
+    Option<PyRef<crate::builtins::PyAnyDict>>,
+);
 
 fn code_or_function(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CodeNamespaces> {
     if let Ok(func) = obj.to_owned().downcast::<PyFunction>() {
-        let builtins = func.builtins.clone().downcast::<PyDict>().ok();
+        let builtins =
+            crate::builtins::PyAnyDict::from_object(&func.builtins).map(ToOwned::to_owned);
         return Ok((
             (*func.code).to_owned(),
             Some(func.globals.clone()),
@@ -1142,19 +1530,22 @@ fn code_or_function(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CodeNamespa
     Err(vm.new_type_error("argument must be a code object or a function"))
 }
 
-fn optional_dict(
+fn optional_dict<T: From<PyRef<PyDict>>>(
     override_ns: OptionalArg<PyObjectRef>,
-    default: Option<PyRef<PyDict>>,
+    default: Option<T>,
     name: &str,
     vm: &VirtualMachine,
-) -> PyResult<Option<PyRef<PyDict>>> {
+) -> PyResult<Option<T>> {
     match override_ns.into_option() {
-        Some(obj) => obj.downcast::<PyDict>().map(Some).map_err(|obj| {
-            vm.new_type_error(format!(
-                "expected a dict for \"{name}\", got {}",
-                obj.class().name()
-            ))
-        }),
+        Some(obj) => obj
+            .downcast::<PyDict>()
+            .map(|dict| Some(dict.into()))
+            .map_err(|obj| {
+                vm.new_type_error(format!(
+                    "expected a dict for \"{name}\", got {}",
+                    obj.class().name()
+                ))
+            }),
         None => Ok(default),
     }
 }
@@ -1280,8 +1671,8 @@ fn set_unbound_var_counts(
     counts: &mut VarCounts,
     globalnames: Option<PyObjectRef>,
     attrnames: Option<PyObjectRef>,
-    globalsns: Option<&Py<PyDict>>,
-    builtinsns: Option<&Py<PyDict>>,
+    globalsns: Option<&crate::builtins::PyAnyDict>,
+    builtinsns: Option<&crate::builtins::PyAnyDict>,
     vm: &VirtualMachine,
 ) -> PyResult<()> {
     let globalnames = optional_set(globalnames, "globalnames", vm)?;
@@ -1317,8 +1708,8 @@ fn identify_unbound_names(
     code: &Py<PyCode>,
     globalnames: Option<PyRef<PySet>>,
     attrnames: Option<PyRef<PySet>>,
-    globalsns: Option<&Py<PyDict>>,
-    builtinsns: Option<&Py<PyDict>>,
+    globalsns: Option<&crate::builtins::PyAnyDict>,
+    builtinsns: Option<&crate::builtins::PyAnyDict>,
     vm: &VirtualMachine,
 ) -> PyResult<(UnboundCounts, i32)> {
     let mut seen_globals = HashSet::new();
@@ -1328,7 +1719,7 @@ fn identify_unbound_names(
     for (_, instr, arg) in crate::vm::crossinterp::walk_instructions(code) {
         match instr {
             Instruction::LoadAttr { namei } => {
-                let name = code.names[namei.get(arg).name_idx() as usize];
+                let name = code.names[namei.get(arg).name_idx()];
                 if name_already_seen(&seen_attrs, attrnames.as_deref(), name, vm)? {
                     continue;
                 }
@@ -1343,7 +1734,7 @@ fn identify_unbound_names(
                 }
             }
             Instruction::LoadGlobal { namei } => {
-                let name = code.names[(namei.get(arg) >> 1) as usize];
+                let name = code.names[namei.get(arg).name_idx()];
                 if name_already_seen(&seen_globals, globalnames.as_deref(), name, vm)? {
                     continue;
                 }
@@ -1479,10 +1870,28 @@ fn locale_codec(
     method: &str,
     errors: Option<PyStrRef>,
     kind: &str,
+    current_locale: bool,
     vm: &VirtualMachine,
 ) -> PyResult {
     let errors = locale_error_handler(errors, vm)?;
-    let encoding: PyObjectRef = vm.fs_encoding().to_owned().into();
+    // Py_Decode/EncodeLocaleEx use the current LC_CTYPE, not the filesystem
+    // snapshot. UTF-8 mode overrides it only when current_locale is false.
+    #[cfg(all(feature = "host_env", target_os = "linux"))]
+    let encoding = if (current_locale || vm.state.config.settings.utf8_mode == 0)
+        && let Some(codeset) = rustpython_host_env::locale::nl_langinfo_codeset()
+        && let Ok(name) = String::from_utf8(codeset)
+        && !name.is_empty()
+    {
+        name
+    } else {
+        "utf-8".to_owned()
+    };
+    #[cfg(not(all(feature = "host_env", target_os = "linux")))]
+    let encoding = {
+        let _ = current_locale;
+        "utf-8".to_owned()
+    };
+    let encoding: PyObjectRef = vm.ctx.new_str(encoding).into();
     match vm.call_method(obj, method, (encoding, errors)) {
         Ok(value) => Ok(value),
         Err(exc) => {
@@ -1518,149 +1927,51 @@ fn locale_codec(
     }
 }
 
-fn normpath(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    let mut buf: Vec<char> = path.chars().collect();
-    let size = buf.len();
-    let (drvsize, rootsize) = skiproot(&buf);
-    let mut p1 = drvsize + rootsize;
-    let mut p2 = p1;
-    let min_p2 = p2.saturating_sub(1);
-    let mut last_c = if drvsize + rootsize > 0 {
-        buf[min_p2]
-    } else {
-        '\0'
-    };
-
-    if p1 < size && buf[p1] == '.' && sep_or_end(&buf, p1 + 1, size) {
-        p1 += 1;
-        last_c = if p1 < size { buf[p1] } else { '\0' };
-        while p1 < size && buf[p1] == '/' {
-            p1 += 1;
-        }
-    }
-
-    while p1 < size {
-        let c = buf[p1];
-        if last_c == '/' {
-            if c == '.' {
-                let sep_at_1 = sep_or_end(&buf, p1 + 1, size);
-                let sep_at_2 = !sep_at_1 && sep_or_end(&buf, p1 + 2, size);
-                if sep_at_2 && p1 + 1 < size && buf[p1 + 1] == '.' {
-                    let mut p3 = p2;
-                    while p3 != min_p2 && {
-                        p3 -= 1;
-                        buf[p3] == '/'
-                    } {}
-                    while p3 != min_p2 && buf[p3 - 1] != '/' {
-                        p3 -= 1;
-                    }
-                    if p2 == min_p2
-                        || (buf.get(p3) == Some(&'.')
-                            && buf.get(p3 + 1) == Some(&'.')
-                            && (p3 + 2 >= size || buf[p3 + 2] == '/'))
-                    {
-                        buf[p2] = '.';
-                        p2 += 1;
-                        buf[p2] = '.';
-                        p2 += 1;
-                        last_c = '.';
-                    } else if buf.get(p3) == Some(&'/') {
-                        p2 = p3 + 1;
-                    } else {
-                        p2 = p3;
-                    }
-                    p1 += 1;
-                } else if sep_at_1 {
-                } else {
-                    buf[p2] = c;
-                    p2 += 1;
-                    last_c = c;
-                }
-            } else if c != '/' {
-                buf[p2] = c;
-                p2 += 1;
-                last_c = c;
-            }
-        } else {
-            buf[p2] = c;
-            p2 += 1;
-            last_c = c;
-        }
-        p1 += 1;
-    }
-
-    if p2 != min_p2 {
-        while p2 != 0 {
-            p2 -= 1;
-            if p2 == min_p2 || buf[p2] != '/' {
-                break;
-            }
-        }
-        buf.truncate(p2 + 1);
-    } else if p2 > 0 {
-        buf.truncate(p2);
-    } else {
-        buf.clear();
-    }
-    buf.into_iter().collect()
-}
-
-fn skiproot(path: &[char]) -> (usize, usize) {
-    if path.first() != Some(&'/') {
-        return (0, 0);
-    }
-    let c1 = path.get(1).copied().unwrap_or('\0');
-    let c2 = path.get(2).copied().unwrap_or('\0');
-    if c1 != '/' || c2 == '/' {
-        (0, 1)
-    } else {
-        (0, 2)
-    }
-}
-
-fn sep_or_end(path: &[char], idx: usize, size: usize) -> bool {
-    idx >= size || path[idx] == '/'
-}
-
 #[cfg(feature = "threading")]
 fn run_string_in_new_subinterp(
     source: &str,
     config: crate::vm::InterpreterConfig,
+    whence: crate::vm::InterpreterWhence,
     vm: &VirtualMachine,
 ) -> PyResult<i32> {
-    let interp = crate::Interpreter::create_subinterpreter_from_vm(vm, config).map_err(|msg| {
-        let cause = vm.new_runtime_error(msg.to_owned());
-        let exc =
-            crate::stdlib::_interpreters::interpreter_error(vm, "sub-interpreter creation failed");
-        exc.set_context(Some(cause));
-        exc
-    })?;
+    let interp = crate::Interpreter::create_subinterpreter_from_vm_with_whence(vm, config, whence)
+        .map_err(|msg| {
+            let cause = vm.new_runtime_error(msg.to_owned());
+            let exc = crate::stdlib::_interpreters::interpreter_error(
+                vm,
+                "sub-interpreter creation failed",
+            );
+            exc.set_context(Some(cause));
+            exc
+        })?;
     let id = crate::vm::runtime::store_owned_interpreter(interp);
-    let outcome = crate::vm::crossinterp::with_interpreter(id, vm, |target| {
-        match target.compile(source, crate::compiler::Mode::Exec, "<string>") {
-            Ok(code) => {
-                let ns = target.main_namespace()?;
-                let scope = crate::scope::Scope::with_builtins(None, ns, target);
-                match target.run_code_obj(code, scope) {
-                    Ok(_) => Ok(0),
-                    Err(exc) => {
-                        target.print_exception(&exc);
-                        Ok(-1)
-                    }
-                }
-            }
-            Err(err) => {
-                let exc = err.into_pyexception(target, Some(source));
-                target.print_exception(&exc);
-                Ok(-1)
-            }
-        }
-    });
+    let outcome = {
+        let thread = crate::vm::runtime::new_interpreter_thread(id)
+            .ok_or_else(|| crate::stdlib::_interpreters::interpreter_not_found(vm, id))?;
+        thread.run(|target| run_interpreter_source(source, target))
+    };
     let _ = crate::vm::runtime::destroy_owned_interpreter(id);
-    outcome
+    Ok(outcome)
+}
+
+#[cfg(feature = "threading")]
+fn run_interpreter_source(source: &str, target: &VirtualMachine) -> i32 {
+    let result = (|| {
+        let ns = target.add_main_module()?.dict();
+        let code = target
+            .compile(source, crate::compiler::Mode::Exec, "<string>")
+            .map_err(|err| err.into_pyexception(target, Some(source)))?;
+        let scope = crate::scope::Scope::with_builtins(None, ns, target);
+        target.audit("exec", || (code.clone(),))?;
+        target.run_code_obj(code, scope)
+    })();
+    match result {
+        Ok(_) => 0,
+        Err(exc) => {
+            target.print_uncaught_exception(&exc);
+            -1
+        }
+    }
 }
 
 #[cfg(feature = "codegen")]
@@ -1801,16 +2112,96 @@ fn py_to_constant_data(
     }
     if let Ok(code) = obj.clone().downcast::<PyCode>() {
         return Ok(ConstantData::Code {
-            code: Box::new(
-                code.code
-                    .map_clone_bag(&rustpython_compiler_core::bytecode::BasicBag),
-            ),
+            code: Box::new(snapshot_code_constant(&code, vm)?),
         });
     }
     Err(vm.new_type_error(format!(
         "cannot convert {} to a code constant",
         obj.class().name()
     )))
+}
+
+#[cfg(feature = "codegen")]
+fn snapshot_code_constant(
+    code: &Py<PyCode>,
+    vm: &VirtualMachine,
+) -> PyResult<rustpython_compiler_core::bytecode::CodeObject> {
+    use rustpython_compiler_core::bytecode::{BasicBag, CodeObject, CodeUnits, ConstantBag};
+
+    // get_code resolves monitoring wrappers under the owning code's lock and
+    // omits execution caches. Release that lock before visiting nested code.
+    let instructions = CodeUnits::try_from(code.get_code(vm).as_bytes())
+        .map_err(|err| vm.new_value_error(format!("invalid bytecode: {err}")))?;
+    let source = &code.code;
+    let constants = source
+        .constants
+        .iter()
+        .map(|constant| snapshot_literal_constant(constant, vm))
+        .collect::<PyResult<Vec<_>>>()?;
+    let map_name =
+        |name: &PyStrInterned| -> String { BasicBag.make_name(AsRef::<str>::as_ref(name)) };
+    let map_names = |names: &[&PyStrInterned]| -> Box<[String]> {
+        names.iter().map(|name| map_name(name)).collect()
+    };
+    Ok(CodeObject {
+        instructions,
+        constants: constants.into_iter().collect(),
+        names: map_names(source.names.as_slice()).into(),
+        varnames: map_names(&source.varnames),
+        cellvars: map_names(&source.cellvars),
+        freevars: map_names(&source.freevars),
+        source_path: map_name(code.source_path()),
+        obj_name: map_name(source.obj_name),
+        qualname: map_name(source.qualname),
+        locations: source.locations.clone(),
+        flags: source.flags,
+        posonlyarg_count: source.posonlyarg_count,
+        arg_count: source.arg_count,
+        kwonlyarg_count: source.kwonlyarg_count,
+        first_line_number: source.first_line_number,
+        max_stackdepth: source.max_stackdepth,
+        localspluskinds: source.localspluskinds.clone(),
+        linetable: source.linetable.clone(),
+        exceptiontable: source.exceptiontable.clone(),
+    })
+}
+
+#[cfg(feature = "codegen")]
+fn snapshot_literal_constant(
+    constant: &crate::builtins::code::Literal,
+    vm: &VirtualMachine,
+) -> PyResult<rustpython_compiler_core::bytecode::ConstantData> {
+    use rustpython_compiler_core::bytecode::{BorrowedConstant, Constant, ConstantData};
+
+    // Do not erase a live PyCode's owner through BorrowedConstant::Code.
+    let object: PyObjectRef = constant.clone().into();
+    if let Some(code) = object.downcast_ref::<PyCode>() {
+        return Ok(ConstantData::Code {
+            code: Box::new(snapshot_code_constant(code, vm)?),
+        });
+    }
+    Ok(match constant.borrow_constant() {
+        BorrowedConstant::Tuple { elements } => ConstantData::Tuple {
+            elements: elements
+                .iter()
+                .map(|item| snapshot_literal_constant(item, vm))
+                .collect::<PyResult<Vec<_>>>()?,
+        },
+        BorrowedConstant::Frozenset { elements } => ConstantData::Frozenset {
+            elements: elements
+                .iter()
+                .map(|item| snapshot_literal_constant(item, vm))
+                .collect::<PyResult<Vec<_>>>()?,
+        },
+        BorrowedConstant::Slice { elements } => ConstantData::Slice {
+            elements: Box::new([
+                snapshot_literal_constant(&elements[0], vm)?,
+                snapshot_literal_constant(&elements[1], vm)?,
+                snapshot_literal_constant(&elements[2], vm)?,
+            ]),
+        },
+        scalar => scalar.to_owned(),
+    })
 }
 
 #[cfg(feature = "codegen")]
@@ -1834,7 +2225,6 @@ fn metadata_to_code_unit(
         cellvars: cellvars.into_iter().collect(),
         freevars: freevars.into_iter().collect(),
         fast_hidden: Default::default(),
-        fast_hidden_final: Default::default(),
         argcount: dict_nonneg_int(metadata, "argcount", vm)?,
         posonlyargcount: dict_nonneg_int(metadata, "posonlyargcount", vm)?,
         kwonlyargcount: dict_nonneg_int(metadata, "kwonlyargcount", vm)?,

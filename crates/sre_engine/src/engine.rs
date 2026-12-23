@@ -1,11 +1,11 @@
 // good luck to those that follow; here be dragons
 
 use crate::string::{
-    is_digit, is_linebreak, is_loc_word, is_space, is_uni_digit, is_uni_linebreak, is_uni_space,
-    is_uni_word, is_word, lower_ascii, lower_locate, lower_unicode, upper_locate, upper_unicode,
+    is_digit, is_linebreak, is_space, is_uni_digit, is_uni_linebreak, is_uni_space, is_uni_word,
+    is_word, lower_ascii, lower_unicode, upper_unicode,
 };
 
-use super::{MAXREPEAT, SreAtCode, SreCatCode, SreInfo, SreOpcode, StrDrive, StringCursor};
+use super::{Locale, MAXREPEAT, SreAtCode, SreCatCode, SreInfo, SreOpcode, StrDrive, StringCursor};
 use alloc::{vec, vec::Vec};
 use core::{convert::TryFrom, ptr::null};
 use optional::Optioned;
@@ -18,6 +18,7 @@ pub struct Request<'a, S> {
     pub pattern_codes: &'a [u32],
     pub match_all: bool,
     pub must_advance: bool,
+    pub locale: Locale,
 }
 
 impl<'a, S: StrDrive> Request<'a, S> {
@@ -38,6 +39,7 @@ impl<'a, S: StrDrive> Request<'a, S> {
             pattern_codes,
             match_all,
             must_advance: false,
+            locale: Locale::default(),
         }
     }
 }
@@ -101,9 +103,9 @@ impl Marks {
     }
 
     fn pop_keep(&mut self) {
-        let (marks, last_index) = self.marks_stack.last().unwrap().clone();
-        self.marks = marks;
-        self.last_index = last_index;
+        let (marks, last_index) = self.marks_stack.last().unwrap();
+        self.marks.clone_from(marks);
+        self.last_index = *last_index;
     }
 
     fn pop_discard(&mut self) {
@@ -288,6 +290,7 @@ enum Jump {
     MaxUntil2,
     MaxUntil3,
     MinUntil1,
+    MinUntil2,
     RepeatOne1,
     RepeatOne2,
     MinRepeatOne1,
@@ -321,6 +324,7 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                     }
                     Jump::AssertNot1 => {
                         if popped_result {
+                            state.marks.pop_discard();
                             break 'result false;
                         }
                         state.marks.pop();
@@ -340,6 +344,7 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                     }
                     Jump::Branch2 => {
                         if popped_result {
+                            state.marks.pop_discard();
                             break 'result true;
                         }
                         state.marks.pop_keep();
@@ -385,6 +390,7 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                     }
                     Jump::MinUntil1 => {
                         if popped_result {
+                            state.marks.pop_discard();
                             break 'result true;
                         }
                         ctx.repeat_ctx_id = ctx.count as usize;
@@ -402,10 +408,19 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                         }
 
                         /* zero-width match protection */
+                        ctx.count = repeat_ctx.last_position as isize;
                         repeat_ctx.last_position = state.cursor.position;
 
-                        break 'context ctx
-                            .next_at(repeat_ctx.code_position + 4, Jump::UntilBacktrace);
+                        break 'context ctx.next_at(repeat_ctx.code_position + 4, Jump::MinUntil2);
+                    }
+                    Jump::MinUntil2 => {
+                        let repeat_ctx = &mut state.repeat_stack[ctx.repeat_ctx_id];
+                        repeat_ctx.last_position = ctx.count as usize;
+                        if !popped_result {
+                            repeat_ctx.count -= 1;
+                            state.cursor = ctx.cursor;
+                        }
+                        break 'result popped_result;
                     }
                     Jump::RepeatOne1 => {
                         let min_count = ctx.peek_code(req, 2) as isize;
@@ -430,6 +445,7 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                     }
                     Jump::RepeatOne2 => {
                         if popped_result {
+                            state.marks.pop_discard();
                             break 'result true;
                         }
 
@@ -457,6 +473,7 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                     }
                     Jump::MinRepeatOne2 => {
                         if popped_result {
+                            state.marks.pop_discard();
                             break 'result true;
                         }
 
@@ -674,20 +691,24 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                         }
                         SreOpcode::CATEGORY => {
                             let cat_code = SreCatCode::try_from(ctx.peek_code(req, 1)).unwrap();
-                            if ctx.at_end(req) || !category(cat_code, ctx.peek_char::<S>()) {
+                            if ctx.at_end(req)
+                                || !category(cat_code, ctx.peek_char::<S>(), req.locale)
+                            {
                                 break 'result false;
                             }
                             ctx.skip_code(2);
                             ctx.advance_char::<S>();
                         }
-                        SreOpcode::IN => general_op_in!(charset),
+                        SreOpcode::IN => general_op_in!(|set, c| charset(set, c, req.locale)),
                         SreOpcode::IN_IGNORE => {
-                            general_op_in!(|set, c| charset(set, lower_ascii(c)))
+                            general_op_in!(|set, c| charset(set, lower_ascii(c), req.locale))
                         }
                         SreOpcode::IN_UNI_IGNORE => {
-                            general_op_in!(|set, c| charset(set, lower_unicode(c)))
+                            general_op_in!(|set, c| charset(set, lower_unicode(c), req.locale))
                         }
-                        SreOpcode::IN_LOC_IGNORE => general_op_in!(charset_loc_ignore),
+                        SreOpcode::IN_LOC_IGNORE => {
+                            general_op_in!(|set, c| charset_loc_ignore(set, c, req.locale))
+                        }
                         SreOpcode::MARK => {
                             state
                                 .marks
@@ -739,12 +760,13 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
 
                             /* cannot match more repeated items here.  make sure the
                             tail matches */
+                            repeat_ctx.count -= 1;
                             let mut next_ctx = ctx.next_offset(1, Jump::MaxUntil3);
                             next_ctx.repeat_ctx_id = repeat_ctx.prev_id;
                             break 'context next_ctx;
                         }
                         SreOpcode::MIN_UNTIL => {
-                            let repeat_ctx = state.repeat_stack.last_mut().unwrap();
+                            let repeat_ctx = &mut state.repeat_stack[ctx.repeat_ctx_id];
                             state.cursor = ctx.cursor;
                             repeat_ctx.count += 1;
 
@@ -837,13 +859,17 @@ fn _match<S: StrDrive>(req: &Request<'_, S>, state: &mut State, mut ctx: MatchCo
                         SreOpcode::NOT_LITERAL_UNI_IGNORE => {
                             general_op_literal!(|code, c| code != lower_unicode(c))
                         }
-                        SreOpcode::LITERAL_LOC_IGNORE => general_op_literal!(char_loc_ignore),
+                        SreOpcode::LITERAL_LOC_IGNORE => {
+                            general_op_literal!(|code, c| char_loc_ignore(code, c, req.locale))
+                        }
                         SreOpcode::NOT_LITERAL_LOC_IGNORE => {
-                            general_op_literal!(|code, c| !char_loc_ignore(code, c))
+                            general_op_literal!(|code, c| !char_loc_ignore(code, c, req.locale))
                         }
                         SreOpcode::GROUPREF => general_op_groupref!(|x| x),
                         SreOpcode::GROUPREF_IGNORE => general_op_groupref!(lower_ascii),
-                        SreOpcode::GROUPREF_LOC_IGNORE => general_op_groupref!(lower_locate),
+                        SreOpcode::GROUPREF_LOC_IGNORE => {
+                            general_op_groupref!(|c| req.locale.lower(c))
+                        }
                         SreOpcode::GROUPREF_UNI_IGNORE => general_op_groupref!(lower_unicode),
                         SreOpcode::GROUPREF_EXISTS => {
                             let (group_start, group_end) =
@@ -1042,7 +1068,7 @@ fn search_info_charset<S: StrDrive>(
     req.must_advance = false;
 
     loop {
-        while !ctx.at_end(req) && !charset(set, ctx.peek_char::<S>()) {
+        while !ctx.at_end(req) && !charset(set, ctx.peek_char::<S>(), req.locale) {
             ctx.advance_char::<S>();
         }
         if ctx.at_end(req) {
@@ -1226,27 +1252,76 @@ fn at<S: StrDrive>(req: &Request<'_, S>, ctx: &MatchContext, at_code: SreAtCode)
         }
         SreAtCode::END_LINE => ctx.at_linebreak(req) || ctx.at_end(req),
         SreAtCode::END_STRING => ctx.at_end(req),
-        SreAtCode::LOC_BOUNDARY => ctx.at_boundary(req, is_loc_word),
-        SreAtCode::LOC_NON_BOUNDARY => ctx.at_non_boundary(req, is_loc_word),
+        SreAtCode::LOC_BOUNDARY => ctx.at_boundary(req, |ch| req.locale.is_word(ch)),
+        SreAtCode::LOC_NON_BOUNDARY => ctx.at_non_boundary(req, |ch| req.locale.is_word(ch)),
         SreAtCode::UNI_BOUNDARY => ctx.at_boundary(req, is_uni_word),
         SreAtCode::UNI_NON_BOUNDARY => ctx.at_non_boundary(req, is_uni_word),
     }
 }
 
-fn char_loc_ignore(code: u32, c: u32) -> bool {
-    code == c || code == lower_locate(c) || code == upper_locate(c)
+fn char_loc_ignore(code: u32, c: u32, locale: Locale) -> bool {
+    code == c || code == locale.lower(c) || code == locale.upper(c)
 }
 
-fn charset_loc_ignore(set: &[u32], c: u32) -> bool {
-    let lo = lower_locate(c);
-    if charset(set, c) {
-        return true;
+fn charset_loc_ignore(set: &[u32], c: u32, locale: Locale) -> bool {
+    let lo = locale.lower(c);
+    let up = locale.upper(c);
+    if lo == up {
+        return charset(set, lo, locale);
     }
-    let up = upper_locate(c);
-    up != lo && charset(set, up)
+
+    // Test both cases before applying NEGATE. OR-ing two complete charset
+    // matches would incorrectly accept a character excluded by either case.
+    let mut ok = true;
+    let mut i = 0;
+    while i < set.len() {
+        let Ok(opcode) = SreOpcode::try_from(set[i]) else {
+            break;
+        };
+        match opcode {
+            SreOpcode::FAILURE => return !ok,
+            SreOpcode::LITERAL => {
+                if lo == set[i + 1] || up == set[i + 1] {
+                    return ok;
+                }
+                i += 2;
+            }
+            SreOpcode::CATEGORY => {
+                let Ok(cat_code) = SreCatCode::try_from(set[i + 1]) else {
+                    break;
+                };
+                if category(cat_code, lo, locale) || category(cat_code, up, locale) {
+                    return ok;
+                }
+                i += 2;
+            }
+            SreOpcode::CHARSET => {
+                let bitmap = &set[i + 1..];
+                if (lo < 256 && bitmap[(lo >> 5) as usize] & (1u32 << (lo & 31)) != 0)
+                    || (up < 256 && bitmap[(up >> 5) as usize] & (1u32 << (up & 31)) != 0)
+                {
+                    return ok;
+                }
+                i += 9;
+            }
+            SreOpcode::RANGE => {
+                if (set[i + 1] <= lo && lo <= set[i + 2]) || (set[i + 1] <= up && up <= set[i + 2])
+                {
+                    return ok;
+                }
+                i += 3;
+            }
+            SreOpcode::NEGATE => {
+                ok = !ok;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
-fn category(cat_code: SreCatCode, c: u32) -> bool {
+fn category(cat_code: SreCatCode, c: u32, locale: Locale) -> bool {
     match cat_code {
         SreCatCode::DIGIT => is_digit(c),
         SreCatCode::NOT_DIGIT => !is_digit(c),
@@ -1256,8 +1331,8 @@ fn category(cat_code: SreCatCode, c: u32) -> bool {
         SreCatCode::NOT_WORD => !is_word(c),
         SreCatCode::LINEBREAK => is_linebreak(c),
         SreCatCode::NOT_LINEBREAK => !is_linebreak(c),
-        SreCatCode::LOC_WORD => is_loc_word(c),
-        SreCatCode::LOC_NOT_WORD => !is_loc_word(c),
+        SreCatCode::LOC_WORD => locale.is_word(c),
+        SreCatCode::LOC_NOT_WORD => !locale.is_word(c),
         SreCatCode::UNI_DIGIT => is_uni_digit(c),
         SreCatCode::UNI_NOT_DIGIT => !is_uni_digit(c),
         SreCatCode::UNI_SPACE => is_uni_space(c),
@@ -1269,7 +1344,7 @@ fn category(cat_code: SreCatCode, c: u32) -> bool {
     }
 }
 
-fn charset(set: &[u32], ch: u32) -> bool {
+fn charset(set: &[u32], ch: u32, locale: Locale) -> bool {
     /* check if character is a member of the given set */
     let mut ok = true;
     let mut i = 0;
@@ -1292,7 +1367,7 @@ fn charset(set: &[u32], ch: u32) -> bool {
                         break;
                     }
                 };
-                if category(cat_code, ch) {
+                if category(cat_code, ch, locale) {
                     return ok;
                 }
                 i += 2;
@@ -1382,7 +1457,8 @@ fn _count<S: StrDrive>(
             ctx.skip_char::<S>(max_count);
         }
         SreOpcode::IN => {
-            while ctx.cursor.position < end && charset(&ctx.pattern(req)[2..], ctx.peek_char::<S>())
+            while ctx.cursor.position < end
+                && charset(&ctx.pattern(req)[2..], ctx.peek_char::<S>(), req.locale)
             {
                 ctx.advance_char::<S>();
             }
@@ -1400,10 +1476,14 @@ fn _count<S: StrDrive>(
             general_count_literal(req, ctx, end, |code, c| code != lower_ascii(c));
         }
         SreOpcode::LITERAL_LOC_IGNORE => {
-            general_count_literal(req, ctx, end, char_loc_ignore);
+            general_count_literal(req, ctx, end, |code, c| {
+                char_loc_ignore(code, c, req.locale)
+            });
         }
         SreOpcode::NOT_LITERAL_LOC_IGNORE => {
-            general_count_literal(req, ctx, end, |code, c| !char_loc_ignore(code, c));
+            general_count_literal(req, ctx, end, |code, c| {
+                !char_loc_ignore(code, c, req.locale)
+            });
         }
         SreOpcode::LITERAL_UNI_IGNORE => {
             general_count_literal(req, ctx, end, |code, c| code == lower_unicode(c));
