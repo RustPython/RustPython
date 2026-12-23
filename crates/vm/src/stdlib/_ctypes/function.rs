@@ -139,7 +139,11 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
 
     // 11. Check _as_parameter_ attribute
     match vm.get_attribute_opt(value, "_as_parameter_") {
-        Ok(Some(as_param)) => return conv_param(&as_param, index, vm),
+        Ok(Some(as_param)) => {
+            return vm.with_recursion(" while processing _as_parameter_", || {
+                conv_param(&as_param, index, vm)
+            });
+        }
         Ok(None) => {}
         Err(error) => return Err(error),
     }
@@ -2248,7 +2252,6 @@ fn ffi_to_python(
     Ok(instance)
 }
 
-/// Convert a Python object to a C value and store it at the result pointer
 fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachine) {
     let Some(type_code) = ty.type_code(vm) else {
         return;
@@ -2263,6 +2266,7 @@ fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachin
     }
 }
 
+/// Convert a Python object to a C value and store it at the result pointer
 fn python_to_ffi(
     obj: PyResult,
     ty: &Py<PyType>,
@@ -2458,7 +2462,7 @@ impl PyCThunk {
             .and_then(|code| ffi_type_from_code(&code))
             .unwrap_or_else(ffi_void_type);
 
-        let thunk_data = rustpython_host_env::ctypes::CallbackThunk::new(
+        let thunk_data = rustpython_host_env::ctypes::CallbackThunk::try_new(
             ffi_arg_types,
             ffi_res_type,
             Box::new(ThunkUserData {
@@ -2468,7 +2472,8 @@ impl PyCThunk {
                 flags,
             }),
             thunk_callback,
-        );
+        )
+        .ok_or_else(|| vm.new_runtime_error("ffi_prep_cif failed"))?;
         let code_ptr = thunk_data.code_ptr();
 
         Ok(Self {
@@ -2679,6 +2684,7 @@ assert events == ["drop raw result", ("convert", 11)]
         });
     }
 
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
     fn custom_converter_argtypes_and_from_param() {
         let builder = crate::Interpreter::builder(Default::default());
@@ -2773,6 +2779,7 @@ raising = RaisingConverter()
         });
     }
 
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
     fn aggregate_subclass_preserves_declared_layout() {
         let builder = crate::Interpreter::builder(Default::default());
@@ -2961,6 +2968,64 @@ arg_list.append(c_int)
 cb = MutableCallback(lambda x: x + 1)
 assert cb(41) == 42
 assert cb.argtypes is arg_list
+"#;
+            vm.run_string(scope, code, "test.py").unwrap();
+        });
+    }
+
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+    #[test]
+    fn cyclic_as_parameter_and_empty_struct_callback_raise_cleanly() {
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            vm.import("_ctypes", 0).unwrap();
+            let scope = vm.new_scope_with_builtins();
+            let code = r#"
+import _ctypes
+
+class c_int(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class Cyclic:
+    pass
+
+cyclic = Cyclic()
+cyclic._as_parameter_ = cyclic
+
+class CyclicConverter:
+    @classmethod
+    def from_param(cls, val):
+        return val
+
+class DummyFunc(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = (c_int,)
+
+cb = DummyFunc(lambda x: x)
+cb.argtypes = [CyclicConverter]
+try:
+    cb(cyclic)
+except _ctypes.ArgumentError as e:
+    assert "RecursionError" in str(e)
+else:
+    raise AssertionError("expected ArgumentError wrapping RecursionError")
+
+class EmptyStruct(_ctypes.Structure):
+    _fields_ = []
+
+class EmptyStructCallback(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = (EmptyStruct,)
+
+try:
+    EmptyStructCallback(lambda s: 0)
+except RuntimeError as e:
+    assert "ffi_prep_cif failed" in str(e)
+else:
+    raise AssertionError("expected RuntimeError for empty Structure callback argtype")
 "#;
             vm.run_string(scope, code, "test.py").unwrap();
         });

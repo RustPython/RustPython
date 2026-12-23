@@ -1943,16 +1943,25 @@ impl<U: 'static> CallbackThunk<U> {
         userdata: Box<U>,
         callback: unsafe extern "C" fn(&low::ffi_cif, &mut c_void, *const *const c_void, &U),
     ) -> Self {
-        let cif = Cif::new(ffi_arg_types, ffi_res_type);
+        Self::try_new(ffi_arg_types, ffi_res_type, userdata, callback).expect("ffi_prep_cif failed")
+    }
+
+    pub fn try_new(
+        ffi_arg_types: Vec<Type>,
+        ffi_res_type: Type,
+        userdata: Box<U>,
+        callback: unsafe extern "C" fn(&low::ffi_cif, &mut c_void, *const *const c_void, &U),
+    ) -> Option<Self> {
+        let cif = Cif::try_new(ffi_arg_types, ffi_res_type).ok()?;
         let userdata_ptr = Box::into_raw(userdata);
         let userdata_ref: &'static U = unsafe { &*userdata_ptr };
         let closure = Closure::new(cif, callback, userdata_ref);
         let code_ptr = CodePtr(*closure.code_ptr() as *mut _);
-        Self {
+        Some(Self {
             closure,
             userdata_ptr,
             code_ptr,
-        }
+        })
     }
 
     /// Borrow the userdata owned by this callback closure.
