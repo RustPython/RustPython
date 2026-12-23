@@ -16,3 +16,10 @@ CPython's own WASI build links the same library
 - License: Apache-2.0 WITH LLVM-exception (same as wasi-libc)
 - sha256: see below
 becc35b856608fb9282d94c70166796e4d7b21e4e1057e625725306e765eb035  crates/host_env/vendor/wasm32-wasip1/libwasi-emulated-signal.a
+
+`libwasi-emulated-process-clocks.a` is from the same wasi-sdk release
+(path: `lib/wasm32-wasip1/libwasi-emulated-process-clocks.a`), under the same license.
+CPython links it for `os.times()`. It uses monotonic elapsed time on
+WASI, not native per-process CPU accounting.
+
+c224c1f422bc5ec54cc9a977db996c2f7b3ac876d2a4632fc9c061400d6e3420  crates/host_env/vendor/wasm32-wasip1/libwasi-emulated-process-clocks.a
