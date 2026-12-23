@@ -595,9 +595,7 @@ mod _io {
 
         #[pymethod]
         fn flush(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            // The base flush checks the private flag set by base close, not
-            // the virtual closed property supplied by subclasses.
-            if Self::closed(zelf, vm)?.is_true(vm)? {
+            if iobase_is_closed(&zelf, vm)? {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             Ok(())
@@ -786,8 +784,14 @@ mod _io {
         }
     }
 
+    /// The flag set by the base close, not the virtual `closed` property
+    /// that a subclass can override.
+    fn iobase_is_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        file.get_attr("__closed", vm)?.try_to_bool(vm)
+    }
+
     pub(super) fn iobase_close(file: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        if !file_closed(file, vm)? {
+        if !iobase_is_closed(file, vm)? {
             let res = vm.call_method(file, "flush", ());
             file.set_attr("__closed", vm.new_pyobj(true), vm)?;
             res?;
