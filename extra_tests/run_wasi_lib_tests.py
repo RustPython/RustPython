@@ -85,14 +85,17 @@ def run_suite(name, root, timeout):
 def successful_suite_state(summary):
     if not TEST_TOTALS.search(summary):
         return "failed (missing test totals)"
-    _, _, evidence = summary.rstrip().rpartition("\n")
+    # An atexit callback can still write output after the guest report.
+    evidence = re.findall(r"^WASI_LIB_TEST_EXECUTED=([01])$", summary, re.M)
     match evidence:
-        case "WASI_LIB_TEST_EXECUTED=1":
+        case ["1"]:
             return "passed"
-        case "WASI_LIB_TEST_EXECUTED=0":
+        case ["0"]:
             return "no tests ran"
-        case _:
+        case []:
             return "failed (missing test execution evidence)"
+        case _:
+            return "failed (ambiguous test execution evidence)"
 
 
 def main():
