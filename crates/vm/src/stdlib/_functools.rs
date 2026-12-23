@@ -1001,11 +1001,7 @@ mod _functools {
                                 // Pop can run equality for colliding keys. A
                                 // callback may clear the cache before it finds
                                 // the eviction candidate, leaving no entry.
-                                if cache
-                                    .entries
-                                    .pop_reentrant(vm, &*oldest_key, elem.hash)?
-                                    .is_none()
-                                {
+                                if cache.entries.pop(vm, &*oldest_key, elem.hash)?.is_none() {
                                     return Ok(result);
                                 }
                                 Some((oldest_key, oldest_value))
