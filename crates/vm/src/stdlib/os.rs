@@ -2174,7 +2174,7 @@ pub(super) mod _os {
         }
     }
 
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[derive(Debug)]
     #[pystruct_sequence_data]
     struct TimesResultData {
@@ -2190,12 +2190,12 @@ pub(super) mod _os {
     #[pystruct_sequence(name = "times_result", module = "nt", data = "TimesResultData")]
     struct PyTimesResult;
 
-    #[cfg(all(unix, not(windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
     #[pyattr]
     #[pystruct_sequence(name = "times_result", module = "posix", data = "TimesResultData")]
     struct PyTimesResult;
 
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[pyclass(with(PyStructSequence))]
     impl PyTimesResult {}
 
@@ -2203,7 +2203,7 @@ pub(super) mod _os {
         clippy::unnecessary_wraps,
         reason = "Can return an error on some platforms"
     )]
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[pyfunction]
     fn times(vm: &VirtualMachine) -> PyResult {
         #[cfg(windows)]
@@ -2221,10 +2221,10 @@ pub(super) mod _os {
 
             Ok(times_result.to_pyobject(vm))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         {
-            let times = crate::host_env::time::process_times()
-                .map_err(|_| vm.new_os_error("Fail to get times"))?;
+            let times =
+                crate::host_env::time::process_times().map_err(|err| err.into_pyexception(vm))?;
 
             let times_result = TimesResultData {
                 user: times.user,

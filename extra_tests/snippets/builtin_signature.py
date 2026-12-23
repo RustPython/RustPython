@@ -249,6 +249,18 @@ try:
 except ImportError:
     pass
 else:
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poll_type = type(poller)
+        assert " ".join(poll_type.register.__text_signature__.split()) == (
+            "($self, fd, eventmask=select.POLLIN | select.POLLPRI | select.POLLOUT, /)"
+        )
+        assert poll_type.poll.__text_signature__ == "($self, timeout=None, /)"
+        assert inspect.signature(poller.register).parameters["eventmask"].default == (
+            select.POLLIN | select.POLLPRI | select.POLLOUT
+        )
+        assert inspect.signature(poller.poll).parameters["timeout"].default is None
+
     if hasattr(select, "epoll"):
         assert " ".join(select.epoll.register.__text_signature__.split()) == (
             "($self, /, fd, eventmask=select.EPOLLIN | select.EPOLLPRI | select.EPOLLOUT)"
