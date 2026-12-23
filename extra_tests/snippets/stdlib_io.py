@@ -1,3 +1,4 @@
+import codecs
 import io
 import os
 import sys
@@ -1119,3 +1120,34 @@ assert decoder.decode("a\r\nb") == "a\r\nb"
 decoder = IncrementalNewlineDecoder(None, True)
 assert decoder.decode("a\r", None) == "a"
 assert decoder.decode("\nb", "yes") == "\nb"
+
+
+# A BOM belongs at the start of the stream only, whichever spelling of the
+# encoding is used.
+for encoding, bom, encoded in (
+    ("UTF-8-SIG", b"\xef\xbb\xbf", b"b"),
+    ("utf_8_sig", b"\xef\xbb\xbf", b"b"),
+    ("utf16", codecs.BOM_UTF16, "b".encode("utf-16")[2:]),
+    ("UTF-16", codecs.BOM_UTF16, "b".encode("utf-16")[2:]),
+    ("U32", codecs.BOM_UTF32, "b".encode("utf-32")[4:]),
+):
+    raw = BytesIO()
+    text = TextIOWrapper(raw, encoding=encoding)
+    text.write("b")
+    text.flush()
+    assert raw.getvalue() == bom + encoded, (encoding, raw.getvalue())
+
+    raw = BytesIO(b"a")
+    raw.seek(1)
+    text = TextIOWrapper(raw, encoding=encoding)
+    text.write("b")
+    text.flush()
+    assert raw.getvalue() == b"a" + encoded, (encoding, raw.getvalue())
+
+    raw = BytesIO()
+    text = TextIOWrapper(raw, encoding="ascii")
+    text.write("a")
+    text.reconfigure(encoding=encoding)
+    text.write("b")
+    text.flush()
+    assert raw.getvalue() == b"a" + encoded, (encoding, raw.getvalue())
