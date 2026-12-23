@@ -769,6 +769,8 @@ else:
     for _name, _expected in (
         ("compiler_cleandoc", "(doc)"),
         ("compiler_codegen", "(ast, filename, optimize, compile_mode=0)"),
+        ("optimize_cfg", "(instructions, consts, nlocals)"),
+        ("assemble_code_object", "(filename, instructions, metadata)"),
     ):
         _helper = getattr(_testinternalcapi, _name, None)
         if _helper is not None:

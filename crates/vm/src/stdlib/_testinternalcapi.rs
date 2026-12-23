@@ -1305,6 +1305,17 @@ mod _testinternalcapi {
         Ok(vm.ctx.new_tuple(vec![seq.into(), metadata.into()]).into())
     }
 
+    #[cfg(feature = "codegen")]
+    #[derive(FromArgs)]
+    struct OptimizeCfgArgs {
+        #[pyarg(any)]
+        instructions: PyObjectRef,
+        #[pyarg(any)]
+        consts: PyObjectRef,
+        #[pyarg(any)]
+        nlocals: i32,
+    }
+
     /// Apply compiler optimizations to an instruction list.
     ///
     /// consts must be a list aligned with LOAD_CONST opargs (the "consts" entry
@@ -1312,9 +1323,11 @@ mod _testinternalcapi {
     #[cfg(feature = "codegen")]
     #[pyfunction]
     fn optimize_cfg(
-        instructions: PyObjectRef,
-        consts: PyObjectRef,
-        nlocals: i32,
+        OptimizeCfgArgs {
+            instructions,
+            consts,
+            nlocals,
+        }: OptimizeCfgArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyRef<PyInstructionSequence>> {
         let seq = instructions
@@ -1346,13 +1359,26 @@ mod _testinternalcapi {
         Ok(PyInstructionSequence::from_rust(optimized, vm))
     }
 
+    #[cfg(feature = "codegen")]
+    #[derive(FromArgs)]
+    struct AssembleCodeObjectArgs {
+        #[pyarg(any)]
+        filename: PyObjectRef,
+        #[pyarg(any)]
+        instructions: PyObjectRef,
+        #[pyarg(any)]
+        metadata: PyObjectRef,
+    }
+
     /// Create a code object for the given instructions.
     #[cfg(feature = "codegen")]
     #[pyfunction]
     fn assemble_code_object(
-        filename: PyObjectRef,
-        instructions: PyObjectRef,
-        metadata: PyObjectRef,
+        AssembleCodeObjectArgs {
+            filename,
+            instructions,
+            metadata,
+        }: AssembleCodeObjectArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyRef<PyCode>> {
         let seq = instructions
