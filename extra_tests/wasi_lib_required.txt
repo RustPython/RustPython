@@ -65,7 +65,7 @@ test_heapq
 test_hmac
 test_html
 test_index
-test_inspect
+test_inspect.test_inspect
 test_int
 test_int_literal
 test_ipaddress

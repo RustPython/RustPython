@@ -113,6 +113,7 @@ def check_required_suites(path, names, blocked):
     excluded = required.intersection(blocked)
     if excluded:
         raise ValueError(f"blocked WASI baseline suites: {', '.join(sorted(excluded))}")
+    return required
 
 
 def run_suite(name, root, timeout, *, sources=None, fixture=None):
@@ -192,6 +193,8 @@ def main():
         parser.error("--jobs and --timeout must be positive")
 
     sources = args.readonly_sources
+    if args.jobs > 1 and sources is None:
+        parser.error("parallel WASI runs require --readonly-sources")
     run = run_suite
     if sources is None:
         names = discover()
@@ -201,7 +204,9 @@ def main():
         names = discover(sources)
         run = partial(run_suite, sources=sources)
     blocked = read_blocklist(args.blocklist, set(names))
-    check_required_suites(ROOT / "extra_tests/wasi_lib_required.txt", names, blocked)
+    required = check_required_suites(
+        ROOT / "extra_tests/wasi_lib_required.txt", names, blocked
+    )
     for name, reason in sorted(blocked.items()):
         print(f"Blocked {name}: {reason}")
     selected = [name for name in names if name not in blocked]
@@ -219,6 +224,8 @@ def main():
 
     def report(name, state, output, *, retry=False):
         nonlocal passed
+        if state == "no tests ran" and name in required:
+            state = "failed (required suite ran no tests)"
         label = "WASI retry" if retry else "WASI"
         print(f"::group::{label} {name}: {state}")
         print(output.rstrip())

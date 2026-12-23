@@ -196,11 +196,12 @@ def test_actual_regrtest_execution_report(source, expected):
     assert state == expected
 
 
-def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("required_skips", [False, True])
+def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys, required_skips):
     blocklist = tmp_path / "blocklist.txt"
     blocklist.write_text("test_blocked # known hang\n", encoding="utf-8")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
-    write_required_suites(tmp_path, "test_new\n")
+    write_required_suites(tmp_path, "test_skip\n" if required_skips else "test_new\n")
     monkeypatch.setattr(sys, "argv", ["runner", "--blocklist", str(blocklist)])
     monkeypatch.setattr(
         runner,
@@ -216,10 +217,14 @@ def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys):
         runner, "run_suite", lambda name, work, timeout: (outcomes[name], "")
     )
     assert runner.main() is True
-    assert (
-        "WASI suites: 1 passed, 1 no tests ran, 1 failed, 1 blocked"
-        in capsys.readouterr().out
+    output = capsys.readouterr().out
+    expected = (
+        "1 passed, 0 no tests ran, 2 failed, 1 blocked"
+        if required_skips
+        else "1 passed, 1 no tests ran, 1 failed, 1 blocked"
     )
+    assert f"WASI suites: {expected}" in output
+    assert ("failed (required suite ran no tests)" in output) is required_skips
 
 
 @pytest.mark.parametrize(
@@ -235,12 +240,24 @@ def test_parallel_timeout_is_retried_after_other_suites(
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     write_required_suites(tmp_path, "test_normal\n")
     monkeypatch.setattr(
-        sys, "argv", ["runner", "--blocklist", str(blocklist), "--jobs", "2"]
+        sys,
+        "argv",
+        [
+            "runner",
+            "--blocklist",
+            str(blocklist),
+            "--jobs",
+            "2",
+            "--readonly-sources",
+            str(tmp_path),
+        ],
     )
-    monkeypatch.setattr(runner, "discover", lambda: ["test_slow", "test_normal"])
+    monkeypatch.setattr(runner, "require_readonly_sources", lambda _: None)
+    monkeypatch.setattr(runner, "discover", lambda _: ["test_slow", "test_normal"])
     calls = Counter()
 
-    def run(name, work, timeout):
+    def run(name, work, timeout, *, sources):
+        assert sources == tmp_path
         calls[name] += 1
         if name == "test_slow":
             if calls[name] == 1:
@@ -272,3 +289,11 @@ def test_isolated_command_mounts_only_sources_and_own_scratch(tmp_path):
 def test_isolated_runner_rejects_writable_sources(tmp_path):
     with pytest.raises(ValueError, match="read-only mount"):
         runner.require_readonly_sources(tmp_path)
+
+
+def test_unisolated_parallel_run_is_rejected(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["runner", "--jobs", "2"])
+    with pytest.raises(SystemExit) as error:
+        runner.main()
+    assert error.value.code == 2
+    assert "parallel WASI runs require --readonly-sources" in capsys.readouterr().err
