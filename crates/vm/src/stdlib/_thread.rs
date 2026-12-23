@@ -7,8 +7,8 @@ pub use _thread::get_ident;
 
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use _thread::{
-    CurrentFrameSlot, HandleEntry, RawRMutex, ShutdownEntry, get_all_current_frames,
-    init_main_thread_ident, module_def,
+    CurrentFrameSlot, HandleEntry, RawRMutex, ShutdownEntry, apply_thread_stack_size,
+    get_all_current_frames, init_main_thread_ident, module_def,
 };
 
 #[pymodule]
@@ -889,7 +889,7 @@ pub(crate) mod _thread {
     /// thousand, so a size that holds a Python call chain in release holds
     /// three of its frames here — starting a thread at all needs six. The
     /// value `threading.stack_size()` reports is untouched.
-    fn apply_thread_stack_size(
+    pub(crate) fn apply_thread_stack_size(
         thread_builder: thread::Builder,
         vm: &VirtualMachine,
     ) -> thread::Builder {
@@ -2760,6 +2760,46 @@ pub(crate) mod _thread {
                 );
                 assert_eq!(vm.state.stacksize.load(), REQUESTED);
             });
+        }
+
+        /// Regression test for #7586: a thread an embedder starts runs the same
+        /// Python as one `_thread` starts, so it gets the same stack.
+        #[test]
+        #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+        fn embedder_thread_stack_size_debug() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let stack_size = vm
+                    .start_thread(|_| current_thread_stack_size())
+                    .join()
+                    .expect("thread panicked");
+                assert!(
+                    stack_size >= DEFAULT_THREAD_STACK_SIZE,
+                    "embedder thread stack size is {stack_size} bytes, expected at least {DEFAULT_THREAD_STACK_SIZE}"
+                );
+            });
+        }
+
+        /// Regression test for #7586: a thread that stops the world while its
+        /// starter waits for it in `join` used to wait for the starter forever.
+        #[test]
+        fn join_lets_embedder_thread_collect_garbage() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                    let joined = vm
+                        .start_thread(|vm| {
+                            vm.state.gc.collect_force(2);
+                        })
+                        .join()
+                        .is_ok();
+                    sender.send(joined).expect("the test is waiting");
+                });
+            });
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(60)),
+                Ok(true),
+                "the collecting thread did not finish"
+            );
         }
 
         #[cfg(all(debug_assertions, target_os = "linux"))]
