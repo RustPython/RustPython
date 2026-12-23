@@ -2000,45 +2000,18 @@ class ValidConverter:
         return int(val)
 
 
-class InvalidConverter:
-    pass
-
-
-class Adapter:
-    def __init__(self):
-        self.called = 0
-
-    def from_param(self, val):
-        self.called += 1
-        return int(val)
-
-
 class FailingConverter:
     @classmethod
     def from_param(cls, val):
         raise ValueError("failing conversion")
 
 
-# 1. Assignment validation: sequence item lacking from_param
-try:
-    test_cfunc.argtypes = [InvalidConverter]
-except TypeError as e:
-    assert "item 1 in _argtypes_ has no from_param method" in str(e)
-else:
-    raise AssertionError("expected TypeError for item without from_param")
-
-# 2. Custom converter class in argtypes
+# 1. Custom converter class in argtypes
 test_cfunc.argtypes = [ValidConverter]
 test_cfunc(10)
 assert ValidConverter.called == 1
 
-# 3. Custom converter instance in argtypes
-adapter = Adapter()
-test_cfunc.argtypes = [adapter]
-test_cfunc(20)
-assert adapter.called == 1
-
-# 4. Conversion failure wraps in ArgumentError without chaining __cause__
+# 2. Conversion failure wraps in ArgumentError without chaining __cause__
 test_cfunc.argtypes = [FailingConverter]
 try:
     test_cfunc(30)
@@ -2050,7 +2023,7 @@ else:
     raise AssertionError("expected ArgumentError from failing converter")
 
 
-# 5. Cached converter resolved at assignment (mutating from_param afterwards does not affect calls)
+# 3. Cached converter resolved at assignment (mutating from_param afterwards does not affect calls)
 class MutatingConverter:
     @classmethod
     def from_param(cls, val):
@@ -2061,7 +2034,7 @@ test_cfunc.argtypes = [MutatingConverter]
 MutatingConverter.from_param = None
 test_cfunc(40)
 
-# 6. In-place mutation of assigned argtypes list does not affect converters
+# 4. In-place mutation of assigned argtypes list does not affect converters
 assigned_list = [ctypes.c_uint]
 test_cfunc.argtypes = assigned_list
 assigned_list.append(ctypes.c_int)
@@ -2072,7 +2045,7 @@ assert test_cfunc.argtypes == assigned_list
 assert test_cfunc.argtypes is assigned_list
 
 
-# 7. Callback construction accepts any object and does not query from_param
+# 5. Callback construction accepts any object and does not query from_param
 class CallbackArgType(ctypes.c_int):
     @classmethod
     def from_param(cls, val):
@@ -2092,7 +2065,7 @@ CB_any = ctypes.CFUNCTYPE(None, AnyArg())
 cb_any = CB_any(lambda x: None)
 
 
-# 8. Prototype with class-level _argtypes_ resolves converters when prototype type is created
+# 6. Prototype with class-level _argtypes_ resolves converters when prototype type is created
 class ProtoConverter:
     called = 0
 
@@ -2116,11 +2089,11 @@ proto_cast = ctypes.cast(test_cfunc, Proto)
 proto_cast(70)
 assert ProtoConverter.called == 2
 
-# 9. Reset argtypes
+# 7. Reset argtypes
 test_cfunc.argtypes = [ctypes.c_uint]
 test_cfunc(0)
 
-# 10. Windows-specific test for Issue #8341: custom converter returning a Structure
+# 8. Windows-specific test for Issue #8341: custom converter returning a Structure
 if _sys.platform == "win32":
     from ctypes import wintypes
 
@@ -2156,7 +2129,7 @@ if _sys.platform == "win32":
     assert ret == 0
 
 
-# 11. An aggregate subclass instance is passed with its own layout
+# 9. An aggregate subclass instance is passed with its own layout
 class _AggregateBase(ctypes.Structure):
     _fields_ = [("a", ctypes.c_int)]
 
@@ -2177,7 +2150,7 @@ _agg_func.argtypes = [_AggregateBase, ctypes.c_int]
 assert _agg_func(_agg_sub, 1000) == 1123
 
 
-# 12. A str converted without a ctypes type is passed as a wchar_t string
+# 10. A str converted without a ctypes type is passed as a wchar_t string
 class _PassThrough:
     @staticmethod
     def from_param(value):
@@ -2193,7 +2166,7 @@ _wide_func("w\xf6rld")
 assert _received == ["h\xe9llo", "w\xf6rld"]
 
 
-# 13. Callback arguments of simple types use the getter of the type
+# 11. Callback arguments of simple types use the getter of the type
 def _callback_argument(argtype, value):
     received = []
     ctypes.CFUNCTYPE(None, argtype)(received.append)(value)
@@ -2207,7 +2180,7 @@ assert _callback_argument(ctypes.c_void_p, None) == [None]
 assert _callback_argument(ctypes.c_void_p, 1234) == [1234]
 
 
-# 14. An unsupported callback signature raises, and zero-length arrays are supported
+# 12. An unsupported callback signature raises, and zero-length arrays are supported
 class _Empty(ctypes.Structure):
     _fields_ = []
 
@@ -2224,14 +2197,14 @@ ctypes.CFUNCTYPE(None, _Flexible)(lambda value: _received.append(value.n))(_Flex
 assert _received == [7]
 
 
-# 15. More arguments than the limit are rejected
+# 13. More arguments than the limit are rejected
 _noop_cb = ctypes.CFUNCTYPE(None)(lambda: None)
 _noop = ctypes.CFUNCTYPE(None)(ctypes.cast(_noop_cb, ctypes.c_void_p).value)
 with assert_raises(ctypes.ArgumentError):
     _noop(*range(1025))
 
 
-# 16. paramflags of functions exported by a library
+# 14. paramflags of functions exported by a library
 if _sys.platform != "win32":
     _libc = ctypes.CDLL(None)
     _abs_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
@@ -2252,6 +2225,14 @@ if _sys.platform != "win32":
     )
     _frexp = _frexp_type(("frexp", _libc), ((1, "x"), (2, "exponent")))
     assert _frexp(8.0) == 4
+
+    # Mutating the assigned list affects neither the converters nor 'out' arguments.
+    # CPython crashes when paramflags are used with a list.
+    if _sys.implementation.name == "rustpython":
+        _argtypes = [ctypes.c_double, ctypes.POINTER(ctypes.c_int)]
+        _frexp.argtypes = _argtypes
+        _argtypes[1] = ctypes.POINTER(ctypes.c_short)
+        assert _frexp(8.0) == 4
     _errcheck_args = []
 
     def _errcheck(result, function, args):

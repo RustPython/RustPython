@@ -298,6 +298,8 @@ pub(super) struct PyCFuncPtr {
     pub(super) converters: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level argtypes override
     pub(super) argtypes: PyRwLock<Option<PyObjectRef>>,
+    /// Tuple of the items `argtypes` had when it was assigned
+    pub(super) argtypes_snapshot: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level restype override
     pub(super) restype: PyRwLock<Option<PyObjectRef>>,
     /// Serialize restype updates while allowing Python finalizers to re-enter.
@@ -327,6 +329,7 @@ unsafe impl Traverse for PyCFuncPtr {
         self.callable.traverse(tracer);
         self.converters.traverse(tracer);
         self.argtypes.traverse(tracer);
+        self.argtypes_snapshot.traverse(tracer);
         self.restype.traverse(tracer);
         self.checker.traverse(tracer);
         self.errcheck.traverse(tracer);
@@ -347,6 +350,9 @@ unsafe impl Traverse for PyCFuncPtr {
             out.extend(value.take());
         }
         if let Some(mut value) = self.argtypes.try_write() {
+            out.extend(value.take());
+        }
+        if let Some(mut value) = self.argtypes_snapshot.try_write() {
             out.extend(value.take());
         }
         if let Some(mut value) = self.restype.try_write() {
@@ -643,6 +649,7 @@ impl PyCFuncPtr {
             callable: PyRwLock::new(None),
             converters: PyRwLock::new(None),
             argtypes: PyRwLock::new(None),
+            argtypes_snapshot: PyRwLock::new(None),
             restype: PyRwLock::new(None),
             restype_operation: PyOperation::new(vm),
             checker: PyRwLock::new(None),
@@ -731,6 +738,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -754,6 +762,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -824,6 +833,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -892,6 +902,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(Some(first_arg.clone())),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(class_restype),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(class_checker),
@@ -1107,7 +1118,7 @@ fn restype_checker(
 /// Extract call information (argtypes, converters, restype) from PyCFuncPtr
 fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> CallInfo {
     let (instance_argtypes, instance_converters) = {
-        let argtypes_guard = zelf.argtypes.read();
+        let argtypes_guard = zelf.argtypes_snapshot.read();
         let converters_guard = zelf.converters.read();
         (argtypes_guard.clone(), converters_guard.clone())
     };
@@ -1244,7 +1255,9 @@ fn validate_paramflags(
     let paramflags = paramflags
         .downcast_ref::<PyTuple>()
         .ok_or_else(|| vm.new_type_error("paramflags must be a tuple or None"))?;
-    let argtypes = argtypes_tuple(argtypes, vm)?;
+    let argtypes = argtypes
+        .downcast_ref::<PyTuple>()
+        .ok_or_else(|| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
     if paramflags.len() != argtypes.len() {
         return Err(vm.new_value_error("paramflags must have the same length as argtypes"));
     }
@@ -1378,17 +1391,6 @@ fn get_arg(
     }))
 }
 
-/// Return `argtypes` as a tuple; an instance may hold any sequence.
-fn argtypes_tuple(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyTuple>> {
-    if let Some(tuple) = argtypes.downcast_ref_if_exact::<PyTuple>(vm) {
-        return Ok(tuple.to_owned());
-    }
-    let items = argtypes
-        .try_to_value(vm)
-        .map_err(|_| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
-    Ok(vm.ctx.new_tuple(items))
-}
-
 /// _build_callargs: apply paramflags to the arguments of the caller.
 ///
 /// Returns the tuple of arguments to convert, without the `this` pointer of a
@@ -1401,22 +1403,15 @@ fn build_callargs(
     vm: &VirtualMachine,
 ) -> PyResult<(PyRef<PyTuple>, OutBuffers)> {
     let mut inargs_index = usize::from(is_com_method);
-    let argtypes = match (argtypes, paramflags) {
-        (Some(argtypes), Some(_)) => Some(argtypes_tuple(argtypes, vm)?),
-        _ => None,
-    };
     let (Some(argtypes), Some(paramflags)) = (
-        argtypes.filter(|argtypes| !argtypes.is_empty()),
+        argtypes
+            .and_then(|argtypes| argtypes.downcast_ref::<PyTuple>())
+            .filter(|argtypes| !argtypes.is_empty()),
         paramflags.and_then(|flags| flags.downcast_ref::<PyTuple>()),
     ) else {
         let inargs = args.args.get(inargs_index..).unwrap_or_default();
         return Ok((vm.ctx.new_tuple(inargs.to_vec()), Vec::new()));
     };
-    if argtypes.len() != paramflags.len() {
-        // The sequence was mutated after it was assigned.
-        return Err(vm.new_value_error("paramflags must have the same length as argtypes"));
-    }
-
     let mut callargs = Vec::with_capacity(argtypes.len());
     let mut out_buffers = Vec::new();
     for (item, argtype) in paramflags.iter().zip(argtypes.iter()) {
@@ -2043,26 +2038,29 @@ impl Py<PyCFuncPtr> {
 
     #[pygetset(setter)]
     fn set_argtypes(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
-        let (new_argtypes, new_converters) = match value {
-            PySetterValue::Delete => (None, None),
-            PySetterValue::Assign(value) if vm.is_none(&value) => (None, None),
+        let (new_argtypes, new_snapshot, new_converters) = match value {
+            PySetterValue::Delete => (None, None, None),
+            PySetterValue::Assign(value) if vm.is_none(&value) => (None, None, None),
             PySetterValue::Assign(value) => {
                 let (snapshot, converters) = snapshot_argtypes_and_converters(&value, vm)?;
                 // Verify paramflags again due to constraints with argtypes
                 let paramflags = self.paramflags.read().clone();
                 validate_paramflags(self.class(), paramflags.as_deref(), Some(&snapshot), vm)?;
-                (Some(value), Some(converters))
+                (Some(value), Some(snapshot), Some(converters))
             }
         };
-        let (old_args, old_conv) = {
+        let (old_args, old_snapshot, old_conv) = {
             let mut arg_guard = self.argtypes.write();
+            let mut snapshot_guard = self.argtypes_snapshot.write();
             let mut conv_guard = self.converters.write();
             let old_args = core::mem::replace(&mut *arg_guard, new_argtypes);
             let old_conv = core::mem::replace(&mut *conv_guard, new_converters);
-            (old_args, old_conv)
+            let old_snapshot = core::mem::replace(&mut *snapshot_guard, new_snapshot);
+            (old_args, old_snapshot, old_conv)
         };
         // Finalizers on the previous value can re-enter this setter.
         drop(old_args);
+        drop(old_snapshot);
         drop(old_conv);
         Ok(())
     }
