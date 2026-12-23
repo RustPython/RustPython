@@ -797,7 +797,7 @@ else:
         _seq, _meta = _testinternalcapi.compiler_codegen(
             ast=ast.parse("x = 42"), filename="<test>", optimize=0
         )
-        assert _meta["consts"]
+        assert _meta["argcount"] == 0
 
 
 try:
