@@ -1001,3 +1001,184 @@ def check_setswitchinterval_float_conversion():
 
 
 check_setswitchinterval_float_conversion()
+
+
+# Assigning f_lineno must not leave a stack that the target line cannot run with.
+def check_f_lineno_jumps():
+    import threading
+
+    # fmt: off
+    def comprehensions(items):
+        a = {
+            x
+            for x in items
+            if called(x)
+        }
+        b = [
+            x
+            for x in items
+        ]
+        return a, b
+    # fmt: on
+
+    def called(x):
+        return True
+
+    def resumed(items):
+        for i in items:
+            yield i
+        yield {i for i in items if i}
+
+    def lines(func):
+        first = func.__code__.co_firstlineno
+        last = max(line for *_, line in func.__code__.co_lines() if line)
+        return range(first, last + 1)
+
+    def refused(frame, line):
+        try:
+            frame.f_lineno = line
+        except ValueError as exc:
+            return str(exc)
+        return None
+
+    def on_first_line(func, action):
+        """Run `func` and `action`, which is called at its first line."""
+        done = False
+
+        def trace(frame, event, arg):
+            nonlocal done
+            if event == "line" and frame.f_code is func.__code__ and not done:
+                done = True
+                action(frame)
+            return trace
+
+        sys.settrace(trace)
+        try:
+            return func(1)
+        finally:
+            sys.settrace(None)
+            assert done
+
+    # From the set comprehension into the list comprehension: the same depth, but
+    # another collection.
+    messages = []
+
+    def trace(frame, event, arg):
+        if frame.f_code is comprehensions.__code__:
+            first = frame.f_code.co_firstlineno
+            if event == "line" and frame.f_lineno == first + 2:
+                messages.append(refused(frame, first + 7))
+            return trace
+        return None
+
+    sys.settrace(trace)
+    try:
+        assert comprehensions([1, 2]) == ({1, 2}, [1, 2])
+    finally:
+        sys.settrace(None)
+    assert messages and set(messages) == {"incompatible stacks"}, messages
+
+    # A caller of the traced frame
+    for line in lines(comprehensions):
+        messages.clear()
+
+        def jump_caller(frame):
+            messages.append(refused(frame.f_back, line))
+
+        original = called
+        called = lambda x: on_first_line(original, jump_caller)
+        try:
+            # The direct caller is on_first_line here, and it is refused as well.
+            assert comprehensions([1]) == ({1}, [1])
+        finally:
+            called = original
+        assert messages == ["can't jump during a call"], messages
+
+    # Suspended generators, at a `yield` and before the first line
+    for steps in (0, 1, 3):
+        for line in lines(resumed):
+            generator = resumed([1, 2])
+            values = [next(generator) for _ in range(steps)]
+            messages.clear()
+            on_first_line(
+                called,
+                lambda frame: messages.append(refused(generator.gi_frame, line)),
+            )
+            assert messages == ["f_lineno can only be set in a trace function"]
+            assert values + list(generator) == [1, 2, {1, 2}]
+
+    # A frame that runs in another thread
+    started, finish = threading.Event(), threading.Event()
+
+    def worker():
+        started.set()
+        finish.wait()
+        return None
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        started.wait()
+        frame = sys._current_frames()[thread.ident]
+        while frame.f_code is not worker.__code__:
+            frame = frame.f_back
+        messages.clear()
+        on_first_line(
+            called,
+            lambda _: messages.append(
+                refused(frame, worker.__code__.co_firstlineno + 1)
+            ),
+        )
+        assert messages == ["can't jump during a call"], messages
+    finally:
+        finish.set()
+        thread.join()
+
+    # From each event that allows it to each line, and with a callback that
+    # raises after the assignment
+    tool = monitoring.DEBUGGER_ID
+
+    def jump_from(func, event, line, error):
+        jumped = False
+
+        def callback(code, *args):
+            nonlocal jumped
+            if not jumped:
+                jumped = True
+                sys._getframe(1).f_lineno = line
+                if error is not None:
+                    raise error
+
+        monitoring.use_tool_id(tool, "jump")
+        monitoring.register_callback(tool, event, callback)
+        monitoring.set_local_events(tool, func.__code__, event)
+        try:
+            for _ in func([1, 2]):
+                pass
+        except (KeyError, TypeError, ValueError):
+            # The jump is refused, or None takes the place of a value.
+            pass
+        finally:
+            monitoring.set_local_events(tool, func.__code__, 0)
+            monitoring.register_callback(tool, event, None)
+            monitoring.free_tool_id(tool)
+
+    for func in (comprehensions, resumed):
+        for event in (
+            monitoring.events.PY_RESUME,
+            monitoring.events.PY_YIELD,
+            monitoring.events.JUMP,
+            monitoring.events.BRANCH_LEFT,
+            monitoring.events.BRANCH_RIGHT,
+            monitoring.events.LINE,
+        ):
+            for line in lines(func):
+                for error in (None, KeyError()):
+                    jump_from(func, event, line, error)
+
+
+if sys.implementation.name == "rustpython":
+    with warnings.catch_warnings():
+        # None is assigned to unbound locals.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        check_f_lineno_jumps()

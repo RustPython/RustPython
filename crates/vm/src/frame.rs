@@ -1033,6 +1033,45 @@ unsafe impl Send for InterpreterFrame {}
 unsafe impl Sync for InterpreterFrame {}
 
 impl InterpreterFrame {
+    /// Whether the code at `target` can run with the current stack after `pops`
+    /// entries are popped.
+    pub(crate) fn stack_allows_jump(
+        &self,
+        target: usize,
+        pops: usize,
+        vm: &VirtualMachine,
+    ) -> bool {
+        let code = self.code();
+        let Ok(instructions) = bytecode::CodeUnits::try_from(code.get_code(vm).as_bytes()) else {
+            return false;
+        };
+        let Some(expected) = code.code.expected_stack(&instructions, target) else {
+            return false;
+        };
+        let stack = self.localsplus.stack_as_slice();
+        let Some(depth) = stack.len().checked_sub(pops) else {
+            return false;
+        };
+        if !(expected.min_depth..=expected.slots.len()).contains(&depth) {
+            return false;
+        }
+        // Entries are matched from the top.
+        expected
+            .slots
+            .iter()
+            .rev()
+            .zip(stack[..depth].iter().rev())
+            .all(|(expected, entry)| {
+                let Some(obj) = entry.as_ref().map(PyStackRef::as_object) else {
+                    return !expected.non_null;
+                };
+                !(expected.list && !obj.downcastable::<PyList>()
+                    || expected.set && !obj.downcastable::<PySet>()
+                    || expected.dict && !obj.downcastable::<PyDict>()
+                    || expected.unshared_function)
+            })
+    }
+
     /// Construct a new InterpreterFrame with raw pointers set from the given references.
     ///
     /// For FrameObject-owned frames, `init_iframe_ptrs` patches the pointers
@@ -3684,7 +3723,9 @@ impl ExecutingFrame<'_> {
         } else {
             monitoring::MonitoringEvent::PyResume
         };
+        let source = self.lasti();
         let trace_result = vm.trace_event_what(crate::protocol::TraceEvent::Call, what, None)?;
+        self.finish_event_jump(source, vm);
         if let Some(local_trace) = trace_result {
             let was_unset = self.iframe().cold().trace.lock().is_none();
             *self.iframe().cold().trace.lock() = Some(local_trace);
@@ -3780,14 +3821,30 @@ impl ExecutingFrame<'_> {
             .ok_or_else(|| bad_operand("local variable does not hold a cell", vm))
     }
 
-    /// Apply a pending `f_lineno` jump's stack pops, if any.
+    /// Finish a jump that assigning `f_lineno` requested, which checked that
+    /// the stack fits the target after the pending pops.
+    #[cold]
+    #[inline(never)]
     fn apply_pending_lineno_jump(&mut self, vm: &VirtualMachine) {
+        // The target may release the locals that entries borrow from.
+        self.localsplus.promote_stack();
         let pops = self.pending_stack_pops();
         if pops > 0 {
             let from_stack = self.pending_unwind_from_stack();
             self.unwind_stack_for_lineno(pops as usize, from_stack, vm);
             self.set_pending_stack_pops(0);
         }
+    }
+
+    /// Finish the jump if a callback assigned `f_lineno`, which moved `lasti`
+    /// away from `source`. Returns whether it did.
+    #[inline]
+    fn finish_event_jump(&mut self, source: u32, vm: &VirtualMachine) -> bool {
+        let jumped = self.lasti() != source;
+        if jumped {
+            self.apply_pending_lineno_jump(vm);
+        }
+        jumped
     }
 
     /// Resume at a target selected by a LINE callback, without tracing the
@@ -3812,8 +3869,7 @@ impl ExecutingFrame<'_> {
                 monitoring::MonitoringEvent::PyYield,
                 Some(value),
             )?;
-            if self.lasti() != lasti_before {
-                self.apply_pending_lineno_jump(vm);
+            if self.finish_event_jump(lasti_before, vm) {
                 return Ok(true);
             }
         }
@@ -3821,8 +3877,7 @@ impl ExecutingFrame<'_> {
             let value = self.top_value().to_owned();
             let offset = (self.lasti() - 1) * 2;
             monitoring::fire_py_yield(vm, self.code, offset, &value)?;
-            if self.lasti() != lasti_before {
-                self.apply_pending_lineno_jump(vm);
+            if self.finish_event_jump(lasti_before, vm) {
                 return Ok(true);
             }
         }
@@ -3839,18 +3894,15 @@ impl ExecutingFrame<'_> {
         let mut cur_stack = from_stack;
         for _ in 0..pop_count {
             let val = self.pop_value_opt();
+            // An exception table alone is enough to produce an Except-typed
+            // stack slot. Without one of the opcodes scanned by
+            // `PyCode::has_exc_handling`, the save/restore that brackets this
+            // frame's exc_info is elided and this write would corrupt the
+            // shared exc_info slot.
             if stack_analysis::top_of_stack(cur_stack) == stack_analysis::Kind::Except as i64
+                && self.code.has_exc_handling
                 && let Some(exc_obj) = val
             {
-                // An Except-typed stack slot is only produced by bytecode that
-                // also carries one of the opcodes scanned by
-                // `PyCode::has_exc_handling`; otherwise the save/restore that
-                // brackets this frame's exc_info is elided and this write would
-                // corrupt the shared exc_info slot.
-                debug_assert!(
-                    self.code.has_exc_handling,
-                    "unwinding an Except slot in a frame without exc-handling opcodes"
-                );
                 if vm.is_none(&exc_obj) {
                     vm.set_exception(None);
                 } else {
@@ -8289,7 +8341,11 @@ impl ExecutingFrame<'_> {
                         monitoring::fire_py_start(vm, self.code, offset)?;
                     }
                 } else if self.monitoring_mask & MonitoringEvent::PyResume.mask() != 0 {
+                    let source = self.lasti();
                     monitoring::fire_py_resume(vm, self.code, offset)?;
+                    if self.finish_event_jump(source, vm) {
+                        return Ok(None);
+                    }
                 }
                 self.trace_call_from_resume(vm, resume_type)?;
                 Ok(None)
@@ -8384,6 +8440,7 @@ impl ExecutingFrame<'_> {
                 self.jump(target);
                 if self.monitoring_mask & MonitoringEvent::Jump.mask() != 0 {
                     monitoring::fire_jump(vm, self.code, src_offset, target.as_u32() * 2)?;
+                    self.finish_event_jump(target.as_u32(), vm);
                 }
                 Ok(None)
             }
@@ -8395,6 +8452,9 @@ impl ExecutingFrame<'_> {
                 self.jump(target);
                 if self.monitoring_mask & MonitoringEvent::Jump.mask() != 0 {
                     monitoring::fire_jump(vm, self.code, src_offset, target.as_u32() * 2)?;
+                    if self.finish_event_jump(target.as_u32(), vm) {
+                        return Ok(None);
+                    }
                 }
                 self.trace_backward_same_line(from_idx, vm)?;
                 Ok(None)
@@ -8403,6 +8463,7 @@ impl ExecutingFrame<'_> {
                 let src_offset = (self.lasti() - 1) * 2;
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
                 let continued = self.execute_for_iter(vm, target)?;
+                let source = self.lasti();
                 if continued {
                     if self.monitoring_mask & MonitoringEvent::BranchLeft.mask() != 0 {
                         let dest_offset = (self.lasti() + 1) * 2; // after caches
@@ -8420,6 +8481,7 @@ impl ExecutingFrame<'_> {
                     let dest_offset = (self.lasti() + 1) * 2;
                     monitoring::fire_branch_right(vm, self.code, src_offset, dest_offset)?;
                 }
+                self.finish_event_jump(source, vm);
                 Ok(None)
             }
             Instruction::InstrumentedEndFor => {
@@ -8465,6 +8527,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8478,6 +8541,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8490,6 +8554,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8502,6 +8567,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8526,7 +8592,9 @@ impl ExecutingFrame<'_> {
                         (branch_idx as u32) * 2
                     };
                     let dest_offset = self.lasti() * 2;
+                    let source = self.lasti();
                     monitoring::fire_branch_left(vm, self.code, site, src_offset, dest_offset)?;
+                    self.finish_event_jump(source, vm);
                 }
                 Ok(None)
             }
@@ -8543,7 +8611,11 @@ impl ExecutingFrame<'_> {
                     let src_offset = (self.lasti() - oparg_val) * 2;
                     // dest = this_instr + 1
                     let dest_offset = self.lasti() * 2;
+                    let source = self.lasti();
                     monitoring::fire_branch_right(vm, self.code, src_offset, dest_offset)?;
+                    if self.finish_event_jump(source, vm) {
+                        return Ok(None);
+                    }
                 }
                 let exc = self.pop_value();
                 let _awaitable = self.pop_value();

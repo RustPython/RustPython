@@ -7,14 +7,14 @@
 //! of that by running the bytecode on abstract stacks until nothing changes.
 
 use super::{
-    CO_FAST_CELL, CO_FAST_FREE, CO_FAST_LOCAL, CodeFlags, CodeUnit, Constant, ExceptionTableEntry,
-    OpArg, Opcode, StackEffect, UnverifiedCodeObject,
+    CO_FAST_CELL, CO_FAST_FREE, CO_FAST_LOCAL, CodeFlags, CodeObject, CodeUnit, Constant,
+    ExceptionTableEntry, OpArg, Opcode, StackEffect, UnverifiedCodeObject,
     oparg::{ImportName, LoadAttr, LoadGlobal, LoadSuperAttr, UnpackExArgs, VarNums},
 };
 use crate::varint::{read_varint, read_varint_with_start};
 use alloc::{boxed::Box, collections::BinaryHeap, vec, vec::Vec};
 use core::{cmp::Reverse, fmt, mem};
-use stack::{Borrow, Kind, Slot, State};
+use stack::{Borrow, Kind, Nullness, Slot, State};
 
 mod stack;
 
@@ -1132,6 +1132,68 @@ pub(super) fn verify<C: Constant>(code: &UnverifiedCodeObject<C>) -> Result<()> 
         return Err(BytecodeValidationError::InvalidLocations);
     }
     verify_view(code_view!(code, &code.instructions))
+}
+
+/// What a stack must look like for execution to continue at some instruction.
+#[derive(Clone, Debug)]
+pub struct ExpectedStack {
+    pub min_depth: usize,
+    /// Entries from the bottom of the deepest stack that is allowed. A stack
+    /// that is lower has only the last of them.
+    pub slots: Vec<ExpectedSlot>,
+}
+
+/// What a stack entry must be. All fields that are set must hold.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedSlot {
+    pub non_null: bool,
+    pub list: bool,
+    pub set: bool,
+    pub dict: bool,
+    /// The entry must be a function that has no other owner.
+    pub unshared_function: bool,
+}
+
+impl<C: Constant> CodeObject<C> {
+    /// The stack that execution can continue with at `target`, or `None` if
+    /// verification did not cover continuing there.
+    ///
+    /// `instructions` is the bytecode without specialization and
+    /// instrumentation. All locals must be bound, and no stack entry may be
+    /// borrowed.
+    #[must_use]
+    pub fn expected_stack(
+        &self,
+        instructions: &[CodeUnit],
+        target: usize,
+    ) -> Option<ExpectedStack> {
+        let code = code_view!(self, instructions);
+        if instructions.is_empty() {
+            return None;
+        }
+        let handlers = decode_exception_table_strict(code.exceptiontable)?;
+        let mut verifier = Verifier::new(code, &handlers).ok()?;
+        if !verifier.is_start(target) {
+            return None;
+        }
+        verifier.is_target[target] = true;
+        verifier.run().ok()?;
+        let state = verifier.targets[target].take()?;
+        Some(ExpectedStack {
+            min_depth: state.slots.len() - state.slack as usize,
+            slots: state
+                .slots
+                .iter()
+                .map(|slot| ExpectedSlot {
+                    non_null: slot.null == Nullness::NonNull,
+                    list: slot.kind == Kind::List,
+                    set: slot.kind == Kind::Set,
+                    dict: slot.kind == Kind::Dict,
+                    unshared_function: slot.kind == Kind::Function,
+                })
+                .collect(),
+        })
+    }
 }
 
 #[cfg(test)]

@@ -1042,9 +1042,7 @@ fn call_instrument(
     let disable_sentinel = vm.state.monitoring.lock().disable.clone();
     FIRING.with(|f| f.set(true));
     vm.enter_tracing();
-    let old_what = vm.what_event.replace(Some(event));
-    let result = callback.call(args, vm);
-    vm.what_event.set(old_what);
+    let result = vm.with_what_event(event, || callback.call(args, vm));
     vm.leave_tracing();
     FIRING.with(|f| f.set(false));
     let result = result?;

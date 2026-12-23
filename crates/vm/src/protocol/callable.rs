@@ -365,10 +365,7 @@ impl VirtualMachine {
         arg: Option<PyObjectRef>,
     ) -> PyResult<Option<PyObjectRef>> {
         if self.use_tracing.get() && !self.tracing_is_suppressed() {
-            let old = self.what_event.replace(Some(what));
-            let result = self._trace_event_inner(event, arg);
-            self.what_event.set(old);
-            result
+            self.with_what_event(what, || self._trace_event_inner(event, arg))
         } else {
             Ok(None)
         }

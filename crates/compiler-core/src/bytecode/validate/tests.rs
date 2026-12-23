@@ -1247,3 +1247,23 @@ fn work_is_bounded() {
         Ok(())
     );
 }
+
+#[test]
+fn expected_stack_describes_a_target() {
+    let units = assemble(&[
+        (Opcode::PushNull, 0),
+        (Opcode::BuildList, 0),
+        CONST,
+        (Opcode::ListAppend, 1),
+        RETURN,
+        RETURN,
+    ]);
+    let code = code_object(&units, &[], 4).verify().unwrap();
+    let stack = code.expected_stack(&units, 3).unwrap();
+    assert_eq!(stack.min_depth, 3);
+    let slots = stack.slots.iter().map(|slot| (slot.non_null, slot.list));
+    assert!(slots.eq([(false, false), (true, true), (true, false)]));
+    // Not reachable, and past the end.
+    assert!(code.expected_stack(&units, 5).is_none());
+    assert!(code.expected_stack(&units, 6).is_none());
+}
