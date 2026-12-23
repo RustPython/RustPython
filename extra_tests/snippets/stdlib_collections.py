@@ -293,6 +293,19 @@ def check_dict_subclass_inherits_new():
         with assert_raises(TypeError):
             object.__new__(base)
 
+    # A native type without a constructor does not inherit one.
+    try:
+        from _interpchannels import ChannelID
+    except ImportError:
+        pass
+    else:
+
+        class Channel(ChannelID):
+            pass
+
+        with assert_raises(TypeError):
+            object.__new__(Channel)
+
     mixed = defaultdict.__new__(defaultdict)
     mixed.__init__(list)
     mixed["x"].append(1)

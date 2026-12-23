@@ -515,6 +515,7 @@ pub trait PyClassImpl: PyClassDef {
                 }
             },
             methods: Self::METHOD_DEFS,
+            inherits_new: Self::INHERITS_NEW,
             ..Default::default()
         };
 

@@ -4329,15 +4329,16 @@ pub(crate) fn call_slot_new(
     let slot_new = if typ.slots.new_identity() == staticbase.slots.new_identity() {
         typ.slots.new.load()
     } else {
-        // A native type without a `__new__` of its own inherits its base's
-        // tp_new. The slots differ only because each one allocates the payload
-        // of its own type, so the most derived one is the one to run.
+        // A native type can share its base's tp_new and still have a slot that
+        // differs, because each one allocates the payload of its own type. The
+        // most derived one is the one to run.
         let mut owner = staticbase.clone();
-        while !owner.namespace(vm).contains(identifier!(vm, __new__)) {
-            match owner.base.load_owned() {
-                Some(base) => owner = base,
-                None => break,
+        while let Some(base) = owner.base.load_owned() {
+            if !owner.slots.inherits_new && owner.slots.new_identity() != base.slots.new_identity()
+            {
+                break;
             }
+            owner = base;
         }
         if typ.slots.new_identity() != owner.slots.new_identity() {
             return Err(vm.new_type_error(format!(

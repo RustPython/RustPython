@@ -930,12 +930,22 @@ mod c_slot_tests {
                     .as_object()
                     .get_attr(identifier!(vm, __new__), vm)
                     .unwrap();
-                let err = dunder_new.call((sub,), vm).unwrap_err();
-                let msg = err.as_object().str(vm).unwrap().to_string();
-                assert!(
-                    msg.contains("is not safe"),
-                    "expected an is-not-safe error, got {msg}"
-                );
+                let assert_rejected = || {
+                    let err = dunder_new.call((sub.clone(),), vm).unwrap_err();
+                    let msg = err.as_object().str(vm).unwrap().to_string();
+                    assert!(
+                        msg.contains("is not safe"),
+                        "expected an is-not-safe error, got {msg}"
+                    );
+                };
+                assert_rejected();
+
+                // Nor once CInner has lost the attribute, because it keeps
+                // its C function.
+                sub.as_object()
+                    .del_attr(identifier!(vm, __new__), vm)
+                    .unwrap();
+                assert_rejected();
             })
         })
     }
