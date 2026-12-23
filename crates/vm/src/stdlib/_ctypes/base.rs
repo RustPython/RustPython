@@ -306,10 +306,12 @@ pub(super) fn type_layout(stg: &StgInfo) -> CTypeLayout {
         ParamFunc::Structure => CTypeLayout::Struct {
             fields: stg.field_layouts.clone(),
             size: stg.size,
+            align: stg.align,
         },
         ParamFunc::Union => CTypeLayout::Union {
             fields: stg.field_layouts.clone(),
             size: stg.size,
+            align: stg.align,
         },
         ParamFunc::Array => {
             let element = stg
@@ -3932,22 +3934,6 @@ pub(super) fn call_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CA
     }
 }
 
-/// Build a by-value aggregate argument for `obj` using the declared
-/// `Structure` or `Union` type's layout.
-pub(super) fn call_aggregate_paramfunc(
-    obj: &PyObject,
-    declared_ty: &Py<PyType>,
-    vm: &VirtualMachine,
-) -> PyResult<CArgObject> {
-    let stg_info = declared_ty
-        .stg_info_opt()
-        .ok_or_else(|| vm.new_type_error("not a ctypes type"))?;
-    match stg_info.paramfunc {
-        ParamFunc::Structure | ParamFunc::Union => Ok(struct_union_paramfunc(obj, &stg_info, vm)),
-        _ => Err(vm.new_type_error("not an aggregate ctypes type")),
-    }
-}
-
 /// PyCSimpleType_paramfunc
 fn simple_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject> {
     use super::simple::PyCSimple;
@@ -4028,27 +4014,14 @@ fn struct_union_paramfunc(obj: &PyObject, stg_info: &StgInfo, _vm: &VirtualMachi
     // is built here from the already-borrowed `stg_info` to avoid re-locking.
     let (bytes, size) = if let Some(cdata) = obj.downcast_ref::<PyCData>() {
         let buffer = cdata.buffer.read();
-        let slice = buffer.get(..stg_info.size).unwrap_or(&buffer);
-        (slice.to_vec(), slice.len())
+        (buffer.to_vec(), buffer.len())
     } else {
         (Vec::new(), stg_info.size)
     };
 
-    let layout = if matches!(stg_info.paramfunc, ParamFunc::Union) {
-        CTypeLayout::Union {
-            fields: stg_info.field_layouts.clone(),
-            size: stg_info.size,
-        }
-    } else {
-        CTypeLayout::Struct {
-            fields: stg_info.field_layouts.clone(),
-            size: stg_info.size,
-        }
-    };
-
     CArgObject {
         tag: b'V',
-        value: CArgValue::aggregate(layout, bytes),
+        value: CArgValue::aggregate(type_layout(stg_info), bytes),
         obj: obj.to_owned(),
         keep: None,
         size,

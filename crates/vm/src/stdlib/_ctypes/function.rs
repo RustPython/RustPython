@@ -10,10 +10,7 @@ use super::{
 };
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-    builtins::{
-        PyBaseExceptionRef, PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef,
-        builtin_func::PyNativeFunction, descriptor::PyMethodDescriptor,
-    },
+    builtins::{PyBaseExceptionRef, PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef},
     class::StaticType,
     function::{FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods},
@@ -34,10 +31,9 @@ use rustpython_host_env::ctypes::ComMethodError;
 use rustpython_host_env::ctypes::has_pointer_width;
 use rustpython_host_env::ctypes::{
     CTYPES_MAX_ARGCOUNT, CTypeLayout, CallError, CallOptions, CallRet, CallValue, FfiCif,
-    FfiCodePtr, FfiType, RawMemoryView, RawMemoryViewError, StringAtError, call, ffi_byte_struct,
-    ffi_i32_type, ffi_pointer_type, ffi_repeat_type, ffi_type_from_code, ffi_void_type,
-    pointer_bytes, pointer_format, pointer_size, simple_type_is_pointer,
-    write_pointer_to_buffer_at, write_prefix_limited,
+    FfiCodePtr, FfiType, RawMemoryView, RawMemoryViewError, StringAtError, call, ffi_i32_type,
+    ffi_pointer_type, ffi_type_from_code, ffi_void_type, pointer_bytes, pointer_format,
+    pointer_size, simple_type_is_pointer, write_pointer_to_buffer_at, write_prefix_limited,
 };
 
 // Internal function addresses for special ctypes functions
@@ -85,11 +81,9 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
 
     // 4. Python str -> wide string pointer (like PyUnicode_AsWideCharString)
     if let Some(s) = value.downcast_ref::<PyStr>() {
-        let wide_bytes: Vec<u8> = rustpython_host_env::ctypes::utf16z_bytes(s.as_wtf8());
-        let keep = vm.ctx.new_bytes(wide_bytes);
-        let addr = keep.as_bytes().as_ptr() as usize;
+        let (keep, addr) = super::base::str_to_wchar_bytes(s.as_wtf8(), vm);
         return Ok(Argument {
-            keep: Some(keep.into()),
+            keep: Some(keep),
             value: CArgValue::pointer(addr),
         });
     }
@@ -138,10 +132,10 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
     }
 
     // 11. Check _as_parameter_ attribute
-    match vm.get_attribute_opt(value, "_as_parameter_") {
-        Ok(Some(as_param)) => return conv_param(&as_param, index, vm),
-        Ok(None) => {}
-        Err(error) => return Err(error),
+    if let Some(as_param) = vm.get_attribute_opt(value, "_as_parameter_")? {
+        return vm.with_recursion(" while processing _as_parameter_", || {
+            conv_param(&as_param, index, vm)
+        });
     }
 
     Err(vm.new_type_error(format!("Don't know how to convert parameter {}", index + 1)))
@@ -190,32 +184,6 @@ fn conv_param_for_call(value: &PyObject, index: usize, vm: &VirtualMachine) -> P
     }
 }
 
-fn standard_aggregate_argtype<'a>(
-    converter: &'a PyObject,
-    vm: &VirtualMachine,
-) -> Option<&'a Py<PyType>> {
-    let native = converter.downcast_ref::<PyNativeFunction>()?;
-    let declared_ty = native.get_self()?.downcast_ref::<PyType>()?;
-    let from_param_name = vm.ctx.intern_str("from_param");
-    let is_standard = [
-        super::structure::PyCStructType::static_type(),
-        super::union::PyCUnionType::static_type(),
-    ]
-    .into_iter()
-    .any(|meta| {
-        meta.get_direct_attr(from_param_name, vm)
-            .and_then(|attr| attr.downcast::<PyMethodDescriptor>().ok())
-            .is_some_and(|descr| core::ptr::eq(native.value, descr.method))
-    });
-    if !is_standard {
-        return None;
-    }
-    declared_ty
-        .stg_info_opt()
-        .is_some_and(|info| matches!(info.paramfunc, ParamFunc::Structure | ParamFunc::Union))
-        .then_some(declared_ty)
-}
-
 fn convert_arg_for_call(
     converter: &PyObject,
     arg: PyObjectRef,
@@ -226,19 +194,7 @@ fn convert_arg_for_call(
         Ok(converted) => converted,
         Err(error) => return Err(wrap_arg_error(error, index, vm)),
     };
-    let argument_res = if let Some(declared_ty) = standard_aggregate_argtype(converter, vm)
-        && converted.class().fast_issubclass(declared_ty)
-        && converted.downcast_ref::<PyCData>().is_some()
-    {
-        super::base::call_aggregate_paramfunc(&converted, declared_ty, vm)
-            .map(|carg| argument_from_carg(carg, vm))
-    } else {
-        conv_param(&converted, index, vm)
-    };
-    let mut argument = match argument_res {
-        Ok(argument) => argument,
-        Err(error) => return Err(wrap_arg_error(error, index, vm)),
-    };
+    let mut argument = conv_param_for_call(&converted, index, vm)?;
     argument.keep = Some(match argument.keep {
         Some(inner) => vm.ctx.new_tuple(vec![converted, inner]).into(),
         None => converted,
@@ -2114,38 +2070,13 @@ struct ThunkUserData {
     flags: u32,
 }
 
-fn layout_to_ffi_type(layout: &CTypeLayout) -> Option<FfiType> {
-    match layout {
-        CTypeLayout::Simple(code) => {
-            let mut buf = [0u8; 4];
-            ffi_type_from_code(code.encode_utf8(&mut buf))
-        }
-        CTypeLayout::Pointer => Some(ffi_pointer_type()),
-        CTypeLayout::Struct { fields, .. } => {
-            let mut ffi_fields = Vec::with_capacity(fields.len());
-            for field in fields {
-                ffi_fields.push(layout_to_ffi_type(field)?);
-            }
-            Some(FfiType::structure(ffi_fields))
-        }
-        CTypeLayout::Array {
-            element, length, ..
-        } => Some(ffi_repeat_type(layout_to_ffi_type(element)?, *length)),
-        CTypeLayout::Union { size, .. } | CTypeLayout::Opaque { size } => {
-            Some(ffi_byte_struct(*size))
-        }
-    }
-}
-
+/// _ctypes_get_ffi_type
 fn ctypes_get_ffi_type(obj: &PyObject) -> FfiType {
     obj.downcast_ref::<PyType>()
         .and_then(|ty| ty.stg_info_opt())
-        .and_then(|info| {
-            let layout = super::base::type_layout(&info);
-            match layout {
-                CTypeLayout::Array { .. } => Some(ffi_pointer_type()),
-                _ => layout_to_ffi_type(&layout),
-            }
+        .and_then(|info| match super::base::type_layout(&info) {
+            CTypeLayout::Array { .. } => Some(ffi_pointer_type()),
+            layout => layout.to_ffi_type().ok(),
         })
         .unwrap_or_else(ffi_i32_type)
 }
@@ -2153,32 +2084,6 @@ fn ctypes_get_ffi_type(obj: &PyObject) -> FfiType {
 fn cannot_build_parameter(cnv: &PyObject, vm: &VirtualMachine) -> PyResult {
     let repr = cnv.repr(vm)?;
     Err(vm.new_type_error(format!("cannot build parameter of type {repr}")))
-}
-
-fn ffi_simple_getfunc(
-    ty: &Py<PyType>,
-    args: *const *const c_void,
-    index: usize,
-    vm: &VirtualMachine,
-) -> PyObjectRef {
-    let type_code = ty.type_code(vm);
-    let raw_value: PyObjectRef = match unsafe {
-        rustpython_host_env::ctypes::callback_arg_value_at(type_code.as_deref(), args, index)
-    } {
-        rustpython_host_env::ctypes::DecodedValue::Bytes(value) => vm.ctx.new_bytes(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Signed(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Unsigned(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Float(value) => vm.ctx.new_float(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Bool(value) => vm.ctx.new_bool(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Pointer(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::String(value) => vm.ctx.new_str(value).into(),
-        #[cfg(windows)]
-        rustpython_host_env::ctypes::DecodedValue::WideString(value) => {
-            vm.ctx.new_str(value).into()
-        }
-        rustpython_host_env::ctypes::DecodedValue::None => vm.ctx.none(),
-    };
-    raw_value
 }
 
 /// Convert a C value to a Python object for a callback argument.
@@ -2199,26 +2104,21 @@ fn ffi_to_python(
     let scalar_code = info.scalar_code;
     drop(info);
 
+    // SAFETY: libffi passes one valid argument slot per declared argument type.
+    let slot = unsafe { *args.add(index) };
+
     if paramfunc == ParamFunc::Simple && scalar_code.is_some() && super::simple::returns_scalar(ty)
     {
-        return Ok(ffi_simple_getfunc(ty, args, index, vm));
-    }
-
-    #[cfg(windows)]
-    if scalar_code == Some('X') {
-        // Non-direct simple subclasses of BSTR: construct without arguments
-        // then copy the slot so the caller's pointer identity is preserved.
-        let rustpython_host_env::ctypes::DecodedValue::Pointer(address) =
-            (unsafe { rustpython_host_env::ctypes::callback_arg_value_at(Some("P"), args, index) })
-        else {
-            return Err(vm.new_type_error("invalid BSTR callback argument"));
-        };
-        let instance = ty.as_object().call((), vm)?;
-        let cdata = instance
-            .downcast_ref::<PyCData>()
-            .ok_or_else(|| vm.new_type_error("BSTR constructor returned a non-ctypes object"))?;
-        cdata.write_bytes_at_offset(0, &address.to_ne_bytes());
-        return Ok(instance);
+        if scalar_code == Some('O') {
+            // SAFETY: a py_object slot holds a borrowed object pointer or NULL.
+            let object = unsafe { slot.cast::<*const PyObject>().read_unaligned().as_ref() };
+            return object
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| vm.new_value_error("PyObject is NULL"));
+        }
+        // SAFETY: the slot of a simple argument holds at least `size` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(slot.cast::<u8>(), size) };
+        return Ok(super::base::bytes_to_pyobject(ty, bytes, vm));
     }
 
     let instance = ty.as_object().call((), vm)?;
@@ -2231,14 +2131,10 @@ fn ffi_to_python(
     };
     if size != 0 {
         let src = if paramfunc == ParamFunc::Array {
-            let ptr = unsafe { *args.add(index) };
-            if ptr.is_null() {
-                core::ptr::null()
-            } else {
-                unsafe { *ptr.cast::<*const c_void>() }
-            }
+            // An array argument decays to a pointer to its first element.
+            unsafe { *slot.cast::<*const c_void>() }
         } else {
-            unsafe { *args.add(index) }
+            slot
         };
         if !src.is_null() {
             let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), size) };
@@ -2248,7 +2144,7 @@ fn ffi_to_python(
     Ok(instance)
 }
 
-/// Convert a Python object to a C value and store it at the result pointer
+/// Clear the result slot when the callable could not be called
 fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachine) {
     let Some(type_code) = ty.type_code(vm) else {
         return;
@@ -2263,6 +2159,7 @@ fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachin
     }
 }
 
+/// Convert a Python object to a C value and store it at the result pointer
 fn python_to_ffi(
     obj: PyResult,
     ty: &Py<PyType>,
@@ -2468,7 +2365,8 @@ impl PyCThunk {
                 flags,
             }),
             thunk_callback,
-        );
+        )
+        .map_err(|status| vm.new_runtime_error(format!("ffi_prep_cif failed with {status}")))?;
         let code_ptr = thunk_data.code_ptr();
 
         Ok(Self {
@@ -2773,160 +2671,211 @@ raising = RaisingConverter()
         });
     }
 
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
-    fn aggregate_subclass_preserves_declared_layout() {
+    fn aggregates_match_the_native_abi() {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Extended {
+            a: i32,
+            b: i64,
+            c: i64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union Double {
+            d: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Nested {
+            a: i8,
+            u: Double,
+            b: i8,
+        }
+        // struct { int a : 4; int b : 4; int c, d, e; }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct BitField {
+            ab: i32,
+            c: i32,
+            d: i32,
+            e: i32,
+        }
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        struct Packed {
+            a: i8,
+            b: i32,
+            c: i16,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ZeroLength {
+            n: i32,
+            data: [u8; 0],
+        }
+
+        extern "C" fn take_extended(s: Extended, x: i32) -> f64 {
+            (s.a as i64 * 10000 + s.b * 1000 + s.c * 100 + i64::from(x)) as f64
+        }
+        extern "C" fn take_double(u: Double, x: i32) -> f64 {
+            let d = unsafe { u.d };
+            d * 100.0 + f64::from(x)
+        }
+        extern "C" fn take_nested(s: Nested, x: i32) -> f64 {
+            f64::from(s.a) * 10000.0
+                + unsafe { s.u.d } * 1000.0
+                + f64::from(s.b) * 100.0
+                + f64::from(x)
+        }
+        extern "C" fn take_bit_field(s: BitField, x: i32) -> f64 {
+            f64::from(s.ab * 1000000 + s.c * 10000 + s.d * 1000 + s.e * 100 + x)
+        }
+        extern "C" fn take_packed(s: Packed, x: i32) -> f64 {
+            let (a, b, c) = (s.a, s.b, s.c);
+            f64::from(i32::from(a) * 10000 + b * 1000 + i32::from(c) * 100 + x)
+        }
+        extern "C" fn take_zero_length(s: ZeroLength, x: i32) -> f64 {
+            f64::from(s.n * 100 + x)
+        }
+
+        type Callback<T> = extern "C" fn(T, i32) -> f64;
+        extern "C" fn call_double(f: Callback<Double>) -> f64 {
+            f(Double { d: 3.0 }, 42)
+        }
+        extern "C" fn call_nested(f: Callback<Nested>) -> f64 {
+            f(
+                Nested {
+                    a: 1,
+                    u: Double { d: 2.5 },
+                    b: 3,
+                },
+                42,
+            )
+        }
+        extern "C" fn call_bit_field(f: Callback<BitField>) -> f64 {
+            f(
+                BitField {
+                    ab: 1 | 2 << 4,
+                    c: 3,
+                    d: 4,
+                    e: 5,
+                },
+                42,
+            )
+        }
+        extern "C" fn call_packed(f: Callback<Packed>) -> f64 {
+            f(Packed { a: 1, b: 2, c: 3 }, 42)
+        }
+        extern "C" fn call_zero_length(f: Callback<ZeroLength>) -> f64 {
+            f(ZeroLength { n: 7, data: [] }, 42)
+        }
+
         let builder = crate::Interpreter::builder(Default::default());
         let def = super::super::_ctypes::module_def(&builder.ctx);
         builder.add_native_module(def).build().enter(|vm| {
-            vm.import("_ctypes", 0).unwrap();
             let scope = vm.new_scope_with_builtins();
-            let code = r#"
+            for (name, address) in [
+                ("take_extended", take_extended as *const ()),
+                ("take_double", take_double as *const ()),
+                ("take_nested", take_nested as *const ()),
+                ("take_bit_field", take_bit_field as *const ()),
+                ("take_packed", take_packed as *const ()),
+                ("take_zero_length", take_zero_length as *const ()),
+                ("call_double", call_double as *const ()),
+                ("call_nested", call_nested as *const ()),
+                ("call_bit_field", call_bit_field as *const ()),
+                ("call_packed", call_packed as *const ()),
+                ("call_zero_length", call_zero_length as *const ()),
+            ] {
+                let address = vm.ctx.new_int(address as usize).into();
+                scope.globals.set_item(name, address, vm).unwrap();
+            }
+            // libffi classifies the unaligned fields of a packed struct as
+            // passed in registers, while the System V ABI passes it in memory.
+            let packed_by_value = cfg!(any(windows, not(target_arch = "x86_64")));
+            scope
+                .globals
+                .set_item("packed_by_value", vm.ctx.new_bool(packed_by_value).into(), vm)
+                .unwrap();
+            vm.run_string(
+                scope,
+                r#"
 import _ctypes
 
-class c_int(_ctypes._SimpleCData):
-    _type_ = "i"
+def simple(code):
+    return type("simple_" + code, (_ctypes._SimpleCData,), {"_type_": code})
 
-class c_longlong(_ctypes._SimpleCData):
-    _type_ = "q"
+c_byte, c_short, c_int, c_longlong, c_double, c_char = map(simple, "bhiqdc")
 
 class Base(_ctypes.Structure):
     _fields_ = [("a", c_int)]
 
-class Sub(Base):
+class Extended(Base):
     _fields_ = [("b", c_longlong), ("c", c_longlong)]
 
-class UBase(_ctypes.Union):
-    _fields_ = [("a", c_int)]
+class Double(_ctypes.Union):
+    _fields_ = [("d", c_double)]
 
-class USub(UBase):
-    _fields_ = [("b", c_longlong * 4)]
+class Nested(_ctypes.Structure):
+    _fields_ = [("a", c_byte), ("u", Double), ("b", c_byte)]
 
-class Wrapper:
-    def __init__(self, obj):
-        self._as_parameter_ = obj
+class BitField(_ctypes.Structure):
+    _fields_ = [("a", c_int, 4), ("b", c_int, 4), ("c", c_int), ("d", c_int), ("e", c_int)]
 
-class PassThroughConverter:
-    @classmethod
-    def from_param(cls, val):
-        return val
+class Packed(_ctypes.Structure):
+    _pack_ = 1
+    _layout_ = "ms"
+    _fields_ = [("a", c_byte), ("b", c_int), ("c", c_short)]
 
-class StructCallback(_ctypes.CFuncPtr):
-    _flags_ = _ctypes.FUNCFLAG_CDECL
-    _restype_ = c_int
-    _argtypes_ = (Base, c_int)
+class ZeroLength(_ctypes.Structure):
+    _fields_ = [("n", c_int), ("data", c_char * 0)]
 
-class UnionCallback(_ctypes.CFuncPtr):
-    _flags_ = _ctypes.FUNCFLAG_CDECL
-    _restype_ = c_int
-    _argtypes_ = (UBase, c_int)
+def prototype(*argtypes):
+    return type("Prototype", (_ctypes.CFuncPtr,), {
+        "_flags_": _ctypes.FUNCFLAG_CDECL,
+        "_restype_": c_double,
+        "_argtypes_": argtypes,
+    })
 
-class c_void_p(_ctypes._SimpleCData):
-    _type_ = "P"
+def check(expected, actual):
+    assert expected == actual, (expected, actual)
 
-class GenericFunc(_ctypes.CFuncPtr):
-    _flags_ = _ctypes.FUNCFLAG_CDECL
-    _restype_ = c_int
+# A subclass instance is passed with its own layout, not the declared one.
+extended = Extended(1, 2, 3)
+check(12342, prototype(Base, c_int)(take_extended)(extended, 42))
 
-sub = Sub(10, 20, 30)
-wrapped = Wrapper(sub)
-usub = USub()
-usub.a = 7
-base_size = _ctypes.sizeof(Base)
-sub_size = _ctypes.sizeof(Sub)
-ubase_size = _ctypes.sizeof(UBase)
+check(342, prototype(Double, c_int)(take_double)(Double(3.0), 42))
+check(12842, prototype(Nested, c_int)(take_nested)(Nested(1, Double(2.5), 3), 42))
+check(33034542, prototype(BitField, c_int)(take_bit_field)(BitField(1, 2, 3, 4, 5), 42))
+if packed_by_value:
+    check(12342, prototype(Packed, c_int)(take_packed)(Packed(1, 2, 3), 42))
+check(742, prototype(ZeroLength, c_int)(take_zero_length)(ZeroLength(7), 42))
 
-struct_cb = StructCallback(lambda b, x: b.a * 100 + x)
-assert struct_cb(sub, 42) == 1042
-assert struct_cb(wrapped, 42) == 1042
+def check_callback(caller, struct, function, expected):
+    callback_type = prototype(struct, c_int)
+    callback = callback_type(function)
+    check(expected, prototype(callback_type)(caller)(callback))
 
-struct_func = GenericFunc(c_void_p.from_buffer(struct_cb).value)
-struct_func.argtypes = [Base, c_int]
-assert struct_func(sub, 42) == 1042
-
-union_cb = UnionCallback(lambda u, x: u.a * 100 + x)
-assert union_cb(usub, 99) == 799
-"#;
-            vm.run_string(scope.clone(), code, "test.py").unwrap();
-            let base_ty = scope.globals.get_item("Base", vm).unwrap();
-            let ubase_ty = scope.globals.get_item("UBase", vm).unwrap();
-            let pass_through = scope.globals.get_item("PassThroughConverter", vm).unwrap();
-            let sub = scope.globals.get_item("sub", vm).unwrap();
-            let wrapped = scope.globals.get_item("wrapped", vm).unwrap();
-            let usub = scope.globals.get_item("usub", vm).unwrap();
-            let base_size: usize = scope
-                .globals
-                .get_item("base_size", vm)
-                .unwrap()
-                .try_into_value(vm)
-                .unwrap();
-            let sub_size: usize = scope
-                .globals
-                .get_item("sub_size", vm)
-                .unwrap()
-                .try_into_value(vm)
-                .unwrap();
-            let ubase_size: usize = scope
-                .globals
-                .get_item("ubase_size", vm)
-                .unwrap()
-                .try_into_value(vm)
-                .unwrap();
-            assert!(sub_size > base_size);
-
-            let convs = converters_from_argtypes(
-                vm.ctx
-                    .new_tuple(vec![base_ty, ubase_ty, pass_through])
-                    .as_object(),
-                vm,
+check_callback(call_double, Double, lambda u, x: u.d * 100 + x, 342)
+check_callback(call_nested, Nested, lambda s, x: s.a * 10000 + s.u.d * 1000 + s.b * 100 + x, 12842)
+check_callback(
+    call_bit_field,
+    BitField,
+    lambda s, x: s.a * 100000 + s.b * 10000 + s.c * 1000 + s.d * 100 + s.e * 10 + x,
+    123492,
+)
+if packed_by_value:
+    check_callback(call_packed, Packed, lambda s, x: s.a * 10000 + s.b * 1000 + s.c * 100 + x, 12342)
+check_callback(call_zero_length, ZeroLength, lambda s, x: s.n * 100 + x, 742)
+"#,
+                "<ctypes aggregate abi>",
             )
-            .unwrap();
-            let convs = convs.downcast_ref::<PyTuple>().unwrap().as_slice();
-
-            // Direct Base.from_param(sub) still returns sub unchanged.
-            let direct = convs[0].call((sub.clone(),), vm).unwrap();
-            assert!(direct.is(&sub));
-
-            // Passing a larger Structure subclass uses the declared Base layout.
-            for input in [sub.clone(), wrapped] {
-                let arg = convert_arg_for_call(&convs[0], input, 0, vm).unwrap();
-                match arg.value {
-                    CArgValue::Aggregate {
-                        layout: CTypeLayout::Struct { fields, size },
-                        bytes,
-                    } => {
-                        assert_eq!(size, base_size);
-                        assert_eq!(fields.len(), 1);
-                        assert_eq!(bytes, (10 as c_int).to_ne_bytes());
-                    }
-                    other => panic!("expected declared Struct aggregate, got {other:?}"),
-                }
-            }
-
-            // Passing a larger Union subclass uses the declared UBase layout.
-            let uarg = convert_arg_for_call(&convs[1], usub, 0, vm).unwrap();
-            match uarg.value {
-                CArgValue::Aggregate {
-                    layout: CTypeLayout::Union { size, .. },
-                    bytes,
-                } => {
-                    assert_eq!(size, ubase_size);
-                    assert_eq!(bytes, (7 as c_int).to_ne_bytes());
-                }
-                other => panic!("expected declared Union aggregate, got {other:?}"),
-            }
-
-            // Custom converters returning Sub preserve Sub's full layout.
-            let custom_arg = convert_arg_for_call(&convs[2], sub, 0, vm).unwrap();
-            match custom_arg.value {
-                CArgValue::Aggregate {
-                    layout: CTypeLayout::Struct { size, .. },
-                    bytes,
-                } => {
-                    assert_eq!(size, sub_size);
-                    assert_eq!(bytes.len(), sub_size);
-                }
-                other => panic!("expected full Sub aggregate, got {other:?}"),
-            }
+            .unwrap_or_else(|exc| {
+                vm.print_exception(&exc);
+                panic!("ctypes aggregate abi check failed");
+            });
         });
     }
 

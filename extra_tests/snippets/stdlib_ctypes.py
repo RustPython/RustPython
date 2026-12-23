@@ -9,6 +9,8 @@ from _ctypes import RTLD_GLOBAL, RTLD_LOCAL, Array, _SimpleCData, sizeof
 from _ctypes import CFuncPtr as _CFuncPtr
 from struct import calcsize as _calcsize
 
+from testutils import assert_raises
+
 assert Array.__class__.__name__ == "PyCArrayType"
 assert Array.__base__.__name__ == "_CData"
 
@@ -2154,7 +2156,7 @@ if _sys.platform == "win32":
     assert ret == 0
 
 
-# 11. Passing a larger Structure/Union subclass preserves the declared base layout
+# 11. An aggregate subclass instance is passed with its own layout
 class _AggregateBase(ctypes.Structure):
     _fields_ = [("a", ctypes.c_int)]
 
@@ -2163,41 +2165,60 @@ class _AggregateSub(_AggregateBase):
     _fields_ = [("b", ctypes.c_longlong), ("c", ctypes.c_longlong)]
 
 
-class _UnionBase(ctypes.Union):
-    _fields_ = [("a", ctypes.c_int)]
+@ctypes.CFUNCTYPE(ctypes.c_int, _AggregateSub, ctypes.c_int)
+def _agg_cb(value, x):
+    return value.a * 100 + value.b * 10 + value.c + x
 
 
-class _UnionSub(_UnionBase):
-    _fields_ = [("b", ctypes.c_longlong * 4)]
-
-
-_agg_sub = _AggregateSub(10, 20, 30)
+_agg_sub = _AggregateSub(1, 2, 3)
 assert _AggregateBase.from_param(_agg_sub) is _agg_sub
-_union_sub = _UnionSub()
-_union_sub.a = 7
-assert _UnionBase.from_param(_union_sub) is _union_sub
+_agg_func = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.cast(_agg_cb, ctypes.c_void_p).value)
+_agg_func.argtypes = [_AggregateBase, ctypes.c_int]
+assert _agg_func(_agg_sub, 1000) == 1123
 
-if _sys.implementation.name == "rustpython":
-    # CPython passes the subclass's ffi_type, which mismatches the base layout on x64.
-    class _AggregateBox:
-        def __init__(self, obj):
-            self._as_parameter_ = obj
 
-    @ctypes.CFUNCTYPE(ctypes.c_int, _AggregateBase, ctypes.c_int)
-    def _agg_cb(base_val, x):
-        return base_val.a * 100 + x
+# 12. A str converted without a ctypes type is passed as a wchar_t string
+class _PassThrough:
+    @staticmethod
+    def from_param(value):
+        return value
 
-    assert _agg_cb(_agg_sub, 42) == 1042
-    assert _agg_cb(_AggregateBox(_agg_sub), 42) == 1042
 
-    _agg_func = ctypes.CFUNCTYPE(ctypes.c_int)(
-        ctypes.cast(_agg_cb, ctypes.c_void_p).value
-    )
-    _agg_func.argtypes = [_AggregateBase, ctypes.c_int]
-    assert _agg_func(_agg_sub, 42) == 1042
+_received = []
+_wide_cb = ctypes.CFUNCTYPE(None, ctypes.c_wchar_p)(_received.append)
+_wide_func = ctypes.CFUNCTYPE(None)(ctypes.cast(_wide_cb, ctypes.c_void_p).value)
+_wide_func("h\xe9llo")
+_wide_func.argtypes = [_PassThrough]
+_wide_func("w\xf6rld")
+assert _received == ["h\xe9llo", "w\xf6rld"]
 
-    @ctypes.CFUNCTYPE(ctypes.c_int, _UnionBase, ctypes.c_int)
-    def _union_cb(base_val, x):
-        return base_val.a * 100 + x
 
-    assert _union_cb(_union_sub, 99) == 799
+# 13. Callback arguments of simple types use the getter of the type
+def _callback_argument(argtype, value):
+    received = []
+    ctypes.CFUNCTYPE(None, argtype)(received.append)(value)
+    return received
+
+
+_object = object()
+assert _callback_argument(ctypes.py_object, _object)[0] is _object
+assert _callback_argument(ctypes.c_wchar, "x") == ["x"]
+assert _callback_argument(ctypes.c_void_p, None) == [None]
+assert _callback_argument(ctypes.c_void_p, 1234) == [1234]
+
+
+# 14. An unsupported callback signature raises, and zero-length arrays are supported
+class _Empty(ctypes.Structure):
+    _fields_ = []
+
+
+class _Flexible(ctypes.Structure):
+    _fields_ = [("n", ctypes.c_int), ("data", ctypes.c_char * 0)]
+
+
+with assert_raises(RuntimeError) as _raised:
+    ctypes.CFUNCTYPE(None, _Empty)(lambda value: None)
+assert str(_raised.exception) == "ffi_prep_cif failed with 1"
+_received = []
+ctypes.CFUNCTYPE(None, _Flexible)(lambda value: _received.append(value.n))(_Flexible(7))
+assert _received == [7]
