@@ -1,4 +1,3 @@
-import os
 import shutil
 import subprocess
 import sys
@@ -9,7 +8,9 @@ import pytest
 import run_wasi_lib_tests as runner
 
 
-def test_discovery_normalizes_package_names(monkeypatch):
+def test_discovery_normalizes_package_names(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "copy_sources", lambda snapshot: snapshot)
+
     def run(command, **kwargs):
         assert command[-1] == "--list-tests"
         return subprocess.CompletedProcess(
@@ -17,18 +18,19 @@ def test_discovery_normalizes_package_names(monkeypatch):
         )
 
     monkeypatch.setattr(runner.subprocess, "run", run)
-    assert runner.discover() == ["test_int", "test_io.test_io"]
+    assert runner.discover(tmp_path) == ["test_int", "test_io.test_io"]
 
 
 @pytest.mark.parametrize("output", ["", "warning\n", "test_int\ntest.test_int\n"])
-def test_rejects_invalid_discovery(monkeypatch, output):
+def test_rejects_invalid_discovery(monkeypatch, tmp_path, output):
+    monkeypatch.setattr(runner, "copy_sources", lambda snapshot: snapshot)
     monkeypatch.setattr(
         runner.subprocess,
         "run",
         lambda *a, **kw: subprocess.CompletedProcess(a, 0, output),
     )
     with pytest.raises(ValueError):
-        runner.discover()
+        runner.discover(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +141,12 @@ def test_dotted_blocklist_uses_full_name(tmp_path):
     ],
 )
 def test_real_subprocess_result(tmp_path, script, timeout, expected):
-    with patch.object(runner, "RUN_REGRTEST", [sys.executable, "-c", script]):
+    with (
+        patch.object(runner, "copy_sources", lambda snapshot: snapshot),
+        patch.object(
+            runner, "isolated_command", return_value=[sys.executable, "-c", script]
+        ),
+    ):
         state, _ = runner.run_suite("test_example", tmp_path, timeout)
     assert state == expected
     assert list(Path(tmp_path).iterdir()) == []
@@ -181,13 +188,11 @@ def test_real_subprocess_result(tmp_path, script, timeout, expected):
         ),
     ],
 )
-def test_actual_regrtest_execution_report(source, expected):
-    sources = os.environ.get("WASI_READONLY_TEST_SOURCES")
+def test_actual_regrtest_execution_report(tmp_path, source, expected):
     state, output = runner.run_suite(
         "test_outcomes",
-        None if sources else runner.ROOT,
+        tmp_path,
         60,
-        sources=Path(sources) if sources else None,
         fixture="import atexit\nimport unittest\n"
         "atexit.register(print, 'shutdown output')\n" + source,
     )
@@ -206,7 +211,7 @@ def test_new_suites_run_after_a_failure(tmp_path, monkeypatch, capsys, required_
     monkeypatch.setattr(
         runner,
         "discover",
-        lambda: ["test_bad", "test_blocked", "test_new", "test_skip"],
+        lambda _: ["test_bad", "test_blocked", "test_new", "test_skip"],
     )
     outcomes = {
         "test_bad": "failed (2)",
@@ -248,16 +253,12 @@ def test_parallel_timeout_is_retried_after_other_suites(
             str(blocklist),
             "--jobs",
             "2",
-            "--readonly-sources",
-            str(tmp_path),
         ],
     )
-    monkeypatch.setattr(runner, "require_readonly_sources", lambda _: None)
     monkeypatch.setattr(runner, "discover", lambda _: ["test_slow", "test_normal"])
     calls = Counter()
 
-    def run(name, work, timeout, *, sources):
-        assert sources == tmp_path
+    def run(name, work, timeout):
         calls[name] += 1
         if name == "test_slow":
             if calls[name] == 1:
@@ -276,28 +277,29 @@ def test_parallel_timeout_is_retried_after_other_suites(
         assert "Serial timeout retries: 1/1 passed" in output
 
 
-def test_isolated_command_mounts_only_sources_and_own_scratch(tmp_path):
-    sources = tmp_path / "sources"
-    work = tmp_path / "work"
-    command = runner.isolated_command(sources, work, "-m", "test")
+def test_isolated_command_mounts_only_private_snapshot(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    work = snapshot / "work"
+    command = runner.isolated_command(snapshot, work, "-m", "test")
     mounts = [command[i + 1] for i, value in enumerate(command) if value == "--volume"]
-    assert mounts == [str(sources), str(work)]
+    assert mounts == [str(snapshot)]
     assert f"PWD={work}" in command
-    assert f"RUSTPYTHONPATH={sources / 'Lib'}" in command
+    assert f"RUSTPYTHONPATH={snapshot / 'Lib'}" in command
 
 
-@pytest.mark.skipif(
-    not (hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY")),
-    reason="requires POSIX mount flags",
-)
-def test_isolated_runner_rejects_writable_sources(tmp_path):
-    with pytest.raises(ValueError, match="read-only mount"):
-        runner.require_readonly_sources(tmp_path)
+def test_disposable_sources_are_not_shared(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "Lib").mkdir(parents=True)
+    (source / "extra_tests").mkdir()
+    original = source / "Lib" / "example.py"
+    original.write_text("original", encoding="utf-8")
+    (source / "extra_tests/wasi_regrtest_report.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(runner, "ROOT", source)
 
-
-def test_unisolated_parallel_run_is_rejected(monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["runner", "--jobs", "2"])
-    with pytest.raises(SystemExit) as error:
-        runner.main()
-    assert error.value.code == 2
-    assert "parallel WASI runs require --readonly-sources" in capsys.readouterr().err
+    for name in ("first", "second"):
+        snapshot = tmp_path / name
+        assert runner.copy_sources(snapshot) == snapshot / "work"
+        private = snapshot / "Lib" / "example.py"
+        assert private.read_text(encoding="utf-8") == "original"
+        private.write_text("changed", encoding="utf-8")
+        assert original.read_text(encoding="utf-8") == "original"

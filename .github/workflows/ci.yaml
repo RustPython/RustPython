@@ -1227,20 +1227,8 @@ jobs:
       - name: run cpython unittest
         if: env.RUN_WASM_WASI == 'true'
         run: |
-          sources=$(mktemp -d)
-          cleanup() {
-            if mountpoint -q -- "$sources"; then
-              sudo umount -- "$sources" || return
-            fi
-            rm -rf -- "$sources"
-          }
-          trap cleanup EXIT
-          cp -a -- Lib "$sources/"
-          cp -- extra_tests/wasi_regrtest_report.py "$sources/"
-          sudo mount --bind "$sources" "$sources"
-          sudo mount -o remount,bind,ro "$sources"
-          WASI_READONLY_TEST_SOURCES="$sources" pytest -q extra_tests/test_wasi_lib_selection.py
-          python extra_tests/run_wasi_lib_tests.py --jobs 4 --readonly-sources "$sources"
+          pytest -q extra_tests/test_wasi_lib_selection.py
+          python extra_tests/run_wasi_lib_tests.py --jobs 4
 
   cargo_doc:
     needs:
