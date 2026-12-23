@@ -637,11 +637,11 @@ impl Py<PyFunction> {
             );
             self.fill_locals_from_args(&frame, func_args, vm)?;
             if is_gen || is_coro || is_async_gen {
-                vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+                vm.with_generator_frame(&frame, |f| f.prepare_generator(vm))?;
                 return Ok(self.make_generator_or_coro(frame, vm));
             }
             // Tracing active: use heap frame with full trace support.
-            let result = vm.run_frame(frame.clone());
+            let result = vm.run_frame(&frame);
             unsafe {
                 if let Some(base) = frame.iframe_mut().localsplus.release_datastack() {
                     vm.datastack_pop(base);
@@ -887,7 +887,7 @@ impl Py<PyFunction> {
             }
         }
 
-        vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+        vm.with_generator_frame(&frame, |f| f.prepare_generator(vm))?;
         Ok(self.make_generator_or_coro(frame, vm))
     }
 
@@ -1929,7 +1929,7 @@ pub(crate) fn vectorcall_function(
         args.truncate(nargs);
         let frame = zelf.prepare_exact_args_frame(args.into_iter(), vm);
 
-        let result = vm.run_frame(frame.clone());
+        let result = vm.run_frame(&frame);
         crate::frame::release_datastack_frame(&frame, vm);
         return result;
     }
@@ -1946,7 +1946,7 @@ pub(crate) fn vectorcall_function(
         match try_reorder_simple_kwargs(code, args, nargs, kwnames) {
             Ok(ordered) => {
                 let frame = zelf.prepare_exact_args_frame(ordered.into_iter(), vm);
-                let result = vm.run_frame(frame.clone());
+                let result = vm.run_frame(&frame);
                 crate::frame::release_datastack_frame(&frame, vm);
                 return result;
             }

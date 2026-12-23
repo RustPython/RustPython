@@ -55,7 +55,7 @@ pub unsafe extern "C" fn PyEval_EvalFrame(f: *mut PyFrameObject) -> *mut PyObjec
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyEval_EvalFrameEx(f: *mut PyFrameObject, _exc: c_int) -> *mut PyObject {
-    with_vm(|vm| vm.run_frame(unsafe { f.assume_borrowed() }.to_owned()))
+    with_vm(|vm| vm.run_frame(unsafe { f.assume_borrowed() }))
 }
 
 #[unsafe(no_mangle)]
