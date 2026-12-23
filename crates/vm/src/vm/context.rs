@@ -280,6 +280,16 @@ declare_const_name! {
     xmlcharrefreplace,
 }
 
+/// The signature of [`PyType::new_heap`] and [`PyType::new_shared_heap`].
+type CreateHeapType = fn(
+    &str,
+    Vec<PyTypeRef>,
+    PyAttributes,
+    PyTypeSlots,
+    PyTypeRef,
+    &Context,
+) -> Result<PyTypeRef, String>;
+
 // Basic objects:
 impl Context {
     pub const INT_CACHE_POOL_RANGE: core::ops::RangeInclusive<i32> = (-5)..=256;
@@ -607,6 +617,11 @@ impl Context {
         .unwrap()
     }
 
+    /// Create an exception type that lives in a process-wide cell, such as the
+    /// value of a `#[pyattr(once)]`. Every interpreter shares it, each with its
+    /// own namespace; see [`PyType::new_shared_heap`]. Use
+    /// [`new_heap_exception_type`](Self::new_heap_exception_type) for a type
+    /// that belongs to one interpreter.
     pub fn new_exception_type(
         &self,
         module: &str,
@@ -619,6 +634,29 @@ impl Context {
     /// Like `new_exception_type`, with `doc` as the new type's `__doc__`.
     pub fn new_exception_type_with_doc(
         &self,
+        module: &str,
+        name: &str,
+        bases: Option<Vec<PyTypeRef>>,
+        doc: ItemDoc,
+    ) -> PyTypeRef {
+        self.create_exception_type(PyType::new_shared_heap, module, name, bases, doc)
+    }
+
+    /// Create an exception type owned by the interpreter running now, which
+    /// collects it once it is unreachable.
+    pub fn new_heap_exception_type(
+        &self,
+        module: &str,
+        name: &str,
+        bases: Option<Vec<PyTypeRef>>,
+        doc: ItemDoc,
+    ) -> PyTypeRef {
+        self.create_exception_type(PyType::new_heap, module, name, bases, doc)
+    }
+
+    fn create_exception_type(
+        &self,
+        create: CreateHeapType,
         module: &str,
         name: &str,
         bases: Option<Vec<PyTypeRef>>,
@@ -638,7 +676,7 @@ impl Context {
             flags: crate::types::AtomicPyTypeFlags::from_plain(PyTypeFlags::HEAP_TYPE_WITH_DICT),
             ..PyTypeSlots::default()
         };
-        PyType::new_heap(
+        create(
             name,
             bases,
             attrs,

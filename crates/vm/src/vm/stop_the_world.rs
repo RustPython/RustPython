@@ -1,79 +1,87 @@
-/// RAII barrier that parks every other thread for the pointer-reading phases
-/// of a collection and lets them run again before finalizers execute.
+use crate::common::rc::PyRc;
+use crate::vm::{PyGlobalState, StopTheWorldPermit, runtime, thread};
+
+/// RAII barrier that parks the other threads of one interpreter, or of all of
+/// them, and lets them run again on an explicit [`restart`](Self::restart).
+/// `Drop` is a backstop that also restarts on the early-return paths.
 ///
-/// Reference subtraction, the reachability walk and the strong-reference
-/// snapshot dereference the interpreter state of every tracked object,
-/// including the `localsplus` of frames that other threads are actively
+/// A collection stops its own interpreter only (`_PyEval_StopTheWorld`), for its
+/// pointer-reading phases. Reference subtraction, the reachability walk and the
+/// strong-reference snapshot dereference the interpreter state of every tracked
+/// object, including the `localsplus` of frames that other threads are actively
 /// executing. Those writes carry no synchronization, so the reads are only
-/// well-defined while all other threads are parked at a safepoint. Restarting
-/// happens explicitly once the snapshot has pinned every object; `Drop` is a
-/// backstop that also restarts on the early-return paths.
+/// well-defined while those threads are parked at a safepoint. Threads of other
+/// interpreters keep running: they never change an object this interpreter
+/// tracks, apart from its reference count. It restarts once the snapshot has
+/// pinned every object, before finalizers execute.
 ///
-/// A collection acts on one interpreter's objects, but its candidates include
-/// the ones no interpreter owns, which every interpreter can reference and so
-/// incref. Reading a refcount that another interpreter is changing is what
-/// makes an object look unreachable when it is not, so every live interpreter
-/// is stopped, not just the collecting one. Stopping in `runtime` id order
-/// is deterministic. One process-wide STW transaction covers the entire group,
-/// preventing a single-interpreter requester from stopping a collector while
-/// that collector waits for a different interpreter.
-#[cfg(feature = "threading")]
+/// Fork and finalization stop every interpreter (`_PyEval_StopTheWorldAll`),
+/// in `runtime` id order.
+///
+/// The lock order is on `STW_LOCK`.
 pub(crate) struct StopTheWorldGroup {
-    /// Entire interpreter snapshot, retained through restart even on unwind.
+    /// The interpreters to stop, retained through restart even on unwind.
     /// Dropping the last state can release Python objects and run finalizers,
-    /// so both stopped and not-yet-stopped states must outlive the transaction
-    /// and the collection's generation locks.
-    states: Vec<crate::common::rc::PyRc<crate::vm::PyGlobalState>>,
+    /// so both stopped and not-yet-stopped states must outlive the permit and
+    /// the collection's generation locks.
+    states: Vec<PyRc<PyGlobalState>>,
     stopped_count: usize,
-    /// Keeps interpreters from registering between the snapshot below and the
-    /// restart. One registered in that window would be missing from `states`,
-    /// so its bootstrap would keep running — and mutating the shared generation
-    /// lists — while this collection reads them.
+    /// For a stop of every interpreter, keeps others from registering between
+    /// the snapshot in `states` and the restart. One registered in that window
+    /// would be missing from the snapshot and keep running.
     admission: Option<parking_lot::MutexGuard<'static, ()>>,
-    /// Acquired before admission and retained until every state is restarted.
-    transaction: Option<crate::vm::StopTheWorldTransaction>,
+    /// The permit of a stop of every interpreter, acquired before admission and
+    /// retained until every state is restarted. The one of a single interpreter
+    /// is in its [`StopTheWorldState`](crate::vm::StopTheWorldState).
+    permit: Option<StopTheWorldPermit>,
     restarted: bool,
 }
 
-#[cfg(feature = "threading")]
 impl StopTheWorldGroup {
-    /// Request stop-the-world on every live interpreter when the current thread
-    /// has an attached VM. Falls back to no barrier when no VM is attached (the
-    /// tracked-object reads then run without other threads only if the caller
-    /// guarantees it).
+    /// Stop every live interpreter when the current thread has an attached VM.
+    /// Falls back to no barrier when no VM is attached (the tracked-object reads
+    /// then run without other threads only if the caller guarantees it).
     pub(crate) fn new() -> Self {
         // No attached VM means no interpreter is running Python on this thread;
         // keep the historical no-barrier fallback.
-        if !crate::vm::thread::current_vm_is_set() {
-            return Self {
-                states: Vec::new(),
-                stopped_count: 0,
-                admission: None,
-                transaction: None,
-                restarted: true,
-            };
+        if !thread::current_vm_is_set() {
+            return Self::unstopped(None, None);
         }
 
         // Accumulate into a live `Self` rather than a bare Vec: if a later
-        // `stop_the_world` unwinds, dropping this guard restarts the
+        // `stop_threads` unwinds, dropping this guard restarts the
         // interpreters already stopped, instead of leaving their threads parked
-        // and their exclusion held forever.
-        let transaction = crate::vm::StopTheWorldTransaction::acquire();
-        let mut guard = Self {
-            states: Vec::new(),
-            stopped_count: 0,
-            admission: Some(crate::vm::runtime::lock_admission_for_stop()),
-            transaction: Some(transaction),
-            restarted: false,
-        };
-        guard.states = crate::vm::runtime::live_interpreter_states();
+        // and the permit held forever.
+        let permit = StopTheWorldPermit::acquire_all();
+        let mut guard = Self::unstopped(Some(permit), Some(runtime::lock_admission_for_stop()));
+        guard.states = runtime::live_interpreter_states();
         for state in &guard.states {
-            state
-                .stop_the_world
-                .stop_with_transaction(state, guard.transaction.as_ref().unwrap());
+            state.stop_the_world.stop_threads(state);
             guard.stopped_count += 1;
         }
         guard
+    }
+
+    /// Stop one interpreter. Creating interpreters and stopping others go on.
+    pub(crate) fn one(state: PyRc<PyGlobalState>) -> Self {
+        let mut guard = Self::unstopped(None, None);
+        state.stop_the_world.stop_the_world(&state);
+        guard.states.push(state);
+        guard.stopped_count = 1;
+        guard
+    }
+
+    const fn unstopped(
+        permit: Option<StopTheWorldPermit>,
+        admission: Option<parking_lot::MutexGuard<'static, ()>>,
+    ) -> Self {
+        Self {
+            states: Vec::new(),
+            stopped_count: 0,
+            admission,
+            permit,
+            restarted: false,
+        }
     }
 
     /// Restart the world. Idempotent.
@@ -89,31 +97,30 @@ impl StopTheWorldGroup {
         }
         // Nothing is parked any more, so registration may resume.
         self.admission = None;
-        self.transaction = None;
+        self.permit = None;
     }
 
-    /// Whether this collection actually stopped the world.
+    /// Whether this guard actually stopped the world.
     #[cfg(all(unix, debug_assertions))]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped_count != 0
     }
 }
 
-#[cfg(feature = "threading")]
 impl Drop for StopTheWorldGroup {
     fn drop(&mut self) {
         self.restart();
     }
 }
 
-/// Fork owns the same barrier as GC, with child-only repair and deferred drops.
+/// The barrier of a fork, with child-only repair and deferred drops.
 #[cfg(all(unix, feature = "host_env"))]
 pub struct ForkStopTheWorld {
     // ThreadSlot owns Python exception/trace/profile references. Keep removed
-    // slots alive until repair has finished and the transaction is released.
+    // slots alive until repair has finished and the permit is released.
     retained_slots: Vec<crate::vm::thread::CurrentFrameSlot>,
     // Field order keeps interpreter states alive while deferred Python roots
-    // above are destroyed, after Drop has released the transaction.
+    // above are destroyed, after Drop has released the permit.
     group: StopTheWorldGroup,
     child_repair_incomplete: bool,
 }
@@ -156,7 +163,7 @@ impl ForkStopTheWorld {
 
     /// Repair must be complete before Python callbacks or deferred slot drops.
     pub(crate) fn finish_child_repair(&mut self) {
-        self.group.transaction = None;
+        self.group.permit = None;
         self.child_repair_incomplete = false;
     }
 }

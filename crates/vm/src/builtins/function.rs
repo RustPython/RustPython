@@ -291,7 +291,8 @@ impl PyFunction {
             let end = start + code.kwonlyarg_count as usize;
             code.varnames[start..end]
                 .iter()
-                .filter(|name| func_args.kwargs.contains_key(name.as_str()))
+                .filter_map(|name| name.to_str())
+                .filter(|name| func_args.kwargs.contains_key(name))
                 .count()
         } else {
             0
@@ -312,7 +313,7 @@ impl PyFunction {
                 .enumerate()
                 .skip(range.start)
                 .take(range.end - range.start)
-                .find(|(_, s)| s.as_str() == name)
+                .find(|(_, s)| s.to_str() == Some(name))
                 .map(|(p, _)| p)
         };
 
@@ -373,7 +374,7 @@ impl PyFunction {
                 .0
                 .as_ref()
                 .map_or(0, |d| d.as_slice().len());
-            let n_required = n_expected_args - n_defaults;
+            let n_required = n_expected_args.saturating_sub(n_defaults);
             let (takes_msg, plural) = if n_defaults > 0 {
                 (format!("from {n_required} to {n_expected_args}"), true)
             } else {
@@ -413,7 +414,11 @@ impl PyFunction {
         // Add missing positional arguments, if we have fewer positional arguments than the
         // function definition calls for
         if nargs < n_expected_args {
-            let defaults = get_defaults!().0.as_ref().map(|tup| tup.as_slice());
+            // There may be more defaults than parameters. The last ones count.
+            let defaults = get_defaults!().0.as_ref().map(|tup| {
+                let defaults = tup.as_slice();
+                &defaults[defaults.len().saturating_sub(n_expected_args)..]
+            });
             let n_defs = defaults.map_or(0, |d| d.len());
 
             let n_required = code.arg_count as usize - n_defs;
@@ -1845,7 +1850,7 @@ fn try_reorder_simple_kwargs(
         };
         let Some(pos) = code.varnames[posonly..arg_count]
             .iter()
-            .position(|v| v.as_str() == name_str)
+            .position(|v| v.to_str() == Some(name_str))
             .map(|p| p + posonly)
         else {
             // Unexpected keyword argument; let the slow path report it.
@@ -1892,7 +1897,7 @@ pub(crate) fn vectorcall_function(
     let has_kwargs = kwnames.is_some_and(|kw| !kw.is_empty());
     if zelf.is_jitted() {
         let func_args = if has_kwargs {
-            FuncArgs::from_vectorcall_owned(args, nargs, kwnames)
+            FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?
         } else {
             args.truncate(nargs);
             FuncArgs::from(args)
@@ -1958,7 +1963,7 @@ pub(crate) fn vectorcall_function(
 
     // SLOW PATH: construct FuncArgs from owned Vec and delegate to invoke()
     let func_args = if has_kwargs {
-        FuncArgs::from_vectorcall_owned(args, nargs, kwnames)
+        FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?
     } else {
         args.truncate(nargs);
         FuncArgs::from(args)

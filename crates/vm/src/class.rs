@@ -12,7 +12,7 @@ use rustpython_common::static_cell;
 
 /// Immutable recipes captured before slot inheritance. Replaying a native
 /// namespace must not install wrappers for slots inherited later.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct NativeOperators {
     wrappers: Vec<NativeOperator>,
     unhashable: bool,

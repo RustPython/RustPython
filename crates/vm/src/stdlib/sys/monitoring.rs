@@ -154,6 +154,20 @@ impl MonitoringState {
 /// Lives in PyGlobalState alongside the PyMutex<MonitoringState>.
 pub(crate) type MonitoringEventsMask = AtomicCell<u32>;
 
+/// Drop every tool, callback and sentinel, and stop firing events.
+pub(crate) fn clear(vm: &VirtualMachine) {
+    let old = {
+        let mut state = vm.state.monitoring.lock();
+        let old = core::mem::take(&mut *state);
+        if old.combined_events() != 0 {
+            update_events_mask(vm, &state);
+        }
+        old
+    };
+    // A callback's finalizer may use the monitoring state.
+    drop(old);
+}
+
 /// Get the MISSING sentinel, creating it if necessary.
 pub(crate) fn get_missing(vm: &VirtualMachine) -> PyObjectRef {
     let mut state = vm.state.monitoring.lock();
@@ -1042,9 +1056,7 @@ fn call_instrument(
     let disable_sentinel = vm.state.monitoring.lock().disable.clone();
     FIRING.with(|f| f.set(true));
     vm.enter_tracing();
-    let old_what = vm.what_event.replace(Some(event));
-    let result = callback.call(args, vm);
-    vm.what_event.set(old_what);
+    let result = vm.with_what_event(event, || callback.call(args, vm));
     vm.leave_tracing();
     FIRING.with(|f| f.set(false));
     let result = result?;
@@ -1401,7 +1413,7 @@ pub(super) mod sys_monitoring {
         super::get_missing(vm)
     }
 
-    #[pyattr(once)]
+    #[pyattr]
     fn events(vm: &VirtualMachine) -> PyRef<PyNamespace> {
         let events = PyNamespace::default().into_ref(&vm.ctx);
         for (event_id, event_name) in EVENT_NAMES.iter().enumerate() {

@@ -2126,7 +2126,9 @@ fn snapshot_code_constant(
     code: &Py<PyCode>,
     vm: &VirtualMachine,
 ) -> PyResult<rustpython_compiler_core::bytecode::CodeObject> {
-    use rustpython_compiler_core::bytecode::{BasicBag, CodeObject, CodeUnits, ConstantBag};
+    use rustpython_compiler_core::bytecode::{
+        BasicBag, CodeUnits, ConstantBag, UnverifiedCodeObject,
+    };
 
     // get_code resolves monitoring wrappers under the owning code's lock and
     // omits execution caches. Release that lock before visiting nested code.
@@ -2143,27 +2145,29 @@ fn snapshot_code_constant(
     let map_names = |names: &[&PyStrInterned]| -> Box<[String]> {
         names.iter().map(|name| map_name(name)).collect()
     };
-    Ok(CodeObject {
+    UnverifiedCodeObject {
         instructions,
-        constants: constants.into_iter().collect(),
-        names: map_names(source.names.as_slice()).into(),
-        varnames: map_names(&source.varnames),
-        cellvars: map_names(&source.cellvars),
-        freevars: map_names(&source.freevars),
-        source_path: map_name(code.source_path()),
-        obj_name: map_name(source.obj_name),
-        qualname: map_name(source.qualname),
         locations: source.locations.clone(),
         flags: source.flags,
         posonlyarg_count: source.posonlyarg_count,
         arg_count: source.arg_count,
         kwonlyarg_count: source.kwonlyarg_count,
+        source_path: map_name(code.source_path()),
         first_line_number: source.first_line_number,
         max_stackdepth: source.max_stackdepth,
+        obj_name: map_name(source.obj_name),
+        qualname: map_name(source.qualname),
+        constants: constants.into_iter().collect(),
+        names: map_names(source.names.as_slice()).into(),
+        varnames: map_names(&source.varnames),
+        cellvars: map_names(&source.cellvars),
+        freevars: map_names(&source.freevars),
         localspluskinds: source.localspluskinds.clone(),
         linetable: source.linetable.clone(),
         exceptiontable: source.exceptiontable.clone(),
-    })
+    }
+    .verify()
+    .map_err(|err| vm.new_value_error(format!("invalid bytecode: {err}")))
 }
 
 #[cfg(feature = "codegen")]

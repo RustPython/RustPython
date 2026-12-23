@@ -17,6 +17,7 @@ use zlib_rs::{
 };
 
 use super::{CHUNKSIZE, Chunker};
+use crate::vec::try_zeroed;
 
 pub use zlib_rs::c_api::{
     Z_BEST_COMPRESSION, Z_BEST_SPEED, Z_BLOCK, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY,
@@ -137,6 +138,7 @@ enum InitOptions {
 #[derive(Debug)]
 pub enum InitError {
     InvalidOption,
+    Memory,
     Zlib(String),
 }
 
@@ -405,7 +407,7 @@ fn decompress_chunks(
     bufsize: usize,
     max_length: Option<usize>,
     calc_flush: impl Fn(bool) -> InflateFlush,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<(Vec<u8>, bool), DecompressError> {
     let max_length = max_length.unwrap_or(usize::MAX);
     let mut buf = Vec::new();
 
@@ -417,7 +419,7 @@ fn decompress_chunks(
             if additional == 0 {
                 return Ok((buf, false));
             }
-            let mut output = vec![0; additional];
+            let mut output = try_zeroed(additional).ok_or(DecompressError::Memory)?;
 
             let prev_in = d.total_in();
             let prev_out = d.total_out();
@@ -445,11 +447,13 @@ fn decompress_chunks(
                     // maybe_set_dict: retry once with the stored dictionary.
                     match zdict.filter(|_| matches!(e, InflateError::NeedDict { .. })) {
                         Some(zd) => {
-                            d.set_dictionary(zd).map_err(|e| e.as_str().to_owned())?;
+                            d.set_dictionary(zd)
+                                .map_err(|e| DecompressError::Zlib(e.as_str().to_owned()))?;
                             continue 'outer;
                         }
                         None => {
-                            return Err(d.error_message().unwrap_or(e.as_str()).to_owned());
+                            let message = d.error_message().unwrap_or(e.as_str());
+                            return Err(DecompressError::Zlib(message.to_owned()));
                         }
                     }
                 }
@@ -465,7 +469,7 @@ fn decompress_all(
     bufsize: usize,
     max_length: Option<usize>,
     calc_flush: impl Fn(bool) -> InflateFlush,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<(Vec<u8>, bool), DecompressError> {
     let mut chunker = Chunker::new(data);
     decompress_chunks(&mut chunker, d, zdict, bufsize, max_length, calc_flush)
 }
@@ -488,7 +492,11 @@ pub fn decompress(data: &[u8], wbits: i32, bufsize: usize) -> Result<Vec<u8>, In
     let (buf, stream_end) = decompress_all(data, &mut d, None, bufsize, None, |_| {
         InflateFlush::SyncFlush
     })
-    .map_err(InitError::Zlib)?;
+    .map_err(|err| match err {
+        DecompressError::Memory => InitError::Memory,
+        DecompressError::Zlib(message) => InitError::Zlib(message),
+        DecompressError::Eof => unreachable!("the inflate loop does not return Eof"),
+    })?;
     if !stream_end {
         return Err(InitError::Zlib(
             "Error -5 while decompressing data: incomplete or truncated stream".to_owned(),
@@ -691,7 +699,7 @@ impl Decompressor {
         bufsize: usize,
         max_length: Option<usize>,
         is_flush: bool,
-    ) -> Result<(Result<Vec<u8>, String>, bool), String> {
+    ) -> Result<(Result<Vec<u8>, DecompressError>, bool), DecompressError> {
         let Self {
             decompress,
             zdict,
@@ -700,7 +708,7 @@ impl Decompressor {
             ..
         } = self;
         let Some(d) = decompress.as_mut() else {
-            return Err(USE_AFTER_FINISH_ERR.to_owned());
+            return Err(DecompressError::Zlib(USE_AFTER_FINISH_ERR.to_owned()));
         };
 
         let prev_in = d.total_in();
@@ -745,32 +753,34 @@ impl Decompressor {
         &mut self,
         data: &[u8],
         max_length: Option<usize>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, DecompressError> {
         let (ret, stream_end) = self.decompress_inner(data, DEF_BUF_SIZE, max_length, false)?;
         self.eof |= stream_end;
         ret
     }
 
     /// `Decompress.flush(length)`.
-    pub fn flush(&mut self, length: usize) -> Result<Vec<u8>, String> {
+    pub fn flush(&mut self, length: usize) -> Result<Vec<u8>, DecompressError> {
         if self.eof && self.decompress.is_none() {
             return Ok(Vec::new());
         }
         let data = core::mem::take(&mut self.unconsumed_tail);
         let (ret, stream_end) = self.decompress_inner(&data, length, None, true)?;
         self.eof |= stream_end;
-        if self.eof {
+        // a flush that could not allocate its buffer did not touch the stream
+        if self.eof && !matches!(ret, Err(DecompressError::Memory)) {
             self.decompress = None;
         }
         ret
     }
 }
 
-/// Error surface of [`ZlibDecompressor::decompress`]: `Zlib` maps to
-/// `zlib.error`, `Eof` to `EOFError` ("End of stream already reached").
+/// Errors raised while decompressing: `Zlib` maps to `zlib.error`, `Memory` to
+/// `MemoryError`, `Eof` to `EOFError` ("End of stream already reached").
 #[derive(Debug)]
 pub enum DecompressError {
     Zlib(String),
+    Memory,
     Eof,
 }
 
@@ -877,7 +887,7 @@ impl ZlibDecompressor {
             }
         }
 
-        ret.map_err(DecompressError::Zlib)
+        ret
     }
 }
 

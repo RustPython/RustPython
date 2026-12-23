@@ -2671,7 +2671,7 @@ fn vectorcall_dict(
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyDict::default().into_ref_with_type(vm, zelf.to_owned())?;
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PyDict::slot_init(obj.as_object(), func_args, vm)?;
     Ok(obj.into())
 }
@@ -2693,7 +2693,7 @@ fn vectorcall_frozendict(
     }
     PyFrozenDict::slot_new(
         zelf.downcast_ref::<PyType>().unwrap().to_owned(),
-        FuncArgs::from_vectorcall_owned(args, nargs, kwnames),
+        FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?,
         vm,
     )
 }

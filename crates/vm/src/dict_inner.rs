@@ -18,7 +18,6 @@ use crate::{
 };
 use alloc::{collections::TryReserveError, fmt};
 use core::mem::size_of;
-use core::ops::ControlFlow;
 use core::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -384,9 +383,9 @@ impl<T> DictInner<T> {
         self.used += 1;
         if let IndexEntry::FREE = index_entry {
             self.filled += 1;
-            if let Some(new_size) = self.should_resize() {
-                self.resize(new_size)
-            }
+        }
+        if let Some(new_size) = self.should_resize() {
+            self.resize(new_size)
         }
         // A resize may compact holes out of `entries`, shifting earlier
         // positions, but the entry pushed above is always the last one.
@@ -404,8 +403,11 @@ impl<T> DictInner<T> {
     }
 
     #[inline]
-    const fn should_resize(&self) -> Option<usize> {
-        if self.filled * 3 > self.indices.len() * 2 {
+    fn should_resize(&self) -> Option<usize> {
+        // Count entry slots as well as index slots, like `dk_usable`: a push
+        // that reuses a DUMMY index leaves `filled` alone but still takes a new
+        // entry slot, so inserting and deleting one key would never compact.
+        if self.filled.max(self.entries.len()) * 3 > self.indices.len() * 2 {
             Some(self.used * 2)
         } else {
             None
@@ -420,8 +422,6 @@ impl<T> DictInner<T> {
         }
     }
 }
-
-type PopInnerResult<T> = ControlFlow<Option<DictEntry<T>>>;
 
 impl<T: Clone> Dict<T> {
     /// Current keys-version stamp, or 0 if none has been assigned since the
@@ -894,14 +894,33 @@ impl<T: Clone> Dict<T> {
         K: DictKey + ?Sized,
         F: Fn(&T) -> PyResult<bool>,
     {
-        let removed = loop {
-            let lookup = self.lookup(vm, key, hash, None)?;
-            match self.pop_inner_if(lookup, &pred)? {
-                ControlFlow::Break(entry) => break entry,
-                ControlFlow::Continue(()) => continue,
+        loop {
+            let ((entry_index, index_index), found) =
+                self.lookup_extract(vm, key, hash, None, |entry| entry.key.clone())?;
+            let (Some(entry_index), Some(found)) = (entry_index.index(), found) else {
+                return Ok(None);
+            };
+            let mut inner = self.write();
+            // Compaction can move another key to the same entry and index
+            // slots, so the slots alone don't identify the entry.
+            let Some(entry) = inner
+                .get_entry_checked(entry_index, index_index)
+                .filter(|entry| entry.key.is(&found))
+            else {
+                // The dict was changed since we did lookup. Let's try again.
+                continue;
+            };
+            if !pred(&entry.value)? {
+                return Ok(None);
             }
-        };
-        Ok(removed.map(|entry| entry.value))
+            self.invalidate_keys_version();
+            inner.indices[index_index] = IndexEntry::DUMMY;
+            inner.used -= 1;
+            let removed = inner.entries[entry_index].take();
+            // Release the removed key and `found` after the guard.
+            drop(inner);
+            return Ok(removed.map(|entry| entry.value));
+        }
     }
 
     /// Delete an existing key or insert a missing key. Same hash contract as
@@ -1305,47 +1324,6 @@ impl<T: Clone> Dict<T> {
         }
     }
 
-    // returns Err(()) if changed since lookup
-    fn pop_inner(&self, lookup: LookupResult) -> PopInnerResult<T> {
-        self.pop_inner_if(lookup, |_| Ok::<_, core::convert::Infallible>(true))
-            .unwrap_or_else(|x| match x {})
-    }
-
-    fn pop_inner_if<E>(
-        &self,
-        lookup: LookupResult,
-        pred: impl Fn(&T) -> Result<bool, E>,
-    ) -> Result<PopInnerResult<T>, E> {
-        let (entry_index, index_index) = lookup;
-        let Some(entry_index) = entry_index.index() else {
-            return Ok(ControlFlow::Break(None));
-        };
-        let inner = &mut *self.write();
-        let slot = if let Some(slot) = inner.entries.get_mut(entry_index) {
-            slot
-        } else {
-            // The dict was changed since we did lookup. Let's try again.
-            return Ok(ControlFlow::Continue(()));
-        };
-        match slot {
-            Some(entry) if entry.index == index_index => {
-                if !pred(&entry.value)? {
-                    return Ok(ControlFlow::Break(None));
-                }
-            }
-            // The dict was changed since we did lookup. Let's try again.
-            _ => return Ok(ControlFlow::Continue(())),
-        }
-        self.invalidate_keys_version();
-        *unsafe {
-            // index_index is result of lookup
-            inner.indices.get_unchecked_mut(index_index)
-        } = IndexEntry::DUMMY;
-        inner.used -= 1;
-        let removed = slot.take();
-        Ok(ControlFlow::Break(removed))
-    }
-
     /// Retrieve and delete a key. Same hash contract as [`Self::insert`].
     pub(crate) fn pop<K: DictKey + ?Sized>(
         &self,
@@ -1353,14 +1331,7 @@ impl<T: Clone> Dict<T> {
         key: &K,
         hash_value: HashValue,
     ) -> PyResult<Option<T>> {
-        let removed = loop {
-            let lookup = self.lookup(vm, key, hash_value, None)?;
-            match self.pop_inner(lookup) {
-                ControlFlow::Break(entry) => break entry.map(|e| e.value),
-                ControlFlow::Continue(()) => continue,
-            }
-        };
-        Ok(removed)
+        self.remove_if_exists(vm, key, hash_value)
     }
 
     // Locate an entry and mutate it under one guard. The operation must not
@@ -1580,23 +1551,6 @@ impl<T: Clone> Dict<T> {
         })
     }
 
-    /// Remove a verified entry, releasing its key after the table lock is gone.
-    pub(crate) fn pop_reentrant<K: DictKey + ?Sized>(
-        &self,
-        vm: &VirtualMachine,
-        key: &K,
-        hash: HashValue,
-    ) -> PyResult<Option<T>> {
-        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
-            self.invalidate_keys_version();
-            let entry = inner.entries[index].take().unwrap();
-            inner.indices[entry.index] = IndexEntry::DUMMY;
-            inner.used -= 1;
-            entry
-        })?;
-        Ok(removed.map(|entry| entry.value))
-    }
-
     /// Move an existing entry to the end and return its current value without
     /// making the key temporarily absent. Equality runs unlocked.
     pub(crate) fn move_to_end<K: DictKey + ?Sized>(
@@ -1623,8 +1577,8 @@ impl<T: Clone> Dict<T> {
                 inner.entries.push(Some(entry));
                 let holes = inner.entries.len() - inner.used;
                 if holes >= 2 && holes >= inner.used {
-                    // Moves do not increase `filled`, so ordinary insertion's
-                    // resize threshold cannot bound their accumulated holes.
+                    // Moves do not check ordinary insertion's resize threshold,
+                    // so it cannot bound their accumulated holes.
                     let indices_size = inner.indices.len();
                     inner.resize(indices_size);
                 }
@@ -2495,6 +2449,30 @@ mod tests {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn reinserting_deleted_key_compacts_entries() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for count in [1, 5, 32] {
+                let dict = Dict::default();
+                for key in 0..count {
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                }
+                let buckets = dict.read().indices.len();
+                // The last key keeps reusing its own DUMMY index.
+                let key = count - 1;
+                for _ in 0..1024 {
+                    dict.delete(vm, &key, hash_key(vm, &key)).unwrap();
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                    assert_table_invariants(&dict);
+                    let inner = dict.read();
+                    assert!(inner.entries.len() <= inner.indices.len() * 2 / 3);
+                    assert!(inner.indices.len() <= buckets * 2);
+                }
+                assert_eq!(dict.values(), (0..count).collect::<Vec<_>>());
             }
         });
     }

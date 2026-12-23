@@ -1,7 +1,7 @@
 use super::signature::{Param, ParamKind, params_take_no_keywords};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
-    builtins::{PyBaseExceptionRef, PyTupleRef, PyType},
+    builtins::{PyBaseExceptionRef, PyStr, PyTupleRef, PyType},
     common::wtf8::{Wtf8, Wtf8Buf},
     convert::ToPyObject,
     object::{Traverse, TraverseFn},
@@ -11,6 +11,36 @@ use core::ops::{Deref, DerefMut, RangeInclusive};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use std::hash::DefaultHasher;
+
+/// Key of a keyword argument passed under `name` by a vectorcall.
+fn keyword_name(name: &PyObject, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    // `PyStr`, not `PyUtf8Str`: a surrogate key is a valid str and must
+    // survive as WTF-8 rather than fail.
+    match name.downcast_ref::<PyStr>() {
+        Some(name) => Ok(name.as_wtf8().to_owned()),
+        None => Err(invalid_keyword_name(vm)),
+    }
+}
+
+/// Pair the keyword names of a vectorcall with their values.
+fn vectorcall_kwargs(
+    names: &[PyObjectRef],
+    values: impl Iterator<Item = PyObjectRef>,
+    vm: &VirtualMachine,
+) -> PyResult<KwArgs> {
+    // Collecting into a `PyResult` would lose the size of the map.
+    let mut map = KwArgsMap::with_capacity_and_hasher(names.len(), Default::default());
+    for (name, value) in names.iter().zip(values) {
+        map.insert(keyword_name(name, vm)?, value);
+    }
+    Ok(KwArgs::new(map))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_keyword_name(vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_system_error("keyword names must be strings")
+}
 
 pub trait IntoFuncArgs: Sized {
     fn into_args(self, vm: &VirtualMachine) -> FuncArgs;
@@ -155,67 +185,50 @@ impl FuncArgs {
     /// `args[..nargs]` are positional, and if `kwnames` is provided,
     /// the last `kwnames.len()` entries in `args[nargs..]` are keyword values.
     /// Convert borrowed vectorcall args to FuncArgs (clones all values).
-    #[must_use]
     pub fn from_vectorcall(
         args: &[PyObjectRef],
         nargs: usize,
         kwnames: Option<&[PyObjectRef]>,
-    ) -> Self {
+        vm: &VirtualMachine,
+    ) -> PyResult<Self> {
         debug_assert!(nargs <= args.len());
         debug_assert!(kwnames.is_none_or(|kw| nargs + kw.len() <= args.len()));
 
         let pos_args = args[..nargs].to_vec();
 
-        let kwargs = kwnames.map_or_else(KwArgs::default, |names| {
-            names
-                .iter()
-                .zip(&args[nargs..nargs + names.len()])
-                .map(|(name, val)| {
-                    // `PyStr`, not `PyUtf8Str`: a surrogate key is a valid str and
-                    // must survive as WTF-8 rather than panic.
-                    let key = name
-                        .downcast_ref::<crate::builtins::PyStr>()
-                        .expect("kwnames must be strings")
-                        .as_wtf8()
-                        .to_owned();
-                    (key, val.clone())
-                })
-                .collect()
-        });
+        let kwargs = match kwnames {
+            Some(names) => {
+                let values = args[nargs..nargs + names.len()].iter().cloned();
+                vectorcall_kwargs(names, values, vm)?
+            }
+            None => KwArgs::default(),
+        };
 
-        Self {
+        Ok(Self {
             args: pos_args,
             kwargs,
-        }
+        })
     }
 
     /// Convert owned vectorcall args to FuncArgs (moves values, no clone).
-    #[must_use]
     pub fn from_vectorcall_owned(
         mut args: Vec<PyObjectRef>,
         nargs: usize,
         kwnames: Option<&[PyObjectRef]>,
-    ) -> Self {
+        vm: &VirtualMachine,
+    ) -> PyResult<Self> {
         debug_assert!(nargs <= args.len());
         debug_assert!(kwnames.is_none_or(|kw| nargs + kw.len() <= args.len()));
-        let kwargs = kwnames.map_or_else(KwArgs::default, |names| {
-            let kw_count = names.len();
-            names
-                .iter()
-                .zip(args.drain(nargs..nargs + kw_count))
-                .map(|(name, val)| {
-                    let key = name
-                        .downcast_ref::<crate::builtins::PyStr>()
-                        .expect("kwnames must be strings")
-                        .as_wtf8()
-                        .to_owned();
-                    (key, val)
-                })
-                .collect()
-        });
+        let kwargs = match kwnames {
+            Some(names) => {
+                let values = args.drain(nargs..nargs + names.len());
+                vectorcall_kwargs(names, values, vm)?
+            }
+            None => KwArgs::default(),
+        };
 
         args.truncate(nargs);
-        Self { args, kwargs }
+        Ok(Self { args, kwargs })
     }
 
     #[must_use]

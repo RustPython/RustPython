@@ -758,9 +758,9 @@ pub mod module {
         #[cfg(feature = "threading")]
         _stopped.retain_thread_slots(&vm.state);
 
-        // The collector stops every interpreter, so interpreters other than the
-        // forking one must be repaired too; otherwise the child's first
-        // collection waits for threads that did not survive the fork.
+        // Interpreters other than the forking one must be repaired too;
+        // otherwise the child waits for threads that did not survive the fork
+        // the first time it stops one of them.
         #[cfg(all(unix, feature = "threading"))]
         reinit_other_interpreters_after_fork(vm, _stopped);
 
@@ -817,8 +817,9 @@ pub mod module {
         // BufferedReader/Writer/TextIOWrapper use PyThreadMutex which can be
         // held by dead parent threads, causing deadlocks on any IO in the child.
         // Lookup can call Python (for example sys.__getattr__), so core repair
-        // and transaction release must precede it. Such hooks must still avoid
-        // using inherited IO locks before this existing repair completes.
+        // and releasing the stop-the-world permit must precede it. Such hooks
+        // must still avoid using inherited IO locks before this existing repair
+        // completes.
         #[cfg(feature = "threading")]
         unsafe {
             crate::stdlib::_io::reinit_std_streams_after_fork(vm)
@@ -861,9 +862,9 @@ pub mod module {
             // Codec registry RwLock
             vm.state.codec_registry.reinit_after_fork();
 
-            // GC state (multiple Mutex + RwLock), shared lists and this
-            // interpreter's own policy state.
-            crate::gc_state::gc_state().reinit_after_fork();
+            // GC state (multiple Mutex + RwLock): the lists no interpreter
+            // holds, and this interpreter's own.
+            crate::gc_state::reinit_lists_after_fork();
             vm.state.gc.reinit_after_fork();
 
             // Import lock (RawReentrantMutex<RawMutex, RawThreadId>)
@@ -876,8 +877,8 @@ pub mod module {
     /// Only the forking thread survives, so each other interpreter is left with
     /// slots for threads that no longer exist (still ATTACHED if they were
     /// running bytecode) and possibly locks or stop-the-world flags held by
-    /// them. Since a collection stops all interpreters, that state would hang
-    /// the child's first collection.
+    /// them. That state would hang the child's first collection in such an
+    /// interpreter, and its first fork.
     ///
     /// # Safety
     /// Must only be called after `fork()` in the child, when no other threads exist.

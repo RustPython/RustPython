@@ -213,11 +213,15 @@ impl core::ops::Deref for GilStateVm {
 #[cfg(feature = "threading")]
 impl Drop for GilStateVm {
     fn drop(&mut self) {
-        if let Some(_owner) = self.0.get_mut().take() {
+        if let Some(owner) = self.0.get_mut().take() {
             // Matched release takes the owner before this TLS destructor runs.
             // This is only defensive cleanup for an unmatched attachment:
             // arbitrary callback TLS may already have been destroyed.
             PYTHON_CALLBACKS_DISABLED.with(|disabled| disabled.set(true));
+            // As in `release_current_thread`.
+            let _state = owner.vm.state.clone();
+            drop(owner);
+            let _ = VM_STACK.try_with(|vms| vms.borrow_mut().clear());
         }
     }
 }
@@ -506,6 +510,10 @@ pub fn release_current_thread(state: CurrentVmAttachState) {
     if let Some(owner) = &gilstate_vm {
         owner.vm.clear_async_exception();
     }
+    // The VM stays on the stack while it drops, and what it frees can allocate.
+    // Those objects are tracked through its state, so the state has to outlive
+    // the stack entry even if this VM is the last to hold it.
+    let _state = gilstate_vm.as_ref().map(|owner| owner.vm.state.clone());
     drop(gilstate_vm);
 
     VM_STACK.with(|vms| {
@@ -647,7 +655,7 @@ enum InterpreterSection {
 /// treats an ATTACHED slot as "running this interpreter's bytecode" and a
 /// DETACHED slot as parkable without cooperation, so running interpreter B's
 /// code while B's slot is DETACHED would let a collector conclude B is stopped
-/// while this thread keeps mutating the (process-global) object graph.
+/// while this thread keeps mutating B's objects.
 ///
 /// Preserve the enclosing attachment state for [`end_interpreter_section`],
 /// including a detached `allow_threads` scope.
@@ -740,7 +748,7 @@ pub fn hang_current_thread(state: &PyGlobalState) -> ! {
 
 /// `_PyThreadState_SetShuttingDown` on every non-current thread.
 ///
-/// Call while the world is stopped. Wake parked threads so they observe
+/// Call while every interpreter is stopped. Wake parked threads so they observe
 /// `SHUTTING_DOWN` and hang on the next attach, instead of resuming Python.
 #[cfg(feature = "threading")]
 pub fn set_other_threads_shutting_down(state: &PyGlobalState) {
@@ -939,6 +947,35 @@ fn wait_detached_from_interpreter(wait: &dyn Fn()) {
         Some(vm) => allow_threads(unsafe { vm.as_ref() }, wait),
         None => wait(),
     }
+}
+
+/// Take locks that are held while an interpreter is stopped. An attached thread
+/// waits for them detached, since the stop in progress may be waiting for it.
+///
+/// Attaching again hangs if this thread's interpreter was finalized meanwhile.
+/// Only a stop of every interpreter marks other threads as shutting down, and
+/// none can start once `acquire` has returned, so the state read then is what
+/// attaching will find. `release` gives the locks back in that case.
+#[cfg(feature = "threading")]
+pub(crate) fn acquire_detached(acquire: impl FnOnce(), release: impl FnOnce()) {
+    let current = VM_STACK
+        .try_with(|vms| vms.borrow().last().copied())
+        .ok()
+        .flatten();
+    let Some(vm) = current.filter(|_| current_slot_is_attached()) else {
+        acquire();
+        return;
+    };
+    // SAFETY: entries on VM_STACK are valid for their enter/set_current_vm scope.
+    allow_threads(unsafe { vm.as_ref() }, || {
+        acquire();
+        let hangs = current_thread_slot().is_some_and(|slot| {
+            slot.state.load(Ordering::Acquire) == ThreadState::ShuttingDown as i32
+        });
+        if hangs {
+            release();
+        }
+    });
 }
 
 /// Teach the lock types how to detach this thread. Idempotent, so every
@@ -1711,6 +1748,7 @@ impl InterpreterThreadRoots {
             trace_func,
             use_tracing: Cell::new(use_tracing),
             what_event: Cell::new(None),
+            what_event_frame: Cell::new(0),
             tracing_depth: Cell::new(0),
             recursion_limit: Cell::new(recursion_limit),
             signal_rx: None,

@@ -82,6 +82,7 @@ jobs:
 
       - name: Check required glibc version
         if: matrix.glibc
+        shell: bash # for pipefail
         run: |
           required=$(objdump -T "target/$TARGET/release/rustpython" | grep -oP 'GLIBC_\K[0-9.]+' | sort -V | tail -n 1)
           echo "Requires glibc $required, the baseline is $BASELINE"

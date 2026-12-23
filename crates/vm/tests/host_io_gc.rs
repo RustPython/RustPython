@@ -1,6 +1,6 @@
-//! GC debug output under native host_io. GC state is process-wide and any
-//! interpreter's finalization collects every tracked cycle, so these tests
-//! live in their own test binary, away from other interpreters.
+//! GC debug output under native host_io. One of these tests replaces the
+//! process's stderr, so they live in their own test binary, away from tests
+//! that write to it.
 #![cfg(all(feature = "host_io", feature = "compiler", not(target_arch = "wasm32")))]
 
 #[cfg(test)]
@@ -19,7 +19,7 @@ mod gc_debug {
         });
     }
 
-    // The two tests share process-wide GC debug flags, so they must not overlap.
+    // One test captures the process's stderr, so the other must not run meanwhile.
     static GC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const GC_DEBUG_SOURCE: &str = r#"

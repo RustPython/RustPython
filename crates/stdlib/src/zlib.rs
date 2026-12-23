@@ -299,7 +299,7 @@ mod zlib {
             let mut inner = zelf.inner.lock();
             let result = inner.decompress.decompress(data, max_length);
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            result.map_err(|err| new_decompress_error(err, vm))
         }
 
         #[pymethod]
@@ -319,7 +319,7 @@ mod zlib {
             let mut inner = zelf.inner.lock();
             let result = inner.decompress.flush(length);
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            result.map_err(|err| new_decompress_error(err, vm))
         }
 
         #[pymethod]
@@ -461,7 +461,19 @@ mod zlib {
             backend::InitError::InvalidOption => {
                 vm.new_value_error("Invalid initialization option")
             }
+            backend::InitError::Memory => vm.no_memory_error(),
             backend::InitError::Zlib(message) => new_zlib_error(message, vm),
+        }
+    }
+
+    fn new_decompress_error(
+        error: backend::DecompressError,
+        vm: &VirtualMachine,
+    ) -> PyBaseExceptionRef {
+        match error {
+            backend::DecompressError::Zlib(message) => new_zlib_error(message, vm),
+            backend::DecompressError::Memory => vm.no_memory_error(),
+            backend::DecompressError::Eof => vm.new_eof_error("End of stream already reached"),
         }
     }
 
@@ -541,10 +553,7 @@ mod zlib {
                 let bytes = vm.ctx.new_bytes(inner.decompress.unused_data().to_vec());
                 let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
             }
-            result.map_err(|err| match err {
-                backend::DecompressError::Zlib(err) => new_zlib_error(err, vm),
-                backend::DecompressError::Eof => vm.new_eof_error("End of stream already reached"),
-            })
+            result.map_err(|err| new_decompress_error(err, vm))
         }
     }
 }
