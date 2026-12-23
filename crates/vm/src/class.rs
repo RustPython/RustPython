@@ -34,10 +34,11 @@ impl NativeOperators {
             class.slots().hash.load().is_some_and(|h| {
                 fn_addr(h) == fn_addr(hash_not_implemented as crate::types::HashFunc)
             });
-        let install_new = if class
-            .slots()
-            .flags
-            .has_feature(PyTypeFlags::DISALLOW_INSTANTIATION)
+        let install_new = if T::INHERITS_NEW
+            || class
+                .slots()
+                .flags
+                .has_feature(PyTypeFlags::DISALLOW_INSTANTIATION)
         {
             false
         } else if let Some(slot_new) = class.slots().new.load() {
@@ -331,6 +332,10 @@ pub const fn attr_doc(table: &[(&str, u32, u32)], name: &str) -> Option<(u32, u3
 
 pub trait PyClassImpl: PyClassDef {
     const TP_FLAGS: PyTypeFlags = PyTypeFlags::empty();
+
+    /// The type inherits `tp_new` from its base, so it has no `__new__` entry
+    /// of its own. Its `new` slot is the base's constructor for this payload.
+    const INHERITS_NEW: bool = false;
 
     /// Signature-bearing class doc. [`ItemDoc::NONE`] when the constructor has no signature.
     const INTERNAL_DOC: ItemDoc = ItemDoc::NONE;

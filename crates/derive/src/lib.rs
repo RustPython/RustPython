@@ -183,6 +183,8 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 ///     - `BASETYPE`: allows the class to be inheritable.
 ///     - `IMMUTABLETYPE`: class attributes are immutable.
 /// - `with`: which trait implementations are to be included in the python class.
+/// - `inherit_new`: the class has no `__new__` of its own, as a CPython type that
+///   leaves `tp_new` to its base. `Constructor` then only allocates this payload.
 /// ```rust, ignore
 /// #[pyclass(module = "my_module", name = "MyClass", base = BaseClass)]
 /// struct MyStruct {

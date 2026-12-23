@@ -352,6 +352,7 @@ pub(crate) mod ordered_dict {
             Initializer,
             Iterable
         ),
+        inherit_new,
         flags(BASETYPE, MAPPING, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<PyOrderedDict> {

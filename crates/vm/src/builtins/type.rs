@@ -4326,20 +4326,31 @@ pub(crate) fn call_slot_new(
     // Check if staticbase's tp_new differs from typ's tp_new. Compare what the
     // slot dispatches to, so that two types reached through the same C
     // trampoline are still told apart by their C functions.
-    if typ.slots.new_identity() != staticbase.slots.new_identity() {
-        return Err(vm.new_type_error(format!(
-            "{}.__new__({}) is not safe, use {}.__new__()",
-            typ.slot_name(),
-            subtype.slot_name(),
-            staticbase.slot_name()
-        )));
-    }
+    let slot_new = if typ.slots.new_identity() == staticbase.slots.new_identity() {
+        typ.slots.new.load()
+    } else {
+        // A native type without a `__new__` of its own inherits its base's
+        // tp_new. The slots differ only because each one allocates the payload
+        // of its own type, so the most derived one is the one to run.
+        let mut owner = staticbase.clone();
+        while !owner.namespace(vm).contains(identifier!(vm, __new__)) {
+            match owner.base.load_owned() {
+                Some(base) => owner = base,
+                None => break,
+            }
+        }
+        if typ.slots.new_identity() != owner.slots.new_identity() {
+            return Err(vm.new_type_error(format!(
+                "{}.__new__({}) is not safe, use {}.__new__()",
+                typ.slot_name(),
+                subtype.slot_name(),
+                staticbase.slot_name()
+            )));
+        }
+        staticbase.slots.new.load()
+    };
 
-    let slot_new = typ
-        .slots
-        .new
-        .load()
-        .expect("Should be able to find a new slot somewhere in the mro");
+    let slot_new = slot_new.expect("Should be able to find a new slot somewhere in the mro");
     slot_new(subtype, args, vm)
 }
 

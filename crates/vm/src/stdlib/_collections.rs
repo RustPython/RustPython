@@ -1315,6 +1315,7 @@ mod _collections {
 
     #[pyclass(
         with(AsMapping, AsNumber, Constructor, Initializer),
+        inherit_new,
         flags(BASETYPE, MAPPING, HAS_DICT)
     )]
     impl Py<PyDefaultDict> {
