@@ -1757,6 +1757,11 @@ pub fn split_localplus<S: Clone>(
     })
 }
 
+/// Decode `linetable` into one location per instruction.
+///
+/// The result always has `num_instructions` entries: a table that is too long
+/// is cut off, and instructions after the end of the table or after a malformed
+/// entry are on `first_line`. Line numbers wrap around on overflow.
 #[must_use]
 pub fn linetable_to_locations(
     linetable: &[u8],
@@ -1830,7 +1835,7 @@ pub fn linetable_to_locations(
                 _ => (0, 0, None, None),
             };
 
-        line += line_delta;
+        line = line.wrapping_add(line_delta);
         let mk = |l: i32| {
             if l > 0 {
                 OneIndexed::new(l as usize).unwrap_or(OneIndexed::MIN)
@@ -1855,7 +1860,7 @@ pub fn linetable_to_locations(
                         character_offset: OneIndexed::from_zero_indexed(col.unwrap_or(0) as usize),
                     },
                     SourceLocation {
-                        line: mk(line + end_line_delta),
+                        line: mk(line.wrapping_add(end_line_delta)),
                         character_offset: OneIndexed::from_zero_indexed(
                             end_col.unwrap_or(0) as usize
                         ),
@@ -1880,18 +1885,18 @@ fn lt_byte(data: &[u8], pos: &mut usize) -> u8 {
     }
 }
 
-/// Linetable uses little-endian varint.
+/// Linetable uses little-endian varint. Bits that do not fit are dropped.
 fn lt_read_varint(data: &[u8], pos: &mut usize) -> u32 {
     let mut result: u32 = 0;
-    let mut shift = 0;
+    let mut shift = 0u32;
     loop {
         if *pos >= data.len() {
             break;
         }
         let b = data[*pos];
         *pos += 1;
-        result |= ((b & 0x3f) as u32) << shift;
-        shift += 6;
+        result |= u32::from(b & 0x3f).checked_shl(shift).unwrap_or(0);
+        shift = (shift + 6).min(u32::BITS);
         if b & 0x40 == 0 {
             break;
         }
@@ -2040,6 +2045,91 @@ mod tests {
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
         assert_eq!(code.constants.len(), 1);
+    }
+
+    fn lines(locations: &[(SourceLocation, SourceLocation)]) -> Vec<(usize, usize)> {
+        locations
+            .iter()
+            .map(|(start, end)| (start.line.get(), end.line.get()))
+            .collect()
+    }
+
+    /// Header of an entry covering `length` code units.
+    fn entry(kind: PyCodeLocationInfoKind, length: u8) -> u8 {
+        0x80 | ((kind as u8) << 3) | (length - 1)
+    }
+
+    #[test]
+    fn linetable_to_locations_fills_a_short_table() {
+        use PyCodeLocationInfoKind::OneLine2;
+        let table = [entry(OneLine2, 2), 3, 5];
+        let locations = linetable_to_locations(&table, 10, 4);
+        assert_eq!(lines(&locations), [(12, 12), (12, 12), (10, 10), (10, 10)]);
+        assert_eq!(locations[0].0.character_offset.to_zero_indexed(), 3);
+        assert_eq!(locations[0].1.character_offset.to_zero_indexed(), 5);
+        assert_eq!(lines(&linetable_to_locations(&[], 10, 2)), [(10, 10); 2]);
+    }
+
+    #[test]
+    fn linetable_to_locations_cuts_off_a_long_table() {
+        use PyCodeLocationInfoKind::OneLine1;
+        let table = [entry(OneLine1, 8), 0, 0, entry(OneLine1, 8), 0, 0];
+        assert_eq!(lines(&linetable_to_locations(&table, 1, 3)), [(2, 2); 3]);
+        assert!(linetable_to_locations(&table, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn linetable_to_locations_has_one_entry_per_instruction() {
+        for num_instructions in [0, 1, 7, 8, 9, 40] {
+            for first in 0..=u8::MAX {
+                for second in 0..=u8::MAX {
+                    let table = [first, second, 0x7f, second, first, 0x7f];
+                    for end in 0..=table.len() {
+                        let locations =
+                            linetable_to_locations(&table[..end], i32::MAX, num_instructions);
+                        assert_eq!(locations.len(), num_instructions);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linetable_to_locations_wraps_line_numbers() {
+        use PyCodeLocationInfoKind::{Long, NoColumns};
+        // i32::MAX and -i32::MAX as signed varints
+        let up = [0x7e, 0x7f, 0x7f, 0x7f, 0x7f, 0x03];
+        let down = [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x03];
+        for delta in [up, down] {
+            for first_line in [i32::MIN, -1, 0, 1, i32::MAX] {
+                let mut table = Vec::new();
+                for _ in 0..3 {
+                    table.push(entry(NoColumns, 1));
+                    table.extend(delta);
+                    table.push(entry(Long, 1));
+                    table.extend(delta);
+                    table.extend(up);
+                    table.extend([0, 0]);
+                }
+                assert_eq!(linetable_to_locations(&table, first_line, 6).len(), 6);
+            }
+        }
+        let mut table = alloc::vec![entry(NoColumns, 1)];
+        table.extend(up);
+        // Past the largest line number there is no valid line.
+        assert_eq!(lines(&linetable_to_locations(&table, 5, 1)), [(1, 1)]);
+    }
+
+    #[test]
+    fn linetable_to_locations_accepts_overlong_varints() {
+        use PyCodeLocationInfoKind::NoColumns;
+        // A line delta of 1 followed by redundant groups, then by excess bits.
+        for (group, last) in [(0x40, 0), (0x40, 0x3f)] {
+            let mut table = alloc::vec![entry(NoColumns, 1), 0x42];
+            table.extend([group; 100]);
+            table.push(last);
+            assert_eq!(lines(&linetable_to_locations(&table, 5, 1)), [(6, 6)]);
+        }
     }
 
     fn unverified_code(

@@ -437,6 +437,15 @@ pub trait MemberLayout {
 #[doc(hidden)]
 pub trait MemberCell: MemberLayout {}
 
+/// Field type whose subfields a `#[pymember(path = ..., transparent)]` names.
+///
+/// # Safety
+/// The implementing type must be `repr(transparent)` over [`Self::Inner`].
+#[doc(hidden)]
+pub unsafe trait MemberWrapper: core::ops::Deref<Target = Self::Inner> {
+    type Inner;
+}
+
 /// `KIND` of the field named by `probe`. `probe` is not called.
 #[doc(hidden)]
 #[must_use]

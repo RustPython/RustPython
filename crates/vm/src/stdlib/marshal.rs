@@ -687,7 +687,6 @@ mod decl {
                         .new_value_error("unmarshalling code objects is disallowed"),
                 ));
             }
-            let code = code.verify()?;
             let mut code = PyCode::from_marshal(code, fields, &self.vm.ctx)?;
             code.apply_debug_ranges(self.vm);
             Ok(code.into_ref(&self.vm.ctx).into())

@@ -72,3 +72,49 @@ assert g() == 1
 loaded = marshal.loads(marshal.dumps(f.__code__))
 h = types.FunctionType(loaded, f.__globals__)
 assert h() == 1
+
+
+# Locations follow a replaced co_code: 64 code units on the first line, then the
+# original instructions with their own lines
+def _pad(func):
+    code = func.__code__
+    return types.FunctionType(
+        code.replace(
+            co_code=_instr("NOP") * 64 + code.co_code,
+            co_linetable=b"\xef\x00" * 8 + code.co_linetable,
+        ),
+        func.__globals__,
+    )
+
+
+def _raises():
+    raise ValueError
+
+
+try:
+    _pad(_raises)()
+except ValueError as exc:
+    tb = exc.__traceback__.tb_next
+    assert tb is not None
+    assert tb.tb_lineno == _raises.__code__.co_firstlineno + 1, tb.tb_lineno
+else:
+    raise AssertionError("expected ValueError")
+
+
+async def _coro():
+    pass
+
+
+def _make_coro():
+    return _coro()
+
+
+_origin_depth = sys.get_coroutine_origin_tracking_depth()
+sys.set_coroutine_origin_tracking_depth(1)
+try:
+    coro = _pad(_make_coro)()
+finally:
+    sys.set_coroutine_origin_tracking_depth(_origin_depth)
+coro.close()
+_line = _make_coro.__code__.co_firstlineno + 1
+assert coro.cr_origin == ((__file__, _line, "_make_coro"),), coro.cr_origin
