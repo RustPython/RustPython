@@ -147,11 +147,14 @@ if sys.platform in ("linux", "darwin"):
     finally:
         locale.setlocale(locale.LC_ALL, old_locale)
 
-if sys.platform != "wasi":
-    # _strptime depends on time.tzname, which is not available on WASI yet.
-    x2 = time.strptime(s, "%Y-%m-%d-%H-%M-%S")
-    assert x2.tm_min == 16
+x2 = time.strptime(s, "%Y-%m-%d-%H-%M-%S")
+assert x2.tm_min == 16
 
+if sys.platform == "wasi":
+    assert (time.timezone, time.altzone, time.daylight) == (0, 0, 0)
+    assert time.tzname == ("UTC", "UTC")
+
+if sys.platform != "wasi":
     # TODO: WASI currently does not raise OverflowError for some out-of-range
     # struct_time values in asctime() and strftime().
     # Re-enable this regression on WASI once the non-Unix time conversion path is fixed.
