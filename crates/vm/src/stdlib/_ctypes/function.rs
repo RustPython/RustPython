@@ -2161,9 +2161,15 @@ fn ffi_to_python(
     let Some(info) = ty.stg_info_opt() else {
         return cannot_build_parameter(cnv, vm);
     };
-    let size = info.size;
     let paramfunc = info.paramfunc;
     let scalar_code = info.scalar_code;
+    let size = if scalar_code == Some('g') {
+        // `ffi_type_from_code` passes a long double as a double, so the slot is
+        // no larger than that.
+        core::mem::size_of::<f64>()
+    } else {
+        info.size
+    };
     drop(info);
 
     // SAFETY: libffi passes one valid argument slot per declared argument type.

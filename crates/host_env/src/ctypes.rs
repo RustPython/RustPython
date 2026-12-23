@@ -1471,7 +1471,14 @@ pub fn ffi_value_from_type_code(type_code: &str, buffer: &[u8]) -> FfiValue {
         ),
         "z" | "Z" | "P" | "X" | "O" => FfiValue::Pointer(read_pointer_from_buffer(buffer)),
         "?" => FfiValue::U8(u8::from(buffer.first().is_some_and(|&b| b != 0))),
-        "u" => FfiValue::U32(buffer.first_chunk().copied().map_or(0, u32::from_ne_bytes)),
+        "u" => {
+            let value = wchar_from_bytes(buffer).unwrap_or(0);
+            if WCHAR_SIZE == 2 {
+                FfiValue::U16(value as u16)
+            } else {
+                FfiValue::U32(value)
+            }
+        }
         _ => FfiValue::Pointer(0),
     }
 }
@@ -2006,8 +2013,8 @@ pub enum CTypeLayout {
         size: usize,
         align: usize,
     },
-    /// Union. libffi has no union kind, so it is lowered to a struct holding
-    /// every member, with the size and alignment of the union.
+    /// Union. libffi has no union kind, so it is lowered to a struct with the
+    /// size and alignment of the union. See [`Self::to_ffi_type`].
     Union {
         fields: Vec<Self>,
         size: usize,
@@ -2048,6 +2055,84 @@ impl CTypeLayout {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn align(&self) -> usize {
+        match self {
+            Self::Simple(code) => {
+                let mut buf = [0u8; 4];
+                simple_type_align(code.encode_utf8(&mut buf)).unwrap_or(1)
+            }
+            Self::Pointer => core::mem::align_of::<usize>(),
+            Self::Struct { align, .. } | Self::Union { align, .. } => *align,
+            Self::Array { element, .. } => element.align(),
+            Self::Opaque { .. } => 1,
+        }
+    }
+
+    /// Union type for the System V x86_64 ABI, which passes each eightbyte in an
+    /// integer register if any member has an integer there. libffi reads the
+    /// members of a struct one after another, so it would only see the first.
+    ///
+    /// `None` if the members can be listed as they are: all of them are floats,
+    /// or the union is passed in memory.
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn merged_union_type(&self) -> Option<Type> {
+        /// Set the flag of each byte that holds something other than a float.
+        /// Returns whether the layout is supported.
+        fn mark(layout: &CTypeLayout, offset: usize, integer: &mut [bool]) -> bool {
+            match layout {
+                CTypeLayout::Simple('f' | 'd') => true,
+                CTypeLayout::Simple('g') => false,
+                CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. } => {
+                    integer
+                        .iter_mut()
+                        .skip(offset)
+                        .take(layout.size())
+                        .for_each(|byte| *byte = true);
+                    true
+                }
+                CTypeLayout::Struct { fields, .. } => {
+                    let mut end = offset;
+                    fields.iter().all(|field| {
+                        let start = end.next_multiple_of(field.align().max(1));
+                        end = start + field.size();
+                        mark(field, start, integer)
+                    })
+                }
+                CTypeLayout::Union { fields, .. } => {
+                    fields.iter().all(|field| mark(field, offset, integer))
+                }
+                CTypeLayout::Array {
+                    element, length, ..
+                } => {
+                    let count = (*length).min(integer.len());
+                    (0..count).all(|i| mark(element, offset + i * element.size(), integer))
+                }
+            }
+        }
+
+        let size = self.size();
+        if size > MAX_STRUCT_SIZE {
+            return None;
+        }
+        let mut integer = [false; MAX_STRUCT_SIZE];
+        let integer = &mut integer[..size];
+        if !mark(self, 0, integer) || !integer.contains(&true) {
+            return None;
+        }
+        // The union can start in the middle of an eightbyte of an outer struct,
+        // so describe it in units of four bytes.
+        let mut elements = Vec::with_capacity(size);
+        for unit in integer.chunks(4) {
+            if unit.len() < 4 || unit.contains(&true) {
+                elements.extend(core::iter::repeat_n(Type::u8(), unit.len()));
+            } else {
+                elements.push(Type::f32());
+            }
+        }
+        Some(ffi_aggregate_type(elements, size, self.align()))
+    }
+
     /// Lower to a libffi type. `Err` if a simple code is unrecognized.
     pub fn to_ffi_type(&self) -> Result<Type, CallError> {
         match self {
@@ -2067,6 +2152,12 @@ impl CTypeLayout {
                 size,
                 align,
             } => {
+                #[cfg(all(target_arch = "x86_64", not(windows)))]
+                if matches!(self, Self::Union { .. })
+                    && let Some(merged) = self.merged_union_type()
+                {
+                    return Ok(merged);
+                }
                 let mut ffi_fields = Vec::with_capacity(fields.len());
                 for field in fields {
                     ffi_fields.push(match field {
@@ -3800,6 +3891,134 @@ mod tests {
             };
             assert_eq!(layout.size(), 8);
             assert!(layout.to_ffi_type().is_ok());
+        }
+
+        #[test]
+        fn wide_char_argument_uses_the_native_width() {
+            extern "C" fn next(value: WChar) -> c_int {
+                c_int::try_from(value).unwrap() + 1
+            }
+            let mut buffer = [0u8; WCHAR_SIZE];
+            wchar_to_bytes(u32::from('x'), &mut buffer);
+            let result = call(
+                next as *const () as usize,
+                &[CallArg::Typed {
+                    code: "u",
+                    buffer: &buffer,
+                }],
+                CallRet::Code("i"),
+                CallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(scalar_bytes(&result)[..4], ('y' as c_int).to_ne_bytes());
+        }
+
+        #[test]
+        fn unions_use_the_register_class_of_every_member() {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            union U<A: Copy, B: Copy> {
+                a: A,
+                b: B,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct S<A, B>(A, B);
+
+            extern "C" fn echo<T>(value: T, tail: i64, out: &mut i64) -> T {
+                *out = tail;
+                value
+            }
+
+            // `T` has no padding, so all of its bytes are compared.
+            fn check<T>(layout: CTypeLayout) {
+                assert_eq!(layout.size(), core::mem::size_of::<T>());
+                let mut buffer = [0u8; 16];
+                for (byte, value) in buffer.iter_mut().zip(1..) {
+                    *byte = value;
+                }
+                let buffer = &buffer[..layout.size()];
+                let mut tail = 0i64;
+                let result = call(
+                    echo::<T> as *const () as usize,
+                    &[
+                        CallArg::Aggregate {
+                            layout: &layout,
+                            buffer,
+                        },
+                        CallArg::Typed {
+                            code: "q",
+                            buffer: &42i64.to_ne_bytes(),
+                        },
+                        CallArg::Pointer(&raw mut tail as usize),
+                    ],
+                    CallRet::Aggregate(&layout),
+                    CallOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    (aggregate_bytes(&result), tail),
+                    (buffer, 42),
+                    "{}",
+                    core::any::type_name::<T>()
+                );
+            }
+
+            fn array(element: CTypeLayout, length: usize) -> CTypeLayout {
+                let size = element.size() * length;
+                CTypeLayout::Array {
+                    element: Box::new(element),
+                    length,
+                    size,
+                }
+            }
+            fn union(fields: Vec<CTypeLayout>, size: usize, align: usize) -> CTypeLayout {
+                CTypeLayout::Union {
+                    fields,
+                    size,
+                    align,
+                }
+            }
+            fn structure(fields: Vec<CTypeLayout>, size: usize, align: usize) -> CTypeLayout {
+                CTypeLayout::Struct {
+                    fields,
+                    size,
+                    align,
+                }
+            }
+            let simple = CTypeLayout::Simple;
+
+            check::<U<f64, i64>>(union(vec![simple('d'), simple('q')], 8, 8));
+            check::<U<i64, f64>>(union(vec![simple('q'), simple('d')], 8, 8));
+            check::<U<f32, i32>>(union(vec![simple('f'), simple('i')], 4, 4));
+            check::<U<f64, [f32; 2]>>(union(vec![simple('d'), array(simple('f'), 2)], 8, 8));
+            check::<U<[u8; 5], i8>>(union(vec![array(simple('B'), 5), simple('b')], 5, 1));
+            check::<U<[f32; 3], [i32; 3]>>(union(
+                vec![array(simple('f'), 3), array(simple('i'), 3)],
+                12,
+                4,
+            ));
+            // Only one of the two registers holds a value that can be an integer.
+            check::<U<[f64; 2], i64>>(union(vec![array(simple('d'), 2), simple('q')], 16, 8));
+            check::<U<S<f32, i32>, f64>>(union(
+                vec![structure(vec![simple('f'), simple('i')], 8, 4), simple('d')],
+                8,
+                8,
+            ));
+            check::<S<f64, U<f64, i64>>>(structure(
+                vec![simple('d'), union(vec![simple('d'), simple('q')], 8, 8)],
+                16,
+                8,
+            ));
+            // The union starts in the middle of a register.
+            check::<S<i32, U<[f32; 2], i32>>>(structure(
+                vec![
+                    simple('i'),
+                    union(vec![array(simple('f'), 2), simple('i')], 8, 4),
+                ],
+                12,
+                4,
+            ));
         }
 
         #[test]
