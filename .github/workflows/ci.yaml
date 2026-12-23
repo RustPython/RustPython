@@ -1142,6 +1142,7 @@ jobs:
         test_int
         test_dict
         test_exceptions
+        test_exception_hierarchy
         test_copy
         test_structseq
         test_isinstance
