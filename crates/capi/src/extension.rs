@@ -5,20 +5,18 @@ use crate::slots::{PySlot, PySlotKind, PySlotModule};
 use crate::util::CStrExt;
 use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicBool, Ordering};
-use rustpython_vm::builtins::{PyCapsule, PyWeak};
-use rustpython_vm::{AsObject, PyObject, PyPayload, PyRef, PyResult, VirtualMachine};
+use rustpython_vm::builtins::{PyCapsule, PyModule};
+use rustpython_vm::{AsObject, PyObject, PyPayload, PyResult, VirtualMachine};
 
 type ExecSlot = unsafe extern "C" fn(*mut PyObject) -> c_int;
 
-/// Key under which the exec slots of a created module wait in its dict until
-/// `_imp.exec_dynamic` runs them, once importlib has set the module attributes and added the
-/// module to `sys.modules` (PEP 489). Living in the module dict, they go away with the module.
-const PENDING_EXEC_KEY: &str = "__rustpython_pending_exec__";
 const PENDING_EXEC_NAME: &CStr = c"rustpython.pending_exec";
 
-/// The exec slots of a created module, owned by the capsule stored under [`PENDING_EXEC_KEY`].
+/// The exec slots of a created module, waiting for `_imp.exec_dynamic` to run them once
+/// importlib has set the module attributes and added the module to `sys.modules` (PEP 489).
+///
+/// A capsule in the native state of the module owns them, out of reach of Python code.
 struct PendingExec {
-    module: PyRef<PyWeak>,
     execs: Vec<ExecSlot>,
     done: AtomicBool,
 }
@@ -79,7 +77,8 @@ fn load_extension_module(vm: &VirtualMachine, name: &str, export_fn: usize) -> P
                 // Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED is NULL.
                 multiple_interpreters_supported = !value.is_null();
             }
-            // The name comes from the import spec. The remaining slots are ignored for now.
+            // The name comes from the import spec. `Py_mod_gil`, type slots and unknown
+            // optional slots are ignored; `as_kind` rejects unsupported required slots.
             _ => {}
         }
     }
@@ -122,51 +121,40 @@ fn load_extension_module(vm: &VirtualMachine, name: &str, export_fn: usize) -> P
 
     if !execs.is_empty() {
         let state = Box::new(PendingExec {
-            module: module.as_object().downgrade(None, vm)?,
             execs,
             done: AtomicBool::new(false),
         });
-        // Capsules cannot be created from Python, and their contents cannot be changed from
-        // Python, so the state stays private to this module.
         let capsule = PyCapsule::new(
             Box::into_raw(state).cast(),
             Some(PENDING_EXEC_NAME),
             Some(drop_pending_exec),
         );
-        module
-            .dict()
-            .set_item(PENDING_EXEC_KEY, capsule.into_ref(&vm.ctx).into(), vm)?;
+        module.set_native_state(capsule.into_ref(&vm.ctx).into());
     }
     Ok(module.into())
 }
 
 /// Run the exec slots recorded by [`load_extension_module`], once.
 fn exec_extension_module(vm: &VirtualMachine, module: &PyObject) -> PyResult<()> {
-    let Some(module) = module.downcast_ref::<rustpython_vm::builtins::PyModule>() else {
+    let Some(module) = module.downcast_ref::<PyModule>() else {
         return Ok(());
     };
-    let dict = module.dict();
-    let Ok(pending) = dict.get_item(PENDING_EXEC_KEY, vm) else {
+    let Some(native_state) = module.native_state() else {
         return Ok(());
     };
-    dict.del_item(PENDING_EXEC_KEY, vm)?;
-    let module_ptr = module.as_object().as_raw().cast_mut();
-    let corrupted = || vm.new_system_error("corrupted pending exec slots of an extension module");
-    let capsule = pending
+    let Some(capsule) = native_state
         .downcast_ref::<PyCapsule>()
         .filter(|capsule| capsule.name() == Some(PENDING_EXEC_NAME))
-        .ok_or_else(corrupted)?;
+    else {
+        return Ok(());
+    };
     // Safety: a capsule with this name is only created by `load_extension_module`, which
     // stores a leaked `Box<PendingExec>` that lives until `drop_pending_exec`.
     let state = unsafe { &*capsule.pointer().cast::<PendingExec>() };
-    // The capsule may have been moved to another module, or kept and put back after it ran.
-    let bound = state
-        .module
-        .upgrade()
-        .is_some_and(|bound| bound.is(module.as_object()));
-    if !bound || state.done.swap(true, Ordering::AcqRel) {
-        return Err(corrupted());
+    if state.done.swap(true, Ordering::AcqRel) {
+        return Ok(());
     }
+    let module_ptr = module.as_object().as_raw().cast_mut();
     for &exec in &state.execs {
         if unsafe { exec(module_ptr) } != 0 {
             return Err(vm.take_raised_exception().unwrap_or_else(|| {
@@ -175,4 +163,126 @@ fn exec_extension_module(vm: &VirtualMachine, module: &PyObject) -> PyResult<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modsupport::PyABIInfo;
+    use crate::slots::PySlotValue;
+    use core::sync::atomic::AtomicUsize;
+    use pyo3::Python;
+    use rustpython_vm::vm::thread::with_current_vm;
+
+    const PY_MOD_EXEC: u16 = 85;
+    const PY_MOD_DOC: u16 = 101;
+    const PY_MOD_ABI: u16 = 109;
+
+    fn abi_slot() -> PySlot {
+        let info = Box::leak(Box::new(PyABIInfo {
+            abiinfo_major_version: 1,
+            abiinfo_minor_version: 0,
+            // PyABIInfo_STABLE | PyABIInfo_FREETHREADED
+            flags: 0x0001 | 0x0004,
+            build_version: 0,
+            abi_version: 0,
+        }));
+        PySlot::new(PY_MOD_ABI, core::ptr::from_mut(info))
+    }
+
+    fn exec_slot(exec: ExecSlot) -> PySlot {
+        PySlot::new(PY_MOD_EXEC, PySlotValue::from(exec as *mut ()))
+    }
+
+    fn slot_array<const N: usize>(slots: [PySlot; N]) -> *const PySlot {
+        Box::leak(Box::new(slots)).as_ptr()
+    }
+
+    fn load(vm: &VirtualMachine, export: unsafe extern "C" fn() -> *const PySlot) -> PyResult {
+        load_extension_module(vm, "slots", export as usize)
+    }
+
+    #[test]
+    fn exec_slots_run_once_and_in_order() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        // Each call appends its digit, so that the value records the order.
+        unsafe extern "C" fn first(_: *mut PyObject) -> c_int {
+            CALLS.store(CALLS.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn second(_: *mut PyObject) -> c_int {
+            CALLS.store(CALLS.load(Ordering::SeqCst) * 10 + 2, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn export() -> *const PySlot {
+            slot_array([
+                abi_slot(),
+                PySlot::new(PY_MOD_DOC, c"doc".as_ptr().cast_mut()),
+                exec_slot(first),
+                exec_slot(second),
+                PySlot::SLOT_END,
+            ])
+        }
+
+        Python::attach(|_py| {
+            with_current_vm(|vm| {
+                let module = load(vm, export).unwrap();
+                let doc = module.get_attr("__doc__", vm).unwrap();
+                assert_eq!(doc.str(vm).unwrap().to_string_lossy(), "doc");
+                assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+                exec_extension_module(vm, &module).unwrap();
+                assert_eq!(CALLS.load(Ordering::SeqCst), 12);
+                exec_extension_module(vm, &module).unwrap();
+                assert_eq!(CALLS.load(Ordering::SeqCst), 12);
+            });
+        });
+    }
+
+    #[test]
+    fn failing_exec_slot_stops_execution() {
+        static FAILURES: AtomicUsize = AtomicUsize::new(0);
+        static LATER: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn fail(_: *mut PyObject) -> c_int {
+            FAILURES.fetch_add(1, Ordering::SeqCst);
+            -1
+        }
+        unsafe extern "C" fn later(_: *mut PyObject) -> c_int {
+            LATER.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn export() -> *const PySlot {
+            slot_array([
+                abi_slot(),
+                exec_slot(fail),
+                exec_slot(later),
+                PySlot::SLOT_END,
+            ])
+        }
+
+        Python::attach(|_py| {
+            with_current_vm(|vm| {
+                let module = load(vm, export).unwrap();
+                let error = exec_extension_module(vm, &module).unwrap_err();
+                assert!(error.fast_isinstance(vm.ctx.exceptions.system_error));
+                exec_extension_module(vm, &module).unwrap();
+                assert_eq!(FAILURES.load(Ordering::SeqCst), 1);
+                assert_eq!(LATER.load(Ordering::SeqCst), 0);
+            });
+        });
+    }
+
+    #[test]
+    fn abi_slot_is_mandatory() {
+        unsafe extern "C" fn export() -> *const PySlot {
+            slot_array([PySlot::SLOT_END])
+        }
+
+        Python::attach(|_py| {
+            with_current_vm(|vm| {
+                let error = load(vm, export).unwrap_err();
+                assert!(error.fast_isinstance(vm.ctx.exceptions.import_error));
+            });
+        });
+    }
 }
