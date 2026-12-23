@@ -246,6 +246,7 @@ pub(super) mod _os {
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
         protocol::PyIterReturn,
         recursion::ReprGuard,
+        stdlib::_io::Fildes,
         types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
@@ -418,14 +419,18 @@ pub(super) mod _os {
     }
 
     #[derive(FromArgs)]
-    struct FsyncArgs<'a> {
+    struct FsyncArgs {
         #[pyarg(any)]
-        fd: crt_fd::Borrowed<'a>,
+        fd: Fildes,
     }
 
     #[pyfunction]
-    fn fsync(fd: FsyncArgs<'_>) -> io::Result<()> {
-        crt_fd::fsync(fd.fd)
+    fn fsync(args: FsyncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let Fildes(fd) = args.fd;
+        // SAFETY: the caller of os.fsync() vouches for the descriptor.
+        unsafe { crt_fd::Borrowed::try_borrow_raw(fd) }
+            .and_then(crt_fd::fsync)
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]

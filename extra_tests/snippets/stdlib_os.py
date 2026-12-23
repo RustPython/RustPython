@@ -514,6 +514,14 @@ with TestWithTempDir() as tmpdir:
     os.fsync(fd)
     os.close(fd)
 
+    # an object with fileno() stands for its descriptor
+    with open(fname, "rb+") as f:
+        os.fsync(f)
+    with assert_raises(TypeError):
+        os.fsync("1")
+    with assert_raises(ValueError):
+        os.fsync(-1)
+
     # retrieve update file stats
     stat_res = os.stat(fname)
     print(stat_res.st_atime)
