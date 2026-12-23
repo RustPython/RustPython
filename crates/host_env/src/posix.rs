@@ -2291,38 +2291,41 @@ fn close_dir_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
 #[cfg(target_os = "redox")]
 fn close_filetable_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
     use nix::fcntl;
-    use std::os::fd::AsRawFd;
 
     let filetable = fcntl::open(
         c"/scheme/thisproc/current/filetable",
         fcntl::OFlag::O_RDONLY,
         nix::sys::stat::Mode::empty(),
     )?;
-    let read_one = || -> nix::Result<_> {
-        let mut byte = 0;
-        let n = nix::unistd::read(&filetable, std::slice::from_mut(&mut byte))?;
-        Ok((n > 0).then_some(byte))
-    };
-    while let Some(c) = read_one()? {
-        let mut parser = IntParser::default();
-        if parser.feed(c).is_err() {
-            continue;
-        }
-        let done = loop {
-            let Some(c) = read_one()? else { break true };
-            if parser.feed(c).is_err() {
-                break false;
-            }
-        };
+    let filetable_fd = filetable.as_fd().as_raw_fd();
+    let mut buf = [0u8; 8192];
+    let mut parser = IntParser::default();
+    let mut has_digits = false;
 
-        let fd = parser.num;
-        if fd != filetable.as_raw_fd() && should_keep(above, keep, fd) {
-            let _ = nix::unistd::close(fd);
-        }
-        if done {
+    loop {
+        let nread = nix::unistd::read(filetable.as_fd(), &mut buf)?;
+        if nread == 0 {
             break;
         }
+
+        for &byte in &buf[..nread] {
+            if parser.feed(byte).is_ok() {
+                has_digits = true;
+                continue;
+            }
+
+            if has_digits {
+                let fd = parser.num;
+                if fd != filetable_fd && should_keep(above, keep, fd) {
+                    let _ = nix::unistd::close(fd);
+                }
+
+                parser = IntParser::default();
+                has_digits = false;
+            }
+        }
     }
+
     Ok(())
 }
 
