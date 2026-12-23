@@ -5098,7 +5098,7 @@ mod _ssl {
                 let reason = sys::ERR_GET_REASON(e.code());
                 let exc =
                     vm.new_os_subtype_error(cls, Some(operation_errno.unwrap_or(reason)), msg);
-                let exc_obj: PyObjectRef = exc.upcast::<PyBaseException>().into();
+                let exc_obj: PyObjectRef = exc.upcast::<PyRef<PyBaseException>>().into();
 
                 // Set reason attribute (always set, even if just the error string)
                 let reason_value = vm.ctx.new_str(errstr);
@@ -5121,9 +5121,9 @@ mod _ssl {
                 }
 
                 // Convert back to PyBaseExceptionRef
-                exc_obj.downcast().expect(
+                PyBaseExceptionRef::new(exc_obj.downcast().expect(
                     "exc_obj is created as PyBaseExceptionRef and must downcast successfully",
-                )
+                ))
             }
             None => {
                 let cls = PySSLError::class(&vm.ctx).to_owned();

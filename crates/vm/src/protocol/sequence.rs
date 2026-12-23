@@ -4,7 +4,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use itertools::Itertools;
 
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+    PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     builtins::{PyList, PyListRef, PySlice, PyTuple, PyTupleRef},
     convert::ToPyObject,
     function::PyArithmeticValue,
@@ -133,7 +133,8 @@ impl PyObject {
         if seq.check() {
             Ok(seq)
         } else {
-            Err(vm.new_type_error(format!("{} is not a sequence", self.class().slot_name())))
+            let cls = self.class().to_owned();
+            Err(vm.new_type_error(move || format!("{} is not a sequence", cls.slot_name())))
         }
     }
 }
@@ -507,6 +508,7 @@ impl PySequence<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AsObject;
     use crate::{Interpreter, builtins::PyRange};
     use core::cell::Cell;
 

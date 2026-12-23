@@ -3949,12 +3949,35 @@ impl VirtualMachine {
         {
             module.getattr_inner(attr_name, true, self).map(Some)
         } else {
-            obj.get_attr_inner(attr_name, self).map(Some)
+            getattro(obj, attr_name, self).map(Some)
         };
         match result {
             Ok(attr) => Ok(attr),
             Err(e) if e.fast_isinstance(self.ctx.exceptions.attribute_error) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Fills in the `name` and `obj` of an `AttributeError`, when it is built.
+    pub(crate) fn with_attribute_error_context(
+        &self,
+        exc: PyBaseExceptionRef,
+        obj: &PyObject,
+        name: &Py<PyStr>,
+    ) -> PyBaseExceptionRef {
+        let attribute_error = self.ctx.exceptions.attribute_error;
+        if !exc.class().is(attribute_error) {
+            return exc;
+        }
+        let (obj, name) = (obj.to_owned(), name.to_owned());
+        if exc.is_unbuilt() {
+            PyBaseExceptionRef::lazy(attribute_error, move |vm| {
+                vm.set_attribute_error_context(&exc, obj, name);
+                exc.into_exact()
+            })
+        } else {
+            self.set_attribute_error_context(&exc, obj, name);
+            exc
         }
     }
 

@@ -1,7 +1,7 @@
 use super::VirtualMachine;
 use crate::{
     AsObject, PyAtomicRef, PyObject, PyObjectRef, PyResult,
-    builtins::{PyBaseException, PyType},
+    builtins::{PyBaseException, PyBaseExceptionRef, PyType},
     common::wtf8::Wtf8Buf,
 };
 use core::cell::Cell;
@@ -118,7 +118,7 @@ impl VirtualMachine {
             })
         });
         let exception = match result {
-            Ok(exception) => exception,
+            Ok(exception) => PyBaseExceptionRef::new(exception),
             Err(error) => {
                 // CPython represents the NULL value passed by SetNone as
                 // '<NULL>'; failure in repr's signal check uses '<unknown>'.

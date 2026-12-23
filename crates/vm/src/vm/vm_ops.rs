@@ -638,7 +638,6 @@ impl VirtualMachine {
 
 #[cfg(test)]
 mod tests {
-    use crate::AsObject;
 
     #[test]
     fn overflowing_sequence_repetition_raises_memory_error() {

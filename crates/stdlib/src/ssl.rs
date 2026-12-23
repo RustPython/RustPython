@@ -4237,9 +4237,10 @@ mod _ssl {
                     let args = vm.ctx.new_tuple(vec![vm.ctx.new_str(msg).into()]);
                     let exc = ssl_error_class.call((args,), vm)?;
 
-                    return Err(exc
-                        .downcast()
-                        .map_err(|_| vm.new_type_error("Failed to create SSLError"))?);
+                    return Err(PyBaseExceptionRef::new(
+                        exc.downcast()
+                            .map_err(|_| vm.new_type_error("Failed to create SSLError"))?,
+                    ));
                 }
             } else {
                 return Err(vm.new_value_error("No SSL connection established"));

@@ -121,7 +121,8 @@ impl VirtualMachine {
     pub fn print_exception(&self, exc: &Py<PyBaseException>) {
         let vm = self;
         if let Ok(excepthook) = vm.sys_module.get_attr("excepthook", vm) {
-            let (exc_type, exc_val, exc_tb) = vm.split_exception(exc.to_owned());
+            let (exc_type, exc_val, exc_tb) =
+                vm.split_exception(PyBaseExceptionRef::new(exc.to_owned()));
             if let Err(eh_exc) = excepthook.call((exc_type, exc_val, exc_tb), vm) {
                 writeln!(sys::PyStderr(vm), "Error in sys.excepthook:");
                 vm.display_exception(&eh_exc);
@@ -141,7 +142,8 @@ impl VirtualMachine {
     /// is enabled.
     pub fn print_uncaught_exception(&self, exc: &Py<PyBaseException>) {
         self.handle_system_exit(exc);
-        let (exc_type, exc_val, exc_tb) = self.split_exception(exc.to_owned());
+        let (exc_type, exc_val, exc_tb) =
+            self.split_exception(PyBaseExceptionRef::new(exc.to_owned()));
         for (name, value) in [
             ("last_exc", &exc_val),
             ("last_type", &exc_type),
@@ -518,13 +520,15 @@ impl VirtualMachine {
     ) -> PyResult<PyBaseExceptionRef> {
         // TODO: fast-path built-in exceptions by directly instantiating them? Is that really worth it?
         let res = PyType::call(cls, args.into_args(self), self)?;
-        res.downcast::<PyBaseException>().map_err(|obj| {
-            self.new_type_error(format!(
-                "calling {} should have returned an instance of BaseException, not {}",
-                cls,
-                obj.class()
-            ))
-        })
+        res.downcast::<PyBaseException>()
+            .map(PyBaseExceptionRef::new)
+            .map_err(|obj| {
+                self.new_type_error(format!(
+                    "calling {} should have returned an instance of BaseException, not {}",
+                    cls,
+                    obj.class()
+                ))
+            })
     }
 }
 
@@ -619,7 +623,10 @@ impl TryFromObject for ExceptionCtor {
                     Err(cls.into())
                 }
             })
-            .or_else(|obj| obj.downcast::<PyBaseException>().map(Self::Instance))
+            .or_else(|obj| {
+                obj.downcast::<PyBaseException>()
+                    .map(|exc| Self::Instance(PyBaseExceptionRef::new(exc)))
+            })
             .map_err(|obj| {
                 vm.new_type_error(format!(
                     "exceptions must be classes or instances deriving from BaseException, not {}",
@@ -651,7 +658,9 @@ impl ExceptionCtor {
             // if the "type" is an instance and the value isn't, use the "type"
             (Self::Instance(exc), None) => Ok(exc),
             // if the value is an instance of the type, use the instance value
-            (Self::Class(cls), Some(exc)) if exc.fast_isinstance(&cls) => Ok(exc),
+            (Self::Class(cls), Some(exc)) if exc.fast_isinstance(&cls) => {
+                Ok(PyBaseExceptionRef::new(exc))
+            }
             // otherwise; construct an exception of the type using the value as args
             (Self::Class(cls), _) => {
                 let args = match_class!(match value {
@@ -806,7 +815,8 @@ impl PyBaseException {
         let _old = core::mem::replace(&mut *self.traceback.write(), traceback);
     }
 
-    pub fn set_cause(&self, cause: Option<PyRef<Self>>) {
+    pub fn set_cause(&self, cause: Option<PyBaseExceptionRef>) {
+        let cause = cause.map(PyBaseExceptionRef::into_exact);
         let _old = {
             let mut current = self.cause.write();
             self.set_suppress_context(true);
@@ -814,7 +824,8 @@ impl PyBaseException {
         };
     }
 
-    pub fn set_context(&self, context: Option<PyRef<Self>>) {
+    pub fn set_context(&self, context: Option<PyBaseExceptionRef>) {
+        let context = context.map(PyBaseExceptionRef::into_exact);
         let _old = core::mem::replace(&mut *self.context.write(), context);
     }
 
@@ -837,11 +848,11 @@ impl PyBaseException {
     pub fn __traceback__(&self) -> Option<PyTracebackRef> {
         self.traceback.read().clone()
     }
-    pub fn __cause__(&self) -> Option<PyRef<Self>> {
-        self.cause.read().clone()
+    pub fn __cause__(&self) -> Option<PyBaseExceptionRef> {
+        self.cause.read().clone().map(PyBaseExceptionRef::new)
     }
-    pub fn __context__(&self) -> Option<PyRef<Self>> {
-        self.context.read().clone()
+    pub fn __context__(&self) -> Option<PyBaseExceptionRef> {
+        self.context.read().clone().map(PyBaseExceptionRef::new)
     }
 }
 
@@ -996,7 +1007,7 @@ impl Py<PyBaseException> {
     }
 
     #[pygetset]
-    pub fn __cause__(&self) -> Option<PyRef<PyBaseException>> {
+    pub fn __cause__(&self) -> Option<PyBaseExceptionRef> {
         self.payload.__cause__()
     }
 
@@ -1017,12 +1028,12 @@ impl Py<PyBaseException> {
                 }
             }
         };
-        self.set_cause(cause);
+        self.set_cause(cause.map(PyBaseExceptionRef::new));
         Ok(())
     }
 
     #[pygetset]
-    pub fn __context__(&self) -> Option<PyRef<PyBaseException>> {
+    pub fn __context__(&self) -> Option<PyBaseExceptionRef> {
         self.payload.__context__()
     }
 
@@ -1043,7 +1054,7 @@ impl Py<PyBaseException> {
                 }
             }
         };
-        self.set_context(context);
+        self.set_context(context.map(PyBaseExceptionRef::new));
         Ok(())
     }
 }
@@ -2005,7 +2016,7 @@ pub(super) mod types {
     // Do not add any pub symbols not included in builtins module.
     // `PyBaseExceptionRef` is the only exception.
 
-    pub type PyBaseExceptionRef = PyRef<PyBaseException>;
+    pub use crate::lazy_exception::PyBaseExceptionRef;
 
     // Sorted By Hierarchy then alphabetized.
 

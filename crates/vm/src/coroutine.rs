@@ -2,7 +2,7 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyCode, PyStrRef, PyTraceback, PyTupleRef},
     common::lock::PyMutex,
-    exceptions::types::PyBaseException,
+    exceptions::types::{PyBaseException, PyBaseExceptionRef},
     frame::{ExecutionResult, FrameObject, FrameObjectRef, FrameOwner, InterpreterFrame},
     function::OptionalArg,
     object::{PyAtomicRef, Traverse, TraverseFn},
@@ -195,7 +195,7 @@ pub(crate) fn flat_resume_enter(
     let gen_exc = unsafe { coro.exception.swap(None) };
     let frame_ref = coro.frame();
     let frame: *const Py<FrameObject> = &*frame_ref;
-    let link = match vm.gen_frame_link(&frame_ref, gen_exc) {
+    let link = match vm.gen_frame_link(&frame_ref, gen_exc.map(PyBaseExceptionRef::new)) {
         Ok(link) => link,
         Err(exc) => {
             // A resume that fails before the frame runs retires the
@@ -226,7 +226,7 @@ pub(crate) fn flat_resume_exit(
     let FlatResume { jen, frame, link } = state;
     let coro = as_builtin_coro(&jen).expect("flat resume of a non-generator");
     // SAFETY: exclusive access guaranteed by the claim taken on the way in.
-    let _old = unsafe { coro.exception.swap(vm.current_exception()) };
+    let _old = unsafe { coro.exception.swap(vm.current_exception().map(Into::into)) };
     // SAFETY: `jen` still holds the frame alive.
     vm.gen_frame_unlink(unsafe { &*frame }, link);
     // Re-take the guard the enter half leaked, so the claim is released
@@ -369,11 +369,11 @@ impl Coro {
         let exception_ptr = &self.exception as *const PyAtomicRef<Option<PyBaseException>>;
 
         let frame = self.frame();
-        vm.resume_gen_frame(&frame, gen_exc, |f| {
+        vm.resume_gen_frame(&frame, gen_exc.map(PyBaseExceptionRef::new), |f| {
             self.started.store(true);
             let result = func(f);
             // SAFETY: exclusive access guaranteed by the claim
-            let _old = unsafe { (*exception_ptr).swap(vm.current_exception()) };
+            let _old = unsafe { (*exception_ptr).swap(vm.current_exception().map(Into::into)) };
             result
         })
     }

@@ -75,6 +75,7 @@ pub mod getpath;
 pub mod import;
 mod intern;
 pub mod iter;
+pub mod lazy_exception;
 pub(crate) mod lazy_import;
 pub mod object;
 

@@ -548,7 +548,7 @@ fn ensure_thread_slot(vm: &VirtualMachine) -> CurrentFrameSlot {
             top_iframe: AtomicUsize::new(0),
             #[cfg(not(unix))]
             frames: parking_lot::Mutex::new(Vec::new()),
-            exception: crate::PyAtomicRef::from(None::<PyBaseExceptionRef>),
+            exception: crate::PyAtomicRef::from(None),
             trace_func: PyMutex::new(
                 vm.state
                     .global_trace_func
@@ -1248,7 +1248,7 @@ pub fn update_thread_exception(exc: Option<PyBaseExceptionRef>) {
     let slot = current_thread_slot();
     let _old = slot.and_then(|s| {
         // SAFETY: Called only from the owning thread.
-        unsafe { s.exception.swap(exc) }
+        unsafe { s.exception.swap(exc.map(Into::into)) }
     });
 }
 
@@ -1259,7 +1259,12 @@ pub fn get_all_current_exceptions(vm: &VirtualMachine) -> Vec<(u64, Option<PyBas
     let registry = vm.state.thread_frames.lock();
     registry
         .iter()
-        .map(|(id, slot)| (*id, slot.exception.load_owned()))
+        .map(|(id, slot)| {
+            (
+                *id,
+                slot.exception.load_owned().map(PyBaseExceptionRef::new),
+            )
+        })
         .collect()
 }
 
@@ -1387,7 +1392,7 @@ pub fn reinit_frame_slot_after_fork(vm: &VirtualMachine) {
         top_iframe: AtomicUsize::new(top_iframe_ptr),
         #[cfg(not(unix))]
         frames: parking_lot::Mutex::new(current_frames),
-        exception: crate::PyAtomicRef::from(vm.topmost_exception()),
+        exception: crate::PyAtomicRef::from(vm.topmost_exception().map(Into::into)),
         trace_func: PyMutex::new(vm.trace_func.borrow().clone()),
         profile_func: PyMutex::new(vm.profile_func.borrow().clone()),
         state: core::sync::atomic::AtomicI32::new(ThreadState::Attached as i32),

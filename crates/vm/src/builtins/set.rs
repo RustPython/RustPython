@@ -1773,10 +1773,8 @@ unsafe impl TransmuteFromObject for PyRef<PyAnySet> {
         if PyAnySet::check(obj, vm) && extract_set(obj).is_some() {
             Ok(())
         } else {
-            Err(vm.new_type_error(format!(
-                "{} is not a subtype of set or frozenset",
-                obj.class()
-            )))
+            let cls = obj.class().to_owned();
+            Err(vm.new_type_error(move || format!("{cls} is not a subtype of set or frozenset")))
         }
     }
 }

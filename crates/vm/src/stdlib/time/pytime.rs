@@ -2,7 +2,7 @@
 
 #![cfg_attr(target_env = "musl", allow(deprecated))]
 
-use crate::{AsObject, PyObject, PyResult, VirtualMachine, builtins::PyFloat};
+use crate::{PyObject, PyResult, VirtualMachine, builtins::PyFloat};
 use num_traits::ToPrimitive;
 use rustpython_host_env::time::{SEC_TO_NS, SEC_TO_US, US_TO_NS};
 

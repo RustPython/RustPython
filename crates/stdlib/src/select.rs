@@ -28,7 +28,7 @@ impl TryFromObject for Selectable {
 mod decl {
     use super::*;
     use crate::vm::{
-        AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
+        Py, PyObjectRef, PyResult, VirtualMachine,
         builtins::{PyModule, PyTypeRef},
         convert::ToPyException,
         stdlib::time::pytime::{self, Round},

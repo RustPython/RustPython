@@ -2637,7 +2637,7 @@ mod _sqlite3 {
             zelf.connection.check_open(vm)?;
             let ret = ret.map_err(|error| {
                 unsafe { user_function_exception().swap(None) }
-                    .unwrap_or_else(|| error.into_exception(vm))
+                    .map_or_else(|| error.into_exception(vm), PyBaseExceptionRef::new)
             })?;
 
             inner.row_cast_map = zelf.build_row_cast_map(&st, vm)?;
@@ -4601,7 +4601,7 @@ mod _sqlite3 {
             let ret = self.step();
 
             if let Some(exc) = unsafe { user_function_exception().swap(None) } {
-                Err(exc)
+                Err(PyBaseExceptionRef::new(exc))
             } else {
                 ret.map_err(|err| err.into_exception(vm))
             }

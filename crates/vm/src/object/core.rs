@@ -3232,12 +3232,24 @@ where
     }
     #[inline]
     #[must_use]
-    pub fn upcast<U: PyPayload + StaticType>(self) -> PyRef<U>
+    pub fn upcast<R: FromSubclassRef<T>>(self) -> R
     where
         T: StaticType,
     {
+        R::from_subclass_ref(self)
+    }
+}
+
+/// An owner that can take a reference to a subclass, for [`PyRef::upcast`].
+pub trait FromSubclassRef<T> {
+    fn from_subclass_ref(obj: PyRef<T>) -> Self;
+}
+
+impl<T: PyPayload + StaticType, U: PyPayload + StaticType> FromSubclassRef<T> for PyRef<U> {
+    #[inline]
+    fn from_subclass_ref(obj: PyRef<T>) -> Self {
         debug_assert!(T::static_type().is_subtype(U::static_type()));
-        let obj: PyObjectRef = self.into();
+        let obj: PyObjectRef = obj.into();
         match obj.downcast::<U>() {
             Ok(upcast_ref) => upcast_ref,
             Err(_) => unsafe { core::hint::unreachable_unchecked() },

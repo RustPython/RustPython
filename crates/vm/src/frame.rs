@@ -2808,11 +2808,11 @@ pub(crate) fn trampoline_handle_exception(
             let offset = idx as u32 * 2;
             let exc_obj: PyObjectRef = exception.to_owned().into();
             match monitoring::fire_raise(vm, exec.code, offset, &exc_obj) {
-                Ok(()) => exception.to_owned(),
+                Ok(()) => PyBaseExceptionRef::new(exception.to_owned()),
                 Err(monitor_exc) => monitor_exc,
             }
         } else {
-            exception.to_owned()
+            PyBaseExceptionRef::new(exception.to_owned())
         }
     };
 
@@ -3760,7 +3760,7 @@ impl ExecutingFrame<'_> {
                     vm.set_exception(None);
                 } else {
                     let exc = exc_obj.downcast::<PyBaseException>().ok();
-                    vm.set_exception(exc);
+                    vm.set_exception(exc.map(PyBaseExceptionRef::new));
                 }
             }
             cur_stack = stack_analysis::pop_value(cur_stack);
@@ -4077,6 +4077,8 @@ impl ExecutingFrame<'_> {
                 }
                 // Instruction raised an exception
                 Err(exception) => {
+                    // From here on Python can see it, so build it if nothing has yet.
+                    let exception = PyBaseExceptionRef::new(exception.into_exact());
                     #[cold]
                     fn prepare_exception(
                         frame: &ExecutingFrame<'_>,
@@ -4770,7 +4772,7 @@ impl ExecutingFrame<'_> {
                             exc.set_traceback(Some(tb.into_ref(&vm.ctx)));
                         }
                     }
-                    vm.set_exception(Some(exc.to_owned()));
+                    vm.set_exception(Some(PyBaseExceptionRef::new(exc.to_owned())));
                 }
 
                 self.push_value(rest);
@@ -4998,7 +5000,7 @@ impl ExecutingFrame<'_> {
                     Ok(None)
                 } else {
                     // Other exception - re-raise
-                    Err(exc)
+                    Err(PyBaseExceptionRef::new(exc))
                 }
             }
             Instruction::ExtendedArg => {
@@ -5778,7 +5780,7 @@ impl ExecutingFrame<'_> {
                 if vm.is_none(&prev_exc) {
                     vm.set_exception(None);
                 } else if let Ok(exc) = prev_exc.downcast::<PyBaseException>() {
-                    vm.set_exception(Some(exc));
+                    vm.set_exception(Some(PyBaseExceptionRef::new(exc)));
                 }
 
                 // NOTE: We do NOT clear the traceback of the exception that was just handled.
@@ -5903,7 +5905,7 @@ impl ExecutingFrame<'_> {
 
                 // Set exc as the current exception
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>() {
-                    vm.set_exception(Some(exc_ref.to_owned()));
+                    vm.set_exception(Some(PyBaseExceptionRef::new(exc_ref.to_owned())));
                 }
 
                 self.push_value(prev_exc);
@@ -5948,7 +5950,7 @@ impl ExecutingFrame<'_> {
                 self.restore_reraise_lasti(oparg);
 
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>() {
-                    Err(exc_ref.to_owned())
+                    Err(PyBaseExceptionRef::new(exc_ref.to_owned()))
                 } else {
                     // Fallback: use current exception if TOS is not an exception
                     let exc = vm
@@ -6277,7 +6279,7 @@ impl ExecutingFrame<'_> {
                     .to_owned()
                     .downcast::<PyBaseException>()
                     .map_err(|_| vm.new_type_error("exception expected"))?;
-                Err(exc)
+                Err(PyBaseExceptionRef::new(exc))
             }
             Instruction::UnaryInvert => {
                 let a = self.pop_value();
@@ -8452,7 +8454,7 @@ impl ExecutingFrame<'_> {
                     vm.set_exception(None);
                     Ok(None)
                 } else {
-                    Err(exc)
+                    Err(PyBaseExceptionRef::new(exc))
                 }
             }
             Instruction::InstrumentedLine | Instruction::InstrumentedInstruction => {
@@ -9319,12 +9321,14 @@ impl ExecutingFrame<'_> {
                 // RERAISE: gets exception from stack top
                 // Used in cleanup blocks where exception is on stack after COPY 3
                 let exc = self.pop_value();
-                exc.downcast::<PyBaseException>().map_err(|obj| {
-                    vm.new_type_error(format!(
-                        "exceptions must derive from BaseException, not {}",
-                        obj.class().name()
-                    ))
-                })?
+                exc.downcast::<PyBaseException>()
+                    .map(PyBaseExceptionRef::new)
+                    .map_err(|obj| {
+                        vm.new_type_error(format!(
+                            "exceptions must derive from BaseException, not {}",
+                            obj.class().name()
+                        ))
+                    })?
             }
         };
         #[cfg(debug_assertions)]
@@ -12573,7 +12577,8 @@ impl ExecutingFrame<'_> {
                     // original StopIteration; the explicit cause is what users
                     // see in tracebacks (suppress_context becomes true), but
                     // assertions that inspect __context__ also expect it set.
-                    let cause: Option<PyBaseExceptionRef> = arg.downcast().ok();
+                    let cause: Option<PyBaseExceptionRef> =
+                        arg.downcast().ok().map(PyBaseExceptionRef::new);
                     err.set_context(cause.clone());
                     err.set_cause(cause);
                     Ok(err.into())
