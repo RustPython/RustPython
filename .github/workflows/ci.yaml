@@ -1266,6 +1266,8 @@ jobs:
         test_ucn
         test_unicode_identifiers
         test_utf8source
+        test_unicode_file
+        test_unicode_file_functions
         test_baseexception
         test_csv
         test_configparser
@@ -1281,6 +1283,7 @@ jobs:
         test_mimetypes
         test_tabnanny
         test_string_literals
+        test_shutil
         test_zipapp
         test_contextlib
         test_contextlib_async
