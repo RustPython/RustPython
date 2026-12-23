@@ -65,6 +65,11 @@ else:
 
 _extension_details()
 
+# TODO: RUSTPYTHON; CPython's test extension modules are not built, so skip
+# the tests that need them even though EXTENSION_SUFFIXES is not empty.
+if EXTENSIONS is not None and EXTENSIONS.filename is None:
+    EXTENSIONS = None
+
 
 def import_importlib(module_name):
     """Import a module from importlib both w/ and w/o _frozen_importlib."""
