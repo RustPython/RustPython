@@ -729,8 +729,12 @@ pub mod module {
         }
     }
 
-    /// `PyOS_AfterFork_Child`. Call only in the child, right after `fork()`.
-    pub fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
+    /// `PyOS_AfterFork_Child`.
+    ///
+    /// # Safety
+    /// Call only in the child, right after the `fork()` that `_stopped` was
+    /// made for, while the calling thread is the only one.
+    pub unsafe fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         unsafe {
             _stopped.begin_child_repair();
@@ -1010,7 +1014,8 @@ pub mod module {
 
         match pid {
             Ok(0) => {
-                py_os_after_fork_child(vm, &mut stopped);
+                // SAFETY: this is the child of the fork above.
+                unsafe { py_os_after_fork_child(vm, &mut stopped) };
                 Ok(0)
             }
             Ok(pid) => {
@@ -1055,7 +1060,8 @@ pub mod module {
 
         match result {
             Ok((0, master)) => {
-                py_os_after_fork_child(vm, &mut stopped);
+                // SAFETY: this is the child of the fork above.
+                unsafe { py_os_after_fork_child(vm, &mut stopped) };
                 Ok((0, master))
             }
             Ok((pid, master)) => {

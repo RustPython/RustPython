@@ -72,7 +72,8 @@ mod _posixsubprocess {
         match host_posix::fork() {
             Ok(0) => {
                 if let Some(stopped) = &mut stopped {
-                    py_os_after_fork_child(vm, stopped);
+                    // SAFETY: this is the child of the fork above.
+                    unsafe { py_os_after_fork_child(vm, stopped) };
                 }
                 exec(&args, &prepared, controls, procargs, vm)
             }
