@@ -286,6 +286,10 @@ def test_isolated_command_mounts_only_sources_and_own_scratch(tmp_path):
     assert f"RUSTPYTHONPATH={sources / 'Lib'}" in command
 
 
+@pytest.mark.skipif(
+    not (hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY")),
+    reason="requires POSIX mount flags",
+)
 def test_isolated_runner_rejects_writable_sources(tmp_path):
     with pytest.raises(ValueError, match="read-only mount"):
         runner.require_readonly_sources(tmp_path)
