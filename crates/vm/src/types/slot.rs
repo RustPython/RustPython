@@ -11,8 +11,9 @@ use crate::{
         Callee, Either, FromArgs, FuncArgs, ItemDoc, PyComparisonValue, PyMethodDef, PySetterValue,
     },
     protocol::{
-        BufferFlags, PyBuffer, PyIterReturn, PyMapping, PyMappingMethods, PyMappingSlots, PyNumber,
-        PyNumberMethods, PyNumberSlots, PySequence, PySequenceMethods, PySequenceSlots,
+        AttrLookup, AttrLookupResult, BufferFlags, PyBuffer, PyIterReturn, PyMapping,
+        PyMappingMethods, PyMappingSlots, PyNumber, PyNumberMethods, PyNumberSlots, PySequence,
+        PySequenceMethods, PySequenceSlots,
     },
     types::c_slots::{CSlots, CSlotsPtr, StaticCSlots, is_c_trampoline},
     types::slot_defs::{SlotAccessor, find_slot_defs_by_name},
@@ -464,7 +465,7 @@ type VectorcallResolver = fn(&PyObject) -> Option<VectorCallFunc>;
 pub(crate) type HashFunc = fn(&PyObject, &VirtualMachine) -> PyResult<PyHash>;
 // CallFunc = GenericMethod
 pub(crate) type StringifyFunc = fn(&PyObject, &VirtualMachine) -> PyResult<PyRef<PyStr>>;
-pub(crate) type GetattroFunc = fn(&PyObject, &Py<PyStr>, &VirtualMachine) -> PyResult;
+pub(crate) type GetattroFunc = fn(&PyObject, &Py<PyStr>, &VirtualMachine) -> AttrLookupResult;
 pub(crate) type SetattroFunc =
     fn(&PyObject, &Py<PyStr>, PySetterValue, &VirtualMachine) -> PyResult<()>;
 /// bf_getbuffer
@@ -717,13 +718,13 @@ fn call_wrapper(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResul
 }
 
 // slot_tp_getattr_hook in CPython
-fn getattro_wrapper(zelf: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+fn getattro_wrapper(zelf: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
     let __getattribute__ = identifier!(vm, __getattribute__);
     let __getattr__ = identifier!(vm, __getattr__);
     let class = zelf.class();
     // Keep the original hook if attribute lookup replaces or removes it.
     let Some(getattr) = class.get_attr(__getattr__) else {
-        return vm.call_special_method(zelf, __getattribute__, (name.to_owned(),));
+        return Ok(vm.call_special_method(zelf, __getattribute__, (name.to_owned(),))?);
     };
     let generic = class
         .get_attr(__getattribute__)
@@ -736,19 +737,16 @@ fn getattro_wrapper(zelf: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> P
         });
     // A generic miss does not need an AttributeError before calling the hook.
     let result = if generic {
-        zelf.generic_getattr_opt(name, None, vm)
+        zelf.generic_getattro(name, None, vm)
     } else {
         vm.call_special_method(zelf, __getattribute__, (name.to_owned(),))
-            .map(Some)
+            .map_err(Into::into)
     };
-    match result {
-        Ok(Some(value)) => return Ok(value),
-        Ok(None) => {}
-        Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
-        Err(e) => return Err(e),
+    if let Some(value) = result.optional(vm)? {
+        return Ok(value);
     }
     // Bind only after lookup, using the instance's current class.
-    if getattr
+    let value = if getattr
         .class()
         .slots
         .flags
@@ -761,7 +759,8 @@ fn getattro_wrapper(zelf: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> P
             .as_ref()
             .unwrap_or(&getattr)
             .call((name.to_owned(),), vm)
-    }
+    }?;
+    Ok(value)
 }
 
 /// hackcheck: reject object.__setattr__/__delattr__ applied to a type
@@ -2571,14 +2570,14 @@ impl PyComparisonOp {
 #[pyclass]
 pub trait GetAttr: PyPayload {
     #[pyslot]
-    fn slot_getattro(obj: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn slot_getattro(obj: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         let zelf = obj
             .downcast_ref()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __getattribute__"))?;
         Self::getattro(zelf, name, vm)
     }
 
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult;
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult;
 }
 
 #[pyclass]

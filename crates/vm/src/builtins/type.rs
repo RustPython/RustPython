@@ -24,7 +24,7 @@ use crate::{
         db_doc,
     },
     object::{Traverse, TraverseFn},
-    protocol::{PyIterReturn, PyNumberMethods},
+    protocol::{AttrLookupError, AttrLookupResult, MissingAttr, PyIterReturn, PyNumberMethods},
     types::{
         AsNumber, CSlots, Callable, Constructor, GetAttr, Initializer, OwnedCSlots, PyTypeFlags,
         PyTypeSlots, SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot, VectorCallFunc,
@@ -41,7 +41,7 @@ use core::{
 use indexmap::{IndexMap, map::Entry};
 use itertools::Itertools;
 use num_traits::ToPrimitive;
-use rustpython_common::wtf8::{Wtf8, Wtf8Buf, wtf8_concat};
+use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 use std::collections::HashSet;
 
 pub(crate) type PyTypeTupleRef = PyRef<PyTuple<PyTypeRef>>;
@@ -3116,22 +3116,25 @@ impl Initializer for PyType {
 }
 
 impl GetAttr for PyType {
-    fn getattro(zelf: &Py<Self>, name_str: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, name_str: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         #[cold]
         fn attribute_error(
-            zelf: &Py<PyType>,
-            name: &Wtf8,
+            zelf: &PyObject,
+            name: &Py<PyStr>,
             vm: &VirtualMachine,
         ) -> PyBaseExceptionRef {
+            let Some(zelf) = zelf.downcast_ref::<PyType>() else {
+                return vm.new_no_attribute_error(zelf.to_owned(), name.to_owned());
+            };
             vm.new_attribute_error(format!(
                 "type object '{}' has no attribute '{}'",
                 zelf.slot_name(),
-                name,
+                name.as_wtf8(),
             ))
         }
 
         let Some(name) = vm.ctx.interned_str(name_str) else {
-            return Err(attribute_error(zelf, name_str.as_wtf8(), vm));
+            return Err(AttrLookupError::missing(&MissingAttr(attribute_error)));
         };
         vm_trace!("type.__getattribute__({:?}, {:?})", zelf, name);
         let mcl = zelf.class();
@@ -3143,12 +3146,12 @@ impl GetAttr for PyType {
             if has_descr_set {
                 let descr_get = attr_class.slots.descr_get.load();
                 if let Some(descr_get) = descr_get {
-                    return descr_get(
+                    return Ok(descr_get(
                         attr.as_object(),
                         Some(zelf.as_object()),
                         Some(mcl.as_object()),
                         vm,
-                    );
+                    )?);
                 }
             }
         }
@@ -3158,14 +3161,19 @@ impl GetAttr for PyType {
         if let Some(attr) = zelf_attr {
             let descr_get = attr.class().slots().descr_get.load();
             if let Some(descr_get) = descr_get {
-                descr_get(attr.as_object(), None, Some(zelf.as_object()), vm)
+                Ok(descr_get(
+                    attr.as_object(),
+                    None,
+                    Some(zelf.as_object()),
+                    vm,
+                )?)
             } else {
                 Ok(attr)
             }
         } else if let Some(attr) = mcl_attr {
-            vm.call_if_get_descriptor(&attr, zelf.to_owned().into())
+            Ok(vm.call_if_get_descriptor(&attr, zelf.to_owned().into())?)
         } else {
-            Err(attribute_error(zelf, name_str.as_wtf8(), vm))
+            Err(AttrLookupError::missing(&MissingAttr(attribute_error)))
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     function::{
         Callee, FuncArgs, ItemDoc, PyMethodDef, PyMethodFlags, PySetterValue, PySsize, plain_doc,
     },
-    protocol::{PyNumberBinaryFunc, PyNumberTernaryFunc, PyNumberUnaryFunc},
+    protocol::{AttrLookup, PyNumberBinaryFunc, PyNumberTernaryFunc, PyNumberUnaryFunc},
     types::{
         Callable, Comparable, DelFunc, DescrGetFunc, DescrSetFunc, GenericMethod, GetDescriptor,
         GetattroFunc, HashFunc, InitFunc, IterFunc, IterNextFunc, MapAssSubscriptFunc, MapLenFunc,
@@ -1870,7 +1870,7 @@ impl SlotFunc {
             }
             Self::GetAttro(func) => {
                 let (name,): (PyRef<PyStr>,) = args.bind(vm)?;
-                func(&obj, &name, vm)
+                func(&obj, &name, vm).or_raise(&obj, &name, vm)
             }
             Self::SetAttro(func) => {
                 let (name, value): (PyRef<PyStr>, PyObjectRef) = args.bind(vm)?;

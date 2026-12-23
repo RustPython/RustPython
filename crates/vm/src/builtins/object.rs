@@ -12,6 +12,7 @@ use crate::{
         ArgumentError, Either, FromArgs, FuncArgs, Param, PyArithmeticValue, PyComparisonValue,
         PySetterValue,
     },
+    protocol::AttrLookupResult,
     types::{Constructor, Initializer, PyComparisonOp},
     vm::PyMethod,
 };
@@ -483,9 +484,13 @@ impl PyBaseObject {
     //
     // __getattribute__ is added as a slot wrapper by NativeOperators.
     #[pyslot]
-    pub(crate) fn getattro(obj: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    pub(crate) fn getattro(
+        obj: &PyObject,
+        name: &Py<PyStr>,
+        vm: &VirtualMachine,
+    ) -> AttrLookupResult {
         vm_trace!("object.__getattribute__({:?}, {:?})", obj, name);
-        obj.as_object().generic_getattr(name, vm)
+        obj.as_object().generic_getattro(name, None, vm)
     }
 
     #[pymethod]
