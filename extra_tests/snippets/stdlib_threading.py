@@ -102,8 +102,42 @@ def thread_exit_without_join():
     assert "main done" in output, output
 
 
+def dict_removal_while_compacting():
+    # Reinserting a deleted key compacts the dict. A removal in another thread
+    # must not take the key that compaction moved to the slots it looked up.
+    class Key:
+        def __hash__(self):
+            return 1
+
+    first, a, b = Key(), Key(), Key()
+    d = {first: "first", a: "a", b: "b"}
+    del d[first]
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def churn(key, value):
+        barrier.wait()
+        for _ in range(200_000):
+            if (removed := d.pop(key, None)) != value:
+                errors.append((value, removed))
+                return
+            d[key] = value
+
+    threads = [
+        threading.Thread(target=churn, args=args) for args in ((a, "a"), (b, "b"))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert sorted(d.values()) == ["a", "b"]
+
+
 thread_join_ordering()
 thread_exit_without_join()
+for _ in range(3):
+    dict_removal_while_compacting()
 
 import_in_thread("functools")
 import_in_thread("tempfile")

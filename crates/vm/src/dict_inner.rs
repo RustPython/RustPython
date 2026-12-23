@@ -18,7 +18,6 @@ use crate::{
 };
 use alloc::{collections::TryReserveError, fmt};
 use core::mem::size_of;
-use core::ops::ControlFlow;
 use core::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -423,8 +422,6 @@ impl<T> DictInner<T> {
         }
     }
 }
-
-type PopInnerResult<T> = ControlFlow<Option<DictEntry<T>>>;
 
 impl<T: Clone> Dict<T> {
     /// Current keys-version stamp, or 0 if none has been assigned since the
@@ -897,14 +894,19 @@ impl<T: Clone> Dict<T> {
         K: DictKey + ?Sized,
         F: Fn(&T) -> PyResult<bool>,
     {
-        let removed = loop {
-            let lookup = self.lookup(vm, key, hash, None)?;
-            match self.pop_inner_if(lookup, &pred)? {
-                ControlFlow::Break(entry) => break entry,
-                ControlFlow::Continue(()) => continue,
+        // Remove under the guard that found the entry. Compaction can move
+        // another key to the same entry and index slots once it is released.
+        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
+            if !pred(&inner.entries[index].as_ref().unwrap().value)? {
+                return Ok(None);
             }
-        };
-        Ok(removed.map(|entry| entry.value))
+            self.invalidate_keys_version();
+            let entry = inner.entries[index].take().unwrap();
+            inner.indices[entry.index] = IndexEntry::DUMMY;
+            inner.used -= 1;
+            Ok(Some(entry))
+        })?;
+        Ok(removed.transpose()?.flatten().map(|entry| entry.value))
     }
 
     /// Delete an existing key or insert a missing key. Same hash contract as
@@ -1308,47 +1310,6 @@ impl<T: Clone> Dict<T> {
         }
     }
 
-    // returns Err(()) if changed since lookup
-    fn pop_inner(&self, lookup: LookupResult) -> PopInnerResult<T> {
-        self.pop_inner_if(lookup, |_| Ok::<_, core::convert::Infallible>(true))
-            .unwrap_or_else(|x| match x {})
-    }
-
-    fn pop_inner_if<E>(
-        &self,
-        lookup: LookupResult,
-        pred: impl Fn(&T) -> Result<bool, E>,
-    ) -> Result<PopInnerResult<T>, E> {
-        let (entry_index, index_index) = lookup;
-        let Some(entry_index) = entry_index.index() else {
-            return Ok(ControlFlow::Break(None));
-        };
-        let inner = &mut *self.write();
-        let slot = if let Some(slot) = inner.entries.get_mut(entry_index) {
-            slot
-        } else {
-            // The dict was changed since we did lookup. Let's try again.
-            return Ok(ControlFlow::Continue(()));
-        };
-        match slot {
-            Some(entry) if entry.index == index_index => {
-                if !pred(&entry.value)? {
-                    return Ok(ControlFlow::Break(None));
-                }
-            }
-            // The dict was changed since we did lookup. Let's try again.
-            _ => return Ok(ControlFlow::Continue(())),
-        }
-        self.invalidate_keys_version();
-        *unsafe {
-            // index_index is result of lookup
-            inner.indices.get_unchecked_mut(index_index)
-        } = IndexEntry::DUMMY;
-        inner.used -= 1;
-        let removed = slot.take();
-        Ok(ControlFlow::Break(removed))
-    }
-
     /// Retrieve and delete a key. Same hash contract as [`Self::insert`].
     pub(crate) fn pop<K: DictKey + ?Sized>(
         &self,
@@ -1356,14 +1317,7 @@ impl<T: Clone> Dict<T> {
         key: &K,
         hash_value: HashValue,
     ) -> PyResult<Option<T>> {
-        let removed = loop {
-            let lookup = self.lookup(vm, key, hash_value, None)?;
-            match self.pop_inner(lookup) {
-                ControlFlow::Break(entry) => break entry.map(|e| e.value),
-                ControlFlow::Continue(()) => continue,
-            }
-        };
-        Ok(removed)
+        self.remove_if_exists(vm, key, hash_value)
     }
 
     // Locate an entry and mutate it under one guard. The operation must not
@@ -1581,23 +1535,6 @@ impl<T: Clone> Dict<T> {
         self.with_entry_mut(vm, key, hash, |inner, index| {
             inner.entries[index].as_ref().unwrap().value.clone()
         })
-    }
-
-    /// Remove a verified entry, releasing its key after the table lock is gone.
-    pub(crate) fn pop_reentrant<K: DictKey + ?Sized>(
-        &self,
-        vm: &VirtualMachine,
-        key: &K,
-        hash: HashValue,
-    ) -> PyResult<Option<T>> {
-        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
-            self.invalidate_keys_version();
-            let entry = inner.entries[index].take().unwrap();
-            inner.indices[entry.index] = IndexEntry::DUMMY;
-            inner.used -= 1;
-            entry
-        })?;
-        Ok(removed.map(|entry| entry.value))
     }
 
     /// Move an existing entry to the end and return its current value without
