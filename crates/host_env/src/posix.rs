@@ -3,7 +3,6 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
-#[cfg(all(unix, not(target_os = "redox")))]
 use core::ptr::NonNull;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::FromRawFd;
@@ -346,7 +345,7 @@ pub struct UnameDecodeError {
     pub error: core::str::Utf8Error,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub struct StatVfsInfo {
     pub f_bsize: libc::c_ulong,
@@ -362,7 +361,7 @@ pub struct StatVfsInfo {
     pub f_fsid: libc::c_ulong,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct RawDirEntry {
     pub name: Vec<u8>,
@@ -370,7 +369,7 @@ pub struct RawDirEntry {
     pub ino: u64,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub struct FdDirStream(NonNull<libc::DIR>);
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1041,16 +1040,11 @@ pub fn getgroups() -> std::io::Result<Vec<u32>> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "redox")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn getgroups() -> std::io::Result<Vec<u32>> {
     nix::unistd::getgroups()
         .map(|groups| groups.into_iter().map(|gid| gid.as_raw()).collect())
         .map_err(std::io::Error::from)
-}
-
-#[cfg(target_os = "redox")]
-pub fn getgroups() -> std::io::Result<Vec<u32>> {
-    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
 }
 
 #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
