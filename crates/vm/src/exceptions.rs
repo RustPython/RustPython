@@ -2278,6 +2278,25 @@ pub(super) mod types {
         }
     }
 
+    impl PyAttributeError {
+        /// `AttributeError(msg)`, without the argument parsing of a call.
+        pub(crate) fn with_message(msg: PyObjectRef, vm: &VirtualMachine) -> Self {
+            Self {
+                base: PyException(PyBaseException::new(vec![msg], vm)),
+                name: None.into(),
+                obj: None.into(),
+            }
+        }
+
+        /// Fills in `name` and `obj`, unless `name` is set already.
+        pub(crate) fn set_context(&self, obj: PyObjectRef, name: PyObjectRef, vm: &VirtualMachine) {
+            if self.name.deref().is_none_or(|name| vm.is_none(name)) {
+                self.name.swap_to_temporary_refs(Some(name), vm);
+                self.obj.swap_to_temporary_refs(Some(obj), vm);
+            }
+        }
+    }
+
     impl Initializer for PyAttributeError {
         type Args = FuncArgs;
 

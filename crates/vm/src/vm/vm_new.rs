@@ -1030,12 +1030,10 @@ impl VirtualMachine {
     define_exception_fn!(fn new_lookup_error, lookup_error, LookupError);
     define_exception_fn!(fn new_eof_error, eof_error, EOFError);
     pub fn new_attribute_error(&self, msg: impl Into<Wtf8Buf>) -> PyBaseExceptionRef {
-        self.new_payload_exception::<PyAttributeError>(
-            self.ctx.exceptions.attribute_error.to_owned(),
-            vec![self.ctx.new_str(msg.into()).into()].into(),
-        )
-        .expect("AttributeError construction from internal args is infallible")
-        .upcast()
+        PyAttributeError::with_message(self.ctx.new_str(msg.into()).into(), self)
+            .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.attribute_error.to_owned())
+            .expect("AttributeError has its own payload")
+            .upcast()
     }
 
     define_exception_fn!(fn new_type_error, type_error, TypeError);

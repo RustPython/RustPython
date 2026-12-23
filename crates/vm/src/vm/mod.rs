@@ -3964,15 +3964,12 @@ impl VirtualMachine {
         obj: PyObjectRef,
         name: PyStrRef,
     ) {
-        if exc.class().is(self.ctx.exceptions.attribute_error) {
-            let exc = exc.as_object();
-            // Check if this exception was already augmented
-            let already_set = exc.get_attr("name", self).is_ok_and(|v| !self.is_none(&v));
-            if already_set {
-                return;
-            }
-            exc.set_attr("name", name, self).unwrap();
-            exc.set_attr("obj", obj, self).unwrap();
+        if exc.class().is(self.ctx.exceptions.attribute_error)
+            && let Some(exc) = exc
+                .as_object()
+                .downcast_ref::<crate::builtins::PyAttributeError>()
+        {
+            exc.set_context(obj, name.into(), self);
         }
     }
 
