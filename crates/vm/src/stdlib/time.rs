@@ -672,7 +672,7 @@ mod decl {
                 tm_hour: vm.ctx.new_int(tm.hour()).into(),
                 tm_min: vm.ctx.new_int(tm.minute()).into(),
                 tm_sec: vm.ctx.new_int(tm.second()).into(),
-                tm_wday: vm.ctx.new_int(tm.weekday().to_sunday_zero_offset()).into(),
+                tm_wday: vm.ctx.new_int(tm.weekday().to_monday_zero_offset()).into(),
                 tm_yday: vm.ctx.new_int(tm.day_of_year()).into(),
                 tm_isdst: vm.ctx.new_int(isdst).into(),
                 tm_zone: vm.ctx.new_str(tm.strftime("%Z").to_string()).into(),
