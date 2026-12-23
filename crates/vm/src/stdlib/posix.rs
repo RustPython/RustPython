@@ -706,9 +706,10 @@ pub mod module {
     #[cfg(feature = "threading")]
     use crate::vm::stop_the_world::ForkStopTheWorld;
     #[cfg(not(feature = "threading"))]
-    struct ForkStopTheWorld;
+    pub struct ForkStopTheWorld;
 
-    fn py_os_before_fork(vm: &VirtualMachine) -> ForkStopTheWorld {
+    /// `PyOS_BeforeFork`. Pass the result to the after-fork call of each process.
+    pub fn py_os_before_fork(vm: &VirtualMachine) -> ForkStopTheWorld {
         let before_forkers: Vec<PyObjectRef> = vm.state.before_forkers.lock().clone();
         // functions must be executed in reversed order as they are registered
         // only for before_forkers, refer: test_register_at_fork in test_posix
@@ -728,7 +729,8 @@ pub mod module {
         }
     }
 
-    fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
+    /// `PyOS_AfterFork_Child`. Call only in the child, right after `fork()`.
+    pub fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         unsafe {
             _stopped.begin_child_repair();
@@ -915,7 +917,8 @@ pub mod module {
         crate::vm::thread::purge_other_interpreter_slots_after_fork(vm.state.interpreter_id);
     }
 
-    fn py_os_after_fork_parent(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
+    /// `PyOS_AfterFork_Parent`. Call also when `fork()` failed.
+    pub fn py_os_after_fork_parent(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         _stopped.restart();
 

@@ -4,7 +4,9 @@ use crate::vm::{
     AsObject, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyBytes, PyBytesRef, PyInt, PyList, PyTuple, PyTupleRef},
     function::{ArgIntoBool, FsPath},
-    stdlib::posix::module::{RawGid, RawUid},
+    stdlib::posix::module::{
+        RawGid, RawUid, py_os_after_fork_child, py_os_after_fork_parent, py_os_before_fork,
+    },
 };
 use rustpython_host_env::posix as host_posix;
 use std::io::prelude::*;
@@ -64,9 +66,22 @@ mod _posixsubprocess {
                 args.env.clone(),
             )
         })?;
-        match host_posix::fork().map_err(|err| err.into_pyexception(vm))? {
-            0 => exec(&args, &prepared, controls, procargs, vm),
-            child => Ok(child),
+        // preexec_fn runs Python in the child, which needs the same before and
+        // after fork handling as os.fork(). Without it the child only execs.
+        let mut stopped = args.preexec_fn.is_some().then(|| py_os_before_fork(vm));
+        match host_posix::fork() {
+            Ok(0) => {
+                if let Some(stopped) = &mut stopped {
+                    py_os_after_fork_child(vm, stopped);
+                }
+                exec(&args, &prepared, controls, procargs, vm)
+            }
+            result => {
+                if let Some(stopped) = &mut stopped {
+                    py_os_after_fork_parent(vm, stopped);
+                }
+                result.map_err(|err| err.into_pyexception(vm))
+            }
         }
     }
 }
