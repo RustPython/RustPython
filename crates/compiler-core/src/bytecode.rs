@@ -291,6 +291,9 @@ pub trait Constant: Sized + Clone {
     /// Storage of a code object's constants (`co_consts`).
     type Tuple: Clone + Deref<Target = [Self]> + FromIterator<Self>;
 
+    /// What tells two names apart.
+    fn name_key(name: &Self::Name) -> impl Ord + '_;
+
     /// Transforms the given Constant to a BorrowedConstant
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self>;
 }
@@ -298,6 +301,10 @@ pub trait Constant: Sized + Clone {
 impl Constant for ConstantData {
     type Name = String;
     type Tuple = Box<[Self]>;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.as_str()
+    }
 
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         match self {

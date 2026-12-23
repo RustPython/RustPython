@@ -327,6 +327,11 @@ impl FromIterator<Literal> for LiteralTuple {
 impl Constant for Literal {
     type Tuple = LiteralTuple;
     type Name = &'static PyStrInterned;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.get_id()
+    }
+
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         borrow_obj_constant(&self.0)
     }

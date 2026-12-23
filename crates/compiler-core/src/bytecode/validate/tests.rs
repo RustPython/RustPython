@@ -795,6 +795,54 @@ fn checks_local_kinds() {
 }
 
 #[test]
+fn needs_a_name_for_each_slot() {
+    const LOCAL_CELL: u8 = CO_FAST_LOCAL | CO_FAST_CELL;
+
+    let check = |varnames: &[&str], cellvars: &[&str], freevars: &[&str], kinds: &[u8]| {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let mut code = code_object(
+            &assemble(&[(Opcode::LoadConst, 0), (Opcode::ReturnValue, 0)]),
+            &[],
+            1,
+        );
+        code.varnames = names(varnames);
+        code.cellvars = names(cellvars);
+        code.freevars = names(freevars);
+        code.localspluskinds = kinds.into();
+        verify(&code)
+    };
+
+    for (varnames, cellvars, freevars, kinds) in [
+        (&["a"][..], &["a"][..], &[][..], &[LOCAL_CELL][..]),
+        (
+            &["a"],
+            &["b"],
+            &["c"],
+            &[CO_FAST_LOCAL, CO_FAST_CELL, CO_FAST_FREE],
+        ),
+        // Names may repeat where the slots stay apart.
+        (&["a", "a"], &[], &[], &[CO_FAST_LOCAL; 2]),
+        (&[], &["a", "a"], &[], &[CO_FAST_CELL; 2]),
+        (&["a"], &[], &["a"], &[CO_FAST_LOCAL, CO_FAST_FREE]),
+        (&[], &["a"], &["a"], &[CO_FAST_CELL, CO_FAST_FREE]),
+    ] {
+        assert_eq!(check(varnames, cellvars, freevars, kinds), Ok(()));
+    }
+    for (varnames, cellvars, kinds) in [
+        // The cell shares the slot of the local.
+        (&["a"][..], &["a"][..], &[CO_FAST_LOCAL, CO_FAST_CELL][..]),
+        (&["a"], &["a", "a"], &[LOCAL_CELL, CO_FAST_CELL]),
+        // The cell has no slot.
+        (&["a"], &["b"], &[CO_FAST_LOCAL]),
+    ] {
+        assert_eq!(
+            check(varnames, cellvars, &[], kinds),
+            Err(BytecodeValidationError::InvalidLocalKinds)
+        );
+    }
+}
+
+#[test]
 fn checks_frame_size() {
     let units = assemble(&[CONST, RETURN]);
     assert_eq!(verify_units(&units, &[], 1 << 20), Ok(()));

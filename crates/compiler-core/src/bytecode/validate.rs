@@ -12,7 +12,12 @@ use super::{
     oparg::{ImportName, LoadAttr, LoadGlobal, LoadSuperAttr, UnpackExArgs, VarNums},
 };
 use crate::varint::{read_varint, read_varint_with_start};
-use alloc::{boxed::Box, collections::BinaryHeap, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeSet, BinaryHeap},
+    vec,
+    vec::Vec,
+};
 use core::{cmp::Reverse, fmt, mem};
 use stack::{Borrow, Kind, Nullness, Slot, State};
 
@@ -238,7 +243,6 @@ struct CodeView<'a> {
     constants: usize,
     names: usize,
     varnames: usize,
-    cellvars: usize,
     freevars: usize,
     localspluskinds: &'a [u8],
 }
@@ -256,7 +260,6 @@ macro_rules! code_view {
             constants: $code.constants.len(),
             names: $code.names.len(),
             varnames: $code.varnames.len(),
-            cellvars: $code.cellvars.len(),
             freevars: $code.freevars.len(),
             localspluskinds: &$code.localspluskinds,
         }
@@ -289,7 +292,6 @@ impl CodeView<'_> {
         let cells = nlocalsplus
             .checked_sub(self.varnames)
             .and_then(|rest| rest.checked_sub(self.freevars))
-            .filter(|&cells| cells <= self.cellvars)
             .ok_or(BytecodeValidationError::InvalidLocalKinds)?;
         let (locals, rest) = self.localspluskinds.split_at(self.varnames);
         let (cells, frees) = rest.split_at(cells);
@@ -1126,11 +1128,34 @@ fn verify_view(code: CodeView<'_>) -> Result<()> {
     Verifier::new(code, &handlers)?.run()
 }
 
+/// Check that there is one name for each slot. Cells that are locals too share
+/// the slot of the local.
+fn check_name_count<C: Constant>(code: &UnverifiedCodeObject<C>) -> Result<()> {
+    let cells = if code.cellvars.is_empty() {
+        0
+    } else {
+        let locals = code
+            .varnames
+            .iter()
+            .map(C::name_key)
+            .collect::<BTreeSet<_>>();
+        code.cellvars
+            .iter()
+            .filter(|name| !locals.contains(&C::name_key(name)))
+            .count()
+    };
+    if code.varnames.len() + cells + code.freevars.len() != code.localspluskinds.len() {
+        return Err(BytecodeValidationError::InvalidLocalKinds);
+    }
+    Ok(())
+}
+
 /// Check that running `code` cannot break an assumption of the interpreter.
 pub(super) fn verify<C: Constant>(code: &UnverifiedCodeObject<C>) -> Result<()> {
     if code.locations.len() != code.instructions.len() {
         return Err(BytecodeValidationError::InvalidLocations);
     }
+    check_name_count(code)?;
     verify_view(code_view!(code, &code.instructions))
 }
 
