@@ -3,7 +3,6 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
-#[cfg(all(unix, not(target_os = "redox")))]
 use core::ptr::NonNull;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::FromRawFd;
@@ -346,7 +345,7 @@ pub struct UnameDecodeError {
     pub error: core::str::Utf8Error,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub struct StatVfsInfo {
     pub f_bsize: libc::c_ulong,
@@ -362,7 +361,7 @@ pub struct StatVfsInfo {
     pub f_fsid: libc::c_ulong,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct RawDirEntry {
     pub name: Vec<u8>,
@@ -370,7 +369,7 @@ pub struct RawDirEntry {
     pub ino: u64,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub struct FdDirStream(NonNull<libc::DIR>);
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1041,16 +1040,11 @@ pub fn getgroups() -> std::io::Result<Vec<u32>> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "redox")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn getgroups() -> std::io::Result<Vec<u32>> {
     nix::unistd::getgroups()
         .map(|groups| groups.into_iter().map(|gid| gid.as_raw()).collect())
         .map_err(std::io::Error::from)
-}
-
-#[cfg(target_os = "redox")]
-pub fn getgroups() -> std::io::Result<Vec<u32>> {
-    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
 }
 
 #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
@@ -2291,38 +2285,41 @@ fn close_dir_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
 #[cfg(target_os = "redox")]
 fn close_filetable_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
     use nix::fcntl;
-    use std::os::fd::AsRawFd;
 
     let filetable = fcntl::open(
         c"/scheme/thisproc/current/filetable",
         fcntl::OFlag::O_RDONLY,
         nix::sys::stat::Mode::empty(),
     )?;
-    let read_one = || -> nix::Result<_> {
-        let mut byte = 0;
-        let n = nix::unistd::read(&filetable, std::slice::from_mut(&mut byte))?;
-        Ok((n > 0).then_some(byte))
-    };
-    while let Some(c) = read_one()? {
-        let mut parser = IntParser::default();
-        if parser.feed(c).is_err() {
-            continue;
-        }
-        let done = loop {
-            let Some(c) = read_one()? else { break true };
-            if parser.feed(c).is_err() {
-                break false;
-            }
-        };
+    let filetable_fd = filetable.as_fd().as_raw_fd();
+    let mut buf = [0u8; 8192];
+    let mut parser = IntParser::default();
+    let mut has_digits = false;
 
-        let fd = parser.num;
-        if fd != filetable.as_raw_fd() && should_keep(above, keep, fd) {
-            let _ = nix::unistd::close(fd);
-        }
-        if done {
+    loop {
+        let nread = nix::unistd::read(filetable.as_fd(), &mut buf)?;
+        if nread == 0 {
             break;
         }
+
+        for &byte in &buf[..nread] {
+            if parser.feed(byte).is_ok() {
+                has_digits = true;
+                continue;
+            }
+
+            if has_digits {
+                let fd = parser.num;
+                if fd != filetable_fd && should_keep(above, keep, fd) {
+                    let _ = nix::unistd::close(fd);
+                }
+
+                parser = IntParser::default();
+                has_digits = false;
+            }
+        }
     }
+
     Ok(())
 }
 

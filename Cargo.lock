@@ -3804,7 +3804,6 @@ version = "0.6.1"
 dependencies = [
  "bitflags 2.13.2",
  "indexmap",
- "itertools 0.15.0",
  "log",
  "memchr",
  "num-complex",
@@ -3967,7 +3966,6 @@ dependencies = [
  "cranelift",
  "cranelift-jit",
  "cranelift-module",
- "libffi",
  "num-traits",
  "rustpython-compiler-core",
  "rustpython-derive",

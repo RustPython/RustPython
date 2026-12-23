@@ -51,7 +51,6 @@ test_profile # Process CPU time is not available.
 test_profiling # Socket construction is not available in the CI WASI build.
 test_robotparser # Socket construction is not available in the CI WASI build.
 test_selectors # Socket construction is not available in the CI WASI build.
-test_shutil # Cross-device move fallback uses unsupported os.access.
 test_signal # POSIX signal constants including SIGHUP are missing.
 test_site # Socket construction is not available in the CI WASI build.
 test_smtplib # Socket construction is not available in the CI WASI build.
@@ -71,8 +70,6 @@ test_threadsignals # sys.thread_info is not available.
 test_time # Timezone attributes are missing and mktime rejects some years.
 test_timeout # Socket construction is not available in the CI WASI build.
 test_trace # Trace cannot locate the built-in _thread module.
-test_unicode_file # os.access is not implemented on WASI.
-test_unicode_file_functions # Unicode filename tests require unsupported os.access.
 test_urllib # Socket construction is not available in the CI WASI build.
 test_urllib2 # Socket construction is not available in the CI WASI build.
 test_urllib2net # Socket construction is not available in the CI WASI build.
