@@ -279,7 +279,13 @@ impl PyCStructType {
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASPOINTER),
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASUNION),
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASBITFIELD),
-                    baseinfo.field_layouts.clone(),
+                    // The fields start after the padding of the base, so keep
+                    // the base as one field.
+                    if baseinfo.size == 0 {
+                        Vec::new()
+                    } else {
+                        vec![super::base::type_layout(&baseinfo)]
+                    },
                 )
             } else {
                 (0, forced_alignment, false, false, false, Vec::new())

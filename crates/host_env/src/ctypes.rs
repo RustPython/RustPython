@@ -2073,8 +2073,7 @@ impl CTypeLayout {
     /// integer register if any member has an integer there. libffi reads the
     /// members of a struct one after another, so it would only see the first.
     ///
-    /// `None` if the members can be listed as they are: all of them are floats,
-    /// or the union is passed in memory.
+    /// `None` if the union is empty or passed in memory.
     #[cfg(all(target_arch = "x86_64", not(windows)))]
     fn merged_union_type(&self) -> Option<Type> {
         /// Set the flag of each byte that holds something other than a float,
@@ -2086,6 +2085,10 @@ impl CTypeLayout {
             integer: &mut [bool],
             end: &mut usize,
         ) -> bool {
+            // An array type can nest any number of empty arrays.
+            if layout.size() == 0 {
+                return true;
+            }
             if matches!(
                 layout,
                 CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. }
@@ -2129,7 +2132,7 @@ impl CTypeLayout {
         }
         let mut integer = [false; MAX_STRUCT_SIZE];
         let mut end = 0;
-        if !mark(self, 0, &mut integer, &mut end) || !integer.contains(&true) {
+        if !mark(self, 0, &mut integer, &mut end) || end == 0 {
             return None;
         }
         // An eightbyte of padding takes no register, so leave it out.
@@ -3909,13 +3912,13 @@ mod tests {
 
         #[test]
         fn wide_char_argument_uses_the_native_width() {
-            extern "C" fn next(value: WChar) -> c_int {
-                c_int::try_from(value).unwrap() + 1
+            extern "C" fn is_x(value: WChar) -> c_int {
+                c_int::from(value == b'x' as WChar)
             }
             let mut buffer = [0u8; WCHAR_SIZE];
             wchar_to_bytes(u32::from('x'), &mut buffer);
             let result = call(
-                next as *const () as usize,
+                is_x as *const () as usize,
                 &[CallArg::Typed {
                     code: "u",
                     buffer: &buffer,
@@ -3924,7 +3927,7 @@ mod tests {
                 CallOptions::default(),
             )
             .unwrap();
-            assert_eq!(scalar_bytes(&result)[..4], ('y' as c_int).to_ne_bytes());
+            assert_eq!(scalar_bytes(&result)[..4], 1i32.to_ne_bytes());
         }
 
         #[test]
@@ -4038,6 +4041,17 @@ mod tests {
                 a: i64,
             }
             check_padded::<Aligned>(union(vec![simple('q')], 16, 16), 8);
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union AlignedFloats {
+                a: f64,
+                b: f32,
+            }
+            check_padded::<AlignedFloats>(union(vec![simple('d'), simple('f')], 16, 16), 8);
+            check::<U<f64, f32>>(union(vec![simple('d'), simple('f')], 8, 8));
+            // Empty arrays take no space, however deep they are nested.
+            let empty = (0..16).fold(array(simple('c'), 0), |element, _| array(element, 16));
+            check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty], 8, 8));
             // The union starts in the middle of a register.
             check::<S<i32, U<[f32; 2], i32>>>(structure(
                 vec![

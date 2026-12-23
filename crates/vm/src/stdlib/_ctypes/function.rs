@@ -2749,6 +2749,21 @@ raising = RaisingConverter()
             b: i64,
             c: i64,
         }
+        // `c` follows the padding of the base, which has `a` and `b`.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Inherited {
+            a: i32,
+            b: i8,
+            padding: [i8; 3],
+            c: i8,
+            end: [i8; 3],
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union InheritedUnion {
+            s: Inherited,
+        }
         #[repr(C)]
         #[derive(Clone, Copy)]
         union Double {
@@ -2786,6 +2801,12 @@ raising = RaisingConverter()
 
         extern "C" fn take_extended(s: Extended, x: i32) -> f64 {
             (s.a as i64 * 10000 + s.b * 1000 + s.c * 100 + i64::from(x)) as f64
+        }
+        extern "C" fn take_inherited(s: Inherited, x: i32) -> f64 {
+            f64::from(s.a * 10000 + i32::from(s.b) * 1000 + i32::from(s.c) * 100 + x)
+        }
+        extern "C" fn take_inherited_union(u: InheritedUnion, x: i32) -> f64 {
+            take_inherited(unsafe { u.s }, x)
         }
         extern "C" fn take_double(u: Double, x: i32) -> f64 {
             let d = unsafe { u.d };
@@ -2846,6 +2867,8 @@ raising = RaisingConverter()
             let scope = vm.new_scope_with_builtins();
             for (name, address) in [
                 ("take_extended", take_extended as *const ()),
+                ("take_inherited", take_inherited as *const ()),
+                ("take_inherited_union", take_inherited_union as *const ()),
                 ("take_double", take_double as *const ()),
                 ("take_nested", take_nested as *const ()),
                 ("take_bit_field", take_bit_field as *const ()),
@@ -2883,6 +2906,15 @@ class Base(_ctypes.Structure):
 class Extended(Base):
     _fields_ = [("b", c_longlong), ("c", c_longlong)]
 
+class PaddedBase(_ctypes.Structure):
+    _fields_ = [("a", c_int), ("b", c_byte)]
+
+class Inherited(PaddedBase):
+    _fields_ = [("c", c_byte)]
+
+class InheritedUnion(_ctypes.Union):
+    _fields_ = [("s", Inherited)]
+
 class Double(_ctypes.Union):
     _fields_ = [("d", c_double)]
 
@@ -2913,6 +2945,10 @@ def check(expected, actual):
 # A subclass instance is passed with its own layout, not the declared one.
 extended = Extended(1, 2, 3)
 check(12342, prototype(Base, c_int)(take_extended)(extended, 42))
+
+inherited = Inherited(1, 2, 3)
+check(12342, prototype(Inherited, c_int)(take_inherited)(inherited, 42))
+check(12342, prototype(InheritedUnion, c_int)(take_inherited_union)(InheritedUnion(inherited), 42))
 
 check(342, prototype(Double, c_int)(take_double)(Double(3.0), 42))
 check(12842, prototype(Nested, c_int)(take_nested)(Nested(1, Double(2.5), 3), 42))
