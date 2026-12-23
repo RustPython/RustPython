@@ -22,6 +22,20 @@ fn keyword_name(name: &PyObject, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
     }
 }
 
+/// Pair the keyword names of a vectorcall with their values.
+fn vectorcall_kwargs(
+    names: &[PyObjectRef],
+    values: impl Iterator<Item = PyObjectRef>,
+    vm: &VirtualMachine,
+) -> PyResult<KwArgs> {
+    // Collecting into a `PyResult` would lose the size of the map.
+    let mut map = KwArgsMap::with_capacity_and_hasher(names.len(), Default::default());
+    for (name, value) in names.iter().zip(values) {
+        map.insert(keyword_name(name, vm)?, value);
+    }
+    Ok(KwArgs::new(map))
+}
+
 #[cold]
 #[inline(never)]
 fn invalid_keyword_name(vm: &VirtualMachine) -> PyBaseExceptionRef {
@@ -183,11 +197,10 @@ impl FuncArgs {
         let pos_args = args[..nargs].to_vec();
 
         let kwargs = match kwnames {
-            Some(names) => names
-                .iter()
-                .zip(&args[nargs..nargs + names.len()])
-                .map(|(name, val)| Ok((keyword_name(name, vm)?, val.clone())))
-                .collect::<PyResult<KwArgs>>()?,
+            Some(names) => {
+                let values = args[nargs..nargs + names.len()].iter().cloned();
+                vectorcall_kwargs(names, values, vm)?
+            }
             None => KwArgs::default(),
         };
 
@@ -207,11 +220,10 @@ impl FuncArgs {
         debug_assert!(nargs <= args.len());
         debug_assert!(kwnames.is_none_or(|kw| nargs + kw.len() <= args.len()));
         let kwargs = match kwnames {
-            Some(names) => names
-                .iter()
-                .zip(args.drain(nargs..nargs + names.len()))
-                .map(|(name, val)| Ok((keyword_name(name, vm)?, val)))
-                .collect::<PyResult<KwArgs>>()?,
+            Some(names) => {
+                let values = args.drain(nargs..nargs + names.len());
+                vectorcall_kwargs(names, values, vm)?
+            }
             None => KwArgs::default(),
         };
 
