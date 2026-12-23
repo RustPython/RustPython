@@ -2827,6 +2827,7 @@ impl VirtualMachine {
     fn finalize_clear_module_dicts(&self, module_weakrefs: &[(String, PyRef<PyWeak>)]) {
         let builtins_dict = self.builtins.dict();
         let sys_dict = self.sys_module.dict();
+        let pycodecs_dict = self.pycodecs_dict();
 
         for (_name, weakref) in module_weakrefs.iter().rev() {
             let Some(module_obj) = weakref.upgrade() else {
@@ -2837,13 +2838,23 @@ impl VirtualMachine {
             };
 
             let dict = module.dict();
-            // Skip builtins and sys — they are cleared last
-            if dict.is(&builtins_dict) || dict.is(&sys_dict) {
+            // Skip builtins and sys — they are cleared last. So is `_pycodecs`:
+            // finalizers can still call the `_codecs` functions that use it.
+            if dict.is(&builtins_dict)
+                || dict.is(&sys_dict)
+                || pycodecs_dict.as_ref().is_some_and(|other| dict.is(other))
+            {
                 continue;
             }
 
             Self::module_clear_dict(&dict, self);
         }
+    }
+
+    /// The namespace of the `_pycodecs` module, once a `_codecs` function used it.
+    pub(crate) fn pycodecs_dict(&self) -> Option<PyRef<PyDict>> {
+        let module = self.state.pycodecs.get()?.downcast_ref::<PyModule>()?;
+        Some(module.dict())
     }
 
     /// 2-pass module dict clearing (_PyModule_ClearDict algorithm).

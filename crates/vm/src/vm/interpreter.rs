@@ -1072,11 +1072,6 @@ impl VirtualMachine {
         clear(&state.global_profile_func);
         crate::stdlib::sys::monitoring::clear(vm);
         state.codec_registry.clear();
-        if let Some(pycodecs) = state.pycodecs.get()
-            && let Some(module) = pycodecs.downcast_ref::<crate::builtins::PyModule>()
-        {
-            module.dict().clear();
-        }
         state.lazy_imports.clear();
         for dict in [&state.modules, &state.sysdict_copy, &state.builtins_copy] {
             if let Some(dict) = dict.get() {
@@ -1103,9 +1098,16 @@ impl VirtualMachine {
 
         // After the last collection, so that any finalizer can issue warnings.
         state.warnings().clear();
+        // The filters can have held the last reference to a warning class, and
+        // a class is only freed by a collection.
+        state.gc.collect_force(2);
+        state.gc.clear_garbage_and_callbacks();
         // Clearing everything above can run Python code that requires these.
         vm.sys_module.dict().clear();
         vm.builtins.dict().clear();
+        if let Some(dict) = vm.pycodecs_dict() {
+            dict.clear();
+        }
 
         // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
         // that can run `__del__` are gone, since a `__del__` may still look up
@@ -2168,7 +2170,7 @@ mod tests {
         // Each probe is reachable only from the root it is named after. A class
         // is a cycle, so its instance needs a collection after that root is gone.
         const SOURCE: &str = "\
-import sys, gc, _ast, _codecs
+import sys, gc, _ast, _codecs, _warnings
 def probe():
     class Probe:
         pass
@@ -2197,6 +2199,9 @@ def register():
     probes['gc garbage'], hook = probe()
     gc.garbage.append(hook)
     probes['static type'], _ast.Tuple.probe = probe()
+    probes['warning filter'], hook = probe()
+    category = type('Category', (Warning,), {'hook': hook})
+    _warnings.filters.append(('ignore', None, category, None, 0))
     probes['profile'], hook = probe()
     sys.setprofile(hook)
 probes = {}
@@ -2396,6 +2401,28 @@ _ast.Tuple.late = late('type')
             let module = error.as_object().get_attr("__module__", vm).unwrap();
             assert_eq!(module.downcast_ref::<PyStr>().unwrap().as_wtf8(), "struct");
         });
+
+        // Another interpreter's assignment takes the version of the shared type
+        // away, but reaches only its own subclasses.
+        let assign = |interpreter: &Interpreter, value: i32| {
+            interpreter.enter(|vm| {
+                let value: PyObjectRef = vm.ctx.new_int(value).into();
+                error.as_object().set_attr(probe, value, vm).unwrap();
+            });
+        };
+        let main_type = main.enter(|vm| PyType::new_simple_heap("Main", error, &vm.ctx).unwrap());
+        let inherited = || {
+            main.enter(|vm| {
+                let value = main_type.as_object().get_attr(probe, vm).unwrap();
+                value.try_to_value::<i32>(vm).unwrap()
+            })
+        };
+        assign(&main, 1);
+        assert_eq!(inherited(), 1);
+        assign(&sub, 2);
+        assert_eq!(inherited(), 1);
+        assign(&main, 3);
+        assert_eq!(inherited(), 3);
     }
 
     /// A native thread that is attached to `interpreter` and reaches no

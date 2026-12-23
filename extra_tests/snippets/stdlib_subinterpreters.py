@@ -1018,9 +1018,41 @@ finally:
     _interpreters.destroy(interp)
 
 
+# A finalizer that runs when `sys` is cleared can still use every codec function.
+reader, writer = os.pipe()
+try:
+    interp = _interpreters.create()
+    try:
+        res = _interpreters.exec(
+            interp,
+            f"""
+import _codecs
+import os
+import sys
+
+class Late:
+    def __del__(self, build=_codecs.charmap_build, write=os.write):
+        build("ab")
+        write({writer}, b"built")
+
+_codecs.charmap_build("ab")
+sys.late = Late()
+""",
+        )
+        assert res is None, res
+    finally:
+        _interpreters.destroy(interp)
+    os.write(writer, b".")
+    data = os.read(reader, 100)
+    assert data == b"built.", data
+finally:
+    os.close(reader)
+    os.close(writer)
+
+
 # A fork waits for the collections in progress in other interpreters, so that the
-# child can collect in all of them.
-if hasattr(os, "fork"):
+# child can collect in all of them. The child crashes in CPython 3.15.2.
+if hasattr(os, "fork") and sys.implementation.name == "rustpython":
     subprocess.run(
         [
             sys.executable,

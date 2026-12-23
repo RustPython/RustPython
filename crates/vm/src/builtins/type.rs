@@ -1230,7 +1230,12 @@ impl PyType {
 
     /// Invalidate this type's version tag and cascade to all subclasses.
     fn modified_inner(&self) {
-        if self.tp_version_tag.load(Ordering::Acquire) == 0 {
+        // A heap type without a version has no subclass with one. A type that
+        // interpreters share can have lost its version to another interpreter,
+        // which only reached its own subclasses.
+        if self.tp_version_tag.load(Ordering::Acquire) == 0
+            && self.static_type_index.load(Ordering::Relaxed) == 0
+        {
             return;
         }
         let subclasses = self.with_subclass_list(Self::collect_subclass_types);
