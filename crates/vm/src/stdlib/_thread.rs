@@ -698,70 +698,41 @@ pub(crate) mod _thread {
         Lock { mu: RawMutex::INIT }
     }
 
+    #[derive(FromArgs)]
     struct StartNewThreadArgs {
-        func_obj: PyObjectRef,
-        args_obj: PyObjectRef,
-        func: ArgCallable,
-        args: PyTupleRef,
-        kwargs: Option<PyDictRef>,
-    }
-
-    impl FromArgs for StartNewThreadArgs {
-        const PARAMS: Option<&'static [Param]> = Some(&[
-            Param::positional_only("function"),
-            Param::positional_only("args"),
-            Param {
-                name: "kwargs",
-                kind: ParamKind::PositionalOnly,
-                default: Some(DefaultRepr::Raw("{}")),
-            },
-        ]);
-
-        fn from_args(vm: &VirtualMachine, f_args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            let func_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
-            let args_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
-            let kwargs_obj = f_args.take_positional();
-
-            if func_obj.to_callable().is_none() {
-                return Err(vm.new_type_error("first arg must be callable").into());
-            }
-
-            if !args_obj.fast_isinstance(vm.ctx.types.tuple_type) {
-                return Err(vm.new_type_error("2nd arg must be a tuple").into());
-            }
-
-            if kwargs_obj
-                .as_ref()
-                .is_some_and(|obj| !obj.fast_isinstance(vm.ctx.types.dict_type))
-            {
-                return Err(vm
-                    .new_type_error("optional 3rd arg must be a dictionary")
-                    .into());
-            }
-
-            let func: ArgCallable = func_obj.clone().try_into_value(vm)?;
-            let args: PyTupleRef = args_obj.clone().try_into_value(vm)?;
-            let kwargs: Option<PyDictRef> =
-                kwargs_obj.map(|obj| obj.try_into_value(vm)).transpose()?;
-            Ok(Self {
-                func_obj,
-                args_obj,
-                func,
-                args,
-                kwargs,
-            })
-        }
+        #[pyarg(positional)]
+        function: PyObjectRef,
+        #[pyarg(positional)]
+        args: PyObjectRef,
+        #[pyarg(positional, optional, py_default = "{}")]
+        kwargs: OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
     fn start_new_thread(parsed: StartNewThreadArgs, vm: &VirtualMachine) -> PyResult<u64> {
+        // PyArg_UnpackTuple checks the call shape before any of these checks.
         let StartNewThreadArgs {
-            func_obj,
-            args_obj,
-            func,
-            args,
+            function: func_obj,
+            args: args_obj,
             kwargs,
         } = parsed;
+        let kwargs_obj = kwargs.into_option();
+        if func_obj.to_callable().is_none() {
+            return Err(vm.new_type_error("first arg must be callable"));
+        }
+        if !args_obj.fast_isinstance(vm.ctx.types.tuple_type) {
+            return Err(vm.new_type_error("2nd arg must be a tuple"));
+        }
+        if kwargs_obj
+            .as_ref()
+            .is_some_and(|obj| !obj.fast_isinstance(vm.ctx.types.dict_type))
+        {
+            return Err(vm.new_type_error("optional 3rd arg must be a dictionary"));
+        }
+
+        let func: ArgCallable = func_obj.clone().try_into_value(vm)?;
+        let args: PyTupleRef = args_obj.clone().try_into_value(vm)?;
+        let kwargs: Option<PyDictRef> = kwargs_obj.map(|obj| obj.try_into_value(vm)).transpose()?;
 
         vm.audit("_thread.start_new_thread", || {
             (

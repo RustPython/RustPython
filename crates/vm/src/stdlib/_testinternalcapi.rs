@@ -122,8 +122,8 @@ mod _testinternalcapi {
     const TIER2_THRESHOLD: usize = 4096;
 
     #[pyfunction]
-    fn has_inline_values(obj: PyObjectRef, _vm: &VirtualMachine) -> bool {
-        obj.has_inline_values()
+    fn has_inline_values(object: PyObjectRef, _vm: &VirtualMachine) -> bool {
+        object.has_inline_values()
     }
 
     #[pyfunction]
@@ -182,7 +182,7 @@ mod _testinternalcapi {
     }
 
     #[pyfunction]
-    fn set_eval_frame_record(_recorder: PyObjectRef) {
+    fn set_eval_frame_record(_object: PyObjectRef) {
         RARE_SET_EVAL_FRAME_FUNC.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -190,8 +190,8 @@ mod _testinternalcapi {
     fn set_eval_frame_default() {}
 
     #[pyfunction]
-    fn code_returns_only_none(code: PyRef<PyCode>, _vm: &VirtualMachine) -> bool {
-        crate::vm::crossinterp::code_returns_only_none(&code)
+    fn code_returns_only_none(object: PyRef<PyCode>, _vm: &VirtualMachine) -> bool {
+        crate::vm::crossinterp::code_returns_only_none(&object)
     }
 
     static CROSSINTERP_DATA_TAG: u8 = 0;
@@ -255,11 +255,11 @@ mod _testinternalcapi {
     }
 
     #[pyfunction]
-    fn get_co_localskinds(code: PyRef<PyCode>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+    fn get_co_localskinds(object: PyRef<PyCode>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
         let kinds = vm.ctx.new_dict();
-        for (offset, &kind) in code.localspluskinds.iter().enumerate() {
+        for (offset, &kind) in object.localspluskinds.iter().enumerate() {
             kinds.set_item(
-                code.localsplus_name(offset),
+                object.localsplus_name(offset),
                 vm.ctx.new_int(kind).into(),
                 vm,
             )?;
@@ -336,8 +336,8 @@ mod _testinternalcapi {
     }
 
     #[pyfunction]
-    fn normalize_path(filename: PyStrRef, _vm: &VirtualMachine) -> String {
-        let normalized = crate::getpath::normpath(filename.to_str().unwrap_or("").as_bytes());
+    fn normalize_path(object: PyStrRef, _vm: &VirtualMachine) -> String {
+        let normalized = crate::getpath::normpath(object.to_str().unwrap_or("").as_bytes());
         String::from_utf8(normalized).expect("only ASCII separators and dots are rewritten")
     }
 
@@ -435,9 +435,18 @@ mod _testinternalcapi {
         }
     }
 
+    #[derive(FromArgs)]
+    struct CompilerCleanDocArgs {
+        #[pyarg(any)]
+        doc: PyStrRef,
+    }
+
     /// C implementation of inspect.cleandoc().
     #[pyfunction]
-    fn compiler_cleandoc(doc: PyStrRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+    fn compiler_cleandoc(
+        CompilerCleanDocArgs { doc }: CompilerCleanDocArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyStrRef> {
         let expanded = vm.call_method(doc.as_object(), "expandtabs", ())?;
         let expanded = expanded
             .downcast::<PyStr>()
@@ -528,23 +537,23 @@ mod _testinternalcapi {
     }
 
     #[pyfunction]
-    fn get_co_framesize(code: PyRef<PyCode>) -> usize {
-        code.localspluskinds.len() + code.max_stackdepth as usize + 1
+    fn get_co_framesize(object: PyRef<PyCode>) -> usize {
+        object.localspluskinds.len() + object.max_stackdepth as usize + 1
     }
 
     #[pyfunction]
-    fn iframe_getcode(frame: PyRef<FrameObject>) -> PyRef<PyCode> {
-        frame.f_code()
+    fn iframe_getcode(object: PyRef<FrameObject>) -> PyRef<PyCode> {
+        object.f_code()
     }
 
     #[pyfunction]
-    fn iframe_getline(frame: PyRef<FrameObject>) -> i32 {
-        frame.lineno()
+    fn iframe_getline(object: PyRef<FrameObject>) -> i32 {
+        object.lineno()
     }
 
     #[pyfunction]
-    fn iframe_getlasti(frame: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        frame.get_attr("f_lasti", vm)
+    fn iframe_getlasti(object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        object.get_attr("f_lasti", vm)
     }
 
     #[pyfunction]
@@ -1222,6 +1231,19 @@ mod _testinternalcapi {
         PyInstructionSequence::empty().into_ref(&vm.ctx)
     }
 
+    #[cfg(feature = "codegen")]
+    #[derive(FromArgs)]
+    struct CompilerCodegenArgs {
+        #[pyarg(any)]
+        ast: PyObjectRef,
+        #[pyarg(any)]
+        filename: PyObjectRef,
+        #[pyarg(any)]
+        optimize: i32,
+        #[pyarg(any, default = 0)]
+        compile_mode: i32,
+    }
+
     /// Apply compiler code generation to an AST.
     ///
     /// Return (instruction_sequence, metadata).  metadata maps "argcount",
@@ -1230,15 +1252,17 @@ mod _testinternalcapi {
     #[cfg(feature = "codegen")]
     #[pyfunction]
     fn compiler_codegen(
-        ast: PyObjectRef,
-        filename: PyObjectRef,
-        optimize: i32,
-        compile_mode: OptionalArg<i32>,
+        CompilerCodegenArgs {
+            ast,
+            filename,
+            optimize,
+            compile_mode,
+        }: CompilerCodegenArgs,
         vm: &VirtualMachine,
     ) -> PyResult {
         let filename = super::filename_to_string(&filename, vm)?;
         let converted = crate::stdlib::_ast::rust_mod_from_object(vm, ast, &filename)?;
-        let mode = match compile_mode.unwrap_or(0) {
+        let mode = match compile_mode {
             1 => crate::compiler::Mode::Eval,
             2 => crate::compiler::Mode::Single,
             _ => crate::compiler::Mode::Exec,
