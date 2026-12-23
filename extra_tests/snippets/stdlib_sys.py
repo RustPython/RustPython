@@ -817,6 +817,30 @@ interp.close()
 )
 assert proc.stdout == "callback\n", proc.stdout
 
+# Shutdown releases installed trace and profile hooks, also the ones that a
+# destroyed subinterpreter left on another thread.
+for code in [
+    "import sys; sys.settrace(lambda *args: None)",
+    "import sys; sys.setprofile(lambda *args: None)",
+    "import threading; threading.settrace_all_threads(lambda *args: None)",
+    "import threading; threading.setprofile_all_threads(lambda *args: None)",
+    """
+import threading
+from concurrent import interpreters
+
+interp = interpreters.create()
+interp.exec("import sys; sys.settrace(lambda *args: None)")
+thread = threading.Thread(target=interp.close)
+thread.start()
+thread.join()
+""",
+]:
+    proc = subprocess.run(
+        [sys.executable, "-S", "-c", code], stderr=subprocess.PIPE, timeout=60
+    )
+    # An exception in the other thread shows only in stderr.
+    assert (proc.returncode, proc.stderr) == (0, b""), (code, proc)
+
 
 # Legacy profiling excludes constructors and callable instances, and binds a
 # method descriptor independently for each event (legacy_tracing.c).

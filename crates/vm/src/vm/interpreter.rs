@@ -1109,6 +1109,13 @@ impl VirtualMachine {
             dict.clear();
         }
 
+        // `PyInterpreterState_Clear` drops the trace and profile hooks of every
+        // thread state. A hook left in a thread slot is dropped by a TLS
+        // destructor, where deallocation panics.
+        let none = vm.ctx.none();
+        let _ = crate::stdlib::sys::sys::_settraceallthreads(none.clone(), vm);
+        let _ = crate::stdlib::sys::sys::_setprofileallthreads(none, vm);
+
         // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
         // that can run `__del__` are gone, since a `__del__` may still look up
         // attributes on static types.

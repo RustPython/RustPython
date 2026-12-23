@@ -1550,7 +1550,7 @@ pub mod sys {
             reason = "threading builds can fail to reserve callback storage"
         )
     )]
-    fn _settraceallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    pub(crate) fn _settraceallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         let func = (!vm.is_none(&function)).then(|| function.clone());
         // Retain replaced callbacks until every registry and slot lock has
         // been released: their finalizers can reenter these APIs.
@@ -1596,7 +1596,10 @@ pub mod sys {
             reason = "threading builds can fail to reserve callback storage"
         )
     )]
-    fn _setprofileallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    pub(crate) fn _setprofileallthreads(
+        function: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         let func = (!vm.is_none(&function)).then(|| function.clone());
         // Retain replaced callbacks until every registry and slot lock has
         // been released: their finalizers can reenter these APIs.
