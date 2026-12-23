@@ -2802,6 +2802,36 @@ pub(crate) mod _thread {
             );
         }
 
+        /// A handle can outlive the thread-local state of the interpreter, when
+        /// a thread-local value that joins on drop holds it.
+        #[test]
+        fn join_from_thread_local_destructor() {
+            struct JoinOnDrop(Option<crate::vm::thread::ThreadJoinHandle<()>>);
+
+            impl Drop for JoinOnDrop {
+                fn drop(&mut self) {
+                    let handle = self.0.take().expect("the handle is set");
+                    handle.join().expect("thread panicked");
+                }
+            }
+
+            std::thread_local! {
+                static GUARD: RefCell<JoinOnDrop> = const { RefCell::new(JoinOnDrop(None)) };
+            }
+
+            thread::spawn(|| {
+                // Registered before the interpreter's thread-local state, so
+                // its destructor runs after theirs.
+                GUARD.with(|_| ());
+                Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                    let handle = vm.start_thread(|_| ());
+                    GUARD.with(|guard| guard.borrow_mut().0 = Some(handle));
+                });
+            })
+            .join()
+            .expect("thread panicked");
+        }
+
         #[cfg(all(debug_assertions, target_os = "linux"))]
         fn current_thread_stack_size() -> usize {
             use libc::{

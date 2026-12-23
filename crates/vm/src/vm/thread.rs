@@ -337,12 +337,17 @@ pub(crate) fn current_gc_state() -> Option<NonNull<crate::gc_state::GcInterprete
 }
 
 pub fn try_with_current_vm<R>(f: impl FnOnce(&VirtualMachine) -> R) -> Option<R> {
-    VM_STACK.with(|vms| {
-        let vm = vms.borrow().last().copied()?;
-        // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
-        // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
-        Some(f(unsafe { vm.as_ref() }))
-    })
+    // A thread-local destructor can run after VM_STACK is gone. No VM is
+    // current by then.
+    VM_STACK
+        .try_with(|vms| {
+            let vm = vms.borrow().last().copied()?;
+            // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
+            // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
+            Some(f(unsafe { vm.as_ref() }))
+        })
+        .ok()
+        .flatten()
 }
 
 pub fn enter_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
