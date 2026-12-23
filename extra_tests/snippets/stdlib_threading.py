@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+import sys
 import threading
 import time
 
@@ -139,8 +140,11 @@ def dict_removal_while_compacting():
 
 thread_join_ordering()
 thread_exit_without_join()
-for _ in range(3):
-    dict_removal_while_compacting()
+# WASI has no real threads: each one runs to its end inside start(), so the first
+# would wait at the barrier forever.
+if sys.platform != "wasi":
+    for _ in range(3):
+        dict_removal_while_compacting()
 
 import_in_thread("functools")
 import_in_thread("tempfile")
