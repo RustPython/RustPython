@@ -302,21 +302,21 @@ pub(crate) fn next_interpreter_id() -> i64 {
     registry().next_id.load(Ordering::Relaxed)
 }
 
-/// Gate between registering an interpreter and a collection's stop-the-world.
+/// Gate between registering an interpreter and a stop of every interpreter.
 ///
-/// A collection snapshots the registry, stops every interpreter in the
-/// snapshot, and then reads tracked objects with those threads parked. An
-/// interpreter that registered after the snapshot was taken would not be in it,
-/// so nothing would stop it, and its bootstrap — which runs Python and mutates
-/// the shared generation lists — would run underneath that scan. Registration
-/// therefore waits for an in-flight stop to end; the next collection's snapshot
-/// then contains the new interpreter.
+/// `fork()` and finalization snapshot the registry and stop every interpreter in
+/// the snapshot. An interpreter that registered after the snapshot was taken
+/// would not be in it, so nothing would stop it, and its bootstrap — which runs
+/// Python and takes process-wide locks — would run underneath the fork.
+/// Registration therefore waits for an in-flight stop to end; the next snapshot
+/// then contains the new interpreter. A stop of one interpreter does not take
+/// the gate: which others exist makes no difference to it.
 fn admission() -> &'static Mutex<()> {
     static ADMISSION: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     ADMISSION.get_or_init(|| Mutex::new(()))
 }
 
-/// Take the admission gate for the duration of a stop-the-world.
+/// Take the admission gate for the duration of a stop of every interpreter.
 #[cfg(feature = "threading")]
 pub(crate) fn lock_admission_for_stop() -> parking_lot::MutexGuard<'static, ()> {
     admission().lock()
@@ -327,8 +327,7 @@ pub(crate) fn lock_admission_for_stop() -> parking_lot::MutexGuard<'static, ()> 
 /// Only ever called with this thread detached, because the gate is held across
 /// a stop-the-world: an attached thread waiting here, or re-attaching while
 /// holding the gate, would leave that stop no safepoint to complete at. Nothing
-/// under the gate blocks or allocates a tracked object, so this cannot re-enter
-/// the collection it waits for.
+/// under the gate blocks or allocates a tracked object.
 fn insert_registry_entry(state: &PyRc<PyGlobalState>) {
     let _admission = admission().lock();
     let mut entries = registry().entries.lock();
@@ -439,7 +438,7 @@ pub fn interpreter_count() -> usize {
 ///
 /// The tables are reachable from every thread, so a thread that died in the
 /// fork may have left one locked; the child would then deadlock the first time
-/// it enumerates interpreters (which the collector now does on every stop).
+/// it enumerates interpreters.
 ///
 /// # Safety
 /// Must only be called after `fork()` in the child process, when no other
@@ -455,10 +454,8 @@ pub unsafe fn reinit_after_fork() {
 
 /// All live interpreter states, ordered by id.
 ///
-/// Used by the cyclic collector, which must stop every interpreter's threads
-/// (not just the collecting one) because GC-tracked objects from all
-/// interpreters share one object graph. Ordering is deterministic so that
-/// multiple stop-the-world requesters always take exclusions in the same order.
+/// Used by `fork()` and finalization, which stop every interpreter's threads, in
+/// this order.
 #[must_use]
 pub fn live_interpreter_states() -> Vec<PyRc<PyGlobalState>> {
     let entries = registry().entries.lock();

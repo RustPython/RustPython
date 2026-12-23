@@ -655,7 +655,7 @@ enum InterpreterSection {
 /// treats an ATTACHED slot as "running this interpreter's bytecode" and a
 /// DETACHED slot as parkable without cooperation, so running interpreter B's
 /// code while B's slot is DETACHED would let a collector conclude B is stopped
-/// while this thread keeps mutating the (process-global) object graph.
+/// while this thread keeps mutating B's objects.
 ///
 /// Preserve the enclosing attachment state for [`end_interpreter_section`],
 /// including a detached `allow_threads` scope.
@@ -748,7 +748,7 @@ pub fn hang_current_thread(state: &PyGlobalState) -> ! {
 
 /// `_PyThreadState_SetShuttingDown` on every non-current thread.
 ///
-/// Call while the world is stopped. Wake parked threads so they observe
+/// Call while every interpreter is stopped. Wake parked threads so they observe
 /// `SHUTTING_DOWN` and hang on the next attach, instead of resuming Python.
 #[cfg(feature = "threading")]
 pub fn set_other_threads_shutting_down(state: &PyGlobalState) {
@@ -947,6 +947,35 @@ fn wait_detached_from_interpreter(wait: &dyn Fn()) {
         Some(vm) => allow_threads(unsafe { vm.as_ref() }, wait),
         None => wait(),
     }
+}
+
+/// Take locks that are held while an interpreter is stopped. An attached thread
+/// waits for them detached, since the stop in progress may be waiting for it.
+///
+/// Attaching again hangs if this thread's interpreter was finalized meanwhile.
+/// Only a stop of every interpreter marks other threads as shutting down, and
+/// none can start once `acquire` has returned, so the state read then is what
+/// attaching will find. `release` gives the locks back in that case.
+#[cfg(feature = "threading")]
+pub(crate) fn acquire_detached(acquire: impl FnOnce(), release: impl FnOnce()) {
+    let current = VM_STACK
+        .try_with(|vms| vms.borrow().last().copied())
+        .ok()
+        .flatten();
+    let Some(vm) = current.filter(|_| current_slot_is_attached()) else {
+        acquire();
+        return;
+    };
+    // SAFETY: entries on VM_STACK are valid for their enter/set_current_vm scope.
+    allow_threads(unsafe { vm.as_ref() }, || {
+        acquire();
+        let hangs = current_thread_slot().is_some_and(|slot| {
+            slot.state.load(Ordering::Acquire) == ThreadState::ShuttingDown as i32
+        });
+        if hangs {
+            release();
+        }
+    });
 }
 
 /// Teach the lock types how to detach this thread. Idempotent, so every

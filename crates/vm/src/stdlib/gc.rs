@@ -4,9 +4,10 @@ pub(crate) use gc::module_def;
 mod gc {
     use crate::{
         AsObject, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, VirtualMachine,
-        builtins::{PyListRef, PyTupleRef},
+        builtins::{PyListRef, PyTupleRef, PyType},
         function::{ArgCInt, FuncArgs, NameObjs, OptionalArg, PosArgs},
         gc_state,
+        types::PyTypeFlags,
     };
 
     // Debug flag constants
@@ -305,6 +306,11 @@ mod gc {
     fn is_tracked(obj: PyObjectRef) -> bool {
         // An object is tracked if it has IS_TRACE = true (has a trace function)
         obj.is_gc_tracked()
+            // A type that interpreters share is on no list, but stands for a heap
+            // type of each of them.
+            || obj
+                .downcast_ref::<PyType>()
+                .is_some_and(|typ| typ.slots.flags.has_feature(PyTypeFlags::HEAPTYPE))
     }
 
     #[pyfunction]

@@ -6531,7 +6531,7 @@ mod _io {
         let mut attrs = PyAttributes::default();
         attrs.insert(identifier!(ctx, __module__), ctx.new_str("io").into());
 
-        PyType::new_heap(
+        PyType::new_shared_heap(
             "UnsupportedOperation",
             vec![
                 ctx.exceptions.os_error.to_owned(),
@@ -6549,11 +6549,7 @@ mod _io {
         rustpython_common::static_cell! {
             static CELL: PyTypeRef;
         }
-        CELL.get_or_init(|| {
-            let typ = create_unsupported_operation(Context::genesis());
-            typ.untrack_shared();
-            typ
-        })
+        CELL.get_or_init(|| create_unsupported_operation(Context::genesis()))
     }
 
     #[cfg(all(feature = "host_env", feature = "stdio"))]

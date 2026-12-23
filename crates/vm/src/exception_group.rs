@@ -26,7 +26,7 @@ fn create_exception_group(ctx: &Context) -> PyRef<PyType> {
         crate::identifier!(ctx, __module__),
         ctx.intern_str("builtins").to_object(),
     );
-    PyType::new_heap(
+    PyType::new_shared_heap(
         "ExceptionGroup",
         vec![
             excs.base_exception_group.to_owned(),
@@ -45,11 +45,7 @@ pub fn exception_group() -> &'static Py<PyType> {
     ::rustpython_vm::common::static_cell! {
         static CELL: ::rustpython_vm::builtins::PyTypeRef;
     }
-    CELL.get_or_init(|| {
-        let typ = create_exception_group(Context::genesis());
-        typ.untrack_shared();
-        typ
-    })
+    CELL.get_or_init(|| create_exception_group(Context::genesis()))
 }
 
 pub(super) mod types {

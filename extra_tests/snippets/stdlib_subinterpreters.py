@@ -1,4 +1,5 @@
 import gc
+import os
 import subprocess
 import sys
 import tempfile
@@ -990,3 +991,93 @@ def check_configured(tag):
     finally:
         _interpreters.destroy(interp)
         sqlite3.enable_callback_tracebacks(False)
+
+
+# The interpreter that exported a buffer releases it, whoever used it last: the
+# exporter's finalizer runs there.
+class Exporter(bytearray):
+    def __del__(self):
+        released_in.append(_interpreters.get_current()[0])
+
+
+released_in = []
+interp = _interpreters.create()
+try:
+    exporter = Exporter(b"data")
+    res = _interpreters.exec(interp, "", shared={"view": memoryview(exporter)})
+    assert res is None, res
+    del exporter
+    assert released_in == [], released_in
+    res = _interpreters.exec(interp, "assert bytes(view) == b'data'; del view")
+    assert res is None, res
+    # Released at the next safepoint.
+    for _ in range(10):
+        pass
+    assert released_in == [_interpreters.get_current()[0]], released_in
+finally:
+    _interpreters.destroy(interp)
+
+
+# A fork waits for the collections in progress in other interpreters, so that the
+# child can collect in all of them.
+if hasattr(os, "fork"):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import gc
+import os
+import warnings
+
+import _interpreters
+
+warnings.simplefilter("ignore", DeprecationWarning)
+interps = [_interpreters.create("legacy") for _ in range(2)]
+
+def run(interp, source):
+    res = _interpreters.exec(interp, source)
+    assert res is None, res
+
+for interp in interps:
+    run(interp, '''
+import gc
+import threading
+
+def garbage():
+    node = []
+    node.append(node)
+
+def loop():
+    while not stop:
+        garbage()
+        gc.collect()
+
+stop = False
+live = [[i] for i in range(20000)]
+worker = threading.Thread(target=loop)
+worker.start()
+''')
+
+for _ in range(20):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for interp in interps:
+                run(interp, "garbage(); assert gc.collect() >= 1; assert len(live) == 20000")
+            gc.collect()
+        except BaseException as exc:
+            print(exc, flush=True)
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert status == 0, status
+
+for interp in interps:
+    run(interp, "stop = True; worker.join()")
+    _interpreters.destroy(interp)
+""",
+        ],
+        check=True,
+        timeout=300,
+    )

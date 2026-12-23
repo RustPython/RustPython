@@ -8,9 +8,13 @@ use crate::common::linked_list::LinkedList;
 use crate::common::lock::{OnceCell, PyMutex, PyRwLock};
 use crate::object::{GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcLink, GcOwner};
 #[cfg(feature = "threading")]
+use crate::protocol::PyBuffer;
+#[cfg(feature = "threading")]
 use crate::vm::stop_the_world::StopTheWorldGroup;
 use crate::{AsObject, PyObject, PyObjectRef};
 use core::ptr::NonNull;
+#[cfg(feature = "threading")]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicUsize, Ordering,
 };
@@ -592,7 +596,9 @@ impl GcInterpreterState {
                 // (e.g. a lazily-initialized frame locals cell) that another
                 // thread is blocked on with no way to reach a safepoint —
                 // a deadlock. At a safepoint no such lock is held.
-                self.scheduled.store(true, Ordering::Relaxed);
+                if self.scheduled.load(Ordering::Relaxed) & COLLECT == 0 {
+                    self.scheduled.fetch_or(COLLECT, Ordering::Relaxed);
+                }
                 return false;
             }
             // Without threading there is no safepoint to defer to and no other
@@ -620,7 +626,7 @@ impl GcInterpreterState {
     ) -> CollectResult {
         if !force && !self.is_enabled() {
             #[cfg(feature = "threading")]
-            self.scheduled.store(false, Ordering::Relaxed);
+            self.scheduled.fetch_and(!COLLECT, Ordering::Relaxed);
             return CollectResult::default();
         }
 
@@ -633,7 +639,7 @@ impl GcInterpreterState {
         // Clear only after acquiring the lock, before callbacks can request
         // a later collection.
         #[cfg(feature = "threading")]
-        self.scheduled.store(false, Ordering::Relaxed);
+        self.scheduled.fetch_and(!COLLECT, Ordering::Relaxed);
 
         before();
         // Drop the body's generation locks, STW guards and temporary roots
@@ -641,6 +647,22 @@ impl GcInterpreterState {
         let result = self.collect_locked(generation);
         after(&result);
         result
+    }
+
+    /// Stop the other threads of the interpreter that is collecting.
+    ///
+    /// That is the current one, except for an embedder that collects through
+    /// another interpreter's state. Nothing here says whose state that is, so
+    /// every interpreter is stopped then.
+    #[cfg(feature = "threading")]
+    fn stop_the_world(&self) -> StopTheWorldGroup {
+        let own = crate::vm::thread::try_with_current_vm(|vm| {
+            core::ptr::eq(&vm.state.gc, self).then(|| vm.state.clone())
+        });
+        match own.flatten() {
+            Some(state) => StopTheWorldGroup::one(state),
+            None => StopTheWorldGroup::new(),
+        }
     }
 
     fn collect_locked(&self, generation: usize) -> CollectResult {
@@ -687,9 +709,9 @@ impl GcInterpreterState {
         // replacement) with another thread blocked on that same lock: stopping
         // the world then waits for a thread that cannot reach a safepoint.
         // Closing it fully would require making those locks stop-the-world
-        // aware; the exclusion above only serializes the fork/GC requesters.
+        // aware; `STW_LOCK` only serializes the requesters.
         #[cfg(feature = "threading")]
-        let mut stw = StopTheWorldGroup::new();
+        let mut stw = self.stop_the_world();
 
         // Step 1: Gather objects from generations 0..=generation
         // Hold read locks for the entire scan to prevent concurrent modifications.
@@ -699,7 +721,9 @@ impl GcInterpreterState {
 
         // Only this interpreter's objects are on its lists. Another
         // interpreter's stay out of the candidate set, so they act as external
-        // roots: anything they reference survives this pass.
+        // roots: anything they reference survives this pass. That interpreter
+        // may be collecting too, so `GcBits::COLLECTING` on a referent counts
+        // only if this interpreter owns it.
         //
         // Each candidate carries its own count, with `GcBits::COLLECTING`
         // saying the count is there. Every edge in the heap is answered from
@@ -800,7 +824,7 @@ impl GcInterpreterState {
                 // SAFETY: the referents came from `traverse`, which handed out
                 // live references to them, and the world is stopped.
                 let child = unsafe { child_ptr.as_ref() };
-                if child.is_gc_collecting() {
+                if child.gc_owner() == lists.owner && child.is_gc_collecting() {
                     child.subtract_gc_ref();
                 }
             }
@@ -836,7 +860,10 @@ impl GcInterpreterState {
                 for &child_ptr in children {
                     // SAFETY: as in step 3, the referents are live.
                     let child = unsafe { child_ptr.as_ref() };
-                    if child.is_gc_collecting() && child.mark_gc_reachable() {
+                    if child.gc_owner() == lists.owner
+                        && child.is_gc_collecting()
+                        && child.mark_gc_reachable()
+                    {
                         worklist.push(GcPtr(child_ptr));
                     }
                 }
@@ -1115,7 +1142,7 @@ impl GcInterpreterState {
             // liveness check and weakref closure in the same stopped phase.
             // No callbacks, finalizers or tp_clear may run under this guard.
             #[cfg(feature = "threading")]
-            let mut clear_stw = StopTheWorldGroup::new();
+            let mut clear_stw = self.stop_the_world();
 
             // Untrack dead objects BEFORE clearing them, mirroring the
             // untrack-then-clear ordering of the refcount dealloc path.
@@ -1352,6 +1379,13 @@ impl GcLists {
     }
 }
 
+/// An automatic collection.
+#[cfg(feature = "threading")]
+const COLLECT: u8 = 1;
+/// Releasing the buffers in `releases`.
+#[cfg(feature = "threading")]
+const RELEASE: u8 = 2;
+
 /// Per-interpreter garbage collector state (≈ `PyInterpreterState.gc`).
 ///
 /// An interpreter collects only the objects it tracks, which are the ones on its
@@ -1364,9 +1398,13 @@ pub struct GcInterpreterState {
     pub generations: [GcGeneration; 3],
     /// GC enabled flag
     enabled: AtomicBool,
-    /// Automatic collection requested at this interpreter's next safepoint.
+    /// What to do at this interpreter's next safepoint: [`COLLECT`], [`RELEASE`].
     #[cfg(feature = "threading")]
-    scheduled: AtomicBool,
+    scheduled: AtomicU8,
+    /// Buffers of this interpreter's objects that another interpreter is done
+    /// with, for [`RELEASE`].
+    #[cfg(feature = "threading")]
+    releases: PyMutex<Vec<PyBuffer>>,
     /// Debug flags
     debug: AtomicU32,
     /// Uncollectable objects saved by this interpreter's collections, drained
@@ -1401,7 +1439,9 @@ impl GcInterpreterState {
             ],
             enabled: AtomicBool::new(true),
             #[cfg(feature = "threading")]
-            scheduled: AtomicBool::new(false),
+            scheduled: AtomicU8::new(0),
+            #[cfg(feature = "threading")]
+            releases: PyMutex::new(Vec::new()),
             debug: AtomicU32::new(0),
             garbage: PyMutex::new(Vec::new()),
             py_garbage: OnceCell::new(),
@@ -1455,8 +1495,42 @@ impl GcInterpreterState {
     /// entering the bytecode loop's slow path during its Python callbacks.
     #[cfg(feature = "threading")]
     #[inline]
-    pub(crate) fn collection_ready(&self) -> bool {
-        self.scheduled.load(Ordering::Relaxed) && !self.lists.collecting.is_locked()
+    pub(crate) fn work_ready(&self) -> bool {
+        self.scheduled.load(Ordering::Relaxed) != 0 && !self.lists.collecting.is_locked()
+    }
+
+    /// Do what was scheduled for this safepoint, on a thread of this interpreter.
+    #[cfg(feature = "threading")]
+    pub(crate) fn run_scheduled(&self) {
+        if !self.work_ready() {
+            return;
+        }
+        let scheduled = self.scheduled.load(Ordering::Relaxed);
+        if scheduled & RELEASE != 0 {
+            self.release_buffers();
+        }
+        if scheduled & COLLECT != 0 {
+            self.collect(0);
+        }
+    }
+
+    /// Have this interpreter release `buffer` (`_PyBuffer_ReleaseInInterpreter`).
+    ///
+    /// Releasing it may drop the exporter, and with it change this interpreter's
+    /// objects or run their finalizers. Only its own threads may do that, since
+    /// a collection stops no others.
+    #[cfg(feature = "threading")]
+    pub(crate) fn schedule_release(&self, buffer: PyBuffer) {
+        self.releases.lock().push(buffer);
+        self.scheduled.fetch_or(RELEASE, Ordering::Release);
+    }
+
+    #[cfg(feature = "threading")]
+    pub(crate) fn release_buffers(&self) {
+        self.scheduled.fetch_and(!RELEASE, Ordering::Acquire);
+        // Drop them once the lock is released, since that can run Python.
+        let buffers = core::mem::take(&mut *self.releases.lock());
+        drop(buffers);
     }
 
     /// Enable GC
@@ -1573,6 +1647,8 @@ impl GcInterpreterState {
         unsafe {
             self.lists.reinit_after_fork();
             crate::common::lock::reinit_mutex_after_fork(&self.garbage);
+            #[cfg(feature = "threading")]
+            crate::common::lock::reinit_mutex_after_fork(&self.releases);
             for generation in &self.generations {
                 generation.reinit_stats_after_fork();
             }
@@ -1591,6 +1667,8 @@ impl Drop for GcInterpreterState {
     /// after this is untracked already.
     fn drop(&mut self) {
         self.garbage.get_mut().clear();
+        #[cfg(feature = "threading")]
+        self.releases.get_mut().clear();
         self.py_garbage.take();
         self.py_callbacks.take();
 
@@ -1876,8 +1954,8 @@ mod tests {
     fn automatic_gc_request_stays_with_allocating_interpreter() {
         let first = crate::Interpreter::without_stdlib(Default::default());
         let second = crate::Interpreter::without_stdlib(Default::default());
-        first.enter(|vm| vm.state.gc.scheduled.store(false, Ordering::Relaxed));
-        second.enter(|vm| vm.state.gc.scheduled.store(false, Ordering::Relaxed));
+        first.enter(|vm| vm.state.gc.scheduled.store(0, Ordering::Relaxed));
+        second.enter(|vm| vm.state.gc.scheduled.store(0, Ordering::Relaxed));
         first.enter(|vm| {
             // Setting the count makes crossing the threshold deterministic
             // without depending on what the interpreter has allocated.
@@ -1885,16 +1963,16 @@ mod tests {
             gc.set_threshold(1, None, None);
             gc.lists.counts[0].store(1, Ordering::Relaxed);
             assert!(!gc.maybe_collect());
-            assert!(!gc.scheduled.load(Ordering::Relaxed));
+            assert_eq!(gc.scheduled.load(Ordering::Relaxed), 0);
             gc.lists.counts[0].store(2, Ordering::Relaxed);
             assert!(!gc.maybe_collect());
         });
         second.enter(|vm| {
-            assert!(!vm.state.gc.scheduled.load(Ordering::Relaxed));
-            vm.run_scheduled_gc();
+            assert_eq!(vm.state.gc.scheduled.load(Ordering::Relaxed), 0);
+            vm.state.gc.run_scheduled();
         });
         first.enter(|vm| {
-            assert!(vm.state.gc.scheduled.swap(false, Ordering::Relaxed));
+            assert_eq!(vm.state.gc.scheduled.swap(0, Ordering::Relaxed), COLLECT);
         });
     }
 
@@ -1903,14 +1981,14 @@ mod tests {
     fn automatic_gc_request_survives_busy_collector() {
         let state = interpreter_state();
         let _guard = state.lists.collecting.lock();
-        state.scheduled.store(true, Ordering::Relaxed);
+        state.scheduled.store(COLLECT, Ordering::Relaxed);
         state.collect(0);
-        assert!(state.scheduled.load(Ordering::Relaxed));
-        assert!(!state.collection_ready());
+        assert_eq!(state.scheduled.load(Ordering::Relaxed), COLLECT);
+        assert!(!state.work_ready());
 
         state.disable();
         state.collect(0);
-        assert!(!state.scheduled.load(Ordering::Relaxed));
+        assert_eq!(state.scheduled.load(Ordering::Relaxed), 0);
     }
 
     #[test]

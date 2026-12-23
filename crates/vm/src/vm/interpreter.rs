@@ -285,8 +285,8 @@ where
         // Call custom init function (can mutate vm.state)
         init(&mut vm);
 
-        // Register before `initialize()` runs any Python, so that a collection
-        // on another thread can stop this interpreter while that happens. It
+        // Register before `initialize()` runs any Python, so that a fork on
+        // another thread can stop this interpreter while that happens. It
         // cannot be registered earlier — the hooks above take `PyRc::get_mut`
         // on the state, which fails once the registry holds a weak reference
         // to it.
@@ -984,6 +984,9 @@ impl VirtualMachine {
         #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
         crate::stdlib::_signal::_signal::finalize_signal_handlers(vm);
 
+        #[cfg(feature = "threading")]
+        vm.state.gc.release_buffers();
+
         // GC pass - collect cycles before module cleanup
         vm.state.gc.collect_force(2);
 
@@ -1084,6 +1087,8 @@ impl VirtualMachine {
         clear(&state.after_forkers_parent);
         clear(&state.after_forkers_child);
         clear(&state.atexit_funcs);
+        #[cfg(feature = "threading")]
+        state.gc.release_buffers();
         state.gc.clear_garbage_and_callbacks();
 
         // Last garbage collection on this interpreter. It calls no
@@ -1338,9 +1343,9 @@ mod tests {
     /// An interpreter stays looked-up-able until nothing holds its state.
     ///
     /// Dropping the handle is not the end of its life: `new_thread()` workers
-    /// hold their own reference, and a collection in progress holds one for
-    /// every live interpreter while the world is stopped. So the registry entry
-    /// goes away eventually rather than at the drop.
+    /// hold their own reference, and a fork or a finalization in progress holds
+    /// one for every live interpreter while the world is stopped. So the
+    /// registry entry goes away eventually rather than at the drop.
     fn wait_until_unregistered(id: i64) {
         use core::time::Duration;
         use std::time::Instant;
@@ -1355,18 +1360,17 @@ mod tests {
         }
     }
 
-    /// A collection snapshots the registry and then reads tracked objects with
-    /// the interpreters it found parked. An interpreter that registered inside
-    /// that window would be missing from the snapshot, so nothing would stop it
-    /// and its bootstrap would run under the scan; registration therefore waits
-    /// for the stop to end.
+    /// A stop of every interpreter snapshots the registry. An interpreter that
+    /// registered before the restart would be missing from the snapshot, so
+    /// nothing would stop it and its bootstrap would run through the fork;
+    /// registration therefore waits for the stop to end.
     #[cfg(feature = "threading")]
     #[test]
     fn registering_waits_for_an_in_flight_stop() {
         use core::time::Duration;
         use std::sync::mpsc;
 
-        // Stands in for a collector between its snapshot and its restart.
+        // Stands in for a fork between its snapshot and its restart.
         let admission = runtime::lock_admission_for_stop();
 
         let (tx, rx) = mpsc::channel();
@@ -1925,7 +1929,6 @@ mod tests {
 
     fn check_tracked_objects() {
         use crate::builtins::PyType;
-        use crate::types::PyTypeFlags;
         use alloc::collections::BTreeMap;
 
         let main = Interpreter::without_stdlib(Default::default());
@@ -1940,6 +1943,14 @@ mod tests {
             });
         }
 
+        // Heap types every interpreter shares count as static types.
+        for typ in [
+            crate::exception_group::exception_group(),
+            main.enter(crate::buffer::struct_error_type),
+        ] {
+            assert_ne!(typ.static_type_index.load(Ordering::Relaxed), 0);
+        }
+
         let mut unowned = BTreeMap::<String, usize>::new();
         for interpreter in [&sub, &main] {
             interpreter.global_state.gc.for_each_tracked(|obj, owned| {
@@ -1950,10 +1961,15 @@ mod tests {
         }
         let mut shared = BTreeMap::<String, usize>::new();
         PyType::for_each_managed_static(|typ| {
-            if !typ.slots.flags.has_feature(PyTypeFlags::HEAPTYPE)
-                && typ.as_object().is_gc_tracked()
-            {
+            if typ.as_object().is_gc_tracked() {
                 *shared.entry(format!("type {}", typ.name())).or_default() += 1;
+            }
+            if let Some(dict) = typ.attributes.as_dict()
+                && dict.as_object().is_gc_tracked()
+            {
+                *shared
+                    .entry(format!("{}.__dict__", typ.name()))
+                    .or_default() += 1;
             }
             if typ.bases.read().as_untyped().as_object().is_gc_tracked() {
                 *shared
@@ -1961,14 +1977,6 @@ mod tests {
                     .or_default() += 1;
             }
         });
-        for typ in [
-            crate::exception_group::exception_group(),
-            main.enter(crate::buffer::struct_error_type),
-        ] {
-            if typ.as_object().is_gc_tracked() {
-                *shared.entry(format!("type {}", typ.name())).or_default() += 1;
-            }
-        }
         assert!(
             unowned.is_empty() && shared.is_empty(),
             "tracked objects not tagged with their owner, by type: {unowned:#?}\n\
@@ -2356,6 +2364,316 @@ _ast.Tuple.late = late('type')
         }
     }
 
+    /// What one interpreter stores on a type that lives in a process-wide cell
+    /// stays out of the others: they do not stop for its collections.
+    #[test]
+    fn shared_heap_types_keep_state_per_interpreter() {
+        use crate::builtins::PyType;
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let error = main.enter(crate::buffer::struct_error_type);
+        let (probe, sub_type) = sub.enter(|vm| {
+            let probe = vm.ctx.intern_str("probe");
+            assert!(error.is(crate::buffer::struct_error_type(vm)));
+            let value: PyObjectRef = vm.ctx.new_list(Vec::new()).into();
+            error.as_object().set_attr(probe, value, vm).unwrap();
+            let sub_type = PyType::new_simple_heap("Sub", error, &vm.ctx).unwrap();
+            assert!(sub_type.as_object().get_attr(probe, vm).is_ok());
+            error.as_object().downgrade(None, vm).unwrap();
+            // A new base would be reachable from every interpreter's MRO.
+            let bases = vm.ctx.new_tuple(vec![sub_type.clone().into()]);
+            assert!(error.as_object().set_attr("__bases__", bases, vm).is_err());
+            (probe, sub_type)
+        });
+        let subclasses = |interpreter: &Interpreter| {
+            interpreter.enter(|vm| PyType::collect_subclass_types(error.subclass_list(vm)))
+        };
+        assert!(subclasses(&sub).iter().any(|typ| typ.is(&sub_type)));
+        assert!(!subclasses(&main).iter().any(|typ| typ.is(&sub_type)));
+        main.enter(|vm| {
+            assert!(error.as_object().get_attr(probe, vm).is_err());
+            let module = error.as_object().get_attr("__module__", vm).unwrap();
+            assert_eq!(module.downcast_ref::<PyStr>().unwrap().as_wtf8(), "struct");
+        });
+    }
+
+    /// A native thread that is attached to `interpreter` and reaches no
+    /// safepoint until the returned sender is dropped.
+    #[cfg(feature = "threading")]
+    fn attach_without_safepoint(
+        interpreter: &Interpreter,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (release, released) = std::sync::mpsc::channel();
+        let (attached, is_attached) = std::sync::mpsc::channel();
+        let thread_vm = interpreter.enter(VirtualMachine::new_thread);
+        let worker = std::thread::spawn(move || {
+            thread_vm.run(|_| {
+                attached.send(()).unwrap();
+                let _: Result<(), _> = released.recv();
+            });
+        });
+        is_attached.recv().unwrap();
+        (release, worker)
+    }
+
+    /// Longer than any wait that ends, for one whose failure is not ending.
+    #[cfg(feature = "threading")]
+    const HANG: core::time::Duration = core::time::Duration::from_secs(60);
+
+    /// A collection waits for the threads of its own interpreter only.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn collection_does_not_wait_for_another_interpreter() {
+        run_alone("collection_does_not_wait_for_another_interpreter", || {
+            let main = Interpreter::without_stdlib(Default::default());
+            let sub = main.create_subinterpreter();
+            let (release, busy) = attach_without_safepoint(&sub);
+
+            let (done, is_done) = std::sync::mpsc::channel();
+            let thread_vm = main.enter(VirtualMachine::new_thread);
+            let collector = std::thread::spawn(move || {
+                thread_vm.run(|vm| {
+                    vm.state.gc.disable();
+                    vm.state.gc.collect_force(2);
+                    let cycle = vm.ctx.new_list(Vec::new());
+                    cycle.borrow_vec_mut().push(cycle.clone().into());
+                    drop(cycle);
+                    // Both stops of a collection that finds garbage.
+                    done.send(vm.state.gc.collect_force(2).collected).unwrap();
+                });
+            });
+            let collected = is_done.recv_timeout(HANG);
+            drop(release);
+            busy.join().unwrap();
+            collector.join().unwrap();
+            assert_eq!(collected, Ok(1), "the collection waited");
+        });
+    }
+
+    /// Only a stop of every interpreter holds back new ones.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn interpreters_are_created_while_one_is_stopped() {
+        use crate::vm::stop_the_world::StopTheWorldGroup;
+
+        run_alone("interpreters_are_created_while_one_is_stopped", || {
+            let main = Interpreter::without_stdlib(Default::default());
+            let (created, is_created) = std::sync::mpsc::channel();
+            let result = main.enter(|vm| {
+                let mut stopped = StopTheWorldGroup::one(vm.state.clone());
+                let creator = std::thread::spawn(move || {
+                    let other = Interpreter::without_stdlib(Default::default());
+                    created.send(other.id()).unwrap();
+                });
+                let result = is_created.recv_timeout(HANG);
+                stopped.restart();
+                creator.join().unwrap();
+                result
+            });
+            assert!(result.is_ok(), "creating an interpreter waited");
+        });
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn two_interpreters_are_stopped_at_the_same_time() {
+        use crate::vm::stop_the_world::StopTheWorldGroup;
+
+        run_alone("two_interpreters_are_stopped_at_the_same_time", || {
+            let main = Interpreter::without_stdlib(Default::default());
+            let sub = main.create_subinterpreter();
+            let (to_sub, from_main) = std::sync::mpsc::channel();
+            let (to_main, from_sub) = std::sync::mpsc::channel();
+            let workers = [(&main, to_sub, from_sub), (&sub, to_main, from_main)].map(
+                |(interpreter, stopped, other_stopped)| {
+                    let thread_vm = interpreter.enter(VirtualMachine::new_thread);
+                    std::thread::spawn(move || {
+                        thread_vm.run(|vm| {
+                            let mut group = StopTheWorldGroup::one(vm.state.clone());
+                            stopped.send(()).unwrap();
+                            let result = other_stopped.recv_timeout(HANG);
+                            group.restart();
+                            result
+                        })
+                    })
+                },
+            );
+            for worker in workers {
+                assert_eq!(worker.join().unwrap(), Ok(()));
+            }
+        });
+    }
+
+    /// A stop of every interpreter waits for one of a single interpreter to end,
+    /// and the reverse.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn stops_wait_for_the_stop_in_progress() {
+        run_alone(
+            "stops_wait_for_the_stop_in_progress",
+            check_stops_wait_for_the_stop_in_progress,
+        );
+    }
+
+    #[cfg(feature = "threading")]
+    fn check_stops_wait_for_the_stop_in_progress() {
+        use crate::vm::{
+            StopTheWorldPermit,
+            stop_the_world::StopTheWorldGroup,
+            thread::{ThreadState, current_thread_slot},
+        };
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let main_state = &main.global_state;
+        for (first_all, second_all) in [(false, true), (true, false), (true, true)] {
+            let restarted = Arc::new(AtomicBool::new(false));
+            let acquired = Arc::new(AtomicBool::new(false));
+            let (send_slot, slot) = std::sync::mpsc::channel();
+            let (go, start) = std::sync::mpsc::channel();
+            let thread_vm = sub.enter(VirtualMachine::new_thread);
+            let waiter = std::thread::spawn({
+                let restarted = restarted.clone();
+                let acquired = acquired.clone();
+                move || {
+                    thread_vm.run(|vm| {
+                        send_slot.send(current_thread_slot().unwrap()).unwrap();
+                        start.recv().unwrap();
+                        let mut second = if second_all {
+                            StopTheWorldGroup::new()
+                        } else {
+                            StopTheWorldGroup::one(vm.state.clone())
+                        };
+                        let waited = restarted.load(Ordering::Acquire);
+                        acquired.store(true, Ordering::Release);
+                        second.restart();
+                        waited
+                    })
+                }
+            });
+            let slot = slot.recv().unwrap();
+
+            // Only the locks of a stop of all: the waiter has to stay attached
+            // until it requests its own stop.
+            let first = first_all.then(StopTheWorldPermit::acquire_all);
+            if !first_all {
+                main_state.stop_the_world.stop_the_world(main_state);
+            }
+            go.send(()).unwrap();
+            // It detaches to wait.
+            while slot.state.load(Ordering::Acquire) == ThreadState::Attached as i32
+                && !acquired.load(Ordering::Acquire)
+            {
+                std::thread::yield_now();
+            }
+            restarted.store(true, Ordering::Release);
+            drop(first);
+            if !first_all {
+                main_state.stop_the_world.start_the_world(main_state);
+            }
+            assert!(
+                waiter.join().unwrap(),
+                "first stops all: {first_all}, second stops all: {second_all}"
+            );
+        }
+    }
+
+    /// The count another interpreter's collection keeps in the header of one of
+    /// its objects is none of this interpreter's business.
+    #[test]
+    fn collection_leaves_the_counts_of_another_interpreter_alone() {
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let foreign = sub.enter(|vm| {
+            vm.state.gc.disable();
+            vm.ctx.new_list(Vec::new())
+        });
+        main.enter(|vm| {
+            let holder = vm.ctx.new_list(vec![foreign.clone().into()]);
+            // As if `sub` were in the middle of a collection.
+            let obj = foreign.as_object();
+            obj.start_gc_refs(obj.strong_count());
+            let before = obj.gc_refs();
+            vm.state.gc.collect_force(2);
+            let after = obj.gc_refs();
+            let is_collecting = obj.is_gc_collecting();
+            obj.end_gc_refs();
+            assert_eq!((after, is_collecting), (before, true));
+            assert_eq!(holder.borrow_vec().len(), 1);
+        });
+    }
+
+    /// Two interpreters collect at the same time while an object of one holds the
+    /// only references to objects of the other. Neither takes the other's count
+    /// for its own, so nothing alive is cleared, and both find their garbage.
+    #[cfg(feature = "threading")]
+    #[test]
+    fn concurrent_collections_keep_objects_another_interpreter_holds() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+
+        fn cycle(vm: &VirtualMachine) -> PyObjectRef {
+            let list = vm.ctx.new_list(Vec::new());
+            list.borrow_vec_mut().push(list.clone().into());
+            list.into()
+        }
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        // Each is a cycle, so only its reference count tells it is alive.
+        let foreign: Vec<_> = sub.enter(|vm| (0..1000).map(|_| cycle(vm)).collect());
+        // Scanning the rest of the heap keeps `main` between counting what its
+        // objects reference and finding which are reachable, while `sub`
+        // finishes whole collections.
+        let (holder, _ballast) = main.enter(|vm| {
+            let ballast = || (0..50_000).map(|_| cycle(vm)).collect::<Vec<_>>();
+            let before = ballast();
+            let holder = vm.ctx.new_list(foreign);
+            (holder, (before, ballast()))
+        });
+        let done = Arc::new(AtomicBool::new(false));
+
+        let workers = [&main, &sub].map(|interpreter| {
+            let thread_vm = interpreter.enter(|vm| {
+                vm.state.gc.disable();
+                vm.state.gc.collect_force(2);
+                vm.new_thread()
+            });
+            let done = done.clone();
+            std::thread::spawn(move || {
+                thread_vm.run(|vm| {
+                    let is_main = vm.state.is_main;
+                    let _done = scopeguard::guard((), |()| {
+                        if is_main {
+                            done.store(true, Ordering::Release);
+                        }
+                    });
+                    let mut rounds = 0;
+                    while if is_main {
+                        rounds < 20
+                    } else {
+                        !done.load(Ordering::Acquire)
+                    } {
+                        rounds += 1;
+                        drop(cycle(vm));
+                        assert_eq!(vm.state.gc.collect_force(2).collected, 1);
+                    }
+                });
+            })
+        });
+        for worker in workers {
+            worker.join().expect("collecting worker panicked");
+        }
+        for item in holder.borrow_vec().iter() {
+            let list = item.downcast_ref::<crate::builtins::PyList>().unwrap();
+            assert_eq!(list.borrow_vec().len(), 1);
+            assert_eq!(item.strong_count(), 2);
+        }
+    }
+
     /// The runtime can own a subinterpreter by id and hand it back on destroy.
     #[cfg(feature = "threading")]
     #[test]
@@ -2417,8 +2735,8 @@ _ast.Tuple.late = late('type')
         let _ = sub2.finalize(None);
     }
 
-    /// A collection stops every interpreter, not just the collecting one, and
-    /// gets to run while another one keeps allocating and collecting.
+    /// A collection does not stop other interpreters, and is safe while one of
+    /// them keeps allocating and collecting.
     #[cfg(all(feature = "threading", feature = "rustpython-compiler"))]
     #[test]
     fn gc_collect_is_safe_while_another_interpreter_runs() {
@@ -2481,7 +2799,7 @@ for _ in range(40):
     }
 
     /// A thread entered in one interpreter can park another interpreter's
-    /// threads, which stopping every interpreter relies on.
+    /// threads, which fork and finalization rely on.
     #[cfg(all(feature = "threading", feature = "rustpython-compiler"))]
     #[test]
     fn stop_the_world_parks_threads_of_another_interpreter() {
@@ -2528,7 +2846,7 @@ for _ in range(40):
 
         main.enter(|_vm| {
             // Stop the *subinterpreter* from a thread whose current interpreter
-            // is main — the cross-interpreter stop a collection performs.
+            // is main — the cross-interpreter stop a fork performs.
             sub_state.stop_the_world.stop_the_world(&sub_state);
 
             let parked_at = progress.load(Ordering::Acquire);

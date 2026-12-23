@@ -628,7 +628,7 @@ pub mod sys {
         "zoneinfo",
     ];
 
-    #[pyattr(once)]
+    #[pyattr]
     fn stdlib_module_names(vm: &VirtualMachine) -> PyObjectRef {
         let names = STDLIB_MODULE_NAMES
             .iter()
