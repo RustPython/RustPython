@@ -1819,6 +1819,45 @@ pub fn fpathconf(fd: i32, name: i32) -> std::io::Result<Option<libc::c_long>> {
     }
 }
 
+/// `confstr` names from `<unistd.h>`. The `libc` crate does not bind `_CS_XBS5_*`.
+#[cfg(target_os = "macos")]
+pub const CONFSTR_NAMES: &[(&str, i32)] = &[
+    ("CS_PATH", libc::_CS_PATH),
+    ("CS_XBS5_ILP32_OFF32_CFLAGS", 20),
+    ("CS_XBS5_ILP32_OFF32_LDFLAGS", 21),
+    ("CS_XBS5_ILP32_OFF32_LIBS", 22),
+    ("CS_XBS5_ILP32_OFF32_LINTFLAGS", 23),
+    ("CS_XBS5_ILP32_OFFBIG_CFLAGS", 24),
+    ("CS_XBS5_ILP32_OFFBIG_LDFLAGS", 25),
+    ("CS_XBS5_ILP32_OFFBIG_LIBS", 26),
+    ("CS_XBS5_ILP32_OFFBIG_LINTFLAGS", 27),
+    ("CS_XBS5_LP64_OFF64_CFLAGS", 28),
+    ("CS_XBS5_LP64_OFF64_LDFLAGS", 29),
+    ("CS_XBS5_LP64_OFF64_LIBS", 30),
+    ("CS_XBS5_LP64_OFF64_LINTFLAGS", 31),
+    ("CS_XBS5_LPBIG_OFFBIG_CFLAGS", 32),
+    ("CS_XBS5_LPBIG_OFFBIG_LDFLAGS", 33),
+    ("CS_XBS5_LPBIG_OFFBIG_LIBS", 34),
+    ("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 35),
+];
+
+#[cfg(target_os = "macos")]
+pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
+    crate::os::clear_errno();
+    let len = unsafe { libc::confstr(name, core::ptr::null_mut(), 0) };
+    if len == 0 {
+        // Without an error, the variable is known but has no value.
+        return if crate::os::get_errno() == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+    }
+    let mut value = vec![0u8; len];
+    unsafe { libc::confstr(name, value.as_mut_ptr().cast(), len) };
+    Ok(CStr::from_bytes_until_nul(&value).ok().map(CStr::to_owned))
+}
+
 pub fn sysconf(name: i32) -> std::io::Result<libc::c_long> {
     crate::os::set_errno(0);
     let raw = unsafe { libc::sysconf(name) };

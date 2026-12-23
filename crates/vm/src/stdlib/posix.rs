@@ -2969,6 +2969,32 @@ pub mod module {
         pub const SC_PAGESIZE: Self = Self::SC_PAGE_SIZE;
     }
 
+    #[cfg(target_os = "macos")]
+    #[pyfunction]
+    fn confstr(
+        module: &Py<PyModule>,
+        name: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<crate::builtins::PyStrRef>> {
+        let name = confname(module, name, "confstr_names", vm)?;
+        host_posix::confstr(name)
+            .map_err(|err| err.into_pyexception(vm))?
+            .map(|value| vm.fsdecode(std::ffi::OsString::from_vec(value.into_bytes())))
+            .transpose()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[pyattr]
+    fn confstr_names(vm: &VirtualMachine) -> PyDictRef {
+        let names = vm.ctx.new_dict();
+        for &(name, value) in host_posix::CONFSTR_NAMES {
+            names
+                .set_item(name, vm.ctx.new_int(value).into(), vm)
+                .expect("dict set_item unexpectedly failed");
+        }
+        names
+    }
+
     #[pyfunction]
     fn sysconf(
         module: &Py<PyModule>,
