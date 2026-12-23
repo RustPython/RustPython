@@ -493,13 +493,14 @@ pub mod module {
     #[derive(FromArgs)]
     struct FchdirArgs {
         #[pyarg(any)]
-        fd: Fildes,
+        fd: PyObjectRef,
     }
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
     fn fchdir(args: FchdirArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let Fildes(fd) = args.fd;
+        // `args` keeps an object that owns the descriptor open for the call.
+        let Fildes(fd) = (*args.fd).to_owned().try_into_value(vm)?;
         rustpython_host_env::posix::fchdir(fd).map_err(|err| err.into_pyexception(vm))
     }
 

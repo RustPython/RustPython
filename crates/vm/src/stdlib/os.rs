@@ -421,12 +421,13 @@ pub(super) mod _os {
     #[derive(FromArgs)]
     struct FsyncArgs {
         #[pyarg(any)]
-        fd: Fildes,
+        fd: PyObjectRef,
     }
 
     #[pyfunction]
     fn fsync(args: FsyncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let Fildes(fd) = args.fd;
+        // `args` keeps an object that owns the descriptor open for the call.
+        let Fildes(fd) = (*args.fd).to_owned().try_into_value(vm)?;
         // SAFETY: the caller of os.fsync() vouches for the descriptor.
         unsafe { crt_fd::Borrowed::try_borrow_raw(fd) }
             .and_then(crt_fd::fsync)

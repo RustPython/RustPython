@@ -517,6 +517,8 @@ with TestWithTempDir() as tmpdir:
     # an object with fileno() stands for its descriptor
     with open(fname, "rb+") as f:
         os.fsync(f)
+    # the call keeps the object, and so the descriptor, alive
+    os.fsync(open(fname, "rb+", buffering=0))
     with assert_raises(TypeError):
         os.fsync("1")
     with assert_raises(ValueError):
