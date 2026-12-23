@@ -4,9 +4,10 @@ pub(crate) use gc::module_def;
 mod gc {
     use crate::{
         AsObject, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, VirtualMachine,
-        builtins::{PyListRef, PyTupleRef},
+        builtins::{PyListRef, PyTupleRef, PyType},
         function::{ArgCInt, FuncArgs, NameObjs, OptionalArg, PosArgs},
         gc_state,
+        types::PyTypeFlags,
     };
 
     // Debug flag constants
@@ -59,7 +60,7 @@ mod gc {
                 {
                     let mut state_garbage = gc.garbage.lock();
                     if !state_garbage.is_empty() {
-                        let mut garbage_vec = gc.py_garbage.borrow_vec_mut();
+                        let mut garbage_vec = gc.py_garbage().borrow_vec_mut();
                         for obj in state_garbage.drain(..) {
                             garbage_vec.push(obj);
                         }
@@ -126,7 +127,7 @@ mod gc {
 
     #[pyfunction]
     fn get_count(vm: &VirtualMachine) -> PyObjectRef {
-        let (c0, c1, c2) = gc_state::gc_state().get_count();
+        let (c0, c1, c2) = vm.state.gc.get_count();
         vm.ctx
             .new_tuple(vec![
                 vm.ctx.new_int(c0).into(),
@@ -305,6 +306,11 @@ mod gc {
     fn is_tracked(obj: PyObjectRef) -> bool {
         // An object is tracked if it has IS_TRACE = true (has a trace function)
         obj.is_gc_tracked()
+            // A type that interpreters share is on no list, but stands for a heap
+            // type of each of them.
+            || obj
+                .downcast_ref::<PyType>()
+                .is_some_and(|typ| typ.slots.flags.has_feature(PyTypeFlags::HEAPTYPE))
     }
 
     #[pyfunction]
@@ -323,20 +329,20 @@ mod gc {
     }
 
     #[pyfunction]
-    fn get_freeze_count() -> usize {
-        gc_state::gc_state().get_freeze_count()
+    fn get_freeze_count(vm: &VirtualMachine) -> usize {
+        vm.state.gc.get_freeze_count()
     }
 
     // gc.garbage - list of uncollectable objects
     #[pyattr]
     fn garbage(vm: &VirtualMachine) -> PyListRef {
-        vm.state.gc.py_garbage.clone()
+        vm.state.gc.py_garbage().clone()
     }
 
     // gc.callbacks - list of callbacks to be invoked
     #[pyattr]
     fn callbacks(vm: &VirtualMachine) -> PyListRef {
-        vm.state.gc.py_callbacks.clone()
+        vm.state.gc.py_callbacks().clone()
     }
 
     /// Helper function to invoke GC callbacks
@@ -346,7 +352,7 @@ mod gc {
         generation: usize,
         result: &gc_state::CollectResult,
     ) {
-        let callbacks_list = &vm.state.gc.py_callbacks;
+        let callbacks_list = vm.state.gc.py_callbacks();
         if callbacks_list.borrow_vec().is_empty() {
             return;
         }

@@ -2701,7 +2701,12 @@ mod _datetime {
                     None,
                 )
             };
-            let utc = UTC.get_or_init(|| make(0));
+            let utc = UTC.get_or_init(|| {
+                let utc = make(0);
+                // Every interpreter shares it.
+                utc.as_object().gc_untrack();
+                utc
+            });
             class.set_attr(ctx.intern_str("utc"), utc.clone().into());
             class.set_attr(ctx.intern_str("min"), make(-(23 * 3600 + 59 * 60)).into());
             class.set_attr(ctx.intern_str("max"), make(23 * 3600 + 59 * 60).into());

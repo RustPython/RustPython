@@ -2448,7 +2448,7 @@ mod tests {
                 .unwrap();
             assert_eq!(obj.writable.load(Ordering::Relaxed), 42);
 
-            let filters = vm.state.warnings.filters.to_owned();
+            let filters = vm.state.warnings().filters.to_owned();
             filters.borrow_vec_mut().insert(
                 0,
                 vm.ctx
@@ -2461,7 +2461,7 @@ mod tests {
                     ])
                     .into(),
             );
-            vm.state.warnings.filters_mutated();
+            vm.state.warnings().filters_mutated();
             for (input, expected) in [(256, 0), (-1, 255)] {
                 let err = obj
                     .as_object()

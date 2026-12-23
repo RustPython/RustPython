@@ -4,6 +4,7 @@ use crate::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, convert
 
 #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
 pub(crate) use sys::SandboxStdio;
+pub(crate) use sys::clear_tracing;
 pub use sys::{COPYRIGHT, PLATFORM};
 pub(crate) use sys::{DOC, MAXSIZE, RUST_MULTIARCH, UnraisableHookArgsData, module_def, multiarch};
 
@@ -627,7 +628,7 @@ pub mod sys {
         "zoneinfo",
     ];
 
-    #[pyattr(once)]
+    #[pyattr]
     fn stdlib_module_names(vm: &VirtualMachine) -> PyObjectRef {
         let names = STDLIB_MODULE_NAMES
             .iter()
@@ -1533,6 +1534,12 @@ pub mod sys {
         }
         #[cfg(feature = "threading")]
         drop(old_slot);
+    }
+
+    /// Drop the calling thread's trace and profile functions.
+    pub(crate) fn clear_tracing(vm: &VirtualMachine) {
+        settrace(vm.ctx.none(), vm);
+        setprofile(vm.ctx.none(), vm);
     }
 
     #[pyfunction]

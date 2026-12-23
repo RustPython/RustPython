@@ -6531,7 +6531,7 @@ mod _io {
         let mut attrs = PyAttributes::default();
         attrs.insert(identifier!(ctx, __module__), ctx.new_str("io").into());
 
-        PyType::new_heap(
+        PyType::new_shared_heap(
             "UnsupportedOperation",
             vec![
                 ctx.exceptions.os_error.to_owned(),

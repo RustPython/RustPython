@@ -1,3 +1,5 @@
+import gc
+import os
 import subprocess
 import sys
 import tempfile
@@ -859,3 +861,255 @@ for _ in range(2):
     finally:
         interp.close()
 exec(monitoring_source, {})
+
+
+# The collector of one interpreter counts, lists and freezes only its own objects.
+interp = _interpreters.create()
+gc_was_enabled = gc.isenabled()
+gc.disable()
+try:
+    res = _interpreters.exec(
+        interp,
+        """
+import gc
+gc.disable()
+count = sum(gc.get_count())
+tracked = len(gc.get_objects())
+""",
+    )
+    assert res is None, res
+
+    main_tracked = len(gc.get_objects())
+    main_objects = [[] for _ in range(20_000)]
+    assert len(gc.get_objects()) - main_tracked >= 20_000
+    gc.freeze()
+    assert gc.get_freeze_count() >= 20_000
+
+    res = _interpreters.exec(
+        interp,
+        """
+# Running this code tracks a few objects of its own.
+grown = sum(gc.get_count()) - count
+assert abs(grown) < 1_000, grown
+grown = len(gc.get_objects()) - tracked
+assert abs(grown) < 1_000, grown
+
+assert gc.get_freeze_count() == 0
+gc.unfreeze()
+gc.freeze()
+frozen = gc.get_freeze_count()
+assert 0 < frozen < tracked + 1_000, (frozen, tracked)
+""",
+    )
+    assert res is None, res
+
+    assert gc.get_freeze_count() >= 20_000
+    gc.unfreeze()
+    assert gc.get_freeze_count() == 0
+    del main_objects
+
+    res = _interpreters.exec(interp, "assert gc.get_freeze_count() > 0; gc.unfreeze()")
+    assert res is None, res
+finally:
+    gc.unfreeze()
+    if gc_was_enabled:
+        gc.enable()
+    _interpreters.destroy(interp)
+
+
+# Adapters, converters and the callback traceback flag belong to one interpreter.
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
+
+if sqlite3 is not None:
+    sqlite_helpers = """
+import sqlite3
+import sys
+
+def observe():
+    reported = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = lambda args: reported.append(args.exc_type)
+    con = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)
+    try:
+        con.create_function("fail", 0, lambda: 1 / 0)
+        try:
+            con.execute("select fail()")
+        except sqlite3.OperationalError:
+            pass
+        else:
+            raise AssertionError("fail() must raise")
+        row = con.execute('select ?, ?, x\\'41\\' as "x [probe]"', (1, 1j)).fetchone()
+    except sqlite3.ProgrammingError:
+        row = con.execute('select ?, null, x\\'41\\' as "x [probe]"', (1,)).fetchone()
+    finally:
+        con.close()
+        sys.unraisablehook = hook
+    return row, reported
+
+def configure(tag):
+    sqlite3.register_adapter(int, lambda value: f"int {tag}")
+    sqlite3.register_adapter(complex, lambda value: f"complex {tag}")
+    sqlite3.register_converter("probe", lambda value: f"probe {tag}")
+    sqlite3.enable_callback_tracebacks(True)
+
+def check_default():
+    assert observe() == ((1, None, b"A"), []), observe()
+    assert (int, sqlite3.PrepareProtocol) not in sqlite3.adapters
+    assert "PROBE" not in sqlite3.converters
+
+def check_configured(tag):
+    row = (f"int {tag}", f"complex {tag}", f"probe {tag}")
+    assert observe() == (row, [ZeroDivisionError]), observe()
+    assert sqlite3.adapt(1) == f"int {tag}"
+    assert sqlite3.adapters[int, sqlite3.PrepareProtocol](1) == f"int {tag}"
+    assert sqlite3.converters["PROBE"](b"") == f"probe {tag}"
+"""
+
+    def sqlite_exec(interp, source):
+        res = _interpreters.exec(interp, source)
+        assert res is None, res
+
+    sqlite_main = {}
+    exec(sqlite_helpers, sqlite_main)
+    interp = _interpreters.create()
+    try:
+        sqlite_exec(interp, sqlite_helpers + "check_default(); configure('sub')")
+        sqlite_main["check_default"]()
+        sqlite_main["configure"]("main")
+        sqlite_exec(interp, "check_configured('sub')")
+        sqlite_main["check_configured"]("main")
+    finally:
+        _interpreters.destroy(interp)
+    sqlite_main["check_configured"]("main")
+
+    interp = _interpreters.create()
+    try:
+        sqlite_exec(interp, sqlite_helpers + "check_default()")
+    finally:
+        _interpreters.destroy(interp)
+        sqlite3.enable_callback_tracebacks(False)
+
+
+# The interpreter that exported a buffer releases it, whoever used it last: the
+# exporter's finalizer runs there.
+class Exporter(bytearray):
+    def __del__(self):
+        released_in.append(_interpreters.get_current()[0])
+
+
+released_in = []
+interp = _interpreters.create()
+try:
+    exporter = Exporter(b"data")
+    res = _interpreters.exec(interp, "", shared={"view": memoryview(exporter)})
+    assert res is None, res
+    del exporter
+    assert released_in == [], released_in
+    res = _interpreters.exec(interp, "assert bytes(view) == b'data'; del view")
+    assert res is None, res
+    # Released at the next safepoint.
+    for _ in range(10):
+        pass
+    assert released_in == [_interpreters.get_current()[0]], released_in
+finally:
+    _interpreters.destroy(interp)
+
+
+# A finalizer that runs when `sys` is cleared can still use every codec function.
+reader, writer = os.pipe()
+try:
+    interp = _interpreters.create()
+    try:
+        res = _interpreters.exec(
+            interp,
+            f"""
+import _codecs
+import os
+import sys
+
+class Late:
+    def __del__(self, build=_codecs.charmap_build, write=os.write):
+        build("ab")
+        write({writer}, b"built")
+
+_codecs.charmap_build("ab")
+sys.late = Late()
+""",
+        )
+        assert res is None, res
+    finally:
+        _interpreters.destroy(interp)
+    os.write(writer, b".")
+    data = os.read(reader, 100)
+    assert data == b"built.", data
+finally:
+    os.close(reader)
+    os.close(writer)
+
+
+# A fork waits for the collections in progress in other interpreters, so that the
+# child can collect in all of them. The child crashes in CPython 3.15.2.
+if hasattr(os, "fork") and sys.implementation.name == "rustpython":
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import gc
+import os
+import warnings
+
+import _interpreters
+
+warnings.simplefilter("ignore", DeprecationWarning)
+interps = [_interpreters.create("legacy") for _ in range(2)]
+
+def run(interp, source):
+    res = _interpreters.exec(interp, source)
+    assert res is None, res
+
+for interp in interps:
+    run(interp, '''
+import gc
+import threading
+
+def garbage():
+    node = []
+    node.append(node)
+
+def loop():
+    while not stop:
+        garbage()
+        gc.collect()
+
+stop = False
+live = [[i] for i in range(20000)]
+worker = threading.Thread(target=loop)
+worker.start()
+''')
+
+for _ in range(20):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for interp in interps:
+                run(interp, "garbage(); assert gc.collect() >= 1; assert len(live) == 20000")
+            gc.collect()
+        except BaseException as exc:
+            print(exc, flush=True)
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert status == 0, status
+
+for interp in interps:
+    run(interp, "stop = True; worker.join()")
+    _interpreters.destroy(interp)
+""",
+        ],
+        check=True,
+        timeout=300,
+    )

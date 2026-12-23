@@ -57,6 +57,8 @@ use crate::{
     warn::WarningsState,
 };
 use alloc::collections::BTreeMap;
+#[cfg(feature = "threading")]
+use alloc::sync::Arc;
 #[cfg(all(not(unix), feature = "threading"))]
 use core::ptr::NonNull;
 #[cfg(feature = "rustpython-compiler")]
@@ -66,6 +68,8 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
+#[cfg(feature = "threading")]
+use parking_lot::lock_api::{RawMutex as _, RawRwLock as _};
 #[cfg(feature = "threading")]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -214,82 +218,136 @@ impl Default for ExceptionStack {
     }
 }
 
-/// Serializes complete stop/restart transactions across interpreters.
-/// A collector holds one permit while stopping every interpreter; other callers
-/// transfer their permit to the stopped state until the matching restart.
+/// `stoptheworld_mutex`: held shared by a stop of one interpreter, and exclusive
+/// by a stop of all of them.
+///
+/// Every stop takes its locks in this order and keeps them until its restart:
+///
+/// 1. `STW_LOCK`;
+/// 2. for a stop of one interpreter, [`StopTheWorldState::mutex`] of that
+///    interpreter; for a stop of all, the admission gate in `runtime`.
+///
+/// A thread waits for the first two detached, so the stop it waits for can park
+/// it, and owns neither if it hangs when it attaches again. Everything locked
+/// after them, such as the thread registry and the GC lists, is held by running
+/// threads for a bounded time only.
+///
+/// A waiting exclusive request keeps new shared ones out, so it only waits for
+/// the stops already in progress.
 #[cfg(feature = "threading")]
-pub(crate) struct StopTheWorldTransaction {
-    _private: (),
-}
-
-#[cfg(feature = "threading")]
-static STW_TRANSACTION: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "threading")]
-static NEXT_STW_REQUESTER: AtomicU64 = AtomicU64::new(1);
+static STW_LOCK: parking_lot::RawRwLock = parking_lot::RawRwLock::INIT;
 
 #[cfg(feature = "threading")]
 thread_local! {
-    // OS thread IDs can be reused after a requester exits, even while another
-    // thread still owes its matching restart. Logical IDs are never reused.
-    static STW_REQUESTER: u64 = NEXT_STW_REQUESTER
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .expect("stop-the-world requester IDs exhausted");
+    /// Whether this thread requested a stop that is still in progress. Shared
+    /// with the permit, because another thread may restart the world.
+    static STW_REQUESTER: Arc<AtomicBool> = Arc::default();
+}
+
+/// The locks of one stop-the-world, from the request to the restart.
+#[cfg(feature = "threading")]
+pub(crate) struct StopTheWorldPermit {
+    exclusive: bool,
+    requester: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "threading")]
-impl StopTheWorldTransaction {
-    pub(crate) fn acquire() -> Self {
-        let requester = STW_REQUESTER.with(|id| *id);
-        loop {
-            match STW_TRANSACTION.compare_exchange(
-                0,
-                requester,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Self { _private: () },
-                Err(owner) => assert_ne!(
-                    owner, requester,
-                    "stop-the-world transactions cannot be nested on the same thread"
-                ),
-            }
-            let wait = || {
-                while STW_TRANSACTION.load(Ordering::Acquire) != 0 {
-                    std::thread::yield_now();
-                }
+impl StopTheWorldPermit {
+    /// The permit to stop every interpreter.
+    pub(crate) fn acquire_all() -> Self {
+        Self::acquire(true, None)
+    }
+
+    /// Take `STW_LOCK`, and then `state`'s mutex. Whoever drops the permit
+    /// unlocks that mutex first.
+    fn acquire(exclusive: bool, state: Option<&StopTheWorldState>) -> Self {
+        // Thread locals may be gone already in a thread that is exiting.
+        let requester = STW_REQUESTER.try_with(Arc::clone).unwrap_or_default();
+        assert!(
+            !requester.swap(true, Ordering::Relaxed),
+            "stop-the-world requests cannot be nested on the same thread"
+        );
+
+        let try_lock = || {
+            let locked = if exclusive {
+                STW_LOCK.try_lock_exclusive()
+            } else {
+                STW_LOCK.try_lock_shared()
             };
-            // Wait detached from the CURRENT interpreter, not the interpreter
-            // we intend to stop. Reattach without owning the permit, then retry:
-            // a suspended or shutting-down waiter must not strand ownership.
-            if thread::try_with_current_vm(|vm| vm.allow_threads(wait)).is_none() {
-                wait();
+            if locked && state.is_some_and(|state| !state.mutex.try_lock()) {
+                // SAFETY: locked in this mode just above.
+                unsafe { Self::unlock(exclusive) };
+                return false;
+            }
+            locked
+        };
+        let lock = || {
+            if exclusive {
+                STW_LOCK.lock_exclusive();
+            } else {
+                STW_LOCK.lock_shared();
+            }
+            if let Some(state) = state {
+                state.mutex.lock();
+            }
+        };
+        // SAFETY: only called when `lock` has returned.
+        let unlock = || unsafe {
+            if let Some(state) = state {
+                state.mutex.unlock();
+            }
+            Self::unlock(exclusive);
+        };
+        if !try_lock() {
+            thread::acquire_detached(lock, unlock);
+        }
+        Self {
+            exclusive,
+            requester,
+        }
+    }
+
+    /// # Safety
+    /// `STW_LOCK` must be held in this mode, on behalf of the caller.
+    unsafe fn unlock(exclusive: bool) {
+        unsafe {
+            if exclusive {
+                STW_LOCK.unlock_exclusive();
+            } else {
+                STW_LOCK.unlock_shared();
             }
         }
     }
 }
 
 #[cfg(feature = "threading")]
-impl Drop for StopTheWorldTransaction {
+impl Drop for StopTheWorldPermit {
     fn drop(&mut self) {
-        STW_TRANSACTION.store(0, Ordering::Release);
+        self.requester.store(false, Ordering::Relaxed);
+        // SAFETY: a permit exists only while it holds the lock.
+        unsafe { Self::unlock(self.exclusive) };
     }
 }
 
-/// Stop-the-world state for fork safety. Before `fork()`, the requester
-/// stops all other Python threads so they are not holding internal locks.
+/// Stop-the-world state of one interpreter. A requester stops all its other
+/// threads, to read what they change without synchronization, or before `fork()`
+/// so that they are not holding internal locks.
 #[cfg(feature = "threading")]
 pub struct StopTheWorldState {
+    /// Serializes the stops of this interpreter alone (`stw->mutex`). Taken after
+    /// `STW_LOCK`; a stop of all interpreters excludes them there and does not
+    /// take it.
+    mutex: parking_lot::RawMutex,
+    /// The permit of a stop of this interpreter alone, which its restart drops,
+    /// possibly on another thread. While it is here, `mutex` is locked. A stop
+    /// of all interpreters keeps its permit to itself.
+    permit: parking_lot::Mutex<Option<StopTheWorldPermit>>,
     /// Fast-path flag checked in the bytecode loop (like `_PY_EVAL_PLEASE_STOP_BIT`)
     pub(crate) requested: AtomicBool,
     /// Whether the world is currently stopped (`stw->world_stopped`).
     world_stopped: AtomicBool,
     /// Ident of the thread that requested the stop (like `stw->requester`)
     requester: AtomicU64,
-    /// Ownership transferred by a successful public stop. GC retains its
-    /// transaction externally and leaves this false. Only a matching restart
-    /// or the forking owner's child reset may release this ownership.
-    exclusion: AtomicBool,
     /// Signaled by suspending threads when their state transitions to SUSPENDED
     notify_mutex: std::sync::Mutex<()>,
     notify_cv: std::sync::Condvar,
@@ -345,10 +403,11 @@ impl StopTheWorldState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            mutex: parking_lot::RawMutex::INIT,
+            permit: parking_lot::Mutex::new(None),
             requested: AtomicBool::new(false),
             world_stopped: AtomicBool::new(false),
             requester: AtomicU64::new(0),
-            exclusion: AtomicBool::new(false),
             notify_mutex: std::sync::Mutex::new(()),
             notify_cv: std::sync::Condvar::new(),
             thread_countdown: AtomicI64::new(0),
@@ -487,40 +546,47 @@ impl StopTheWorldState {
         forced_parks != 0 && self.thread_countdown.load(Ordering::Acquire) == 0
     }
 
-    /// Release only a transaction owned by this state, after every wake/clear.
-    fn release_exclusion(&self) {
-        if self.exclusion.swap(false, Ordering::AcqRel) {
-            drop(StopTheWorldTransaction { _private: () });
+    /// End a stop of this interpreter alone, after every wake/clear. No-op for a
+    /// stop of all interpreters.
+    fn release_permit(&self) {
+        let permit = self.permit.lock().take();
+        if let Some(permit) = permit {
+            // SAFETY: `mutex` stays locked while the permit is stored.
+            unsafe { self.mutex.unlock() };
+            drop(permit);
         }
     }
 
-    /// Stop all non-requester threads (`stop_the_world`).
+    /// Stop all non-requester threads of this interpreter (`stop_the_world`).
     ///
     /// 1. Sets `requested`, marking the requester thread.
     /// 2. CAS detached threads to SUSPENDED.
     /// 3. Waits (polling with 1 ms condvar timeout) for attached threads
     ///    to self-suspend in `check_signals`.
     ///
-    /// Public calls own one process-wide transaction until the matching start.
+    /// Other interpreters keep running and can be stopped at the same time. Only
+    /// a requester attached to another interpreter excludes every other stop:
+    /// two threads stopping each other's interpreter would each wait for the
+    /// other to park.
+    ///
     /// The caller must finish stop before invoking start, including when those
     /// calls occur on different threads; concurrent duplicate starts are invalid.
-    /// Transactions are non-reentrant: a nested stop on the requesting thread
-    /// panics before changing any stop state or releasing the outer transaction.
+    /// Stops do not nest: requesting one on a thread whose last stop has not been
+    /// restarted panics, before changing any stop state.
     pub fn stop_the_world(&self, state: &PyGlobalState) {
-        let transaction = StopTheWorldTransaction::acquire();
-        self.stop_with_transaction(state, &transaction);
-        self.exclusion.store(true, Ordering::Release);
-        core::mem::forget(transaction);
+        let foreign = thread::try_with_current_vm(|vm| !core::ptr::eq(&*vm.state, state));
+        let permit = StopTheWorldPermit::acquire(foreign.unwrap_or(false), Some(self));
+        *self.permit.lock() = Some(permit);
+        let release = scopeguard::guard((), |()| self.release_permit());
+        self.stop_threads(state);
+        scopeguard::ScopeGuard::into_inner(release);
     }
 
-    /// Stop one state within a transaction retained by the caller (notably GC).
-    pub(crate) fn stop_with_transaction(
-        &self,
-        state: &PyGlobalState,
-        _transaction: &StopTheWorldTransaction,
-    ) {
+    /// Stop this interpreter's threads. The caller holds the permit, for this
+    /// interpreter or for all of them, until it has resumed them.
+    pub(crate) fn stop_threads(&self, state: &PyGlobalState) {
         // A partial stop must clear requests and wake parked slots before its
-        // caller releases the transaction or rolls back previously stopped VMs.
+        // caller releases the permit or rolls back previously stopped VMs.
         let rollback = scopeguard::guard((), |_| self.resume_threads(state, false));
         let start = std::time::Instant::now();
         let requester_ident = crate::stdlib::_thread::get_ident();
@@ -595,7 +661,7 @@ impl StopTheWorldState {
     /// Resume all suspended threads (`start_the_world`).
     pub fn start_the_world(&self, state: &PyGlobalState) {
         self.resume_threads(state, true);
-        self.release_exclusion();
+        self.release_permit();
     }
 
     /// Rollback also permits threads that never reached SUSPENDED.
@@ -662,10 +728,10 @@ impl StopTheWorldState {
         // Only one thread survives fork; any stop-the-world bit inherited
         // from the parent is stale.
         crate::signal::clear_stop_bit();
-        // A single-state stop owns the transaction through this flag. A fork
-        // group instead retains its shared transaction through child repair;
-        // its member states do not own exclusion and must not release it here.
-        self.release_exclusion();
+        // A fork stops every interpreter, which waits for the stops of single
+        // ones: no thread that is gone left a permit here, and the fork keeps
+        // its own through child repair.
+        self.release_permit();
         stw_trace(format_args!("reset-after-fork"));
     }
 
@@ -875,7 +941,7 @@ pub(crate) struct CallableCache {
 ///
 /// Not process-global: each [`Interpreter`] (main or subinterpreter) owns its own
 /// `PyGlobalState`. Process-wide pieces live elsewhere (`Context::genesis`,
-/// GC, the interpreter registry in [`runtime`]).
+/// the interpreter registry in [`runtime`]).
 pub struct PyGlobalState {
     #[cfg(native_host_io)]
     pub(crate) host_io: crate::native_host_io::HostIo,
@@ -930,11 +996,14 @@ pub struct PyGlobalState {
     pub(crate) ctypes_buffer_views: alloc::sync::Arc<stdlib::_ctypes::BufferViewRegistry>,
     /// Placeholder identity shared by all threads and fresh imports in this interpreter.
     pub(crate) functools_placeholder: crate::common::lock::OnceCell<PyObjectRef>,
+    /// The `_pycodecs` module the `_codecs` functions delegate to.
+    pub(crate) pycodecs: crate::common::lock::OnceCell<PyObjectRef>,
     pub finalizing: AtomicBool,
     /// The thread performing finalization, which need not be the process main thread.
     #[cfg(feature = "threading")]
     pub(crate) finalizing_thread_ident: AtomicCell<u64>,
-    pub warnings: WarningsState,
+    /// Set once this interpreter is current, so that it owns the objects inside.
+    warnings: crate::common::lock::OnceCell<WarningsState>,
     pub override_frozen_modules: AtomicCell<isize>,
     pub before_forkers: PyMutex<Vec<PyObjectRef>>,
     pub after_forkers_child: PyMutex<Vec<PyObjectRef>>,
@@ -948,7 +1017,8 @@ pub struct PyGlobalState {
     /// Global type mutation/versioning mutex for CPython-style FT type operations.
     pub type_mutex: PyMutex<()>,
     /// Object-owned descriptors shared by heap types in this interpreter.
-    pub(crate) common_type_descriptors: builtins::type_::CommonTypeDescriptors,
+    /// Set once this interpreter is current, so that it owns them.
+    common_type_descriptors: crate::common::lock::OnceCell<builtins::type_::CommonTypeDescriptors>,
     /// Main thread identifier (pthread_self on Unix)
     #[cfg(feature = "threading")]
     pub main_thread_ident: AtomicCell<u64>,
@@ -971,7 +1041,8 @@ pub struct PyGlobalState {
     /// Stop-the-world state for pre-fork thread suspension
     #[cfg(feature = "threading")]
     pub stop_the_world: StopTheWorldState,
-    /// This interpreter's garbage collector policy and results.
+    /// This interpreter's garbage collector: the objects it tracks, the policy
+    /// applied to them and the results.
     pub gc: crate::gc_state::GcInterpreterState,
     /// Isolated-interpreter feature flags (PEP 684 / PEP 734 config).
     pub feature_flags: runtime::InterpFeatureFlags,
@@ -993,6 +1064,20 @@ pub struct PyGlobalState {
 }
 
 impl PyGlobalState {
+    #[inline]
+    pub fn warnings(&self) -> &WarningsState {
+        self.warnings
+            .get()
+            .expect("the warnings state is set once the interpreter is current")
+    }
+
+    #[inline]
+    pub(crate) fn common_type_descriptors(&self) -> &builtins::type_::CommonTypeDescriptors {
+        self.common_type_descriptors
+            .get()
+            .expect("the common descriptors are set once the interpreter is current")
+    }
+
     #[inline]
     #[must_use]
     pub fn is_main_interpreter(&self) -> bool {
@@ -1394,12 +1479,15 @@ impl VirtualMachine {
         flame_guard!("new VirtualMachine");
 
         // make a new module without access to the vm; doesn't
-        // set __spec__, __loader__, etc. attributes
+        // set __spec__, __loader__, etc. attributes. No interpreter owns it
+        // until `init_core_modules` tracks it.
         let new_module = |def| {
-            PyRef::new_ref(
+            let dict =
+                PyRef::new_ref_untracked(PyDict::default(), ctx.types.dict_type.to_owned(), None);
+            PyRef::new_ref_untracked(
                 PyModule::from_def(def),
                 ctx.types.module_type.to_owned(),
-                Some(ctx.new_dict()),
+                Some(dict),
             )
         };
 
@@ -1412,7 +1500,7 @@ impl VirtualMachine {
         let profile_func = RefCell::new(ctx.none());
         let trace_func = RefCell::new(ctx.none());
 
-        let vm = Self {
+        Self {
             builtins,
             sys_module,
             ctx,
@@ -1453,26 +1541,35 @@ impl VirtualMachine {
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
             async_exception: async_exception::PendingAsyncException::default(),
-        };
+        }
+    }
 
-        vm.builtins
+    /// Track `builtins` and `sys` under this interpreter, which must be current,
+    /// and fill in their dictionaries.
+    pub(crate) fn init_core_modules(&self) {
+        for module in [&self.builtins, &self.sys_module] {
+            for obj in [module.dict().as_object(), module.as_object()] {
+                // SAFETY: `new` allocated both untracked, and no other thread
+                // can reach them yet.
+                unsafe { crate::gc_state::track_object(core::ptr::NonNull::from(obj)) };
+            }
+        }
+        self.builtins
             .init_dict(
-                vm.ctx.intern_str("builtins"),
+                self.ctx.intern_str("builtins"),
                 crate::function::plain_doc(stdlib::builtins::DOC)
-                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
-                &vm,
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
             )
             .expect("Failed to initialize the fresh builtins dictionary");
-        vm.sys_module
+        self.sys_module
             .init_dict(
-                vm.ctx.intern_str("sys"),
+                self.ctx.intern_str("sys"),
                 crate::function::plain_doc(stdlib::sys::DOC)
-                    .map(|doc| vm.ctx.intern_str(doc).as_object()),
-                &vm,
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
             )
             .expect("Failed to initialize the fresh sys dictionary");
-        // let name = vm.sys_module.get_attr("__name__", &vm).unwrap();
-        vm
     }
 
     /// set up the encodings search function
@@ -2644,16 +2741,9 @@ impl VirtualMachine {
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
         self.state.lazy_imports.clear_bookkeeping();
-        // Do not keep initialization snapshots alive after interpreter teardown.
-        for dict in [
-            &self.state.builtins_copy,
-            &self.state.sysdict_copy,
-            &self.state.modules,
-        ] {
-            if let Some(dict) = dict.get() {
-                dict.clear();
-            }
-        }
+
+        // Modules are here only if a destructor imported them.
+        self.finalize_clear_modules_dict();
     }
 
     /// Phase 1: Set special sys attributes to None and restore stdio.
@@ -2740,6 +2830,7 @@ impl VirtualMachine {
     fn finalize_clear_module_dicts(&self, module_weakrefs: &[(String, PyRef<PyWeak>)]) {
         let builtins_dict = self.builtins.dict();
         let sys_dict = self.sys_module.dict();
+        let pycodecs_dict = self.pycodecs_dict();
 
         for (_name, weakref) in module_weakrefs.iter().rev() {
             let Some(module_obj) = weakref.upgrade() else {
@@ -2750,13 +2841,23 @@ impl VirtualMachine {
             };
 
             let dict = module.dict();
-            // Skip builtins and sys — they are cleared last
-            if dict.is(&builtins_dict) || dict.is(&sys_dict) {
+            // Skip builtins and sys — they are cleared last. So is `_pycodecs`:
+            // finalizers can still call the `_codecs` functions that use it.
+            if dict.is(&builtins_dict)
+                || dict.is(&sys_dict)
+                || pycodecs_dict.as_ref().is_some_and(|other| dict.is(other))
+            {
                 continue;
             }
 
             Self::module_clear_dict(&dict, self);
         }
+    }
+
+    /// The namespace of the `_pycodecs` module, once a `_codecs` function used it.
+    pub(crate) fn pycodecs_dict(&self) -> Option<PyRef<PyDict>> {
+        let module = self.state.pycodecs.get()?.downcast_ref::<PyModule>()?;
+        Some(module.dict())
     }
 
     /// 2-pass module dict clearing (_PyModule_ClearDict algorithm).
@@ -3249,10 +3350,7 @@ impl VirtualMachine {
             if mat_ptr != 0 {
                 let fo = unsafe { &*(mat_ptr as *const crate::Py<crate::frame::FrameObject>) };
                 unsafe {
-                    crate::gc_state::gc_state().track_object(
-                        core::ptr::NonNull::from(fo.as_object()),
-                        crate::gc_state::current_owner(),
-                    );
+                    crate::gc_state::track_object(core::ptr::NonNull::from(fo.as_object()));
                     let live_iframe = &*iframe_ptr;
                     live_iframe.cold().temporary_refs.lock().clear();
                 }
@@ -4041,7 +4139,7 @@ impl VirtualMachine {
             return true;
         }
         #[cfg(feature = "threading")]
-        if thread::stop_requested_for_current_thread() || self.state.gc.collection_ready() {
+        if thread::stop_requested_for_current_thread() || self.state.gc.work_ready() {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -4088,16 +4186,15 @@ impl VirtualMachine {
         Ok(())
     }
 
-    /// Run an automatic collection scheduled by `maybe_collect`, if any.
+    /// Run the automatic collection and the buffer releases scheduled for this
+    /// interpreter, if any.
     ///
     /// Called only from the bytecode-loop safepoint, where no interpreter
     /// locks are held, so the stop-the-world it performs cannot deadlock
     /// against a thread blocked on a lock this thread would otherwise hold.
     #[cfg(feature = "threading")]
     pub(crate) fn run_scheduled_gc(&self) {
-        if self.state.gc.collection_ready() {
-            self.state.gc.collect(0);
-        }
+        self.state.gc.run_scheduled();
     }
 
     /// Push a new exc_info slot (for generator/coroutine resume).

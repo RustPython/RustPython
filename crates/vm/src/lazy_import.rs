@@ -34,14 +34,20 @@ pub(crate) struct LazyImportsState {
 }
 
 impl LazyImportsState {
-    pub(crate) fn new(ctx: &Context) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            modules: PyMutex::new(Some(PySet::default().into_ref(ctx))),
+            modules: PyMutex::new(None),
             default_callback: OnceCell::new(),
             all: AtomicBool::new(false),
             filter: PyMutex::default(),
             pending: PyMutex::new(Some(HashMap::new())),
         }
+    }
+
+    /// Allocate `sys.lazy_modules`. Runs once the interpreter that owns this
+    /// state is current, so that it owns the set too.
+    pub(crate) fn init(&self, ctx: &Context) {
+        *self.modules.lock() = Some(PySet::default().into_ref(ctx));
     }
 
     pub(crate) fn modules(&self) -> Option<PyRef<PySet>> {
@@ -62,6 +68,12 @@ impl LazyImportsState {
         drop(modules);
         let pending = self.pending.lock().take();
         drop(pending);
+    }
+
+    /// Drop every object held here that Python code can choose.
+    pub(crate) fn clear(&self) {
+        self.clear_bookkeeping();
+        self.set_filter(None);
     }
 
     pub(crate) fn filter(&self) -> Option<PyObjectRef> {

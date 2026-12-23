@@ -396,12 +396,7 @@ impl PyTuple<PyObjectRef> {
         if !zelf.as_object().is_gc_tracked() {
             // SAFETY: the caller owns mutation access and holds the live,
             // currently untracked tuple throughout registration.
-            unsafe {
-                crate::gc_state::gc_state().track_object(
-                    NonNull::from(zelf.as_object()),
-                    crate::gc_state::current_owner(),
-                );
-            }
+            unsafe { crate::gc_state::track_object(NonNull::from(zelf.as_object())) };
         }
     }
 
@@ -479,7 +474,8 @@ impl Py<PyTuple> {
 }
 
 impl<T> PyTuple<PyRef<T>> {
-    pub(crate) fn new_ref_typed_with_type(
+    /// Build a tuple that no interpreter tracks, for the `bases` of a static type.
+    pub(crate) fn new_ref_typed_untracked(
         elements: Vec<PyRef<T>>,
         tuple_type: PyTypeRef,
     ) -> PyRef<Self> {
@@ -493,7 +489,7 @@ impl<T> PyTuple<PyRef<T>> {
                 elements.len(),
                 elements.capacity(),
             );
-            let tuple = PyRef::new_ref(
+            let tuple = PyRef::new_ref_untracked(
                 PyTuple::new_unchecked(elements.into_boxed_slice()),
                 tuple_type,
                 None,

@@ -2,8 +2,6 @@
 
 pub(crate) use _codecs::module_def;
 
-use crate::common::static_cell::StaticCell;
-
 #[pymodule(with(#[cfg(windows)] _codecs_windows))]
 mod _codecs {
     use core::hint::cold_path;
@@ -301,14 +299,11 @@ mod _codecs {
 
     #[pyfunction]
     fn readbuffer_encode(args: ReadBufferEncodeArgs, vm: &VirtualMachine) -> PyResult {
-        rustpython_common::static_cell!(
-            static FUNC: PyObjectRef;
-        );
         let mut forwarded = vec![args.data];
         if let Some(errors) = args.errors {
             forwarded.push(errors);
         }
-        super::delegate_pycodecs(&FUNC, "readbuffer_encode", forwarded, vm)
+        super::delegate_pycodecs("readbuffer_encode", forwarded, vm)
     }
 
     #[derive(FromArgs)]
@@ -660,12 +655,9 @@ mod _codecs {
     }
 
     macro_rules! delegate_pycodecs {
-        ($name:ident, $args:ident, $vm:ident) => {{
-            rustpython_common::static_cell!(
-                static FUNC: PyObjectRef;
-            );
-            super::delegate_pycodecs(&FUNC, stringify!($name), $args, $vm)
-        }};
+        ($name:ident, $args:ident, $vm:ident) => {
+            super::delegate_pycodecs(stringify!($name), $args, $vm)
+        };
     }
 
     #[derive(FromArgs)]
@@ -819,16 +811,19 @@ mod _codecs {
 
 #[inline]
 fn delegate_pycodecs(
-    cell: &'static StaticCell<crate::PyObjectRef>,
     name: &'static str,
     args: Vec<crate::PyObjectRef>,
     vm: &crate::VirtualMachine,
 ) -> crate::PyResult {
-    let f = cell.get_or_try_init(|| {
-        let module = vm.import("_pycodecs", 0)?;
-        module.get_attr(name, vm)
-    })?;
-    f.call(args, vm)
+    let cell = &vm.state.pycodecs;
+    let module = match cell.get() {
+        Some(module) => module,
+        None => {
+            let module = vm.import("_pycodecs", 0)?;
+            cell.get_or_init(|| module)
+        }
+    };
+    module.get_attr(name, vm)?.call(args, vm)
 }
 
 #[cfg(windows)]
