@@ -4,7 +4,7 @@ use crate::object::{Traverse, TraverseFn};
 
 use super::{
     _ctypes::CArgObject,
-    PyCData, PyCPointer, StgInfo,
+    PyCArray, PyCData, PyCPointer, StgInfo,
     base::{CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags},
     simple::PyCSimple,
 };
@@ -723,6 +723,7 @@ impl Constructor for PyCFuncPtr {
 
             // args[2] is paramflags (tuple or None)
             let paramflags = args.args.get(2).filter(|arg| !vm.is_none(arg)).cloned();
+            validate_paramflags(&cls, paramflags.as_deref(), None, vm)?;
 
             return Self {
                 _base: PyCData::from_bytes(vec![0u8; ptr_size], None),
@@ -814,6 +815,9 @@ impl Constructor for PyCFuncPtr {
                 }
             };
 
+            let paramflags = args.args.get(1).filter(|arg| !vm.is_none(arg)).cloned();
+            validate_paramflags(&cls, paramflags.as_deref(), None, vm)?;
+
             return Self {
                 _base: PyCData::from_bytes(Self::make_ptr_buffer(ptr_val), None),
                 thunk: PyRwLock::new(None),
@@ -828,7 +832,7 @@ impl Constructor for PyCFuncPtr {
                 index: PyRwLock::new(None),
                 #[cfg(windows)]
                 iid: PyRwLock::new(None),
-                paramflags: PyRwLock::new(None),
+                paramflags: PyRwLock::new(paramflags),
             }
             .into_ref_with_type(vm, cls)
             .map(Into::into);
@@ -1025,6 +1029,7 @@ fn snapshot_argtypes_and_converters(
     ))
 }
 
+#[cfg(test)]
 fn converters_from_argtypes(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
     snapshot_argtypes_and_converters(argtypes, vm).map(|(_, converters)| converters)
 }
@@ -1112,7 +1117,7 @@ fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> CallInfo {
         if let Some(info) = class.stg_info_opt() {
             (
                 info.converters.clone(),
-                info.argtypes.clone(),
+                info.argtypes_snapshot.clone(),
                 info.restype.clone(),
                 info.checker.clone(),
             )
@@ -1149,47 +1154,113 @@ fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> CallInfo {
     }
 }
 
-/// Parsed paramflags: (direction, name, default) tuples
-/// direction: 1=IN, 2=OUT, 4=IN|OUT (or 1|2=3)
-type ParsedParamFlags = Vec<(u32, Option<String>, Option<PyObjectRef>)>;
+const PARAMFLAG_FIN: u32 = 0x1;
+const PARAMFLAG_FOUT: u32 = 0x2;
+const PARAMFLAG_FLCID: u32 = 0x4;
+const PARAMFLAG_FIN_FOUT: u32 = PARAMFLAG_FIN | PARAMFLAG_FOUT;
+const PARAMFLAG_FIN_FLCID: u32 = PARAMFLAG_FIN | PARAMFLAG_FLCID;
 
-/// Parse paramflags from PyCFuncPtr
-fn parse_paramflags(
-    zelf: &Py<PyCFuncPtr>,
-    vm: &VirtualMachine,
-) -> PyResult<Option<ParsedParamFlags>> {
-    let Some(pf) = zelf.paramflags.read().as_ref().cloned() else {
-        return Ok(None);
-    };
+/// One `(flag[, name[, default]])` item of paramflags.
+struct ParamFlag<'a> {
+    flag: i32,
+    name: Option<&'a PyObject>,
+    default: Option<&'a PyObject>,
+}
 
-    let pf_vec = pf.try_to_value::<Vec<PyObjectRef>>(vm)?;
-    let parsed = pf_vec
-        .into_iter()
-        .map(|item| {
-            let Some(tuple) = item.downcast_ref::<PyTuple>() else {
-                // Single value means just the direction
-                let direction = item
-                    .try_int(vm)
-                    .ok()
-                    .and_then(|i| i.as_bigint().to_u32())
-                    .unwrap_or(1);
-                return (direction, None, None);
-            };
-            let direction = tuple
-                .as_slice()
-                .first()
-                .and_then(|d| d.try_int(vm).ok())
-                .and_then(|i| i.as_bigint().to_u32())
-                .unwrap_or(1);
-            let name = tuple
-                .as_slice()
-                .get(1)
-                .and_then(|n| n.downcast_ref::<PyStr>().map(|s| s.to_string()));
-            let default = tuple.as_slice().get(2).cloned();
-            (direction, name, default)
+impl<'a> ParamFlag<'a> {
+    fn parse(item: &'a PyObject, vm: &VirtualMachine) -> PyResult<Self> {
+        let error = || {
+            vm.new_type_error("paramflags must be a sequence of (int [,string [,value]]) tuples")
+        };
+        let fields = item
+            .downcast_ref::<PyTuple>()
+            .map(|tuple| tuple.as_slice())
+            .ok_or_else(error)?;
+        let (flag, name, default) = match fields {
+            [flag] => (flag, None, None),
+            [flag, name] => (flag, Some(name), None),
+            [flag, name, default] => (flag, Some(name), Some(default)),
+            _ => return Err(error()),
+        };
+        if name
+            .is_some_and(|name| !vm.is_none(name) && !name.fast_isinstance(vm.ctx.types.str_type))
+        {
+            return Err(error());
+        }
+        // The flag is parsed as a C int.
+        let flag = flag
+            .try_index_opt(vm)
+            .and_then(Result::ok)
+            .and_then(|flag| flag.as_bigint().to_i32())
+            .ok_or_else(error)?;
+        Ok(Self {
+            flag,
+            name: name.map(|name| &**name),
+            default: default.map(|default| &**default),
         })
-        .collect();
-    Ok(Some(parsed))
+    }
+
+    fn kind(&self) -> u32 {
+        self.flag as u32 & (PARAMFLAG_FIN | PARAMFLAG_FOUT | PARAMFLAG_FLCID)
+    }
+}
+
+/// _check_outarg_type
+fn check_outarg_type(arg: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<()> {
+    let ty = arg.downcast_ref::<PyType>();
+    if ty.is_some_and(|ty| {
+        ty.fast_issubclass(PyCPointer::static_type())
+            || ty.fast_issubclass(PyCArray::static_type())
+            || ty
+                .stg_info_opt()
+                .is_some_and(|info| matches!(info.scalar_code, Some('P' | 'z' | 'Z')))
+    }) {
+        return Ok(());
+    }
+    let class = arg.class();
+    Err(vm.new_type_error(format!(
+        "'out' parameter {} must be a pointer type, not {}",
+        index + 1,
+        ty.unwrap_or(class).name()
+    )))
+}
+
+/// _validate_paramflags: `argtypes` falls back to the argtypes of the class.
+fn validate_paramflags(
+    cls: &Py<PyType>,
+    paramflags: Option<&PyObject>,
+    argtypes: Option<&PyObject>,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    let class_argtypes = cls
+        .stg_info_opt()
+        .ok_or_else(|| vm.new_type_error("abstract class"))?
+        .argtypes_snapshot
+        .clone();
+    let (Some(paramflags), Some(argtypes)) = (paramflags, argtypes.or(class_argtypes.as_deref()))
+    else {
+        return Ok(());
+    };
+    let paramflags = paramflags
+        .downcast_ref::<PyTuple>()
+        .ok_or_else(|| vm.new_type_error("paramflags must be a tuple or None"))?;
+    let argtypes = argtypes_tuple(argtypes, vm)?;
+    if paramflags.len() != argtypes.len() {
+        return Err(vm.new_value_error("paramflags must have the same length as argtypes"));
+    }
+    for (index, (item, argtype)) in paramflags.iter().zip(argtypes.iter()).enumerate() {
+        let param = ParamFlag::parse(item, vm)?;
+        match param.kind() {
+            0 | PARAMFLAG_FIN | PARAMFLAG_FIN_FLCID | PARAMFLAG_FIN_FOUT => {}
+            PARAMFLAG_FOUT => check_outarg_type(argtype, index, vm)?,
+            _ => {
+                return Err(
+                    vm.new_type_error(format!("paramflag value {} not supported", param.flag))
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve COM method pointer from vtable (Windows only)
@@ -1257,211 +1328,188 @@ enum OutValue {
 
 type OutBuffers = Vec<OutValue>;
 
-/// Get buffer address from a ctypes object
-fn get_buffer_addr(obj: &PyObject) -> Option<usize> {
-    obj.downcast_ref::<PyCSimple>()
-        .map(|s| s.0.buffer.read().as_ptr() as usize)
-        .or_else(|| {
-            obj.downcast_ref::<super::structure::PyCStructure>()
-                .map(|s| s.0.buffer.read().as_ptr() as usize)
-        })
-        .or_else(|| {
-            obj.downcast_ref::<PyCPointer>()
-                .map(|s| s.0.buffer.read().as_ptr() as usize)
-        })
-}
-
-/// Create OUT buffer for a parameter type
-fn create_out_buffer(arg_type: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-    // For POINTER(T) types, create T instance (the pointed-to type)
-    if let Some(ty) = arg_type.downcast_ref::<PyType>()
-        && ty.fast_issubclass(PyCPointer::static_type())
-    {
-        // Constructing the pointed-to type can re-enter pointer type setup.
-        let proto = ty.stg_info_opt().and_then(|info| info.proto.clone());
-        if let Some(proto) = proto {
-            return proto.as_object().call((), vm);
-        }
+/// Create the object receiving the value of an 'out' parameter.
+fn create_out_buffer(argtype: &PyObject, vm: &VirtualMachine) -> PyResult {
+    let unexpected = || vm.new_runtime_error("NULL stginfo unexpected");
+    let ty = argtype.downcast_ref::<PyType>().ok_or_else(unexpected)?;
+    let (is_simple, proto) = {
+        let info = ty.stg_info_opt().ok_or_else(unexpected)?;
+        (info.paramfunc == ParamFunc::Simple, info.proto.clone())
+    };
+    if is_simple {
+        return Err(vm.new_type_error(format!(
+            "{} 'out' parameter must be passed as default value",
+            ty.name()
+        )));
     }
-    // Not a pointer type or no proto, create instance directly
-    arg_type.call((), vm)
+    if ty.fast_issubclass(PyCArray::static_type()) {
+        return argtype.call((), vm);
+    }
+    // Create an instance of the pointed-to type
+    proto.ok_or_else(unexpected)?.as_object().call((), vm)
 }
 
-/// Build callargs when no argtypes specified (use ConvParam)
-fn build_callargs_no_argtypes(
+/// _get_arg
+fn get_arg(
+    index: &mut usize,
+    param: &ParamFlag<'_>,
     args: &FuncArgs,
     vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let arguments: Vec<Argument> = args
-        .args
-        .iter()
-        .enumerate()
-        .map(|(index, arg)| conv_param_for_call(arg, index, vm))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((arguments, Vec::new()))
+) -> PyResult {
+    if let Some(arg) = args.args.get(*index) {
+        *index += 1;
+        return Ok(arg.clone());
+    }
+    if let Some(arg) = param
+        .name
+        .and_then(|name| name.downcast_ref::<PyStr>())
+        .and_then(|name| name.to_str())
+        .and_then(|name| args.kwargs.get(name))
+    {
+        *index += 1;
+        return Ok(arg.clone());
+    }
+    if let Some(default) = param.default {
+        return Ok(default.to_owned());
+    }
+    Err(vm.new_type_error(match param.name {
+        Some(name) => format!("required argument '{}' missing", name.str(vm)?),
+        None => "not enough arguments".to_owned(),
+    }))
 }
 
-/// Build callargs for regular function with converters (no paramflags)
-fn build_callargs_simple(
+/// Return `argtypes` as a tuple; an instance may hold any sequence.
+fn argtypes_tuple(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyTuple>> {
+    if let Some(tuple) = argtypes.downcast_ref_if_exact::<PyTuple>(vm) {
+        return Ok(tuple.to_owned());
+    }
+    let items = argtypes
+        .try_to_value(vm)
+        .map_err(|_| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
+    Ok(vm.ctx.new_tuple(items))
+}
+
+/// _build_callargs: apply paramflags to the arguments of the caller.
+///
+/// Returns the tuple of arguments to convert, without the `this` pointer of a
+/// COM method, and the arguments to return to the caller.
+fn build_callargs(
     args: &FuncArgs,
-    converters: &[PyObjectRef],
+    argtypes: Option<&PyObject>,
+    paramflags: Option<&PyObject>,
+    is_com_method: bool,
+    vm: &VirtualMachine,
+) -> PyResult<(PyRef<PyTuple>, OutBuffers)> {
+    let mut inargs_index = usize::from(is_com_method);
+    let argtypes = match (argtypes, paramflags) {
+        (Some(argtypes), Some(_)) => Some(argtypes_tuple(argtypes, vm)?),
+        _ => None,
+    };
+    let (Some(argtypes), Some(paramflags)) = (
+        argtypes.filter(|argtypes| !argtypes.is_empty()),
+        paramflags.and_then(|flags| flags.downcast_ref::<PyTuple>()),
+    ) else {
+        let inargs = args.args.get(inargs_index..).unwrap_or_default();
+        return Ok((vm.ctx.new_tuple(inargs.to_vec()), Vec::new()));
+    };
+    if argtypes.len() != paramflags.len() {
+        // The sequence was mutated after it was assigned.
+        return Err(vm.new_value_error("paramflags must have the same length as argtypes"));
+    }
+
+    let mut callargs = Vec::with_capacity(argtypes.len());
+    let mut out_buffers = Vec::new();
+    for (item, argtype) in paramflags.iter().zip(argtypes.iter()) {
+        let param = ParamFlag::parse(item, vm)?;
+        let arg = match param.kind() {
+            // ['in', 'lcid'] parameter. Always taken from the default value,
+            // if given, else the integer 0.
+            PARAMFLAG_FIN_FLCID => param
+                .default
+                .map_or_else(|| vm.ctx.new_int(0).into(), ToOwned::to_owned),
+            0 | PARAMFLAG_FIN => get_arg(&mut inargs_index, &param, args, vm)?,
+            PARAMFLAG_FIN_FOUT => {
+                let arg = get_arg(&mut inargs_index, &param, args, vm)?;
+                out_buffers.push(OutValue::InOut(arg.clone()));
+                arg
+            }
+            PARAMFLAG_FOUT => {
+                let arg = match param.default {
+                    Some(default) => default.to_owned(),
+                    None => create_out_buffer(argtype, vm)?,
+                };
+                out_buffers.push(OutValue::Out(arg.clone()));
+                arg
+            }
+            _ => {
+                return Err(
+                    vm.new_value_error(format!("paramflag {} not yet implemented", param.flag))
+                );
+            }
+        };
+        callargs.push(arg);
+    }
+
+    // `inargs_index` counts the consumed arguments. It must match the number of
+    // arguments supplied by the caller.
+    let actual_args = args.args.len() + args.kwargs.len();
+    if actual_args != inargs_index {
+        return Err(vm.new_type_error(format!(
+            "call takes exactly {inargs_index} arguments ({actual_args} given)"
+        )));
+    }
+    Ok((vm.ctx.new_tuple(callargs), out_buffers))
+}
+
+/// Check the number of arguments against argtypes. A cdecl function accepts
+/// more arguments than declared.
+fn check_argument_count(
+    required: usize,
+    actual: usize,
     allow_variadic: bool,
     vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    if args.args.len() < converters.len()
-        || (!allow_variadic && args.args.len() != converters.len())
-    {
-        return Err(vm.new_type_error(format!(
-            "this function takes {}{} argument{} ({} given)",
-            if allow_variadic { "at least " } else { "" },
-            converters.len(),
-            if converters.len() == 1 { "" } else { "s" },
-            args.args.len(),
-        )));
+) -> PyResult<()> {
+    if required == actual || (allow_variadic && required < actual) {
+        return Ok(());
     }
-    let arguments: Vec<Argument> = args
-        .args
-        .iter()
-        .enumerate()
-        .map(|(n, arg)| {
-            if let Some(converter) = converters.get(n) {
-                convert_arg_for_call(converter, arg.clone(), n, vm)
-            } else {
-                conv_param_for_call(arg, n, vm)
-            }
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((arguments, Vec::new()))
+    Err(vm.new_type_error(format!(
+        "this function takes {}{required} argument{} ({actual} given)",
+        if allow_variadic { "at least " } else { "" },
+        if required == 1 { "" } else { "s" },
+    )))
 }
 
-/// Build callargs with paramflags (handles IN/OUT parameters)
-fn build_callargs_with_paramflags(
-    args: &FuncArgs,
-    arg_types: &[PyObjectRef],
-    converters: &[PyObjectRef],
-    paramflags: &ParsedParamFlags,
-    skip_first_arg: bool, // true for COM methods
+/// Convert the arguments, prepending the `this` pointer of a COM method.
+fn convert_callargs(
+    callargs: &Py<PyTuple>,
+    converters: Option<&[PyObjectRef]>,
+    this: Option<Argument>,
     vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let mut arguments = Vec::new();
-    let mut out_buffers = Vec::new();
-
-    // For COM methods, first arg is self (pointer)
-    let mut caller_arg_idx = if skip_first_arg {
-        if !args.args.is_empty() {
-            let arg = conv_param(&args.args[0], 0, vm)?;
-            arguments.push(arg);
-        }
-        1usize
-    } else {
-        0usize
-    };
-
-    // Process parameters based on paramflags
-    for (param_idx, (direction, _name, default)) in paramflags.iter().enumerate() {
-        let arg_type = arg_types
-            .get(param_idx)
-            .ok_or_else(|| vm.new_type_error("paramflags/argtypes mismatch"))?;
-        let converter = converters
-            .get(param_idx)
-            .ok_or_else(|| vm.new_type_error("paramflags/argtypes mismatch"))?;
-
-        let is_out = (*direction & 2) != 0; // OUT flag
-        let is_in = (*direction & 1) != 0 || *direction == 0; // IN flag or default
-
-        if is_out && !is_in {
-            // Pure OUT parameter: create buffer, don't consume caller arg
-            let buffer = create_out_buffer(arg_type, vm)?;
-            let addr = get_buffer_addr(&buffer)
-                .ok_or_else(|| vm.new_type_error("Cannot create OUT buffer for this type"))?;
-            arguments.push(Argument {
-                keep: None,
-                value: CArgValue::pointer(addr),
-            });
-            out_buffers.push(OutValue::Out(buffer));
-        } else {
-            // IN or IN|OUT: get from caller args or default
-            let arg = if caller_arg_idx < args.args.len() {
-                caller_arg_idx += 1;
-                args.args[caller_arg_idx - 1].clone()
-            } else if let Some(def) = default {
-                def.clone()
-            } else {
-                return Err(vm.new_type_error(format!("required argument {param_idx} missing")));
-            };
-
-            if is_out {
-                // IN|OUT: track for return
-                out_buffers.push(OutValue::InOut(arg.clone()));
-            }
-            let argument = convert_arg_for_call(converter, arg, param_idx, vm)?;
-            arguments.push(argument);
-        }
+) -> PyResult<Vec<Argument>> {
+    let argcount = callargs.len() + usize::from(this.is_some());
+    if argcount > CTYPES_MAX_ARGCOUNT {
+        return Err(new_argument_error(
+            format!("too many arguments ({argcount}), maximum is {CTYPES_MAX_ARGCOUNT}"),
+            vm,
+        ));
     }
-
-    if !arg_types.is_empty() && args.kwargs.is_empty() && caller_arg_idx < args.args.len() {
-        return Err(vm.new_type_error(format!(
-            "call takes exactly {} arguments ({} given)",
-            caller_arg_idx,
-            args.args.len(),
-        )));
+    let mut arguments = Vec::with_capacity(argcount);
+    arguments.extend(this);
+    for (index, arg) in callargs.iter().enumerate() {
+        arguments.push(
+            match converters.and_then(|converters| converters.get(index)) {
+                Some(converter) => convert_arg_for_call(converter, arg.clone(), index, vm)?,
+                None => conv_param_for_call(arg, index, vm)?,
+            },
+        );
     }
-
-    Ok((arguments, out_buffers))
+    Ok(arguments)
 }
 
 fn converters_as_slice(converters: &PyObject) -> Option<&[PyObjectRef]> {
     converters
         .downcast_ref::<PyTuple>()
         .map(|tuple| tuple.as_slice())
-}
-
-fn argtypes_as_vec(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
-    argtypes
-        .try_to_value(vm)
-        .map_err(|_| vm.new_type_error("paramflags/argtypes mismatch"))
-}
-
-/// Build call arguments (main dispatcher)
-fn build_callargs(
-    args: &FuncArgs,
-    call_info: &CallInfo,
-    paramflags: Option<&ParsedParamFlags>,
-    is_com_method: bool,
-    allow_variadic: bool,
-    vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let Some(converters_obj) = call_info.converters.as_ref() else {
-        return build_callargs_no_argtypes(args, vm);
-    };
-    let converters = converters_as_slice(converters_obj)
-        .ok_or_else(|| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
-
-    if let Some(pflags) = paramflags {
-        // Has paramflags: handle IN/OUT
-        let arg_types = match call_info.argtypes.as_ref() {
-            Some(argtypes) => argtypes_as_vec(argtypes, vm)?,
-            None => Vec::new(),
-        };
-        build_callargs_with_paramflags(args, &arg_types, converters, pflags, is_com_method, vm)
-    } else if is_com_method {
-        // COM method without paramflags
-        let mut arguments = Vec::new();
-        if !args.args.is_empty() {
-            arguments.push(conv_param(&args.args[0], 0, vm)?);
-        }
-        for (n, arg) in args.args.iter().skip(1).enumerate() {
-            let converter = converters
-                .get(n)
-                .ok_or_else(|| vm.new_type_error("argument amount mismatch"))?;
-            let argument = convert_arg_for_call(converter, arg.clone(), n + 1, vm)?;
-            arguments.push(argument);
-        }
-        Ok((arguments, Vec::new()))
-    } else {
-        // Regular function
-        build_callargs_simple(args, converters, allow_variadic, vm)
-    }
 }
 
 /// Execute the foreign call through the unified `call` entry point.
@@ -1716,7 +1764,7 @@ fn build_result(
     call_info: &CallInfo,
     out_buffers: OutBuffers,
     zelf: &Py<PyCFuncPtr>,
-    args: &FuncArgs,
+    callargs: &Py<PyTuple>,
     #[cfg(windows)] com_ptr: Option<usize>,
     vm: &VirtualMachine,
 ) -> PyResult {
@@ -1757,12 +1805,11 @@ fn build_result(
     // Clone before calling Python so the callback can change errcheck.
     let errcheck = zelf.errcheck.read().clone();
     if let Some(errcheck) = errcheck.as_ref() {
-        let args_tuple = PyTuple::new_ref(args.args.clone(), &vm.ctx);
         let func_obj = zelf.as_object().to_owned();
         let result_obj = result.clone().unwrap_or_else(|| vm.ctx.none());
-        let checked = errcheck.call((result_obj, func_obj, args_tuple.clone()), vm)?;
-        // Returning the original args tuple requests normal result processing.
-        if !checked.is(&args_tuple) {
+        let checked = errcheck.call((result_obj, func_obj, callargs.to_owned()), vm)?;
+        // Returning the original callargs tuple requests normal result processing.
+        if !checked.is(callargs) {
             return Ok(checked);
         }
     }
@@ -1804,20 +1851,34 @@ impl Callable for PyCFuncPtr {
         // 3. Extract call info (argtypes, restype)
         let call_info = extract_call_info(zelf, vm);
 
-        // 4. Parse paramflags
-        let paramflags = parse_paramflags(zelf, vm)?;
-
-        // 5. Build call arguments
-        let flags = Py::<Self>::_flags_(zelf, vm);
-        let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
-        let (arguments, out_buffers) = build_callargs(
+        // 4. Apply paramflags
+        let paramflags = zelf.paramflags.read().clone();
+        let (callargs, out_buffers) = build_callargs(
             &args,
-            &call_info,
-            paramflags.as_ref(),
+            call_info.argtypes.as_deref(),
+            paramflags.as_deref(),
             is_com_method,
-            allow_variadic,
             vm,
         )?;
+
+        // 5. Convert the arguments
+        let flags = Py::<Self>::_flags_(zelf, vm);
+        let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
+        let converters = call_info
+            .converters
+            .as_deref()
+            .and_then(converters_as_slice);
+        if let Some(converters) = converters {
+            check_argument_count(converters.len(), callargs.len(), allow_variadic, vm)?;
+        }
+        #[cfg(windows)]
+        let this = com_ptr.map(|address| Argument {
+            value: CArgValue::pointer(address),
+            keep: args.args.first().cloned(),
+        });
+        #[cfg(not(windows))]
+        let this = None;
+        let arguments = convert_callargs(&callargs, converters, this, vm)?;
 
         // 6. Function address (usize); the unified `call` rejects a NULL address.
         let addr = match func_ptr {
@@ -1827,10 +1888,8 @@ impl Callable for PyCFuncPtr {
 
         // 7. Errno / last-error swap options from flags
         let options = CallOptions {
-            fixed_arg_count: call_info
-                .converters
-                .as_ref()
-                .and_then(|converters| converters_as_slice(converters).map(<[PyObjectRef]>::len))
+            fixed_arg_count: converters
+                .map(<[PyObjectRef]>::len)
                 .filter(|&fixed| allow_variadic && fixed != 0 && arguments.len() > fixed),
             use_errno: flags & super::base::StgInfoFlags::FUNCFLAG_USE_ERRNO.bits() != 0,
             use_last_error: flags & super::base::StgInfoFlags::FUNCFLAG_USE_LASTERROR.bits() != 0,
@@ -1874,7 +1933,7 @@ impl Callable for PyCFuncPtr {
             &call_info,
             out_buffers,
             zelf,
-            &args,
+            &callargs,
             #[cfg(windows)]
             com_ptr,
             vm,
@@ -1988,7 +2047,10 @@ impl Py<PyCFuncPtr> {
             PySetterValue::Delete => (None, None),
             PySetterValue::Assign(value) if vm.is_none(&value) => (None, None),
             PySetterValue::Assign(value) => {
-                let converters = converters_from_argtypes(&value, vm)?;
+                let (snapshot, converters) = snapshot_argtypes_and_converters(&value, vm)?;
+                // Verify paramflags again due to constraints with argtypes
+                let paramflags = self.paramflags.read().clone();
+                validate_paramflags(self.class(), paramflags.as_deref(), Some(&snapshot), vm)?;
                 (Some(value), Some(converters))
             }
         };
@@ -2492,9 +2554,9 @@ flags_two = ((2, "first"), (2, "second"))
                 "<ctypes native output fixture>",
             )
             .unwrap();
-            // The ordinary DLL constructor currently discards paramflags.
-            // Inject only that metadata, as the COM constructor does, then
-            // exercise the real Python -> libffi -> Python call path.
+            // The address constructor does not accept paramflags. Inject only
+            // that metadata, as the DLL constructor does, then exercise the
+            // real Python -> libffi -> Python call path.
             for (function, flags) in [
                 ("out_one", "flags_one"),
                 ("inout_one", "flags_inout"),

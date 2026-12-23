@@ -2222,3 +2222,54 @@ assert str(_raised.exception) == "ffi_prep_cif failed with 1"
 _received = []
 ctypes.CFUNCTYPE(None, _Flexible)(lambda value: _received.append(value.n))(_Flexible(7))
 assert _received == [7]
+
+
+# 15. More arguments than the limit are rejected
+_noop_cb = ctypes.CFUNCTYPE(None)(lambda: None)
+_noop = ctypes.CFUNCTYPE(None)(ctypes.cast(_noop_cb, ctypes.c_void_p).value)
+with assert_raises(ctypes.ArgumentError):
+    _noop(*range(1025))
+
+
+# 16. paramflags of functions exported by a library
+if _sys.platform != "win32":
+    _libc = ctypes.CDLL(None)
+    _abs_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+    _abs = _abs_type(("abs", _libc), ((1, "x", -9),))
+    assert _abs() == 9
+    assert _abs(-3) == 3
+    assert _abs(x=-4) == 4
+    with assert_raises(TypeError):
+        _abs(1, 2)
+    with assert_raises(TypeError):
+        _abs(y=1)
+    with assert_raises(ValueError):
+        _abs.argtypes = (ctypes.c_int, ctypes.c_int)
+    assert _abs.argtypes == (ctypes.c_int,)
+
+    _frexp_type = ctypes.CFUNCTYPE(
+        ctypes.c_double, ctypes.c_double, ctypes.POINTER(ctypes.c_int)
+    )
+    _frexp = _frexp_type(("frexp", _libc), ((1, "x"), (2, "exponent")))
+    assert _frexp(8.0) == 4
+    _errcheck_args = []
+
+    def _errcheck(result, function, args):
+        _errcheck_args.append(args)
+        return result
+
+    _frexp.errcheck = _errcheck
+    assert _frexp(8.0) == 0.5
+    assert len(_errcheck_args[0]) == 2
+    assert _errcheck_args[0][1].value == 4
+
+    for _flags, _error in (
+        (((1,),), ValueError),
+        (((1,), (8,), (1,)), ValueError),
+        ([(1,), (2,)], TypeError),
+        (((1,), 2), TypeError),
+        (((2,), (1,)), TypeError),
+        (((1,), (4,)), TypeError),
+    ):
+        with assert_raises(_error):
+            _frexp_type(("frexp", _libc), _flags)
