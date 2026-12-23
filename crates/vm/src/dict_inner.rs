@@ -384,9 +384,9 @@ impl<T> DictInner<T> {
         self.used += 1;
         if let IndexEntry::FREE = index_entry {
             self.filled += 1;
-            if let Some(new_size) = self.should_resize() {
-                self.resize(new_size)
-            }
+        }
+        if let Some(new_size) = self.should_resize() {
+            self.resize(new_size)
         }
         // A resize may compact holes out of `entries`, shifting earlier
         // positions, but the entry pushed above is always the last one.
@@ -404,8 +404,11 @@ impl<T> DictInner<T> {
     }
 
     #[inline]
-    const fn should_resize(&self) -> Option<usize> {
-        if self.filled * 3 > self.indices.len() * 2 {
+    fn should_resize(&self) -> Option<usize> {
+        // Count entry slots as well as index slots, like `dk_usable`: a push
+        // that reuses a DUMMY index leaves `filled` alone but still takes a new
+        // entry slot, so inserting and deleting one key would never compact.
+        if self.filled.max(self.entries.len()) * 3 > self.indices.len() * 2 {
             Some(self.used * 2)
         } else {
             None
@@ -1623,8 +1626,8 @@ impl<T: Clone> Dict<T> {
                 inner.entries.push(Some(entry));
                 let holes = inner.entries.len() - inner.used;
                 if holes >= 2 && holes >= inner.used {
-                    // Moves do not increase `filled`, so ordinary insertion's
-                    // resize threshold cannot bound their accumulated holes.
+                    // Moves do not check ordinary insertion's resize threshold,
+                    // so it cannot bound their accumulated holes.
                     let indices_size = inner.indices.len();
                     inner.resize(indices_size);
                 }
@@ -2495,6 +2498,30 @@ mod tests {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn reinserting_deleted_key_compacts_entries() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for count in [1, 5, 32] {
+                let dict = Dict::default();
+                for key in 0..count {
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                }
+                let buckets = dict.read().indices.len();
+                // The last key keeps reusing its own DUMMY index.
+                let key = count - 1;
+                for _ in 0..1024 {
+                    dict.delete(vm, &key, hash_key(vm, &key)).unwrap();
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                    assert_table_invariants(&dict);
+                    let inner = dict.read();
+                    assert!(inner.entries.len() <= inner.indices.len() * 2 / 3);
+                    assert!(inner.indices.len() <= buckets * 2);
+                }
+                assert_eq!(dict.values(), (0..count).collect::<Vec<_>>());
             }
         });
     }
