@@ -2077,9 +2077,21 @@ impl CTypeLayout {
     /// or the union is passed in memory.
     #[cfg(all(target_arch = "x86_64", not(windows)))]
     fn merged_union_type(&self) -> Option<Type> {
-        /// Set the flag of each byte that holds something other than a float.
-        /// Returns whether the layout is supported.
-        fn mark(layout: &CTypeLayout, offset: usize, integer: &mut [bool]) -> bool {
+        /// Set the flag of each byte that holds something other than a float,
+        /// and move `end` past the last byte that is not padding. Returns
+        /// whether the layout is supported.
+        fn mark(
+            layout: &CTypeLayout,
+            offset: usize,
+            integer: &mut [bool],
+            end: &mut usize,
+        ) -> bool {
+            if matches!(
+                layout,
+                CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. }
+            ) {
+                *end = (*end).max(offset + layout.size());
+            }
             match layout {
                 CTypeLayout::Simple('f' | 'd') => true,
                 CTypeLayout::Simple('g') => false,
@@ -2092,21 +2104,21 @@ impl CTypeLayout {
                     true
                 }
                 CTypeLayout::Struct { fields, .. } => {
-                    let mut end = offset;
+                    let mut next = offset;
                     fields.iter().all(|field| {
-                        let start = end.next_multiple_of(field.align().max(1));
-                        end = start + field.size();
-                        mark(field, start, integer)
+                        let start = next.next_multiple_of(field.align().max(1));
+                        next = start + field.size();
+                        mark(field, start, integer, end)
                     })
                 }
                 CTypeLayout::Union { fields, .. } => {
-                    fields.iter().all(|field| mark(field, offset, integer))
+                    fields.iter().all(|field| mark(field, offset, integer, end))
                 }
                 CTypeLayout::Array {
                     element, length, ..
                 } => {
                     let count = (*length).min(integer.len());
-                    (0..count).all(|i| mark(element, offset + i * element.size(), integer))
+                    (0..count).all(|i| mark(element, offset + i * element.size(), integer, end))
                 }
             }
         }
@@ -2116,10 +2128,12 @@ impl CTypeLayout {
             return None;
         }
         let mut integer = [false; MAX_STRUCT_SIZE];
-        let integer = &mut integer[..size];
-        if !mark(self, 0, integer) || !integer.contains(&true) {
+        let mut end = 0;
+        if !mark(self, 0, &mut integer, &mut end) || !integer.contains(&true) {
             return None;
         }
+        // An eightbyte of padding takes no register, so leave it out.
+        let integer = &integer[..end.min(size)];
         // The union can start in the middle of an eightbyte of an outer struct,
         // so describe it in units of four bytes.
         let mut elements = Vec::with_capacity(size);
@@ -3925,20 +3939,21 @@ mod tests {
             #[derive(Clone, Copy)]
             struct S<A, B>(A, B);
 
-            extern "C" fn echo<T>(value: T, tail: i64, out: &mut i64) -> T {
-                *out = tail;
+            type Tail = (i64, f64);
+            extern "C" fn echo<T>(value: T, int: i64, float: f64, out: &mut Tail) -> T {
+                *out = (int, float);
                 value
             }
 
-            // `T` has no padding, so all of its bytes are compared.
-            fn check<T>(layout: CTypeLayout) {
+            // The bytes after the first `used` ones are padding.
+            fn check_padded<T>(layout: CTypeLayout, used: usize) {
                 assert_eq!(layout.size(), core::mem::size_of::<T>());
                 let mut buffer = [0u8; 16];
                 for (byte, value) in buffer.iter_mut().zip(1..) {
                     *byte = value;
                 }
                 let buffer = &buffer[..layout.size()];
-                let mut tail = 0i64;
+                let mut tail = (0i64, 0f64);
                 let result = call(
                     echo::<T> as *const () as usize,
                     &[
@@ -3950,6 +3965,7 @@ mod tests {
                             code: "q",
                             buffer: &42i64.to_ne_bytes(),
                         },
+                        CallArg::Double(1.5),
                         CallArg::Pointer(&raw mut tail as usize),
                     ],
                     CallRet::Aggregate(&layout),
@@ -3957,11 +3973,16 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    (aggregate_bytes(&result), tail),
-                    (buffer, 42),
+                    (&aggregate_bytes(&result)[..used], tail),
+                    (&buffer[..used], (42, 1.5)),
                     "{}",
                     core::any::type_name::<T>()
                 );
+            }
+
+            fn check<T>(layout: CTypeLayout) {
+                let used = layout.size();
+                check_padded::<T>(layout, used);
             }
 
             fn array(element: CTypeLayout, length: usize) -> CTypeLayout {
@@ -4010,6 +4031,13 @@ mod tests {
                 16,
                 8,
             ));
+            // The second eightbyte is padding and takes no register.
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union Aligned {
+                a: i64,
+            }
+            check_padded::<Aligned>(union(vec![simple('q')], 16, 16), 8);
             // The union starts in the middle of a register.
             check::<S<i32, U<[f32; 2], i32>>>(structure(
                 vec![
