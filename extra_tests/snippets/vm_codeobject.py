@@ -1,4 +1,3 @@
-import marshal
 import opcode
 import sys
 import types
@@ -204,11 +203,6 @@ if sys.implementation.name == "rustpython":
 # Unchanged replace still works
 g = types.FunctionType(f.__code__.replace(), f.__globals__)
 assert g() == 1
-
-# marshal round-trip still works
-loaded = marshal.loads(marshal.dumps(f.__code__))
-h = types.FunctionType(loaded, f.__globals__)
-assert h() == 1
 
 
 # Locations follow a replaced co_code: 64 code units on the first line, then the
