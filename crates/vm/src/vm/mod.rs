@@ -17,6 +17,7 @@ mod context;
 pub mod crossinterp;
 mod filesystem;
 mod interpreter;
+mod interpreter_cell;
 mod method;
 #[cfg(feature = "rustpython-compiler")]
 mod python_run;
@@ -76,6 +77,8 @@ use std::collections::HashSet;
 
 pub use context::Context;
 pub use interpreter::{Interpreter, InterpreterBuilder};
+pub use interpreter_cell::InterpreterCell;
+pub(crate) use interpreter_cell::{InterpreterCells, SegmentedTable};
 pub(crate) use method::PyMethod;
 pub use runtime::{
     InterpFeatureFlags, InterpreterConfig, InterpreterGil, InterpreterInfo, InterpreterWhence,
@@ -996,6 +999,8 @@ pub struct PyGlobalState {
     pub(crate) ctypes_buffer_views: alloc::sync::Arc<stdlib::_ctypes::BufferViewRegistry>,
     /// Placeholder identity shared by all threads and fresh imports in this interpreter.
     pub(crate) functools_placeholder: crate::common::lock::OnceCell<PyObjectRef>,
+    /// The values of every [`InterpreterCell`] in this interpreter.
+    pub(crate) cells: InterpreterCells,
     /// The `_pycodecs` module the `_codecs` functions delegate to.
     pub(crate) pycodecs: crate::common::lock::OnceCell<PyObjectRef>,
     pub finalizing: AtomicBool,

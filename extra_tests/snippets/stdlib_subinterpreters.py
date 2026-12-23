@@ -1058,6 +1058,34 @@ finally:
     os.close(writer)
 
 
+# Each interpreter has its own exception types: a special method that one of them
+# defines is not looked up by another.
+interp = _interpreters.create()
+try:
+    for source in (
+        "import struct; exc_type = struct.error; exc = exc_type()",
+        "import io; exc_type = io.UnsupportedOperation; exc = exc_type()",
+        "import zlib; exc_type = zlib.error; exc = exc_type()",
+        "exc_type = ExceptionGroup; exc = exc_type('', [ValueError()])",
+    ):
+        namespace = {}
+        exec(source, namespace)
+        exc_type = namespace["exc_type"]
+        exc_type.__len__ = lambda self: 0
+        exc_type.__call__ = lambda self: None
+        try:
+            assert not namespace["exc"]
+            assert callable(namespace["exc"])
+            res = _interpreters.exec(
+                interp, source + "; assert exc; assert not callable(exc)"
+            )
+            assert res is None, (source, res)
+        finally:
+            del exc_type.__len__, exc_type.__call__
+finally:
+    _interpreters.destroy(interp)
+
+
 # A finalizer that runs when `sys` is cleared can still use every codec function.
 reader, writer = os.pipe()
 try:

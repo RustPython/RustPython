@@ -6,6 +6,7 @@ use crate::builtins::{PyList, PyListRef, PyStrRef, PyTuple, PyTupleRef, PyType, 
 use crate::function::FuncArgs;
 use crate::object::{Traverse, TraverseFn};
 use crate::types::{PyTypeFlags, PyTypeSlots};
+use crate::vm::InterpreterCell;
 use crate::{
     AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
 };
@@ -26,7 +27,7 @@ fn create_exception_group(ctx: &Context) -> PyRef<PyType> {
         crate::identifier!(ctx, __module__),
         ctx.intern_str("builtins").to_object(),
     );
-    PyType::new_shared_heap(
+    PyType::new_heap(
         "ExceptionGroup",
         vec![
             excs.base_exception_group.to_owned(),
@@ -41,11 +42,9 @@ fn create_exception_group(ctx: &Context) -> PyRef<PyType> {
 }
 
 #[must_use]
-pub fn exception_group() -> &'static Py<PyType> {
-    ::rustpython_vm::common::static_cell! {
-        static CELL: ::rustpython_vm::builtins::PyTypeRef;
-    }
-    CELL.get_or_init(|| create_exception_group(Context::genesis()))
+pub fn exception_group(vm: &VirtualMachine) -> PyTypeRef {
+    static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+    CELL.get_or_init(vm, || create_exception_group(&vm.ctx))
 }
 
 pub(super) mod types {
@@ -266,9 +265,9 @@ pub(super) mod types {
                 }
             }
 
-            let exception_group_type = crate::exception_group::exception_group();
+            let exception_group_type = crate::exception_group::exception_group(vm);
 
-            let actual_cls = if cls.is(exception_group_type) {
+            let actual_cls = if cls.is(&exception_group_type) {
                 if has_non_exception {
                     return Err(
                         vm.new_type_error("Cannot nest BaseExceptions in an ExceptionGroup")
@@ -277,7 +276,7 @@ pub(super) mod types {
                 cls
             } else if cls.is(vm.ctx.exceptions.base_exception_group) {
                 if !has_non_exception {
-                    exception_group_type.to_owned()
+                    exception_group_type
                 } else {
                     cls
                 }

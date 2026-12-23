@@ -53,8 +53,8 @@ mod _sqlite3 {
         lock::{PyMappedMutexGuard, PyMutex, PyMutexGuard},
         rc::PyRc,
         refcount::{try_defer_drop, with_deferred_drops},
-        static_cell,
     };
+    use rustpython_vm::vm::InterpreterCell;
     use rustpython_vm::{
         __exports::paste,
         AsObject, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
@@ -87,28 +87,24 @@ mod _sqlite3 {
     macro_rules! exceptions {
         ($(($x:ident, $base:expr)),*) => {
             paste::paste! {
-                static_cell! {
-                    $(
-                        static [<$x:snake:upper>]: PyTypeRef;
-                    )*
-                }
                 $(
                     #[allow(dead_code)]
                     fn [<new_ $x:snake>](vm: &VirtualMachine, msg: String) -> PyBaseExceptionRef {
-                        vm.new_exception_msg([<$x:snake _type>]().to_owned(), msg.into())
+                        vm.new_exception_msg([<$x:snake _type>](vm), msg.into())
                     }
-                    fn [<$x:snake _type>]() -> &'static Py<PyType> {
-                        [<$x:snake:upper>].get().expect("exception type not initialize")
+                    fn [<$x:snake _type>](vm: &VirtualMachine) -> PyTypeRef {
+                        static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+                        CELL.get_or_init(vm, || {
+                            #[allow(clippy::redundant_closure_call)]
+                            let base = $base(vm);
+                            vm.ctx.new_exception_type("_sqlite3", stringify!($x), Some(vec![base]))
+                        })
                     }
                 )*
                 fn setup_module_exceptions(module: &PyObject, vm: &VirtualMachine) {
                     $(
-                        #[allow(clippy::redundant_closure_call)]
-                        let exception = [<$x:snake:upper>].get_or_init(|| {
-                            let base = $base(vm);
-                            vm.ctx.new_exception_type("_sqlite3", stringify!($x), Some(vec![base.to_owned()]))
-                        });
-                        module.set_attr(stringify!($x), exception.clone().into_object(), vm).unwrap();
+                        let exception = [<$x:snake _type>](vm).into_object();
+                        module.set_attr(stringify!($x), exception, vm).unwrap();
                     )*
                 }
             }
@@ -119,19 +115,21 @@ mod _sqlite3 {
         (Warning, |vm: &VirtualMachine| vm
             .ctx
             .exceptions
-            .exception_type),
+            .exception_type
+            .to_owned()),
         (Error, |vm: &VirtualMachine| vm
             .ctx
             .exceptions
-            .exception_type),
-        (InterfaceError, |_| error_type()),
-        (DatabaseError, |_| error_type()),
-        (DataError, |_| database_error_type()),
-        (OperationalError, |_| database_error_type()),
-        (IntegrityError, |_| database_error_type()),
-        (InternalError, |_| database_error_type()),
-        (ProgrammingError, |_| database_error_type()),
-        (NotSupportedError, |_| database_error_type())
+            .exception_type
+            .to_owned()),
+        (InterfaceError, error_type),
+        (DatabaseError, error_type),
+        (DataError, database_error_type),
+        (OperationalError, database_error_type),
+        (IntegrityError, database_error_type),
+        (InternalError, database_error_type),
+        (ProgrammingError, database_error_type),
+        (NotSupportedError, database_error_type)
     );
 
     #[pyattr]
@@ -823,7 +821,7 @@ mod _sqlite3 {
                                 return Err(vm.new_memory_error(""));
                             }
                             data.report_exception(vm.new_exception_msg(
-                                data_error_type().to_owned(),
+                                data_error_type(vm),
                                 "Expanded SQL string exceeds the maximum string length".into(),
                             ));
                             ptr_to_str(sql.cast(), vm)?
@@ -2460,44 +2458,44 @@ mod _sqlite3 {
         }
 
         #[pygetset(name = "Warning")]
-        fn exc_warning(_zelf: &Py<Self>) -> PyTypeRef {
-            warning_type().to_owned()
+        fn exc_warning(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            warning_type(vm)
         }
         #[pygetset(name = "Error")]
-        fn exc_error(_zelf: &Py<Self>) -> PyTypeRef {
-            error_type().to_owned()
+        fn exc_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            error_type(vm)
         }
         #[pygetset(name = "InterfaceError")]
-        fn exc_interface_error(_zelf: &Py<Self>) -> PyTypeRef {
-            interface_error_type().to_owned()
+        fn exc_interface_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            interface_error_type(vm)
         }
         #[pygetset(name = "DatabaseError")]
-        fn exc_database_error(_zelf: &Py<Self>) -> PyTypeRef {
-            database_error_type().to_owned()
+        fn exc_database_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            database_error_type(vm)
         }
         #[pygetset(name = "DataError")]
-        fn exc_data_error(_zelf: &Py<Self>) -> PyTypeRef {
-            data_error_type().to_owned()
+        fn exc_data_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            data_error_type(vm)
         }
         #[pygetset(name = "OperationalError")]
-        fn exc_operational_error(_zelf: &Py<Self>) -> PyTypeRef {
-            operational_error_type().to_owned()
+        fn exc_operational_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            operational_error_type(vm)
         }
         #[pygetset(name = "IntegrityError")]
-        fn exc_integrity_error(_zelf: &Py<Self>) -> PyTypeRef {
-            integrity_error_type().to_owned()
+        fn exc_integrity_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            integrity_error_type(vm)
         }
         #[pygetset(name = "InternalError")]
-        fn exc_internal_error(_zelf: &Py<Self>) -> PyTypeRef {
-            internal_error_type().to_owned()
+        fn exc_internal_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            internal_error_type(vm)
         }
         #[pygetset(name = "ProgrammingError")]
-        fn exc_programming_error(_zelf: &Py<Self>) -> PyTypeRef {
-            programming_error_type().to_owned()
+        fn exc_programming_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            programming_error_type(vm)
         }
         #[pygetset(name = "NotSupportedError")]
-        fn exc_not_supported_error(_zelf: &Py<Self>) -> PyTypeRef {
-            not_supported_error_type().to_owned()
+        fn exc_not_supported_error(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyTypeRef {
+            not_supported_error_type(vm)
         }
     }
 
@@ -4310,7 +4308,7 @@ mod _sqlite3 {
     impl SqliteError {
         fn into_exception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
             let typ = exception_type_from_errcode(self.code, vm);
-            raise_exception(typ.to_owned(), self.extended, self.message, vm)
+            raise_exception(typ, self.extended, self.message, vm)
         }
     }
 
@@ -5135,18 +5133,18 @@ mod _sqlite3 {
         Ok((ptr, len))
     }
 
-    fn exception_type_from_errcode(errcode: c_int, vm: &VirtualMachine) -> &'static Py<PyType> {
+    fn exception_type_from_errcode(errcode: c_int, vm: &VirtualMachine) -> PyTypeRef {
         match errcode {
-            SQLITE_INTERNAL | SQLITE_NOTFOUND => internal_error_type(),
-            SQLITE_NOMEM => vm.ctx.exceptions.memory_error,
+            SQLITE_INTERNAL | SQLITE_NOTFOUND => internal_error_type(vm),
+            SQLITE_NOMEM => vm.ctx.exceptions.memory_error.to_owned(),
             SQLITE_ERROR | SQLITE_PERM | SQLITE_ABORT | SQLITE_BUSY | SQLITE_LOCKED
             | SQLITE_READONLY | SQLITE_INTERRUPT | SQLITE_IOERR | SQLITE_FULL | SQLITE_CANTOPEN
-            | SQLITE_PROTOCOL | SQLITE_EMPTY | SQLITE_SCHEMA => operational_error_type(),
-            SQLITE_CORRUPT => database_error_type(),
-            SQLITE_TOOBIG => data_error_type(),
-            SQLITE_CONSTRAINT | SQLITE_MISMATCH => integrity_error_type(),
-            SQLITE_MISUSE | SQLITE_RANGE => interface_error_type(),
-            _ => database_error_type(),
+            | SQLITE_PROTOCOL | SQLITE_EMPTY | SQLITE_SCHEMA => operational_error_type(vm),
+            SQLITE_CORRUPT => database_error_type(vm),
+            SQLITE_TOOBIG => data_error_type(vm),
+            SQLITE_CONSTRAINT | SQLITE_MISMATCH => integrity_error_type(vm),
+            SQLITE_MISUSE | SQLITE_RANGE => interface_error_type(vm),
+            _ => database_error_type(vm),
         }
     }
 

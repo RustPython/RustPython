@@ -29,6 +29,7 @@ use crate::{
         AsNumber, CSlots, Callable, Constructor, GetAttr, Initializer, OwnedCSlots, PyTypeFlags,
         PyTypeSlots, SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot, VectorCallFunc,
     },
+    vm::SegmentedTable,
 };
 use core::{
     any::Any,
@@ -86,8 +87,8 @@ pub struct PyType {
     #[pymember(name = "__flags__", path = "flags")]
     pub slots: PyTypeSlots,
     pub heaptype_ext: Option<Pin<Box<HeapTypeExt>>>,
-    /// 0 = heap type of one interpreter. 1-based index into `StaticTypesState` /
-    /// the process-wide managed-static table. Analog of `_Py_TPFLAGS_STATIC_BUILTIN` plus the
+    /// 0 = heap type. 1-based index into `StaticTypesState` / the process-wide
+    /// managed-static table. Analog of `_Py_TPFLAGS_STATIC_BUILTIN` plus the
     /// index stored in `tp_subclasses`.
     pub static_type_index: AtomicU32,
     /// Type version tag for inline caching. 0 means unassigned/invalidated.
@@ -134,36 +135,11 @@ impl Default for ManagedStaticTypeState {
     }
 }
 
-/// Bucket `k` holds `2^k` slots. 32 buckets cover every `u32` index.
-const STATIC_TYPE_BUCKETS: usize = 32;
-
-#[inline]
-fn static_type_bucket(i: usize) -> (usize, usize) {
-    let n = i + 1;
-    let bucket = (usize::BITS - n.leading_zeros() - 1) as usize;
-    let offset = n - (1 << bucket);
-    (bucket, offset)
-}
-
 /// Per-interpreter managed static types, indexed by `PyType.static_type_index - 1`.
-///
-/// Append-only segmented table: a read of an existing slot is atomic loads
-/// only. A missing bucket is allocated under `grow` and never moved or freed
-/// until this state drops.
+#[derive(Default)]
 pub(crate) struct StaticTypesState {
-    buckets: [AtomicPtr<ManagedStaticTypeState>; STATIC_TYPE_BUCKETS],
-    grow: PyMutex<()>,
+    table: SegmentedTable<ManagedStaticTypeState>,
     pub(crate) cache: TypeCache,
-}
-
-impl Default for StaticTypesState {
-    fn default() -> Self {
-        Self {
-            buckets: [const { AtomicPtr::new(core::ptr::null_mut()) }; STATIC_TYPE_BUCKETS],
-            grow: PyMutex::new(()),
-            cache: TypeCache::default(),
-        }
-    }
 }
 
 impl Drop for StaticTypesState {
@@ -171,15 +147,6 @@ impl Drop for StaticTypesState {
         // Plain embedding drop and bootstrap unwind need not run finalize_ex.
         // Unlink across all buckets before any slot referenced by a node is freed.
         self.clear_weakrefs();
-        for (bucket, cell) in self.buckets.iter_mut().enumerate() {
-            let ptr = *cell.get_mut();
-            if !ptr.is_null() {
-                let len = 1 << bucket;
-                // SAFETY: we allocated this bucket with `Box::into_raw` of
-                // length `len`, and no other owner remains.
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
-            }
-        }
     }
 }
 
@@ -188,58 +155,18 @@ impl StaticTypesState {
     #[inline]
     pub(crate) fn slot(&self, index: u32) -> &ManagedStaticTypeState {
         debug_assert!(index != 0);
-        let i = (index - 1) as usize;
-        let (bucket, offset) = static_type_bucket(i);
-        let ptr = self.buckets[bucket].load(Ordering::Acquire);
-        if ptr.is_null() {
-            return self.slot_slow(bucket, offset);
-        }
-        // SAFETY: the bucket is never freed until `StaticTypesState` drops.
-        unsafe { &*ptr.add(offset) }
-    }
-
-    #[cold]
-    fn slot_slow(&self, bucket: usize, offset: usize) -> &ManagedStaticTypeState {
-        let _guard = self.grow.lock();
-        let mut ptr = self.buckets[bucket].load(Ordering::Acquire);
-        if ptr.is_null() {
-            let len = 1 << bucket;
-            let mut entries = Vec::with_capacity(len);
-            entries.resize_with(len, ManagedStaticTypeState::default);
-            ptr = Box::into_raw(entries.into_boxed_slice()) as *mut ManagedStaticTypeState;
-            self.buckets[bucket].store(ptr, Ordering::Release);
-        }
-        // SAFETY: the bucket is never freed until `StaticTypesState` drops.
-        unsafe { &*ptr.add(offset) }
+        self.table.get((index - 1) as usize)
     }
 
     fn for_each_slot(&self, mut f: impl FnMut(usize, &ManagedStaticTypeState)) {
-        for (bucket, cell) in self.buckets.iter().enumerate() {
-            let ptr = cell.load(Ordering::Acquire);
-            if ptr.is_null() {
-                continue;
-            }
-            let len = 1 << bucket;
-            // SAFETY: the bucket is never freed until `StaticTypesState` drops.
-            let slots = unsafe { core::slice::from_raw_parts(ptr, len) };
-            for (offset, slot) in slots.iter().enumerate() {
-                f(len - 1 + offset, slot);
-            }
+        for (index, slot) in self.table.iter() {
+            f(index, slot);
         }
     }
 
     fn for_each_slot_rev(&self, mut f: impl FnMut(&ManagedStaticTypeState)) {
-        for (bucket, cell) in self.buckets.iter().enumerate().rev() {
-            let ptr = cell.load(Ordering::Acquire);
-            if ptr.is_null() {
-                continue;
-            }
-            let len = 1 << bucket;
-            // SAFETY: the bucket is never freed until `StaticTypesState` drops.
-            let slots = unsafe { core::slice::from_raw_parts(ptr, len) };
-            for slot in slots.iter().rev() {
-                f(slot);
-            }
+        for (_, slot) in self.table.iter().rev() {
+            f(slot);
         }
     }
 
@@ -1301,77 +1228,6 @@ impl PyType {
         metaclass: PyRef<Self>,
         ctx: &Context,
     ) -> Result<PyRef<Self>, String> {
-        let interpreter_id = HeapTypeExt::creating_interpreter_id();
-        Self::new_named_heap(
-            name,
-            bases,
-            attrs,
-            slots,
-            metaclass,
-            ctx,
-            interpreter_id,
-            false,
-        )
-    }
-
-    /// Create a heap type that every interpreter shares, for a process-wide
-    /// cell. It is never freed.
-    ///
-    /// Like a static type it is on no GC list, and each interpreter has its own
-    /// `tp_dict`, `tp_subclasses` and `tp_weaklist` for it: what one interpreter
-    /// stores on the type must not be reachable from another. `attrs` is what
-    /// every namespace starts with, so its values must be immutable.
-    pub fn new_shared_heap(
-        name: &str,
-        bases: Vec<PyRef<Self>>,
-        attrs: PyAttributes,
-        slots: PyTypeSlots,
-        metaclass: PyRef<Self>,
-        ctx: &Context,
-    ) -> Result<PyRef<Self>, String> {
-        let mro = Self::resolve_mro(&bases)?;
-        // Deferring the MRO also leaves the type out of the subclass lists of
-        // its bases; `ensure_static_type_state` adds it to each interpreter's.
-        let typ = Self::new_named_heap(name, bases, attrs, slots, metaclass, ctx, None, true)?;
-        *typ.mro.write() = core::iter::once(typ.clone()).chain(mro).collect();
-        typ.init_slots(ctx);
-
-        typ.as_object().gc_untrack();
-        typ.bases.read().as_untyped().as_object().gc_untrack();
-        if let Some(dict) = typ.attributes.as_dict() {
-            dict.as_object().gc_untrack();
-        }
-        typ.as_object().make_immortal();
-
-        typ.static_type_index
-            .store(Self::alloc_static_type_index(), Ordering::Relaxed);
-        Self::register_as_managed_static(&typ);
-        Self::store_static_dict_fill(
-            &typ,
-            |ctx, typ, _| {
-                for (name, value) in typ.attributes.attributes(ctx) {
-                    typ.set_attr(name, value);
-                }
-            },
-            Default::default(),
-        );
-        crate::vm::thread::try_with_current_vm(|vm| {
-            Self::ensure_static_type_state(&typ, vm);
-        });
-        Ok(typ)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_named_heap(
-        name: &str,
-        bases: Vec<PyRef<Self>>,
-        attrs: PyAttributes,
-        slots: PyTypeSlots,
-        metaclass: PyRef<Self>,
-        ctx: &Context,
-        interpreter_id: Option<i64>,
-        defer_mro: bool,
-    ) -> Result<PyRef<Self>, String> {
         // TODO: ensure clean slot name
         // assert_eq!(slots.name.borrow(), "");
 
@@ -1387,7 +1243,7 @@ impl PyType {
             type_data: PyRwLock::new(None),
             c_slots: PyRwLock::new(None),
             specialization_cache: TypeSpecializationCache::new(),
-            interpreter_id,
+            interpreter_id: HeapTypeExt::creating_interpreter_id(),
         };
         let bases = PyTuple::new_ref_typed(bases, ctx);
         let base = bases.as_slice()[0].clone();
@@ -1400,7 +1256,7 @@ impl PyType {
             heaptype_ext,
             metaclass,
             ctx,
-            defer_mro,
+            false,
         )
     }
 
@@ -2003,25 +1859,6 @@ impl PyType {
         })
     }
 
-    /// Interpreters that share a type also share its `__name__` and
-    /// `__qualname__`, which then cannot be instances of a class of one of them.
-    fn name_to_store(&self, name: PyStrRef, vm: &VirtualMachine) -> PyStrRef {
-        if self.static_type_index.load(Ordering::Relaxed) == 0
-            || name.class().is(vm.ctx.types.str_type)
-        {
-            name
-        } else {
-            vm.ctx.new_str(name.as_wtf8())
-        }
-    }
-
-    /// Where to cache functions for specialization. A type that interpreters
-    /// share has no such place: the functions belong to one of them.
-    fn specialization_ext(&self) -> Option<&HeapTypeExt> {
-        (self.static_type_index.load(Ordering::Relaxed) == 0)
-            .then_some(self.heaptype_ext.as_deref())?
-    }
-
     /// Cache __init__ for CALL_ALLOC_AND_ENTER_INIT specialization.
     /// The cache is valid only when guarded by the type version check.
     pub(crate) fn cache_init_for_specialization(
@@ -2030,7 +1867,7 @@ impl PyType {
         tp_version: u32,
         vm: &VirtualMachine,
     ) -> bool {
-        let Some(ext) = self.specialization_ext() else {
+        let Some(ext) = self.heaptype_ext.as_ref() else {
             return false;
         };
         if tp_version == 0 {
@@ -2084,7 +1921,7 @@ impl PyType {
         tp_version: u32,
         vm: &VirtualMachine,
     ) -> bool {
-        let Some(ext) = self.specialization_ext() else {
+        let Some(ext) = self.heaptype_ext.as_ref() else {
             return false;
         };
         if tp_version == 0 {
@@ -3644,7 +3481,6 @@ impl Py<PyType> {
                 value.class().slot_name(),
             ))
         })?;
-        let str_value = self.name_to_store(str_value, vm);
 
         let heap_type = self.heaptype_ext.as_ref().ok_or_else(|| {
             vm.new_type_error(format!(
@@ -3918,7 +3754,7 @@ impl Py<PyType> {
         if name.as_bytes().contains(&0) {
             return Err(vm.new_value_error("type name must not contain null characters"));
         }
-        let name = self.name_to_store(name, vm).try_into_utf8(vm)?;
+        let name = name.try_into_utf8(vm)?;
 
         let heap_type = self.heaptype_ext.as_ref().ok_or_else(|| {
             vm.new_type_error(format!(

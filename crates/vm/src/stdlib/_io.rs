@@ -158,6 +158,7 @@ impl std::os::fd::AsRawFd for Fildes {
 #[pymodule]
 mod _io {
     use super::*;
+    use crate::vm::InterpreterCell;
     use crate::{
         AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
@@ -258,7 +259,7 @@ mod _io {
         msg: T,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
-        vm.new_os_subtype_error(unsupported_operation().to_owned(), None, msg.into())
+        vm.new_os_subtype_error(unsupported_operation(vm), None, msg.into())
             .upcast()
     }
 
@@ -6534,7 +6535,7 @@ mod _io {
         let mut attrs = PyAttributes::default();
         attrs.insert(identifier!(ctx, __module__), ctx.new_str("io").into());
 
-        PyType::new_shared_heap(
+        PyType::new_heap(
             "UnsupportedOperation",
             vec![
                 ctx.exceptions.os_error.to_owned(),
@@ -6548,11 +6549,9 @@ mod _io {
         .unwrap()
     }
 
-    pub(super) fn unsupported_operation() -> &'static Py<PyType> {
-        rustpython_common::static_cell! {
-            static CELL: PyTypeRef;
-        }
-        CELL.get_or_init(|| create_unsupported_operation(Context::genesis()))
+    pub(super) fn unsupported_operation(vm: &VirtualMachine) -> PyTypeRef {
+        static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+        CELL.get_or_init(vm, || create_unsupported_operation(&vm.ctx))
     }
 
     #[cfg(all(feature = "host_env", feature = "stdio"))]
@@ -6676,7 +6675,7 @@ mod _io {
         #[cfg(all(feature = "host_env", windows))]
         super::winconsoleio::module_exec(vm, module)?;
 
-        let unsupported_operation = unsupported_operation().to_owned();
+        let unsupported_operation = unsupported_operation(vm);
         extend_module!(vm, module, {
             "UnsupportedOperation" => unsupported_operation,
             "BlockingIOError" => vm.ctx.exceptions.blocking_io_error.to_owned(),
