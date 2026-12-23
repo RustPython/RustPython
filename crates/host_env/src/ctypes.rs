@@ -1955,7 +1955,10 @@ impl<U: 'static> CallbackThunk<U> {
         let cif = Cif::try_new(ffi_arg_types, ffi_res_type).ok()?;
         let userdata_ptr = Box::into_raw(userdata);
         let userdata_ref: &'static U = unsafe { &*userdata_ptr };
-        let closure = Closure::new(cif, callback, userdata_ref);
+        let Ok(closure) = Closure::try_new(cif, callback, userdata_ref) else {
+            drop(unsafe { Box::from_raw(userdata_ptr) });
+            return None;
+        };
         let code_ptr = CodePtr(*closure.code_ptr() as *mut _);
         Some(Self {
             closure,
