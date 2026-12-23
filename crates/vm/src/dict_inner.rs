@@ -894,19 +894,33 @@ impl<T: Clone> Dict<T> {
         K: DictKey + ?Sized,
         F: Fn(&T) -> PyResult<bool>,
     {
-        // Remove under the guard that found the entry. Compaction can move
-        // another key to the same entry and index slots once it is released.
-        let removed = self.with_entry_mut(vm, key, hash, |inner, index| {
-            if !pred(&inner.entries[index].as_ref().unwrap().value)? {
+        loop {
+            let ((entry_index, index_index), found) =
+                self.lookup_extract(vm, key, hash, None, |entry| entry.key.clone())?;
+            let (Some(entry_index), Some(found)) = (entry_index.index(), found) else {
+                return Ok(None);
+            };
+            let mut inner = self.write();
+            // Compaction can move another key to the same entry and index
+            // slots, so the slots alone don't identify the entry.
+            let Some(entry) = inner
+                .get_entry_checked(entry_index, index_index)
+                .filter(|entry| entry.key.is(&found))
+            else {
+                // The dict was changed since we did lookup. Let's try again.
+                continue;
+            };
+            if !pred(&entry.value)? {
                 return Ok(None);
             }
             self.invalidate_keys_version();
-            let entry = inner.entries[index].take().unwrap();
-            inner.indices[entry.index] = IndexEntry::DUMMY;
+            inner.indices[index_index] = IndexEntry::DUMMY;
             inner.used -= 1;
-            Ok(Some(entry))
-        })?;
-        Ok(removed.transpose()?.flatten().map(|entry| entry.value))
+            let removed = inner.entries[entry_index].take();
+            // Release the removed key and `found` after the guard.
+            drop(inner);
+            return Ok(removed.map(|entry| entry.value));
+        }
     }
 
     /// Delete an existing key or insert a missing key. Same hash contract as

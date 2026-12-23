@@ -114,6 +114,7 @@ def dict_removal_while_compacting():
     del d[first]
     barrier = threading.Barrier(2)
     errors = []
+    finished = []
 
     def churn(key, value):
         barrier.wait()
@@ -122,6 +123,7 @@ def dict_removal_while_compacting():
                 errors.append((value, removed))
                 return
             d[key] = value
+        finished.append(value)
 
     threads = [
         threading.Thread(target=churn, args=args) for args in ((a, "a"), (b, "b"))
@@ -131,6 +133,7 @@ def dict_removal_while_compacting():
     for thread in threads:
         thread.join()
     assert not errors, errors
+    assert sorted(finished) == ["a", "b"]
     assert sorted(d.values()) == ["a", "b"]
 
 
