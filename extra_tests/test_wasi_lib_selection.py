@@ -80,6 +80,24 @@ def test_dotted_blocklist_uses_full_name(tmp_path):
             5,
             "passed",
         ),
+        (
+            "import atexit; atexit.register(print, 'shutdown output'); "
+            "print('Total tests: run=1'); print('WASI_LIB_TEST_EXECUTED=1')",
+            5,
+            "passed",
+        ),
+        (
+            "print('Total tests: run=1 skipped=1'); "
+            "print('WASI_LIB_TEST_EXECUTED=0'); print('shutdown output')",
+            5,
+            "no tests ran",
+        ),
+        (
+            "print('Total tests: run=1'); "
+            "print('WASI_LIB_TEST_EXECUTED=1'); print('WASI_LIB_TEST_EXECUTED=0')",
+            5,
+            "failed (ambiguous test execution evidence)",
+        ),
         ("print('Result: NO TESTS RAN'); raise SystemExit(4)", 5, "no tests ran"),
         (
             "print('Result: \x1b[1;33mNO TESTS RAN\x1b[0m'); raise SystemExit(4)",
@@ -137,12 +155,15 @@ def test_real_subprocess_result(tmp_path, script, timeout, expected):
 def test_actual_regrtest_execution_report(source, expected):
     with tempfile.TemporaryDirectory(dir=runner.ROOT) as root:
         Path(root, "test_outcomes.py").write_text(
-            "import unittest\n" + source, encoding="utf-8"
+            "import atexit\nimport unittest\n"
+            "atexit.register(print, 'shutdown output')\n" + source,
+            encoding="utf-8",
         )
         regrtest = [*runner.RUN_REGRTEST, "--testdir", root]
         with patch.object(runner, "RUN_REGRTEST", regrtest):
             state, output = runner.run_suite("test_outcomes", root, 60)
     assert "Total tests: run=1 skipped=1" in runner.ANSI_COLOR.sub("", output)
+    assert output.index("WASI_LIB_TEST_EXECUTED=") < output.index("shutdown output")
     assert state == expected
 
 
