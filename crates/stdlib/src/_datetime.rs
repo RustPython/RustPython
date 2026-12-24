@@ -941,7 +941,9 @@ mod _datetime {
         #[extend_class]
         fn extend_class(ctx: &crate::vm::Context, class: &Py<PyType>) {
             let make = |d, s, us| {
-                PyRef::new_ref(Self::new_unchecked(d, s, us), class.to_owned(), None).into()
+                // SAFETY: extend_class gets the class of Self.
+                unsafe { PyRef::new_ref(Self::new_unchecked(d, s, us), class.to_owned(), None) }
+                    .into()
             };
             class.set_attr(ctx.intern_str("min"), make(-MAX_DELTA_DAYS, 0, 0));
             class.set_attr(
@@ -2162,14 +2164,13 @@ mod _datetime {
 
         #[extend_class]
         fn extend_class(ctx: &crate::vm::Context, class: &Py<PyType>) {
-            let make = |y, m, d| PyRef::new_ref(Self::new(y, m, d), class.to_owned(), None).into();
+            let make = |y, m, d| {
+                // SAFETY: extend_class gets the class of Self.
+                unsafe { PyRef::new_ref(Self::new(y, m, d), class.to_owned(), None) }.into()
+            };
             class.set_attr(ctx.intern_str("min"), make(1, 1, 1));
             class.set_attr(ctx.intern_str("max"), make(MAXYEAR, 12, 31));
-            let resolution = PyRef::new_ref(
-                PyDelta::new_unchecked(1, 0, 0),
-                PyDelta::static_type().to_owned(),
-                None,
-            );
+            let resolution = PyDelta::new_unchecked(1, 0, 0).into_ref(ctx);
             class.set_attr(ctx.intern_str("resolution"), resolution.into());
         }
     }
@@ -2679,27 +2680,20 @@ mod _datetime {
 
         #[extend_class]
         fn extend_class(ctx: &crate::vm::Context, class: &Py<PyType>) {
-            let delta_type = PyDelta::static_type();
             let make = |seconds: i32| {
                 let (days, seconds) = if seconds < 0 {
                     (-1, seconds + 24 * 3600)
                 } else {
                     (0, seconds)
                 };
-                let offset = PyRef::new_ref(
-                    PyDelta::new_unchecked(days, seconds, 0),
-                    delta_type.to_owned(),
-                    None,
-                );
-                PyRef::new_ref(
-                    Self {
-                        base: PyTzInfo::default(),
-                        offset,
-                        name: None,
-                    },
-                    class.to_owned(),
-                    None,
-                )
+                let offset = PyDelta::new_unchecked(days, seconds, 0).into_ref(ctx);
+                let payload = Self {
+                    base: PyTzInfo::default(),
+                    offset,
+                    name: None,
+                };
+                // SAFETY: extend_class gets the class of Self.
+                unsafe { PyRef::new_ref(payload, class.to_owned(), None) }
             };
             let utc = UTC.get_or_init(|| {
                 let utc = make(0);
@@ -3188,15 +3182,13 @@ mod _datetime {
         #[extend_class]
         fn extend_class(ctx: &crate::vm::Context, class: &Py<PyType>) {
             let make = |h, m, s, us| {
-                PyRef::new_ref(Self::new(h, m, s, us, None, 0), class.to_owned(), None).into()
+                // SAFETY: extend_class gets the class of Self.
+                unsafe { PyRef::new_ref(Self::new(h, m, s, us, None, 0), class.to_owned(), None) }
+                    .into()
             };
             class.set_attr(ctx.intern_str("min"), make(0, 0, 0, 0));
             class.set_attr(ctx.intern_str("max"), make(23, 59, 59, 999_999));
-            let resolution = PyRef::new_ref(
-                PyDelta::new_unchecked(0, 0, 1),
-                PyDelta::static_type().to_owned(),
-                None,
-            );
+            let resolution = PyDelta::new_unchecked(0, 0, 1).into_ref(ctx);
             class.set_attr(ctx.intern_str("resolution"), resolution.into());
         }
     }
@@ -4367,23 +4359,16 @@ mod _datetime {
         #[extend_class]
         fn extend_class(ctx: &crate::vm::Context, class: &Py<PyType>) {
             let make = |y, mo, d, h, mi, s, us| {
-                PyRef::new_ref(
-                    Self::new(y, mo, d, h, mi, s, us, None, 0),
-                    class.to_owned(),
-                    None,
-                )
-                .into()
+                let payload = Self::new(y, mo, d, h, mi, s, us, None, 0);
+                // SAFETY: extend_class gets the class of Self.
+                unsafe { PyRef::new_ref(payload, class.to_owned(), None) }.into()
             };
             class.set_attr(ctx.intern_str("min"), make(1, 1, 1, 0, 0, 0, 0));
             class.set_attr(
                 ctx.intern_str("max"),
                 make(MAXYEAR, 12, 31, 23, 59, 59, 999_999),
             );
-            let resolution = PyRef::new_ref(
-                PyDelta::new_unchecked(0, 0, 1),
-                PyDelta::static_type().to_owned(),
-                None,
-            );
+            let resolution = PyDelta::new_unchecked(0, 0, 1).into_ref(ctx);
             class.set_attr(ctx.intern_str("resolution"), resolution.into());
         }
     }

@@ -2212,16 +2212,13 @@ impl MaybeTraverse for PyUtf8Str {
 }
 
 impl PyPayload for PyUtf8Str {
-    fn supports_native_layout(layout: core::any::TypeId) -> bool {
-        PyStr::supports_native_layout(layout)
-    }
-
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.str_type
     }
 
     const PAYLOAD_TYPE_ID: core::any::TypeId = core::any::TypeId::of::<PyStr>();
+    const NARROWS_CLASS: bool = true;
 
     unsafe fn validate_downcastable_from(obj: &PyObject) -> bool {
         // SAFETY: we know the object is a PyStr in this context

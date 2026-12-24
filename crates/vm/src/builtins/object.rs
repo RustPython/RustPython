@@ -115,7 +115,10 @@ impl Constructor for PyBaseObject {
 }
 
 /// Allocate `T::default()` with the same HAS_DICT handling as object tp_alloc.
-pub fn alloc_default<T: PyPayload + Default + core::fmt::Debug>(
+///
+/// # Safety
+/// `T` must be the payload that `cls` promises. See [`crate::PyRef::new_ref`].
+pub unsafe fn alloc_default<T: PyPayload + Default + core::fmt::Debug>(
     cls: PyTypeRef,
     _nitems: usize,
     vm: &VirtualMachine,
@@ -127,11 +130,14 @@ pub fn alloc_default<T: PyPayload + Default + core::fmt::Debug>(
     } else {
         None
     };
-    Ok(crate::PyRef::new_ref(T::default(), cls, dict).into())
+    // SAFETY: forwarded from the caller.
+    Ok(unsafe { crate::PyRef::new_ref(T::default(), cls, dict) }.into())
 }
 
 pub(crate) fn generic_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) -> PyResult {
-    alloc_default::<PyBaseObject>(cls, nitems, vm)
+    // SAFETY: the constructors that use this slot refuse a class with a native
+    // payload of its own, which needs the constructor of that payload.
+    unsafe { alloc_default::<PyBaseObject>(cls, nitems, vm) }
 }
 
 impl Initializer for PyBaseObject {
@@ -460,7 +466,9 @@ impl PyBaseObject {
                         true,
                         vm,
                     )?;
-                    instance.set_class(cls, vm);
+                    // SAFETY: compatible_for_assignment rejects a class with
+                    // another native payload.
+                    unsafe { instance.set_class(cls, vm) };
                     crate::stdlib::_testinternalcapi::note_set_class();
                     Ok(())
                 } else {

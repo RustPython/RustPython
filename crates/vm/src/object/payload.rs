@@ -66,20 +66,16 @@ pub(crate) fn cold_downcast_type_error(
 pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     const PAYLOAD_TYPE_ID: core::any::TypeId = core::any::TypeId::of::<Self>();
 
-    #[doc(hidden)]
-    #[must_use]
-    // Describe only native prefixes or transparent views physically present
-    // in Self. Downcasts use this allocation-time contract, not mutable MRO.
-    fn supports_native_layout(layout: core::any::TypeId) -> bool {
-        layout == core::any::TypeId::of::<Self>()
-    }
-
     /// # Safety
     /// This function should only be called if `payload_type_id` matches the type of `obj`.
     #[inline]
     unsafe fn validate_downcastable_from(_obj: &PyObject) -> bool {
         true
     }
+
+    /// Whether `Self::class` is shared with a payload that `Self` narrows, so
+    /// that an exact class does not prove that the payload is a valid `Self`.
+    const NARROWS_CLASS: bool = false;
 
     fn try_downcast_from(obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
         if obj.downcastable::<Self>() {
@@ -162,19 +158,6 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     }
 
     #[inline]
-    fn _into_ref(self, cls: PyTypeRef, ctx: &Context) -> PyRef<Self>
-    where
-        Self: core::fmt::Debug,
-    {
-        let dict = if cls.slots.flags.has_feature(PyTypeFlags::HAS_DICT) {
-            Some(ctx.new_dict())
-        } else {
-            None
-        };
-        PyRef::new_ref(self, cls, dict)
-    }
-
-    #[inline]
     fn into_exact_ref(self, ctx: &Context) -> PyRefExact<Self>
     where
         Self: core::fmt::Debug,
@@ -191,7 +174,13 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
         Self: core::fmt::Debug,
     {
         let cls = Self::class(ctx);
-        self._into_ref(cls.to_owned(), ctx)
+        let dict = if cls.slots.flags.has_feature(PyTypeFlags::HAS_DICT) {
+            Some(ctx.new_dict())
+        } else {
+            None
+        };
+        // SAFETY: the class of Self promises a payload of type Self.
+        unsafe { PyRef::new_ref(self, cls.to_owned(), dict) }
     }
 
     #[inline]
@@ -250,7 +239,9 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
             } else {
                 None
             };
-            Ok(PyRef::new_ref(self, cls, dict))
+            // SAFETY: cls is a subclass of Self::class with the same basicsize,
+            // so it adds no native payload.
+            Ok(unsafe { PyRef::new_ref(self, cls, dict) })
         } else {
             #[cold]
             #[inline(never)]

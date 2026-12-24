@@ -135,7 +135,7 @@ macro_rules! create_readonly_int_property {
                 vm.ctx.new_int(*this.$element.read()).into()
             },
         );
-        let attr = crate::vm::PyRef::new_ref(getset, $ctx.types.getset_type.to_owned(), None);
+        let attr = crate::vm::PyPayload::into_ref(getset, $ctx);
 
         $class.set_attr($ctx.intern_str($name), attr.into());
     };

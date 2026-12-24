@@ -78,7 +78,9 @@ pub struct PyType {
     #[pymember(name = "__base__", doc = false)]
     pub base: PyAtomicRef<Option<Self>>,
     pub bases: PyRwLock<PyTypeTupleRef>,
-    pub mro: PyRwLock<Vec<PyTypeRef>>,
+    // Downcasts read this, so every entry must be a class whose native payload
+    // is a prefix of the payload of the instances (see `mro_check`).
+    pub(crate) mro: PyRwLock<Vec<PyTypeRef>>,
     pub subclasses: PyRwLock<Vec<PyRef<PyWeak>>>,
     pub attributes: TypeNamespace,
     #[pymember(name = "__itemsize__", path = "itemsize")]
@@ -1593,9 +1595,6 @@ impl PyType {
         ctx: &Context,
         defer_mro: bool,
     ) -> Result<PyRef<Self>, String> {
-        if slots.native_layout_id.is_none() {
-            slots.native_layout_id = base.slots.native_layout_id;
-        }
         let mro = if defer_mro {
             // Leave tp_mro unset so a custom metaclass mro() sees __mro__ is None.
             Vec::new()
@@ -1654,22 +1653,21 @@ impl PyType {
             ));
         }
 
-        let new_type = PyRef::new_ref(
-            Self {
-                base: Some(base).into(),
-                bases: PyRwLock::new(bases),
-                mro: PyRwLock::new(mro),
-                subclasses: PyRwLock::default(),
-                attributes: TypeNamespace::new(attrs, ctx),
-                slots,
-                heaptype_ext: Some(Pin::new(Box::new(heaptype_ext))),
-                static_type_index: AtomicU32::new(0),
-                tp_version_tag: AtomicU32::new(0),
-                tp_versions_used: AtomicU16::new(0),
-            },
-            metaclass,
-            None,
-        );
+        Self::check_metaclass_payload(&metaclass, ctx.types.type_type)?;
+        let payload = Self {
+            base: Some(base).into(),
+            bases: PyRwLock::new(bases),
+            mro: PyRwLock::new(mro),
+            subclasses: PyRwLock::default(),
+            attributes: TypeNamespace::new(attrs, ctx),
+            slots,
+            heaptype_ext: Some(Pin::new(Box::new(heaptype_ext))),
+            static_type_index: AtomicU32::new(0),
+            tp_version_tag: AtomicU32::new(0),
+            tp_versions_used: AtomicU16::new(0),
+        };
+        // SAFETY: just checked that metaclass adds no native payload to type.
+        let new_type = unsafe { PyRef::new_ref(payload, metaclass, None) };
         if !defer_mro {
             new_type.mro.write().insert(0, new_type.clone());
             new_type.init_slots(ctx);
@@ -1729,6 +1727,7 @@ impl PyType {
             slots.flags.insert(PyTypeFlags::MANAGED_WEAKREF);
         }
 
+        Self::check_metaclass_payload(&metaclass, Self::static_type())?;
         let bases =
             PyTuple::new_ref_typed_untracked(vec![base.clone()], PyTuple::static_type().to_owned());
         let mro = base.mro_map_collect(|x| x.to_owned());
@@ -1748,7 +1747,8 @@ impl PyType {
         // Static types, those that stand for a type from PyType_FromSpec too,
         // and every `bases` tuple built here are shared by all interpreters, so
         // they are not collection candidates for any of them.
-        let new_type = PyRef::new_ref_untracked(payload, metaclass, None);
+        // SAFETY: checked above that metaclass adds no native payload to type.
+        let new_type = unsafe { PyRef::new_ref_untracked(payload, metaclass, None) };
 
         new_type.mro.write().insert(0, new_type.clone());
 
@@ -1869,6 +1869,21 @@ impl PyType {
             slots
                 .c_slots
                 .store(base.and_then(|base| base.slots.c_slots.load()));
+        }
+    }
+
+    /// Type objects always have a `PyType` payload, so the metaclass must not
+    /// promise a larger one.
+    fn check_metaclass_payload(metaclass: &Py<Self>, type_type: &Py<Self>) -> Result<(), String> {
+        if metaclass.fast_issubclass(type_type)
+            && metaclass.slots.basicsize == type_type.slots.basicsize
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "metaclass '{}' does not have the instance layout of 'type'",
+                metaclass.name()
+            ))
         }
     }
 
@@ -4705,8 +4720,7 @@ pub(crate) fn compatible_for_assignment(
         (None, None) => true,
         _ => false,
     };
-    let compatible = old_to.slots.native_layout_id == new_to.slots.native_layout_id
-        && storage_compatible
+    let compatible = storage_compatible
         && (newbase.is(oldbase)
             || (bases_equal
                 && (set_class

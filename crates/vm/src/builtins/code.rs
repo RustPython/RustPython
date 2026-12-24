@@ -840,15 +840,11 @@ impl PyCode {
     pub fn new_ref_with_bag(vm: &VirtualMachine, code: CodeObject) -> PyRef<Self> {
         let mut code = Self::new(code, &vm.ctx);
         code.apply_debug_ranges(vm);
-        PyRef::new_ref(code, vm.ctx.types.code_type.to_owned(), None)
+        code.into_ref(&vm.ctx)
     }
 
     pub fn new_ref_from_bytecode(vm: &VirtualMachine, code: bytecode::CodeObject) -> PyRef<Self> {
-        PyRef::new_ref(
-            code.into_pycode(vm),
-            vm.ctx.types.code_type.to_owned(),
-            None,
-        )
+        code.into_pycode(vm).into_ref(&vm.ctx)
     }
 
     pub fn new_ref_from_frozen<B: AsRef<[u8]>>(

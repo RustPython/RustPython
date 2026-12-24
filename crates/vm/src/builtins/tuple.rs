@@ -362,14 +362,11 @@ impl PyTuple<PyObjectRef> {
             ctx.empty_tuple.clone()
         } else {
             let elements = elements.into_boxed_slice();
-            PyRef::new_ref(
-                Self {
-                    elements: TupleElements::new(elements),
-                    hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
-                },
-                ctx.types.tuple_type.to_owned(),
-                None,
-            )
+            Self {
+                elements: TupleElements::new(elements),
+                hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+            }
+            .into_ref(ctx)
         }
     }
 
@@ -489,6 +486,7 @@ impl<T> PyTuple<PyRef<T>> {
                 elements.len(),
                 elements.capacity(),
             );
+            // The caller passes the class of PyTuple.
             let tuple = PyRef::new_ref_untracked(
                 PyTuple::new_unchecked(elements.into_boxed_slice()),
                 tuple_type,
