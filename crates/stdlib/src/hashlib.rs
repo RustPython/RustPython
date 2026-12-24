@@ -1319,7 +1319,9 @@ pub(crate) mod _hashlib {
                 Ok(constant_time_eq(a.as_bytes(), b.as_bytes()))
             }
             (ArgStrOrBytesLike::Buf(a), ArgStrOrBytesLike::Buf(b)) => {
-                Ok(a.with_ref(|a| b.with_ref(|b| constant_time_eq(a, b))))
+                // Both can be the same buffer, which must not be locked twice.
+                let a = a.borrow_buf_unlocked(vm)?;
+                Ok(b.with_ref(|b| constant_time_eq(&a, b)))
             }
             _ => Err(vm.new_type_error(format!(
                 "a bytes-like object is required, not '{}'",
@@ -1343,7 +1345,7 @@ pub(crate) mod _hashlib {
 
     fn new_hmac(
         name: String,
-        key: &[u8],
+        key: &ArgBytesLike,
         msg: Option<&ArgBytesLike>,
         vm: &VirtualMachine,
     ) -> PyResult<PyHmac> {
@@ -1351,7 +1353,10 @@ pub(crate) mod _hashlib {
             backend::digest_output_size(&name).ok_or_else(|| unsupported_hash(&name, vm))?;
         let block_size =
             backend::digest_block_size(&name).ok_or_else(|| unsupported_hash(&name, vm))?;
-        let ctx = HmacCtx::new(&name, key).ok_or_else(|| unsupported_hash(&name, vm))?;
+        // The message can be the same buffer, so unlock the key first.
+        let ctx = key
+            .with_ref(|key| HmacCtx::new(&name, key))
+            .ok_or_else(|| unsupported_hash(&name, vm))?;
         if let Some(m) = msg {
             m.with_ref(|bytes| ctx.update(bytes));
         }
@@ -1370,18 +1375,17 @@ pub(crate) mod _hashlib {
             .into_option()
             .ok_or_else(|| vm.new_type_error("Missing required parameter 'digestmod'."))?;
         let name = resolve_digestmod(&digestmod, vm)?;
-        let key_buf = args.key.borrow_buf();
-        let msg_data = args.msg;
-        new_hmac(name, &key_buf, msg_data.as_ref(), vm)
+        new_hmac(name, &args.key, args.msg.as_ref(), vm)
     }
 
     #[pyfunction]
     fn hmac_digest(args: HmacDigestArgs, vm: &VirtualMachine) -> PyResult<PyBytes> {
         let name = resolve_digestmod(&args.digest, vm)?;
-        let key_buf = args.key.borrow_buf();
-        let msg_buf = args.msg.borrow_buf();
-        let ctx = HmacCtx::new(&name, &key_buf).ok_or_else(|| unsupported_hash(&name, vm))?;
-        ctx.update(&msg_buf);
+        let ctx = args
+            .key
+            .with_ref(|key| HmacCtx::new(&name, key))
+            .ok_or_else(|| unsupported_hash(&name, vm))?;
+        args.msg.with_ref(|msg| ctx.update(msg));
         Ok(ctx.digest().into())
     }
 
@@ -1412,8 +1416,8 @@ pub(crate) mod _hashlib {
             }
         };
 
+        let salt_buf = args.salt.borrow_buf_unlocked(vm)?;
         let password_buf = args.password.borrow_buf();
-        let salt_buf = args.salt.borrow_buf();
         let derived = backend::compute_pbkdf2_hmac(&name, &password_buf, &salt_buf, rounds, dklen)
             .ok_or_else(|| unsupported_hash(&name, vm))?;
         Ok(derived.into())
@@ -1442,8 +1446,8 @@ pub(crate) mod _hashlib {
         const INT_MAX: i64 = i32::MAX as i64;
         const OPENSSL_DEFAULT_SCRYPT_MAXMEM: usize = 32 * 1024 * 1024;
 
+        let salt = args.salt.borrow_buf_unlocked(vm)?;
         let password = args.password.borrow_buf();
-        let salt = args.salt.borrow_buf();
         if password.len() > i32::MAX as usize {
             return Err(vm.new_overflow_error("password is too long."));
         }
