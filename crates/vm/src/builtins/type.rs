@@ -4635,9 +4635,18 @@ fn layout_solid_base(mut typ: &Py<PyType>, set_class: bool) -> &Py<PyType> {
 
 /// Returns true if `a` and `b`, which share the same base, added the same
 /// instance layout (`__dict__`, `__weakref__`, and `__slots__`).
+///
+/// Those additions live outside `basicsize`, so a type that is larger than its
+/// base has a native payload of its own. Such payloads are never
+/// interchangeable, even when their sizes happen to be equal.
 fn same_slots_added(a: &Py<PyType>, b: &Py<PyType>, set_class: bool) -> bool {
-    if a.slots.basicsize != b.slots.basicsize
-        || a.slots.itemsize != b.slots.itemsize
+    let adds_payload = |typ: &Py<PyType>| {
+        typ.base.deref().is_none_or(|base| {
+            typ.slots.basicsize != base.slots.basicsize || typ.slots.itemsize != base.slots.itemsize
+        })
+    };
+    if adds_payload(a)
+        || adds_payload(b)
         || a.slots.member_count != b.slots.member_count
         || (set_class
             && (type_has_dict(a) != type_has_dict(b) || type_has_weakref(a) != type_has_weakref(b)))
