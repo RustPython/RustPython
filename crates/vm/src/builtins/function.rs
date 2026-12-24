@@ -1932,6 +1932,9 @@ pub(crate) fn vectorcall_function(
         // FAST PATH: simple positional-only call, exact arg count.
         // Move owned args directly into fastlocals — no clone needed.
         args.truncate(nargs);
+        if !vm.use_tracing.get() {
+            return zelf.invoke_prepared_exact_args(args.into_iter(), vm);
+        }
         let frame = zelf.prepare_exact_args_frame(args.into_iter(), vm);
 
         let result = vm.run_frame(&frame);

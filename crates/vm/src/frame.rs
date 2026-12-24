@@ -7036,6 +7036,25 @@ impl ExecutingFrame<'_> {
                     let result = func.invoke_exact_args_slots(args, vm)?;
                     self.push_value(result);
                     Ok(None)
+                } else if self.flatten == Flatten::CallAndGenResume
+                    && let Some(func) = callable.downcast_ref_if_exact::<PyFunction>(vm)
+                    && func.can_specialize_call(nargs + u32::from(self_or_null_is_some))
+                    && !func.is_jitted()
+                    && !func.is_generator_like()
+                    && callable.vectorcall_func().is_some_and(|slot| {
+                        core::ptr::fn_addr_eq(
+                            slot,
+                            vectorcall_function as crate::types::VectorCallFunc,
+                        )
+                    })
+                    && self.specialization_has_datastack_space_for_func(vm, func)
+                    && !self.specialization_call_recursion_guard(vm)
+                {
+                    // The inline cache can belong to another closure created from
+                    // the same code. Recheck the live callee instead of growing
+                    // the native stack solely because its version differs.
+                    self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm);
+                    Ok(Some(ExecutionResult::TailCall))
                 } else {
                     self.execute_call_vectorcall(nargs, vm)
                 }
