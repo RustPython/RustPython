@@ -186,6 +186,15 @@ pub(crate) mod _signal {
             let sig_dfl = vm.new_pyobj(SIG_DFL as u8);
             let sig_ign = vm.new_pyobj(SIG_IGN as u8);
 
+            // Exceeding RLIMIT_FSIZE must fail the write with EFBIG, not kill
+            // the process. Only at startup, so that importing _signal again
+            // keeps a disposition that was set since then.
+            #[cfg(unix)]
+            if install && !vm.initialized {
+                // SAFETY: SIGXFSZ is a valid signal and SIG_IGN a valid disposition.
+                let _ = unsafe { host_signal::install_handler(SIGXFSZ, SIG_IGN) };
+            }
+
             for signum in SignalNum::VALID_RANGE {
                 let Some(handler) = (unsafe { host_signal::probe_handler(signum) }) else {
                     continue;
