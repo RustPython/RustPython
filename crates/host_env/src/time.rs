@@ -761,15 +761,14 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
                 .unwrap_or(bytes.len());
             CString::new(&bytes[..end]).expect("timezone prefix has no NUL")
         });
+        #[cfg(unix)]
         if let Some(zone) = &zone {
-            #[cfg(unix)]
-            {
-                tm.tm_zone = zone.as_ptr().cast_mut();
-            }
-            #[cfg(target_os = "wasi")]
-            {
-                tm.__tm_zone = zone.as_ptr();
-            }
+            tm.tm_zone = zone.as_ptr().cast_mut();
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            // wasi-libc expects a string for the zone, including when absent.
+            tm.__tm_zone = zone.as_deref().unwrap_or(c"").as_ptr();
         }
         if let Some(gmtoff) = parts.gmtoff {
             #[cfg(unix)]
