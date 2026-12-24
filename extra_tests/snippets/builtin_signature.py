@@ -32,6 +32,14 @@ assert (
     inspect.signature(len).parameters["obj"].kind == inspect.Parameter.POSITIONAL_ONLY
 )
 
+# The t-string classes expose CPython's generic alias argument name.
+from string.templatelib import Interpolation, Template
+
+for cls in (Template, Interpolation):
+    assert str(inspect.signature(cls.__class_getitem__)) == "(object, /)"
+    assert cls.__class_getitem__.__text_signature__ == "($type, object, /)"
+    assert cls[int].__origin__ is cls
+
 # *args/**kwargs cannot be followed by `/`; collector names also match Clinic.
 assert breakpoint.__text_signature__ == "($module, /, *args, **kws)"
 assert str(inspect.signature(breakpoint)) == "(*args, **kws)"
