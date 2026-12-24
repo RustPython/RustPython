@@ -3916,19 +3916,7 @@ impl<'warnings> Compiler<'warnings> {
                         value: name_string.as_str().into(),
                     });
                     self.compile_type_params(type_params)?;
-                    self.compile_typealias_value_closure(
-                        name_string,
-                        value,
-                        self.node_span(statement),
-                    )?;
-                    self.set_source_node(statement.range(), statement.node_index());
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                     emit!(self, Instruction::ReturnValue);
 
                     let code = self.exit_scope();
@@ -3943,19 +3931,7 @@ impl<'warnings> Compiler<'warnings> {
                         value: name_string.as_str().into(),
                     });
                     self.emit_load_const(ConstantData::None);
-                    self.compile_typealias_value_closure(
-                        name_string,
-                        value,
-                        self.node_span(statement),
-                    )?;
-                    self.set_source_node(statement.range(), statement.node_index());
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                 }
 
                 self.set_source_node(statement.range(), statement.node_index());
@@ -4125,7 +4101,8 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    fn compile_typealias_value_closure(
+    // = codegen_typealias_body
+    fn compile_typealias_body(
         &mut self,
         alias_name: &str,
         value: &ast::Expr,
@@ -4162,164 +4139,91 @@ impl<'warnings> Compiler<'warnings> {
             bytecode::MakeFunctionFlags::from([bytecode::MakeFunctionFlag::Defaults]),
         )?;
 
+        emit!(self, Instruction::BuildTuple { count: 3 });
+        emit!(
+            self,
+            Instruction::CallIntrinsic1 {
+                func: bytecode::IntrinsicFunction1::TypeAlias
+            }
+        );
+
         Ok(())
     }
 
     /// Store each type parameter so it is accessible to the current scope, and leave a tuple of
     /// all the type parameters on the stack. Handles default values per PEP 695.
+    // = codegen_type_params
     fn compile_type_params(&mut self, type_params: &ast::TypeParams) -> CompileResult<()> {
+        use bytecode::{IntrinsicFunction1, IntrinsicFunction2};
+
         let mut seen_default = false;
-        // First, compile each type parameter and store it
         for type_param in &type_params.type_params {
-            match type_param {
-                ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
-                    name,
-                    bound,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-
-                    if let Some(expr) = &bound {
-                        self.compile_type_param_bound_or_default(expr, name.as_str(), false)?;
-
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        let intrinsic = if expr.is_tuple_expr() {
-                            bytecode::IntrinsicFunction2::TypeVarWithConstraint
-                        } else {
-                            bytecode::IntrinsicFunction2::TypeVarWithBound
-                        };
-                        emit!(self, Instruction::CallIntrinsic2 { func: intrinsic });
-                    } else {
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic1 {
-                                func: bytecode::IntrinsicFunction1::TypeVar
-                            }
-                        );
-                    }
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::ParamSpec
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeVarTuple
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        // TypeVarTuple allows starred expressions
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            true,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                        seen_default = true;
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
+            let (intrinsic, bound, default, allow_starred_default) = match type_param {
+                ast::TypeParam::TypeVar(param) => (
+                    IntrinsicFunction1::TypeVar,
+                    param.bound.as_deref(),
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::ParamSpec(param) => (
+                    IntrinsicFunction1::ParamSpec,
+                    None,
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::TypeVarTuple(param) => (
+                    IntrinsicFunction1::TypeVarTuple,
+                    None,
+                    param.default.as_deref(),
+                    true,
+                ),
             };
+            let name = type_param.name();
+            let range = type_param.range();
+            let node_index = type_param.node_index();
+            self.set_source_node(range, node_index);
+            self.emit_load_const(ConstantData::Str {
+                value: name.as_str().into(),
+            });
+
+            if let Some(bound) = bound {
+                self.compile_type_param_bound_or_default(bound, name.as_str(), false)?;
+                self.set_source_node(range, node_index);
+                let func = if bound.is_tuple_expr() {
+                    IntrinsicFunction2::TypeVarWithConstraint
+                } else {
+                    IntrinsicFunction2::TypeVarWithBound
+                };
+                emit!(self, Instruction::CallIntrinsic2 { func });
+            } else {
+                emit!(self, Instruction::CallIntrinsic1 { func: intrinsic });
+            }
+
+            if let Some(default) = default {
+                self.compile_type_param_bound_or_default(
+                    default,
+                    name.as_str(),
+                    allow_starred_default,
+                )?;
+                self.set_source_node(range, node_index);
+                emit!(
+                    self,
+                    Instruction::CallIntrinsic2 {
+                        func: IntrinsicFunction2::SetTypeparamDefault
+                    }
+                );
+                seen_default = true;
+            } else if seen_default {
+                return Err(self.error_ranged(
+                    CodegenErrorType::SyntaxError(format!(
+                        "non-default type parameter '{name}' follows default type parameter"
+                    )),
+                    range,
+                ));
+            }
+
+            emit!(self, Instruction::Copy { i: 1 });
+            self.store_name(name.id())?;
         }
         if let Some(first) = type_params.type_params.first() {
             self.set_source_node(first.range(), first.node_index());
