@@ -349,10 +349,8 @@ impl PyCStructType {
 
             max_align = max_align.max(effective_align);
 
-            let mut field_layout = None;
-
             // Propagate type flags from field type (HASPOINTER, HASUNION, HASBITFIELD)
-            if let Some(type_obj) = field_type.downcast_ref::<PyType>()
+            let field_layout = if let Some(type_obj) = field_type.downcast_ref::<PyType>()
                 && let Some(field_stg) = type_obj.stg_info_opt()
             {
                 // HASPOINTER: propagate if field is pointer or contains pointer
@@ -369,8 +367,10 @@ impl PyCStructType {
                     has_bitfield = true;
                 }
                 // Collect the call layout for this field
-                field_layout = Some(super::base::type_layout(&field_stg));
-            }
+                Some(super::base::type_layout(&field_stg))
+            } else {
+                None
+            };
 
             // Mark field type as finalized (using type as field finalizes it)
             if let Some(type_obj) = field_type.downcast_ref::<PyType>() {
