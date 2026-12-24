@@ -47,7 +47,6 @@ test_pickle # Pickle tests fail on this WASI build.
 test_platform # os.uname is not available.
 test_poplib # Socket construction is not available in the CI WASI build.
 test_posixpath # POSIX path assertions fail on this WASI build.
-test_profile # Process CPU time is not available.
 test_profiling # Socket construction is not available in the CI WASI build.
 test_robotparser # Socket construction is not available in the CI WASI build.
 test_selectors # Socket construction is not available in the CI WASI build.
