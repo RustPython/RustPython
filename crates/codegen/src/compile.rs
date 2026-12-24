@@ -3853,7 +3853,6 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 let prev_source_range = self.current_source_span;
-                let stmt_range = statement.range();
                 match value {
                     Some(v) => {
                         if self.ctx.func == FunctionContext::AsyncFunction
@@ -3870,21 +3869,30 @@ impl<'warnings> Compiler<'warnings> {
                             None
                         };
                         let preserve_tos = folded_constant.is_none();
-                        let mut return_span = self.node_span(statement);
+                        let statement_span = self.node_span(statement);
+                        let value_span = self.node_span(v.as_ref());
+                        let mut return_span = statement_span;
                         if preserve_tos {
                             self.compile_expression(v)?;
                         } else {
-                            return_span = self.node_span(v.as_ref());
-                            self.set_source_node(v.range(), v.node_index());
+                            return_span = value_span;
+                            self.restore_source_span(value_span);
                             emit!(self, Instruction::Nop);
                         }
 
+                        // codegen_return compares the AST lineno fields. A
+                        // synthetic location's line zero can share Ruff's
+                        // navigation line with an explicit line one.
                         let source = self.source_file.to_source_code();
-                        if source.line_index(v.range().start())
-                            != source.line_index(stmt_range.start())
-                        {
-                            return_span = self.node_span(statement);
-                            self.set_source_node(statement.range(), statement.node_index());
+                        let lineno = |span: CompilerSourceSpan| {
+                            span.location.map_or_else(
+                                || source.line_index(span.range.start()).get() as i64,
+                                |location| i64::from(location.line),
+                            )
+                        };
+                        if lineno(value_span) != lineno(statement_span) {
+                            return_span = statement_span;
+                            self.restore_source_span(statement_span);
                             emit!(self, Instruction::Nop);
                         }
                         self.restore_source_span(return_span);
