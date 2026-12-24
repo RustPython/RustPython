@@ -1830,9 +1830,10 @@ impl PyType {
 
     /// type_ready_set_new: a static type with no tp_new whose base is object
     /// gets DISALLOW_INSTANTIATION and keeps tp_new unset. Heap types inherit
-    /// the base's tp_new. A static type that inherits a non-NULL tp_new must
-    /// have the same basicsize as that base, because the inherited function
-    /// allocates the base payload. Heap types, including native types flagged
+    /// the base's tp_new. The inherited function allocates through tp_alloc if
+    /// it follows CPython, and the base payload otherwise, so a static type that
+    /// inherits a non-NULL tp_new must set its own tp_alloc or have the same
+    /// basicsize as that base. Heap types, including native types flagged
     /// HEAPTYPE, reuse the base payload like classes created at runtime.
     fn set_new(slots: &PyTypeSlots, base: Option<&Py<Self>>, heap: bool) {
         let is_heap = heap || slots.flags.has_feature(PyTypeFlags::HEAPTYPE);
@@ -1850,6 +1851,7 @@ impl PyType {
         } else if slots.new.load().is_none() {
             let inherited = base.and_then(|base| base.slots.new.load());
             if !is_heap
+                && slots.alloc.load().is_none()
                 && inherited.is_some()
                 && let Some(base) = base
                 && slots.basicsize != base.slots.basicsize

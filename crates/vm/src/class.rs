@@ -29,26 +29,18 @@ struct NativeOperator {
 }
 
 impl NativeOperators {
-    fn capture<T: PyClassImpl>(ctx: &Context, class: &'static Py<PyType>) -> Self {
+    fn capture<T: PyClassImpl>(class: &'static Py<PyType>) -> Self {
         let unhashable =
             class.slots().hash.load().is_some_and(|h| {
                 fn_addr(h) == fn_addr(hash_not_implemented as crate::types::HashFunc)
             });
-        let install_new = if class
+        // type_ready_set_new: only a type that sets tp_new itself gets the entry.
+        // class.slots().new may already be the one inherited from the base.
+        let install_new = !class
             .slots()
             .flags
             .has_feature(PyTypeFlags::DISALLOW_INSTANTIATION)
-        {
-            false
-        } else if let Some(slot_new) = class.slots().new.load() {
-            let object_new = ctx.types.object_type.slots().new.load();
-            let is_object_itself = core::ptr::eq(class, ctx.types.object_type);
-            let is_inherited_from_object = !is_object_itself
-                && object_new.is_some_and(|obj_new| fn_addr(slot_new) == fn_addr(obj_new));
-            !is_inherited_from_object
-        } else {
-            false
-        };
+            && T::make_slots().new.load().is_some();
         let wrappers = SLOT_DEFS
             .iter()
             .filter_map(|def| {
@@ -363,7 +355,7 @@ pub trait PyClassImpl: PyClassDef {
 
         let _ = ctx.intern_str(Self::NAME); // intern type name
 
-        let operators = NativeOperators::capture::<Self>(ctx, class);
+        let operators = NativeOperators::capture::<Self>(class);
 
         // Same walk as init_slots: a slot such as tp_init is copied only from
         // a base that defines it, so a static grandchild must see that base

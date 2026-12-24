@@ -261,3 +261,62 @@ def check_defaultdict_subclass_union():
 
 
 check_defaultdict_subclass_union()
+
+
+def check_dict_subclass_inherits_new():
+    # defaultdict and OrderedDict leave `__new__` to dict, so a cooperative
+    # `__new__` later in the MRO runs.
+    class Registered(dict):
+        created = []
+
+        def __new__(cls, *args, **kwargs):
+            self = super().__new__(cls, *args, **kwargs)
+            cls.created.append(cls)
+            return self
+
+    for base in (defaultdict, OrderedDict):
+        assert "__new__" not in vars(base)
+
+        class Mixed(base, Registered):
+            pass
+
+        mixed = Mixed()
+        assert Registered.created.pop() is Mixed
+        assert isinstance(mixed, base)
+        mixed["b"] = 1
+        mixed["a"] = 2
+        assert list(mixed) == ["b", "a"]
+
+        for cls in (base, Mixed):
+            assert type(dict.__new__(cls)) is cls
+            assert type(base.__new__(cls)) is cls
+        with assert_raises(TypeError):
+            object.__new__(base)
+
+    # `__new__` is listed by the types that set a constructor, even the same
+    # one as their base, and not by those that inherit it.
+    import ast
+
+    assert "__new__" in vars(ValueError)
+    assert "__new__" not in vars(ast.Name)
+
+    # A native type without a constructor does not inherit one.
+    try:
+        from _interpchannels import ChannelID
+    except ImportError:
+        pass
+    else:
+
+        class Channel(ChannelID):
+            pass
+
+        with assert_raises(TypeError):
+            object.__new__(Channel)
+
+    mixed = defaultdict.__new__(defaultdict)
+    mixed.__init__(list)
+    mixed["x"].append(1)
+    assert mixed == {"x": [1]}
+
+
+check_dict_subclass_inherits_new()

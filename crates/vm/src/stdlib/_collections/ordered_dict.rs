@@ -20,8 +20,8 @@ pub(crate) mod ordered_dict {
         protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
         recursion::ReprGuard,
         types::{
-            AsMapping, AsNumber, AsSequence, Comparable, Constructor, DefaultConstructor,
-            Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+            AsMapping, AsNumber, AsSequence, Comparable, Initializer, IterNext, Iterable,
+            PyComparisonOp, SelfIter,
         },
     };
     use std::collections::HashMap;
@@ -343,18 +343,17 @@ pub(crate) mod ordered_dict {
     }
 
     #[pyclass(
-        with(
-            AsMapping,
-            AsNumber,
-            AsSequence,
-            Comparable,
-            Constructor,
-            Initializer,
-            Iterable
-        ),
+        with(AsMapping, AsNumber, AsSequence, Comparable, Initializer, Iterable),
         flags(BASETYPE, MAPPING, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<PyOrderedDict> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            PyOrderedDict::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(
@@ -627,8 +626,6 @@ pub(crate) mod ordered_dict {
             PyGenericAlias::from_args(cls, args, vm)
         }
     }
-
-    impl DefaultConstructor for PyOrderedDict {}
 
     impl Initializer for PyOrderedDict {
         type Args = (OptionalArg<PyObjectRef>, KwArgs);
