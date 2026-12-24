@@ -2203,7 +2203,11 @@ impl CTypeLayout {
                     let elements = if *size > MAX_STRUCT_SIZE {
                         vec![ffi_pointer_type()]
                     } else {
-                        vec![Type::u8(); *size]
+                        // For RISC-V and LoongArch, libffi looks for a float in
+                        // a structure of up to two fields, so do not add just
+                        // one field to an outer structure.
+                        let length = if *size == 1 { 2 } else { *size };
+                        vec![Type::u8(); length]
                     };
                     return Ok(ffi_aggregate_type(elements, *size, *align));
                 }
@@ -4099,6 +4103,19 @@ mod tests {
                 8,
                 4,
             ));
+            // A structure with a union in it is not one of a float and an integer.
+            check_padded::<S<f64, U<u8, i8>>>(
+                structure(
+                    vec![simple('d'), union(vec![simple('B'), simple('b')], 1, 1)],
+                    16,
+                    8,
+                ),
+                9,
+            );
+            check_padded::<S<f64, Single<u8>>>(
+                structure(vec![simple('d'), union(vec![simple('B')], 1, 1)], 16, 8),
+                9,
+            );
             // Empty arrays take no space, however deep they are nested.
             let empty = (0..16).fold(array(simple('c'), 0), |element, _| array(element, 16));
             check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty.clone()], 8, 8));
