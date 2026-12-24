@@ -1830,9 +1830,10 @@ impl PyType {
 
     /// type_ready_set_new: a static type with no tp_new whose base is object
     /// gets DISALLOW_INSTANTIATION and keeps tp_new unset. Heap types inherit
-    /// the base's tp_new. A static type that inherits a non-NULL tp_new must
-    /// have the same basicsize as that base, because the inherited function
-    /// allocates the base payload. Heap types, including native types flagged
+    /// the base's tp_new. The inherited function allocates through tp_alloc if
+    /// it follows CPython, and the base payload otherwise, so a static type that
+    /// inherits a non-NULL tp_new must set its own tp_alloc or have the same
+    /// basicsize as that base. Heap types, including native types flagged
     /// HEAPTYPE, reuse the base payload like classes created at runtime.
     fn set_new(slots: &PyTypeSlots, base: Option<&Py<Self>>, heap: bool) {
         let is_heap = heap || slots.flags.has_feature(PyTypeFlags::HEAPTYPE);
@@ -1850,6 +1851,7 @@ impl PyType {
         } else if slots.new.load().is_none() {
             let inherited = base.and_then(|base| base.slots.new.load());
             if !is_heap
+                && slots.alloc.load().is_none()
                 && inherited.is_some()
                 && let Some(base) = base
                 && slots.basicsize != base.slots.basicsize
@@ -4326,32 +4328,20 @@ pub(crate) fn call_slot_new(
     // Check if staticbase's tp_new differs from typ's tp_new. Compare what the
     // slot dispatches to, so that two types reached through the same C
     // trampoline are still told apart by their C functions.
-    let slot_new = if typ.slots.new_identity() == staticbase.slots.new_identity() {
-        typ.slots.new.load()
-    } else {
-        // A native type can share its base's tp_new and still have a slot that
-        // differs, because each one allocates the payload of its own type. The
-        // most derived one is the one to run.
-        let mut owner = staticbase.clone();
-        while let Some(base) = owner.base.load_owned() {
-            if !owner.slots.inherits_new && owner.slots.new_identity() != base.slots.new_identity()
-            {
-                break;
-            }
-            owner = base;
-        }
-        if typ.slots.new_identity() != owner.slots.new_identity() {
-            return Err(vm.new_type_error(format!(
-                "{}.__new__({}) is not safe, use {}.__new__()",
-                typ.slot_name(),
-                subtype.slot_name(),
-                staticbase.slot_name()
-            )));
-        }
-        staticbase.slots.new.load()
-    };
+    if typ.slots.new_identity() != staticbase.slots.new_identity() {
+        return Err(vm.new_type_error(format!(
+            "{}.__new__({}) is not safe, use {}.__new__()",
+            typ.slot_name(),
+            subtype.slot_name(),
+            staticbase.slot_name()
+        )));
+    }
 
-    let slot_new = slot_new.expect("Should be able to find a new slot somewhere in the mro");
+    let slot_new = typ
+        .slots
+        .new
+        .load()
+        .expect("Should be able to find a new slot somewhere in the mro");
     slot_new(subtype, args, vm)
 }
 

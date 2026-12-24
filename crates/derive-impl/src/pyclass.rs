@@ -203,7 +203,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 sig_constructor,
                 sig_structseq,
                 instance_text_signature,
-                inherit_new,
             } = extract_impl_attrs(attr, &impl_ty)?;
             let payload_ty = attr_payload.unwrap_or(payload_guess);
             if instance_text_signature {
@@ -317,18 +316,11 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 } else {
                     quote! {}
                 };
-                let inherits_new = inherit_new.then(|| {
-                    quote! {
-                        const INHERITS_NEW: bool = true;
-                    }
-                });
                 quote! {
                     #imp
                     #static_c_slots_impl
                     impl ::rustpython_vm::class::PyClassImpl for #payload_ty {
                         const TP_FLAGS: ::rustpython_vm::types::PyTypeFlags = #flags;
-
-                        #inherits_new
 
                         const INTERNAL_DOC: ::rustpython_vm::function::ItemDoc = #internal_doc;
 
@@ -379,12 +371,8 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 with_slots,
                 with_string_slot_docs,
                 instance_text_signature,
-                inherit_new,
                 ..
             } = extract_impl_attrs(attr, &trai.ident)?;
-            if inherit_new {
-                bail_span!(trai.ident, "inherit_new requires a concrete class impl")
-            }
             if instance_text_signature {
                 bail_span!(
                     trai.ident,
@@ -2795,7 +2783,6 @@ struct ExtractedImplAttrs {
     sig_constructor: bool,
     sig_structseq: bool,
     instance_text_signature: bool,
-    inherit_new: bool,
 }
 
 fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<ExtractedImplAttrs> {
@@ -2811,7 +2798,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
     let mut has_structseq = false;
     let mut has_callable = false;
     let mut instance_text_signature = false;
-    let mut inherit_new = false;
 
     for attr in attr {
         match attr {
@@ -2930,18 +2916,12 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                 }
                 instance_text_signature = true;
             }
-            NestedMeta::Meta(Meta::Path(path)) if path.is_ident("inherit_new") => {
-                inherit_new = true;
-            }
             attr => bail_span!(attr, "Unknown pyimpl attribute"),
         }
     }
 
     if instance_text_signature && !has_callable {
         bail_span!(item, "instance_text_signature requires with(Callable)")
-    }
-    if inherit_new && !has_constructor {
-        bail_span!(item, "inherit_new requires with(Constructor)")
     }
     Ok(ExtractedImplAttrs {
         payload,
@@ -2965,7 +2945,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         sig_constructor: has_constructor,
         sig_structseq: has_structseq,
         instance_text_signature,
-        inherit_new,
     })
 }
 

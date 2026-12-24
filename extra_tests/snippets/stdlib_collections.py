@@ -293,6 +293,13 @@ def check_dict_subclass_inherits_new():
         with assert_raises(TypeError):
             object.__new__(base)
 
+    # `__new__` is listed by the types that set a constructor, even the same
+    # one as their base, and not by those that inherit it.
+    import ast
+
+    assert "__new__" in vars(ValueError)
+    assert "__new__" not in vars(ast.Name)
+
     # A native type without a constructor does not inherit one.
     try:
         from _interpchannels import ChannelID

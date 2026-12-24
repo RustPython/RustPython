@@ -27,8 +27,8 @@ mod _collections {
         recursion::ReprGuard,
         sliceable::SequenceIndexOp,
         types::{
-            AsMapping, AsNumber, AsSequence, Comparable, Constructor, DefaultConstructor,
-            GetDescriptor, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+            AsMapping, AsNumber, AsSequence, Comparable, Constructor, GetDescriptor, Initializer,
+            IterNext, Iterable, PyComparisonOp, SelfIter,
         },
         utils::collection_repr,
         vm::{MAX_MEMORY_SIZE, thread::PyOperation},
@@ -1314,11 +1314,17 @@ mod _collections {
     }
 
     #[pyclass(
-        with(AsMapping, AsNumber, Constructor, Initializer),
-        inherit_new,
+        with(AsMapping, AsNumber, Initializer),
         flags(BASETYPE, MAPPING, HAS_DICT)
     )]
     impl Py<PyDefaultDict> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            PyDefaultDict::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(
@@ -1425,8 +1431,6 @@ mod _collections {
             Ok(new)
         }
     }
-
-    impl DefaultConstructor for PyDefaultDict {}
 
     impl Initializer for PyDefaultDict {
         type Args = FuncArgs;

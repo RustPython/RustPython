@@ -223,9 +223,6 @@ pub struct PyTypeSlots {
     // tp_alloc
     pub alloc: AtomicCell<Option<AllocFunc>>,
     pub new: AtomicCell<Option<NewFunc>>,
-    /// `new` is the base's constructor for the payload of this type, so the
-    /// type shares the base's tp_new and has no `__new__` entry of its own.
-    pub(crate) inherits_new: bool,
     /// The slots an extension supplied, shared with every type that inherited
     /// them. Reached through the trampolines held in the matching Rust slots,
     /// never read directly by the interpreter.
