@@ -232,29 +232,6 @@ fn is_capath_hash_name(name: &std::ffi::OsStr) -> bool {
         && suffix.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_capath_hash_name;
-    use std::ffi::OsStr;
-
-    #[test]
-    fn capath_hash_names_follow_openssl_shape() {
-        for valid in ["4e1295a3.0", "ABCDEF01.12"] {
-            assert!(is_capath_hash_name(OsStr::new(valid)), "{valid}");
-        }
-        for invalid in [
-            "4e1295a.0",
-            "4e1295a30.0",
-            "4e1295ag.0",
-            "4e1295a3",
-            "4e1295a3.",
-            "4e1295a3.pem",
-        ] {
-            assert!(!is_capath_hash_name(OsStr::new(invalid)), "{invalid}");
-        }
-    }
-}
-
 impl<'a> CertLoader<'a> {
     /// Create a new CertLoader with references to the store and DER cache
     pub fn new(store: &'a mut RootCertStore, ca_certs_der: &'a mut Vec<Vec<u8>>) -> Self {
@@ -1523,4 +1500,27 @@ fn verify_ip_address(
     Err(cert_error::to_rustls_invalid_cert(format!(
         "IP address mismatch: certificate is not valid for '{expected_std_ip}'",
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_capath_hash_name;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn capath_hash_names_follow_openssl_shape() {
+        for valid in ["4e1295a3.0", "ABCDEF01.12"] {
+            assert!(is_capath_hash_name(OsStr::new(valid)), "{valid}");
+        }
+        for invalid in [
+            "4e1295a.0",
+            "4e1295a30.0",
+            "4e1295ag.0",
+            "4e1295a3",
+            "4e1295a3.",
+            "4e1295a3.pem",
+        ] {
+            assert!(!is_capath_hash_name(OsStr::new(invalid)), "{invalid}");
+        }
+    }
 }
