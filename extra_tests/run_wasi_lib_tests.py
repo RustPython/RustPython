@@ -11,15 +11,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+WASI_MODULE = Path("target/wasm32-wasip1/wasm-release/rustpython.wasm")
+# platform.libc_ver() opens sys.executable during test_calendar import.
+EXECUTABLE_READERS = frozenset({"test_calendar"})
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SUITE_NAME = re.compile(r"(?:test\.)?test_[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
 TEST_TOTALS = re.compile(r"^Total tests: run=[0-9,]+(?:\s|$)", re.M)
 
 
-def copy_sources(snapshot):
+def copy_sources(snapshot, stdlib):
     # Wasmer cannot read stdlib files from a bind mount remounted read-only.
     # Make real, disposable copies (not hard links) and never mount ROOT.
-    shutil.copytree(ROOT / "Lib", snapshot / "Lib")
+    shutil.copytree(ROOT / "Lib", snapshot / stdlib)
     shutil.copyfile(
         ROOT / "extra_tests/wasi_regrtest_report.py",
         snapshot / "wasi_regrtest_report.py",
@@ -29,7 +32,7 @@ def copy_sources(snapshot):
     return work
 
 
-def isolated_command(snapshot, work, *arguments):
+def isolated_command(snapshot, work, *arguments, bootstrap=False, executable=None):
     # The guest can access only this invocation's copy and its scratch space.
     return [
         "wasmer",
@@ -39,8 +42,9 @@ def isolated_command(snapshot, work, *arguments):
         "--env",
         f"PWD={work}",
         "--env",
-        f"RUSTPYTHONPATH={snapshot / 'Lib'}",
-        str(ROOT / "target/wasm32-wasip1/wasm-release/rustpython.wasm"),
+        f"PYTHONHOME={snapshot}",
+        *(["--env", f"RUSTPYTHONPATH={snapshot / 'Lib'}"] if bootstrap else []),
+        str(executable if executable is not None else ROOT / WASI_MODULE),
         "--",
         "-X",
         "frozen_modules=off",
@@ -48,10 +52,39 @@ def isolated_command(snapshot, work, *arguments):
     ]
 
 
-def discover(root):
+def guest_stdlib_layout(root):
+    # Let the guest select its own platlibdir and version/ABI suffix.
+    with tempfile.TemporaryDirectory(dir=root, prefix="layout-") as snapshot:
+        snapshot = Path(snapshot)
+        work = copy_sources(snapshot, Path("Lib"))
+        command = isolated_command(
+            snapshot,
+            work,
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('stdlib'))",
+            bootstrap=True,
+        )
+        result = subprocess.run(
+            command,
+            cwd=work,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+        path = Path(result.stdout.strip())
+        if not path.is_relative_to(snapshot):
+            raise ValueError(f"guest stdlib path is outside its PYTHONHOME: {path}")
+        relative = path.relative_to(snapshot)
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError(f"invalid guest stdlib path: {path}")
+        return relative
+
+
+def discover(root, stdlib):
     with tempfile.TemporaryDirectory(dir=root, prefix="discovery-") as snapshot:
         snapshot = Path(snapshot)
-        work = copy_sources(snapshot)
+        work = copy_sources(snapshot, stdlib)
         command = isolated_command(
             snapshot, work, "-m", "test", "-u", "none", "--list-tests"
         )
@@ -108,10 +141,16 @@ def check_required_suites(path, names, blocked):
     return required
 
 
-def run_suite(name, root, timeout, *, fixture=None):
+def run_suite(name, root, timeout, stdlib, *, fixture=None):
     with tempfile.TemporaryDirectory(dir=root) as snapshot:
         snapshot = Path(snapshot)
-        work = copy_sources(snapshot)
+        work = copy_sources(snapshot, stdlib)
+        executable = None
+        if name in EXECUTABLE_READERS:
+            # Expose the actual executable without mounting the build tree or
+            # sharing a writable copy with a different suite.
+            executable = snapshot / WASI_MODULE.name
+            shutil.copyfile(ROOT / WASI_MODULE, executable)
         extra_args = []
         if fixture is not None:
             (work / f"{name}.py").write_text(fixture, encoding="utf-8")
@@ -126,6 +165,7 @@ def run_suite(name, root, timeout, *, fixture=None):
             "--tempdir",
             str(work),
             name,
+            executable=executable,
         )
         try:
             result = subprocess.run(
@@ -205,7 +245,8 @@ def main():
             failures.append((name, state))
 
     with tempfile.TemporaryDirectory(prefix="wasi-lib-tests-") as root:
-        names = discover(root)
+        stdlib = guest_stdlib_layout(root)
+        names = discover(root, stdlib)
         blocked = read_blocklist(args.blocklist, set(names))
         required = check_required_suites(
             ROOT / "extra_tests/wasi_lib_required.txt", names, blocked
@@ -220,7 +261,7 @@ def main():
         )
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
-                pool.submit(run_suite, name, root, args.timeout): name
+                pool.submit(run_suite, name, root, args.timeout, stdlib): name
                 for name in selected
             }
             for future in as_completed(futures):
@@ -228,7 +269,7 @@ def main():
         # Distinguish slow work on a loaded host from a reproducible hang.
         # Do not retry failed tests or traps.
         for name in sorted(timeouts):
-            state, output = run_suite(name, root, 2 * args.timeout)
+            state, output = run_suite(name, root, 2 * args.timeout, stdlib)
             if state == "no tests ran":
                 state = "timeout (retry ran no tests)"
             report(name, state, output, retry=True)
