@@ -760,7 +760,9 @@ impl SymbolTableAnalyzer {
                 };
                 let entry = child.can_see_class_scope.then_some(entry).flatten();
                 let mut free = inner_scope.analyze_symbol_table(child, entry)?;
-                // CPython updates the enclosing class namespace before the
+                // PEP 709: merge inlined comprehension symbols into the
+                // parent without bailing out on name conflicts. CPython
+                // updates the enclosing class namespace before the
                 // next child's analysis, but not the outer binding set.
                 if child.comp_inlined
                     && let Some(class_symbols) = &mut class_symbols
@@ -992,7 +994,14 @@ impl SymbolTableAnalyzer {
                 } else if let Some(scope) = class_entry
                     .and_then(|class_symbols| class_symbols.get(&symbol.name))
                     .and_then(|class_sym| {
-                        if class_sym.flags.contains(SymbolFlags::DEF_GLOBAL) {
+                        // A comprehension's temporary target does not supply
+                        // the compiler-generated class namespace cell. Do not
+                        // let its merged symbol hide that closure dependency.
+                        if symbol.name == "__classdict__"
+                            && class_sym.flags.contains(SymbolFlags::DEF_COMP_ITER)
+                        {
+                            None
+                        } else if class_sym.flags.contains(SymbolFlags::DEF_GLOBAL) {
                             Some(SymbolScope::GlobalExplicit)
                         } else if class_sym.is_bound() && class_sym.scope != SymbolScope::Free {
                             // If name is bound in enclosing class, use GlobalImplicit

@@ -31795,6 +31795,31 @@ def f():
     }
 
     #[test]
+    fn class_comprehension_target_does_not_hide_synthetic_classdict() {
+        let comp = "    xs = [__classdict__ for __classdict__ in ()]\n";
+        for body in [
+            "    type T = int\n",
+            "    type T[U: int] = U\n",
+            "    value: int\n",
+            "    def method(self, x: int) -> int: pass\n",
+        ] {
+            for source in [
+                format!("class C:\n{comp}{body}"),
+                format!("class C:\n{body}{comp}"),
+            ] {
+                let code = compile_exec(&source);
+                let class = find_code(&code, "C").expect("missing class code");
+                assert!(
+                    class
+                        .cellvars
+                        .iter()
+                        .any(|name| name.as_str() == "__classdict__")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn constant_tuple_binops_fold_like_cpython() {
         let code = compile_exec("value = (1,) * 17 + ('spam',)\n");
 
