@@ -466,9 +466,88 @@ else:
 digits = b"123"
 digits_pointer = ctypes.cast(digits, ctypes.POINTER(ctypes.c_char))
 assert digits_pointer[:3] == b"123"
-assert ctypes.cast(123, ctypes.c_void_p).value == 123
-assert ctypes.string_at(digits, 3) == b"123"
-for not_an_address in (3.7, bytearray(b"123"), object()):
+assert ctypes.cast(digits, ctypes.c_char_p).value == digits
+assert ctypes.cast(-1, ctypes.c_void_p).value == ctypes.c_void_p(-1).value
+assert ctypes.string_at(digits, 4) == b"123\0"
+assert ctypes.string_at(b"12\0" + digits) == b"12"
+assert ctypes.string_at(digits + b"\0", 5) == b"123\0\0"
+assert ctypes.wstring_at("wide", 4) == "wide"
+# The address is one in the bytes, so it outlives the result of the cast.
+source = b"s" * 1000
+source_address = ctypes.cast(source, ctypes.c_void_p).value
+source_others = [bytearray(1001) for _ in range(100)]
+assert ctypes.string_at(source_address, 1000) == source
+
+
+class Parameter:
+    def __init__(self, value):
+        self._as_parameter_ = value
+
+
+parameter_buffer = ctypes.create_string_buffer(b"parameter")
+for as_parameter in (
+    parameter_buffer,
+    ctypes.addressof(parameter_buffer),
+    Parameter(parameter_buffer),
+):
+    wrapper = Parameter(as_parameter)
+    assert ctypes.cast(wrapper, ctypes.c_char_p).value == b"parameter"
+    assert ctypes.string_at(wrapper) == b"parameter"
+
+# CPython doesn't keep the memory in these cases.
+if _sys.implementation.name == "rustpython":
+    # A view of a str owns the buffer that was made for it.
+    wide_size = 1000 * ctypes.sizeof(ctypes.c_wchar)
+    wide_view = ctypes.memoryview_at("w" * 1000, wide_size)
+    wide_others = [bytearray(wide_size) for _ in range(100)]
+    assert bytes(wide_view) == bytes(ctypes.create_unicode_buffer("w" * 1000, 1000))
+
+    # A view keeps the object that _as_parameter_ returned.
+    kept_view = ctypes.memoryview_at(
+        Parameter(ctypes.create_string_buffer(b"p" * 200)), 200
+    )
+    gc.collect()
+    kept_others = [bytearray(201) for _ in range(200)]
+    assert bytes(kept_view) == b"p" * 200
+
+    # The reference is one that the garbage collector sees.
+    class ViewedArray(ctypes.Array):
+        _type_ = ctypes.c_char
+        _length_ = 8
+
+    viewed = ViewedArray()
+    viewed.view = ctypes.memoryview_at(viewed, 8)
+    viewed_ref = weakref.ref(viewed)
+    del viewed
+    gc.collect()
+    assert viewed_ref() is None
+
+    # The result keeps the object that _as_parameter_ returned.
+    kept_cast = ctypes.cast(
+        Parameter(ctypes.create_string_buffer(b"p" * 200)), ctypes.c_char_p
+    )
+    gc.collect()
+    kept_others = [bytearray(201) for _ in range(200)]
+    assert kept_cast.value == b"p" * 200
+
+function_type = ctypes.CFUNCTYPE(ctypes.c_int)
+assert ctypes.string_at(function_type(ctypes.addressof(parameter_buffer))) == (
+    b"parameter"
+)
+
+
+class NotAPointer(ctypes.Structure):
+    _fields_ = [("address", ctypes.c_size_t)]
+
+
+for not_an_address in (
+    3.7,
+    bytearray(b"123"),
+    object(),
+    ctypes.c_size_t(123),
+    Parameter(ctypes.c_size_t(123)),
+    NotAPointer(123),
+):
     for convert in (
         lambda value: ctypes.cast(value, ctypes.c_void_p),
         lambda value: ctypes.string_at(value, 1),

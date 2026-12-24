@@ -1230,15 +1230,11 @@ pub fn utf16z_bytes(s: &Wtf8) -> Vec<u8> {
         .collect()
 }
 
-/// Return a NUL terminated copy of `bytes`.
+/// Return a copy of `bytes` with a NUL after it.
 ///
-/// The input may contain interior NULs.
+/// The input may contain NULs, also at its end.
 pub fn clone_as_null_terminated(bytes: &[u8]) -> Vec<u8> {
-    if bytes.last() == Some(&0) {
-        bytes.to_vec()
-    } else {
-        bytes.iter().copied().chain(Some(0)).collect()
-    }
+    bytes.iter().copied().chain(Some(0)).collect()
 }
 
 pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
