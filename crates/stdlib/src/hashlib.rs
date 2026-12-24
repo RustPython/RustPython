@@ -1446,12 +1446,10 @@ pub(crate) mod _hashlib {
         const INT_MAX: i64 = i32::MAX as i64;
         const OPENSSL_DEFAULT_SCRYPT_MAXMEM: usize = 32 * 1024 * 1024;
 
-        let salt = args.salt.borrow_buf_unlocked(vm)?;
-        let password = args.password.borrow_buf();
-        if password.len() > i32::MAX as usize {
+        if args.password.len() > i32::MAX as usize {
             return Err(vm.new_overflow_error("password is too long."));
         }
-        if salt.len() > i32::MAX as usize {
+        if args.salt.len() > i32::MAX as usize {
             return Err(vm.new_overflow_error("salt is too long."));
         }
 
@@ -1508,6 +1506,8 @@ pub(crate) mod _hashlib {
             return Err(vm.new_value_error("[digital envelope routines] memory limit exceeded"));
         }
 
+        let salt = args.salt.borrow_buf_unlocked(vm)?;
+        let password = args.password.borrow_buf();
         let derived =
             backend::compute_scrypt(&password, &salt, log_n, r, p, dklen).ok_or_else(|| {
                 vm.new_value_error("Invalid parameter combination for n, r, p, maxmem.")
