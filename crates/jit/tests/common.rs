@@ -44,6 +44,22 @@ impl Function {
 
         rustpython_jit::compile(&self.code, &arg_types, ret_type)
     }
+
+    /// The index of the `nth` instruction, from 0, for which `pred` is true.
+    pub(crate) fn instruction_index(&self, nth: usize, pred: fn(Instruction) -> bool) -> u32 {
+        let mut arg_state = OpArgState::default();
+        let index = self
+            .code
+            .instructions
+            .iter()
+            .map(|&unit| arg_state.get(unit).0)
+            .enumerate()
+            .filter(|&(_, instruction)| pred(instruction))
+            .nth(nth)
+            .expect("no such instruction")
+            .0;
+        index as u32
+    }
 }
 
 #[allow(dead_code)]

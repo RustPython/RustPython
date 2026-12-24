@@ -1,7 +1,11 @@
 #[cfg(test)]
 mod tests {
     use crate::common::no_resume;
-    use rustpython_jit::{AbiValue, JitArgumentError, JitCompileError, Outcome};
+    use rustpython_compiler_core::bytecode::Instruction;
+    use rustpython_jit::{
+        AbiValue, Bailout, CompiledCode, JitArgumentError, JitCompileError, Outcome, Resumed,
+        StackValue,
+    };
 
     #[test]
     fn no_return_value() {
@@ -334,5 +338,226 @@ mod tests {
             func.try_compile(),
             Err(JitCompileError::NotSupported)
         ));
+    }
+
+    #[test]
+    fn identity_test_after_bailout() {
+        let func = py_function! { func => r##"
+        def func(a: int, b: int):
+            c = a
+            x = 1.0
+            try:
+                x = a / b
+            except:
+                return c is a
+            return x
+    "## };
+
+        assert!(matches!(
+            func.try_compile(),
+            Err(JitCompileError::NotSupported)
+        ));
+    }
+
+    /// An int on the value stack, to compare with [`Bailout::stack_values`].
+    fn int(value: i64) -> StackValue {
+        StackValue::Value(AbiValue::Int(value))
+    }
+
+    /// Calls `func` with int arguments, and returns the state it bails out with.
+    fn bailout(func: &CompiledCode, args: &[i64]) -> Bailout {
+        let args: Vec<_> = args.iter().copied().map(AbiValue::Int).collect();
+        match func.invoke(&args, &mut no_resume).unwrap() {
+            Outcome::Bailed(bailout) => bailout,
+            outcome => panic!("expected a bailout, got {outcome:?}"),
+        }
+    }
+
+    /// Used with `instruction_index` to find the operator that should bail out.
+    fn is_binary_op(instruction: Instruction) -> bool {
+        matches!(instruction, Instruction::BinaryOp { .. })
+    }
+
+    #[test]
+    fn bailout_state() {
+        let func = py_function! { bailout_state => r##"
+        def bailout_state(a: int, b: int):
+            x = b - 1
+            return x - (a + b)
+    "## };
+        let add = func.instruction_index(1, is_binary_op);
+        let func = func.compile();
+
+        // The operands are still on the stack, above the `x` that was already
+        // loaded, and `lasti` is the addition: the interpreter runs it again.
+        assert_eq!(
+            bailout(&func, &[i64::MAX, 5]),
+            Bailout {
+                lasti: add,
+                locals: vec![
+                    (0, AbiValue::Int(i64::MAX)),
+                    (1, AbiValue::Int(5)),
+                    (2, AbiValue::Int(4)),
+                ],
+                stack_values: vec![int(4), int(i64::MAX), int(5)],
+            }
+        );
+        // A bailout leaves nothing behind that affects later calls.
+        assert_eq!(
+            func.invoke(&[AbiValue::Int(2), AbiValue::Int(3)], &mut no_resume),
+            Ok(Outcome::Returned(Some(AbiValue::Int(-3))))
+        );
+    }
+
+    #[test]
+    fn bailout_operators() {
+        let sub = jit_function! { sub => "def sub(a: int, b: int): return a - b" };
+        assert_eq!(
+            bailout(&sub, &[i64::MIN, 1]).stack_values,
+            [int(i64::MIN), int(1)]
+        );
+
+        let mul = jit_function! { mul => "def mul(a: int, b: int): return a * b" };
+        assert_eq!(
+            bailout(&mul, &[i64::MAX, 2]).stack_values,
+            [int(i64::MAX), int(2)]
+        );
+        assert_eq!(
+            mul.invoke(
+                &[AbiValue::Int(i64::MAX), AbiValue::Int(-1)],
+                &mut no_resume
+            ),
+            Ok(Outcome::Returned(Some(AbiValue::Int(-i64::MAX))))
+        );
+
+        let div = jit_function! { div => "def div(a: int, b: int): return a / b" };
+        assert_eq!(bailout(&div, &[1, 0]).stack_values, [int(1), int(0)]);
+
+        let shift = jit_function! { shift => "def shift(a: int, b: int): return a >> b" };
+        assert_eq!(bailout(&shift, &[1, -1]).stack_values, [int(1), int(-1)]);
+
+        let neg = jit_function! { neg => "def neg(a: int): return -a" };
+        assert_eq!(bailout(&neg, &[i64::MIN]).stack_values, [int(i64::MIN)]);
+    }
+
+    #[test]
+    fn bailout_unassigned_local() {
+        // `late` is first stored after the addition, so it is only assigned
+        // there from the second iteration on.
+        let func = jit_function! { bailout_unassigned_local => r##"
+        def bailout_unassigned_local(a: int, step: int):
+            i = 0
+            while i < 3:
+                a = a + step
+                late = i
+                i = i + 1
+            return a
+    "## };
+
+        let locals = |a, step, i| {
+            vec![
+                (0, AbiValue::Int(a)),
+                (1, AbiValue::Int(step)),
+                (2, AbiValue::Int(i)),
+            ]
+        };
+        assert_eq!(
+            bailout(&func, &[i64::MAX, 1]).locals,
+            locals(i64::MAX, 1, 0)
+        );
+
+        let mut second = locals(i64::MAX, 1, 1);
+        second.push((3, AbiValue::Int(0)));
+        assert_eq!(bailout(&func, &[i64::MAX - 1, 1]).locals, second);
+    }
+
+    #[test]
+    fn bailout_after_conditional() {
+        let func = jit_function! { bailout_after_conditional => r##"
+        def bailout_after_conditional(c: int, a: int, b: int):
+            x = b + (1 if c else a)
+            y = x * 2
+            z = y * 3
+            if z > 7:
+                y = z * 5
+            while y > 100:
+                y = y - 7
+            return y * x + z
+    "## };
+
+        assert_eq!(
+            bailout(&func, &[1, 5, i64::MAX]).stack_values,
+            [int(i64::MAX), int(1)]
+        );
+        assert_eq!(
+            bailout(&func, &[0, 5, i64::MAX]).stack_values,
+            [int(i64::MAX), int(5)]
+        );
+    }
+
+    #[test]
+    fn bailout_in_callee() {
+        let func = py_function! { bailout_in_callee => r##"
+        def bailout_in_callee(n: int, a: int) -> int:
+            if n == 0:
+                return a + 1
+            return n * 100 + bailout_in_callee(n - 1, a)
+    "## };
+        let add = func.instruction_index(0, is_binary_op);
+        let add_result = func.instruction_index(3, is_binary_op);
+        let func = func.compile();
+        let args = [AbiValue::Int(2), AbiValue::Int(i64::MAX)];
+        let locals = |n| vec![(0, AbiValue::Int(n)), (1, AbiValue::Int(i64::MAX))];
+
+        // Only the innermost call has to be finished, its callers take the
+        // result and return as usual.
+        let mut bailouts = Vec::new();
+        let outcome = func.invoke(&args, &mut |bailout| {
+            bailouts.push(bailout);
+            Resumed::Value(Some(AbiValue::Int(7)))
+        });
+        assert_eq!(outcome, Ok(Outcome::Returned(Some(AbiValue::Int(307)))));
+        let inner = Bailout {
+            lasti: add,
+            locals: locals(0),
+            stack_values: vec![int(i64::MAX), int(1)],
+        };
+        assert_eq!(bailouts, core::slice::from_ref(&inner));
+
+        // Without a result, each caller stops right after its call.
+        let mut bailouts = Vec::new();
+        let outcome = func.invoke(&args, &mut |bailout| {
+            bailouts.push(bailout);
+            Resumed::MustBail
+        });
+        let caller = |n| Bailout {
+            lasti: add_result,
+            locals: locals(n),
+            stack_values: vec![int(n * 100)],
+        };
+        assert_eq!(bailouts, [inner, caller(1)]);
+        assert_eq!(outcome, Ok(Outcome::Bailed(caller(2))));
+    }
+
+    #[test]
+    fn bailout_in_nested_callee() {
+        // The function and a null are on the stack during the inner call.
+        let func = jit_function! { bailout_in_nested_callee => r##"
+        def bailout_in_nested_callee(n: int) -> int:
+            if n < 0:
+                return n - 9223372036854775807
+            return bailout_in_nested_callee(bailout_in_nested_callee(n - 5))
+    "## };
+
+        let outcome = func.invoke(&[AbiValue::Int(1)], &mut |_| Resumed::MustBail);
+        match outcome {
+            Ok(Outcome::Bailed(bailout)) => {
+                assert_eq!(
+                    bailout.stack_values,
+                    [StackValue::Function, StackValue::Null]
+                );
+            }
+            outcome => panic!("expected a bailout, got {outcome:?}"),
+        }
     }
 }

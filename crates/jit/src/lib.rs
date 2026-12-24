@@ -1,4 +1,3 @@
-#[expect(dead_code, reason = "the code generation doesn't use all of it yet")]
 mod bailout;
 mod instructions;
 
@@ -41,6 +40,9 @@ pub enum JitArgumentError {
     WrongNumberOfArguments,
 }
 
+/// The name compiled code calls [`bailout::resume_callee`] by.
+const RESUME_CALLEE: &str = "rustpython_jit_resume_callee";
+
 struct Jit {
     builder_context: FunctionBuilderContext,
     ctx: codegen::Context,
@@ -49,8 +51,9 @@ struct Jit {
 
 impl Jit {
     fn new() -> Self {
-        let builder = JITBuilder::new(cranelift_module::default_libcall_names())
+        let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
             .expect("Failed to build JITBuilder");
+        builder.symbol(RESUME_CALLEE, bailout::resume_callee as *const u8);
         let module = JITModule::new(builder);
         Self {
             builder_context: FunctionBuilderContext::new(),
@@ -85,6 +88,16 @@ impl Jit {
 
         let func_ref = self.module.declare_func_in_func(id, &mut self.ctx.func);
 
+        let mut resume_sig = self.module.make_signature();
+        resume_sig.params.push(AbiParam::new(ptr_ty));
+        resume_sig.returns.push(AbiParam::new(types::I8));
+        let resume_id =
+            self.module
+                .declare_function(RESUME_CALLEE, Linkage::Import, &resume_sig)?;
+        let resume_ref = self
+            .module
+            .declare_func_in_func(resume_id, &mut self.ctx.func);
+
         let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_context);
         let entry_block = builder.create_block();
         builder.append_block_params_for_function_params(entry_block);
@@ -97,6 +110,7 @@ impl Jit {
                 args,
                 ret,
                 entry_block,
+                resume_ref,
             );
 
             compiler.compile(func_ref, bytecode)?;
