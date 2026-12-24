@@ -596,29 +596,57 @@ pub fn compile_codegen_ast<'a>(
     })
 }
 
-/// Compile a standard Python program to bytecode
+// These compatibility entry points borrow their input. Clone it before the
+// shared mutable AST preprocessing pass; the owned compile_top path doesn't
+// need this copy.
+
+/// Compile a standard Python program to bytecode.
 pub fn compile_program(
     ast: &ast::ModModule,
     source_file: SourceFile,
     opts: CompileOpts,
 ) -> CompileResult<CodeObject> {
-    compile_program_with_syntax_warning_handler(ast, source_file, opts, None)
+    compile_top(ast::Mod::Module(ast.clone()), source_file, Mode::Exec, opts)
 }
 
-fn scan_module_symbols(
+/// Compile a Python program to bytecode for the context of a REPL.
+pub fn compile_program_single(
     ast: &ast::ModModule,
-    source_file: &SourceFile,
-    opts: &CompileOpts,
-) -> CompileResult<SymbolTable> {
-    SymbolTable::scan_program_with_options(
-        ast,
-        source_file.clone(),
-        opts.allow_top_level_await,
-        opts.future_features
-            .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS),
-        opts.recursion_limit,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::Single,
+        opts,
     )
-    .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
+}
+
+pub fn compile_block_expression(
+    ast: &ast::ModModule,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::BlockExpr,
+        opts,
+    )
+}
+
+pub fn compile_expression(
+    ast: &ast::ModExpression,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Expression(ast.clone()),
+        source_file,
+        Mode::Eval,
+        opts,
+    )
 }
 
 fn scan_expr_symbols(
@@ -635,112 +663,6 @@ fn scan_expr_symbols(
         opts.recursion_limit,
     )
     .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
-}
-
-fn compile_program_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-/// Compile a Python program to bytecode for the context of a REPL
-pub fn compile_program_single(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_program_single_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_program_single_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program_single(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_block_expression(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_block_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_block_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_block_expr(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_expression(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_expr_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_eval(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    Ok(code)
 }
 
 macro_rules! emit {
@@ -3853,7 +3775,6 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 let prev_source_range = self.current_source_span;
-                let stmt_range = statement.range();
                 match value {
                     Some(v) => {
                         if self.ctx.func == FunctionContext::AsyncFunction
@@ -3870,21 +3791,30 @@ impl<'warnings> Compiler<'warnings> {
                             None
                         };
                         let preserve_tos = folded_constant.is_none();
-                        let mut return_span = self.node_span(statement);
+                        let statement_span = self.node_span(statement);
+                        let value_span = self.node_span(v.as_ref());
+                        let mut return_span = statement_span;
                         if preserve_tos {
                             self.compile_expression(v)?;
                         } else {
-                            return_span = self.node_span(v.as_ref());
-                            self.set_source_node(v.range(), v.node_index());
+                            return_span = value_span;
+                            self.restore_source_span(value_span);
                             emit!(self, Instruction::Nop);
                         }
 
+                        // codegen_return compares the AST lineno fields. A
+                        // synthetic location's line zero can share Ruff's
+                        // navigation line with an explicit line one.
                         let source = self.source_file.to_source_code();
-                        if source.line_index(v.range().start())
-                            != source.line_index(stmt_range.start())
-                        {
-                            return_span = self.node_span(statement);
-                            self.set_source_node(statement.range(), statement.node_index());
+                        let lineno = |span: CompilerSourceSpan| {
+                            span.location.map_or_else(
+                                || source.line_index(span.range.start()).get() as i64,
+                                |location| i64::from(location.line),
+                            )
+                        };
+                        if lineno(value_span) != lineno(statement_span) {
+                            return_span = statement_span;
+                            self.restore_source_span(statement_span);
                             emit!(self, Instruction::Nop);
                         }
                         self.restore_source_span(return_span);
@@ -13062,7 +12992,13 @@ impl<'warnings> Compiler<'warnings> {
         let (str, format_spec) = interpolation;
         self.compile_expression(&interp.expression)?;
         self.set_source_node(interp.range, &interp.node_index);
-        self.emit_load_const(ast_constant_value_to_constant_data(str.clone()));
+        let str = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(interp.node_index.load().as_u32()?))
+            .cloned()
+            .unwrap_or_else(|| ast_constant_value_to_constant_data(str.clone()));
+        self.emit_load_const(str);
 
         let conversion = match interp.conversion {
             ast::ConversionFlag::None => 0,
@@ -13429,6 +13365,47 @@ mod tests {
                     assert_eq!(location.character_offset.get(), col as usize + 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn borrowed_ast_entry_points_use_the_shared_preprocessor() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "result = '%s' % (value,)"),
+            (Mode::Single, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::BlockExpr, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::Eval, ParseMode::Expression, "'%s' % (value,)"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let opts = CompileOpts::default();
+            let borrowed = match &ast {
+                ast::Mod::Module(module) => match mode {
+                    Mode::Exec => compile_program(module, source.clone(), opts.clone()),
+                    Mode::Single => compile_program_single(module, source.clone(), opts.clone()),
+                    Mode::BlockExpr => {
+                        compile_block_expression(module, source.clone(), opts.clone())
+                    }
+                    Mode::Eval => unreachable!(),
+                },
+                ast::Mod::Expression(expr) => {
+                    compile_expression(expr, source.clone(), opts.clone())
+                }
+            }
+            .unwrap();
+            let owned = compile_top(ast, source, mode, opts).unwrap();
+            let instruction_bytes = |code: &CodeObject| {
+                code.instructions
+                    .iter()
+                    .map(|unit| (unit.op.as_opcode(), u8::from(unit.arg)))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(instruction_bytes(&borrowed), instruction_bytes(&owned));
+            assert_eq!(borrowed.locations, owned.locations);
         }
     }
 

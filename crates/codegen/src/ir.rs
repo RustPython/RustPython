@@ -5702,25 +5702,26 @@ fn basicblock_optimize_load_const(
             let next = block.instructions[i + 1];
             let next_arg = next.arg;
 
-            if let Some(is_true) = load_const_truthiness(const_instr, const_arg, metadata) {
-                let const_jump = match (next.instr.real_opcode(), next.instr.pseudo_opcode()) {
-                    (_, Some(PseudoOpcode::JumpIfTrue)) => Some((true, false)),
-                    (_, Some(PseudoOpcode::JumpIfFalse)) => Some((false, false)),
-                    (Some(Opcode::PopJumpIfTrue), _) => Some((true, true)),
-                    (Some(Opcode::PopJumpIfFalse), _) => Some((false, true)),
-                    _ => None,
-                };
-                if let Some((jump_if_true, pops_condition)) = const_jump {
-                    if pops_condition {
-                        block.instructions[i].set_to_nop();
-                    }
-                    if is_true == jump_if_true {
-                        block.instructions[i + 1].instr = PseudoOpcode::Jump.into();
-                    } else {
-                        block.instructions[i + 1].set_to_nop();
-                    }
-                    break 'instruction;
+            // Like CPython, only inspect truthiness for a conditional jump or TO_BOOL.
+            let const_jump = match (next.instr.real_opcode(), next.instr.pseudo_opcode()) {
+                (_, Some(PseudoOpcode::JumpIfTrue)) => Some((true, false)),
+                (_, Some(PseudoOpcode::JumpIfFalse)) => Some((false, false)),
+                (Some(Opcode::PopJumpIfTrue), _) => Some((true, true)),
+                (Some(Opcode::PopJumpIfFalse), _) => Some((false, true)),
+                _ => None,
+            };
+            if let Some((jump_if_true, pops_condition)) = const_jump
+                && let Some(is_true) = load_const_truthiness(const_instr, const_arg, metadata)
+            {
+                if pops_condition {
+                    block.instructions[i].set_to_nop();
                 }
+                if is_true == jump_if_true {
+                    block.instructions[i + 1].instr = PseudoOpcode::Jump.into();
+                } else {
+                    block.instructions[i + 1].set_to_nop();
+                }
+                break 'instruction;
             }
 
             // The remaining combinations require both instructions to be real.
@@ -5728,17 +5729,20 @@ fn basicblock_optimize_load_const(
                 break 'instruction;
             };
 
-            let is_none = match const_instr {
-                Instruction::LoadConst { consti } => matches!(
-                    &metadata.consts[consti.get(const_arg).as_usize()],
-                    ConstantData::None
-                ),
-                Instruction::LoadCommonConstant { idx } => {
-                    idx.get(const_arg) == oparg::CommonConstant::None
+            if let Instruction::IsOp { invert } = next_instr {
+                let is_none = match const_instr {
+                    Instruction::LoadConst { consti } => matches!(
+                        &metadata.consts[consti.get(const_arg).as_usize()],
+                        ConstantData::None
+                    ),
+                    Instruction::LoadCommonConstant { idx } => {
+                        idx.get(const_arg) == oparg::CommonConstant::None
+                    }
+                    _ => false,
+                };
+                if !is_none {
+                    break 'instruction;
                 }
-                _ => false,
-            };
-            if is_none && let Instruction::IsOp { invert } = next_instr {
                 let mut jump_idx = i + 2;
                 if jump_idx >= block.instruction_used {
                     break 'instruction;
@@ -8429,6 +8433,57 @@ mod tests {
             code.blocks[0].instructions[3].instr.real(),
             Some(Instruction::ToBool)
         ));
+    }
+
+    #[test]
+    fn optimize_load_const_folds_none_identity_before_conditional_jump() {
+        for (invert, jump, expected) in [
+            (0, Opcode::PopJumpIfTrue, Opcode::PopJumpIfNone),
+            (1, Opcode::PopJumpIfFalse, Opcode::PopJumpIfNone),
+            (0, Opcode::PopJumpIfFalse, Opcode::PopJumpIfNotNone),
+            (1, Opcode::PopJumpIfTrue, Opcode::PopJumpIfNotNone),
+        ] {
+            for with_to_bool in [false, true] {
+                for is_none in [false, true] {
+                    let mut block = Block::default();
+                    test_block_push(&mut block, test_instr(Opcode::LoadConst.into(), 90));
+                    let mut is_op = test_instr(Opcode::IsOp.into(), 90);
+                    is_op.arg = OpArg::new(invert);
+                    test_block_push(&mut block, is_op);
+                    if with_to_bool {
+                        test_block_push(&mut block, test_instr(Instruction::ToBool, 90));
+                    }
+                    test_block_push(&mut block, test_instr(jump.into(), 90));
+
+                    let mut code = test_code_info(block);
+                    let constant = if is_none {
+                        ConstantData::None
+                    } else {
+                        ConstantData::Boolean { value: true }
+                    };
+                    let (const_idx, _) = code.metadata.consts.insert_full(constant);
+                    code.blocks[0].instructions[0].arg = OpArg::new(const_idx as u32);
+                    optimize_load_const(&mut code.metadata, &mut code.blocks).unwrap();
+
+                    let jump_idx = if with_to_bool { 3 } else { 2 };
+                    let instrs = &code.blocks[0].instructions;
+                    assert_eq!(
+                        instrs[jump_idx].instr.real_opcode(),
+                        Some(if is_none { expected } else { jump })
+                    );
+                    if is_none {
+                        for instr in &instrs[..jump_idx] {
+                            assert_eq!(instr.instr.real_opcode(), Some(Opcode::Nop));
+                        }
+                    } else {
+                        assert_eq!(instrs[1].instr.real_opcode(), Some(Opcode::IsOp));
+                        if with_to_bool {
+                            assert_eq!(instrs[2].instr.real_opcode(), Some(Opcode::ToBool));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

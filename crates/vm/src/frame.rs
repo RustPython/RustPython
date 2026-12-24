@@ -2126,27 +2126,10 @@ impl FrameObject {
     /// True when this frame currently has bound PEP 709 hidden comprehension
     /// locals. Matches CPython `_PyFrame_HasHiddenLocals`.
     pub(crate) fn has_active_hidden_locals(&self) -> bool {
-        use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE, CO_FAST_HIDDEN};
-        let code = self.iframe().code();
         // SAFETY: callers first pass through `check_locals_access`, or this is
         // `locals()` on the thread running this frame.
         let fastlocals = unsafe { self.live_fastlocals() };
-        code.localspluskinds.iter().enumerate().any(|(i, &kind)| {
-            if kind & CO_FAST_HIDDEN == 0 {
-                return false;
-            }
-            match fastlocals[i].as_ref() {
-                None => false,
-                Some(obj) => {
-                    if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
-                        obj.downcast_ref::<PyCell>()
-                            .is_none_or(|cell| cell.get().is_some())
-                    } else {
-                        true
-                    }
-                }
-            }
-        })
+        has_bound_hidden_local(self.iframe().code(), fastlocals)
     }
 
     #[inline]
@@ -2232,15 +2215,28 @@ impl FrameObject {
 
     /// Copy Python-visible fast locals (and extra locals) from the live
     /// source iframe. The world must be stopped so the owner is parked.
+    /// `None` when the frame's locals are its namespace mapping: code that is
+    /// not optimized, outside of an inlined comprehension.
     #[cfg(feature = "threading")]
-    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<PyDictRef> {
-        let (items, extra) = with_stopped_world(vm, || {
+    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<Option<PyDictRef>> {
+        let is_optimized = self
+            .iframe()
+            .code()
+            .flags
+            .contains(bytecode::CodeFlags::OPTIMIZED);
+        if !is_optimized && !self.has_hidden_local_slots() {
+            return Ok(None);
+        }
+        let Some((items, extra)) = with_stopped_world(vm, || {
             let iframe = self.source_iframe_for_locals_snapshot();
             // SAFETY: the world is stopped, so the owner is parked. A
             // non-zero `source_iframe` is valid until `detach()`; otherwise
             // this object's own iframe holds the slots.
             let fastlocals = unsafe { (*iframe).localsplus.fastlocals() };
             let code = self.iframe().code();
+            if !is_optimized && !has_bound_hidden_local(code, fastlocals) {
+                return None;
+            }
             let mut items = Vec::new();
             for i in 0..code.localspluskinds.len() {
                 if let Some(value) = visible_fastlocal(code, fastlocals, i) {
@@ -2251,8 +2247,10 @@ impl FrameObject {
                 .iframe()
                 .cold_opt()
                 .and_then(|c| c.f_extra_locals.lock().clone());
-            (items, extra)
-        });
+            Some((items, extra))
+        }) else {
+            return Ok(None);
+        };
         let dict = vm.ctx.new_dict();
         let code = self.iframe().code();
         for (i, value) in items {
@@ -2262,24 +2260,16 @@ impl FrameObject {
         if let Some(extra) = extra {
             dict.merge_object_if_missing(extra.into(), vm)?;
         }
-        Ok(dict)
+        Ok(Some(dict))
     }
 
     /// Locals of a frame still running on another thread: a dict of fast
     /// locals copied with the world stopped, or the frame's namespace mapping.
     #[cfg(feature = "threading")]
     pub(crate) fn snapshot_other_thread_locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
-        if self
-            .iframe()
-            .code()
-            .flags
-            .contains(bytecode::CodeFlags::OPTIMIZED)
-            || self.has_hidden_local_slots()
-        {
-            self.snapshot_fastlocals_dict(vm)
-                .map(ArgMapping::from_dict_exact)
-        } else {
-            Ok(self.iframe().locals.clone_mapping(vm))
+        match self.snapshot_fastlocals_dict(vm)? {
+            Some(dict) => Ok(ArgMapping::from_dict_exact(dict)),
+            None => Ok(self.iframe().locals.clone_mapping(vm)),
         }
     }
 
@@ -3186,6 +3176,14 @@ fn split_keyword_args<'a>(
 /// Get the variable name for a localsplus index of `code`.
 fn localsplus_name(code: &Py<PyCode>, idx: usize) -> &'static PyStrInterned {
     code.localsplus_name(idx)
+}
+
+/// Whether a PEP 709 hidden comprehension local is bound in `fastlocals`.
+fn has_bound_hidden_local(code: &Py<PyCode>, fastlocals: &[Option<PyObjectRef>]) -> bool {
+    use rustpython_compiler_core::bytecode::CO_FAST_HIDDEN;
+    code.localspluskinds.iter().enumerate().any(|(i, &kind)| {
+        kind & CO_FAST_HIDDEN != 0 && visible_fastlocal(code, fastlocals, i).is_some()
+    })
 }
 
 /// Visible value of fast-local slot `i`. `None` if the slot is empty or its

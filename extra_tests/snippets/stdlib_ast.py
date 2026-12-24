@@ -206,6 +206,24 @@ first.targets[0].col_offset = first.targets[0].end_col_offset = 0
 second.targets[0].col_offset = second.targets[0].end_col_offset = -1
 assert store_positions(tree) == [(2, 2, 0, 0), (2, 2, None, None)]
 
+# A zero-line return and a line-one constant can have the same normalized
+# line but must still receive the separate statement position in codegen.
+for statement_line, value_line in ((0, 1), (1, 0)):
+    tree = ast.parse("def f(): return 10")
+    statement = tree.body[0].body[0]
+    statement.lineno = statement.end_lineno = statement_line
+    statement.value.lineno = statement.value.end_lineno = value_line
+    code = compile(tree, "<ast-return-lines>", "exec").co_consts[0]
+    ret = next(
+        ins for ins in dis.get_instructions(code) if ins.opname == "RETURN_VALUE"
+    )
+    assert tuple(ret.positions) == (
+        statement_line,
+        statement_line,
+        statement.col_offset,
+        statement.end_col_offset,
+    )
+
 
 def check_ast_string_field_diagnostic():
     class Text(str):

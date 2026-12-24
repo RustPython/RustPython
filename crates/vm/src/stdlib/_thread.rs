@@ -7,8 +7,8 @@ pub use _thread::get_ident;
 
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use _thread::{
-    CurrentFrameSlot, HandleEntry, RawRMutex, ShutdownEntry, get_all_current_frames,
-    init_main_thread_ident, module_def,
+    CurrentFrameSlot, HandleEntry, RawRMutex, ShutdownEntry, apply_thread_stack_size,
+    get_all_current_frames, init_main_thread_ident, module_def,
 };
 
 #[pymodule]
@@ -698,70 +698,41 @@ pub(crate) mod _thread {
         Lock { mu: RawMutex::INIT }
     }
 
+    #[derive(FromArgs)]
     struct StartNewThreadArgs {
-        func_obj: PyObjectRef,
-        args_obj: PyObjectRef,
-        func: ArgCallable,
-        args: PyTupleRef,
-        kwargs: Option<PyDictRef>,
-    }
-
-    impl FromArgs for StartNewThreadArgs {
-        const PARAMS: Option<&'static [Param]> = Some(&[
-            Param::positional_only("function"),
-            Param::positional_only("args"),
-            Param {
-                name: "kwargs",
-                kind: ParamKind::PositionalOnly,
-                default: Some(DefaultRepr::Raw("{}")),
-            },
-        ]);
-
-        fn from_args(vm: &VirtualMachine, f_args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            let func_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
-            let args_obj = f_args.take_positional().ok_or(ArgumentError::TooFewArgs)?;
-            let kwargs_obj = f_args.take_positional();
-
-            if func_obj.to_callable().is_none() {
-                return Err(vm.new_type_error("first arg must be callable").into());
-            }
-
-            if !args_obj.fast_isinstance(vm.ctx.types.tuple_type) {
-                return Err(vm.new_type_error("2nd arg must be a tuple").into());
-            }
-
-            if kwargs_obj
-                .as_ref()
-                .is_some_and(|obj| !obj.fast_isinstance(vm.ctx.types.dict_type))
-            {
-                return Err(vm
-                    .new_type_error("optional 3rd arg must be a dictionary")
-                    .into());
-            }
-
-            let func: ArgCallable = func_obj.clone().try_into_value(vm)?;
-            let args: PyTupleRef = args_obj.clone().try_into_value(vm)?;
-            let kwargs: Option<PyDictRef> =
-                kwargs_obj.map(|obj| obj.try_into_value(vm)).transpose()?;
-            Ok(Self {
-                func_obj,
-                args_obj,
-                func,
-                args,
-                kwargs,
-            })
-        }
+        #[pyarg(positional)]
+        function: PyObjectRef,
+        #[pyarg(positional)]
+        args: PyObjectRef,
+        #[pyarg(positional, optional, py_default = "{}")]
+        kwargs: OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
     fn start_new_thread(parsed: StartNewThreadArgs, vm: &VirtualMachine) -> PyResult<u64> {
+        // PyArg_UnpackTuple checks the call shape before any of these checks.
         let StartNewThreadArgs {
-            func_obj,
-            args_obj,
-            func,
-            args,
+            function: func_obj,
+            args: args_obj,
             kwargs,
         } = parsed;
+        let kwargs_obj = kwargs.into_option();
+        if func_obj.to_callable().is_none() {
+            return Err(vm.new_type_error("first arg must be callable"));
+        }
+        if !args_obj.fast_isinstance(vm.ctx.types.tuple_type) {
+            return Err(vm.new_type_error("2nd arg must be a tuple"));
+        }
+        if kwargs_obj
+            .as_ref()
+            .is_some_and(|obj| !obj.fast_isinstance(vm.ctx.types.dict_type))
+        {
+            return Err(vm.new_type_error("optional 3rd arg must be a dictionary"));
+        }
+
+        let func: ArgCallable = func_obj.clone().try_into_value(vm)?;
+        let args: PyTupleRef = args_obj.clone().try_into_value(vm)?;
+        let kwargs: Option<PyDictRef> = kwargs_obj.map(|obj| obj.try_into_value(vm)).transpose()?;
 
         vm.audit("_thread.start_new_thread", || {
             (
@@ -889,7 +860,7 @@ pub(crate) mod _thread {
     /// thousand, so a size that holds a Python call chain in release holds
     /// three of its frames here — starting a thread at all needs six. The
     /// value `threading.stack_size()` reports is untouched.
-    fn apply_thread_stack_size(
+    pub(crate) fn apply_thread_stack_size(
         thread_builder: thread::Builder,
         vm: &VirtualMachine,
     ) -> thread::Builder {
@@ -2760,6 +2731,76 @@ pub(crate) mod _thread {
                 );
                 assert_eq!(vm.state.stacksize.load(), REQUESTED);
             });
+        }
+
+        /// Regression test for #7586: a thread an embedder starts runs the same
+        /// Python as one `_thread` starts, so it gets the same stack.
+        #[test]
+        #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+        fn embedder_thread_stack_size_debug() {
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let stack_size = vm
+                    .start_thread(|_| current_thread_stack_size())
+                    .join()
+                    .expect("thread panicked");
+                assert!(
+                    stack_size >= DEFAULT_THREAD_STACK_SIZE,
+                    "embedder thread stack size is {stack_size} bytes, expected at least {DEFAULT_THREAD_STACK_SIZE}"
+                );
+            });
+        }
+
+        /// Regression test for #7586: a thread that stops the world while its
+        /// starter waits for it in `join` used to wait for the starter forever.
+        #[test]
+        fn join_lets_embedder_thread_collect_garbage() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                    let joined = vm
+                        .start_thread(|vm| {
+                            vm.state.gc.collect_force(2);
+                        })
+                        .join()
+                        .is_ok();
+                    sender.send(joined).expect("the test is waiting");
+                });
+            });
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(60)),
+                Ok(true),
+                "the collecting thread did not finish"
+            );
+        }
+
+        /// A handle can outlive the thread-local state of the interpreter, when
+        /// a thread-local value that joins on drop holds it.
+        #[test]
+        fn join_from_thread_local_destructor() {
+            struct JoinOnDrop(Option<crate::vm::thread::ThreadJoinHandle<()>>);
+
+            impl Drop for JoinOnDrop {
+                fn drop(&mut self) {
+                    let handle = self.0.take().expect("the handle is set");
+                    handle.join().expect("thread panicked");
+                }
+            }
+
+            std::thread_local! {
+                static GUARD: RefCell<JoinOnDrop> = const { RefCell::new(JoinOnDrop(None)) };
+            }
+
+            thread::spawn(|| {
+                // Registered before the interpreter's thread-local state, so
+                // its destructor runs after theirs.
+                GUARD.with(|_| ());
+                Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                    let handle = vm.start_thread(|_| ());
+                    GUARD.with(|guard| guard.borrow_mut().0 = Some(handle));
+                });
+            })
+            .join()
+            .expect("thread panicked");
         }
 
         #[cfg(all(debug_assertions, target_os = "linux"))]

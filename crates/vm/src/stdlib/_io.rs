@@ -595,9 +595,7 @@ mod _io {
 
         #[pymethod]
         fn flush(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            // The base flush checks the private flag set by base close, not
-            // the virtual closed property supplied by subclasses.
-            if Self::closed(zelf, vm)?.is_true(vm)? {
+            if iobase_is_closed(&zelf, vm)? {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             Ok(())
@@ -786,8 +784,14 @@ mod _io {
         }
     }
 
+    /// The flag set by the base close, not the virtual `closed` property
+    /// that a subclass can override.
+    fn iobase_is_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        file.get_attr("__closed", vm)?.try_to_bool(vm)
+    }
+
     pub(super) fn iobase_close(file: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        if !file_closed(file, vm)? {
+        if !iobase_is_closed(file, vm)? {
             let res = vm.call_method(file, "flush", ());
             file.set_attr("__closed", vm.new_pyobj(true), vm)?;
             res?;
@@ -3297,8 +3301,8 @@ mod _io {
             let newline = args.newline.unwrap_or_default();
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            if let Some((encoder, _)) = &encoder {
-                Self::adjust_encoder_state_for_bom(encoder, encoding.as_str(), &buffer, vm)?;
+            if let Some((encoder, None)) = &encoder {
+                Self::adjust_encoder_state_for_bom(encoder, &buffer, vm)?;
             }
 
             let line_buffering = match args.line_buffering {
@@ -3641,16 +3645,14 @@ mod _io {
             Ok(encoding)
         }
 
+        /// Keep an encoder that is not at the start of the stream from writing
+        /// a BOM. Every encoder is told, whatever its encoding is spelled,
+        /// except the native UTF-8 one, which has no state.
         fn adjust_encoder_state_for_bom(
             encoder: &PyObject,
-            encoding: &str,
             buffer: &PyObject,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let needs_bom = matches!(encoding, "utf-8-sig" | "utf-16" | "utf-32");
-            if !needs_bom {
-                return Ok(());
-            }
             let seekable = vm.call_method(buffer, "seekable", ())?.try_to_bool(vm)?;
             if !seekable {
                 return Ok(());
@@ -3889,13 +3891,8 @@ mod _io {
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
                 let encoder = self.lock(vm)?.encoder.clone();
-                if let Some((encoder, _)) = encoder {
-                    TextIOWrapper::adjust_encoder_state_for_bom(
-                        &encoder,
-                        encoding.as_str(),
-                        &buffer,
-                        vm,
-                    )?;
+                if let Some((encoder, None)) = encoder {
+                    TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
                 }
             }
 

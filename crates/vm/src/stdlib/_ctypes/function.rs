@@ -4,13 +4,13 @@ use crate::object::{Traverse, TraverseFn};
 
 use super::{
     _ctypes::CArgObject,
-    PyCArray, PyCData, PyCPointer, PyCStructure, PyCUnion, StgInfo,
+    PyCArray, PyCData, PyCPointer, StgInfo,
     base::{CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags},
     simple::PyCSimple,
 };
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-    builtins::{PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef},
+    builtins::{PyBaseExceptionRef, PyBytes, PyDict, PyInt, PyStr, PyTuple, PyType, PyTypeRef},
     class::StaticType,
     function::{FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods},
@@ -27,11 +27,13 @@ use num_traits::{Signed, ToPrimitive};
 use rustpython_common::lock::PyRwLock;
 #[cfg(windows)]
 use rustpython_host_env::ctypes::ComMethodError;
+#[cfg(windows)]
+use rustpython_host_env::ctypes::has_pointer_width;
 use rustpython_host_env::ctypes::{
-    CTypeLayout, CallError, CallOptions, CallRet, CallValue, FfiCif, FfiCodePtr, FfiType,
-    RawMemoryView, RawMemoryViewError, StringAtError, call, ffi_pointer_type, ffi_type_from_code,
-    ffi_void_type, has_pointer_width, pointer_bytes, pointer_format, pointer_size,
-    simple_type_is_pointer, write_pointer_to_buffer_at, write_prefix_limited,
+    CTYPES_MAX_ARGCOUNT, CTypeLayout, CallError, CallOptions, CallRet, CallValue, FfiCif,
+    FfiCodePtr, FfiType, RawMemoryView, RawMemoryViewError, StringAtError, call, ffi_i32_type,
+    ffi_pointer_type, ffi_type_from_code, ffi_void_type, pointer_bytes, pointer_format,
+    pointer_size, simple_type_is_pointer, write_pointer_to_buffer_at, write_prefix_limited,
 };
 
 // Internal function addresses for special ctypes functions
@@ -42,84 +44,17 @@ pub(super) const INTERNAL_MEMORYVIEW_AT_ADDR: usize = 4;
 
 // PyCFuncPtr - Function pointer implementation
 
-/// Convert any object to a pointer value for c_void_p arguments
-/// Follows ConvParam logic for pointer types
-fn convert_to_pointer(
-    value: &PyObject,
-    vm: &VirtualMachine,
-) -> PyResult<(CArgValue, Option<PyObjectRef>)> {
-    let pointer = |address| Ok((CArgValue::pointer(address), Some(value.to_owned())));
-    // 0. CArgObject (from byref()) -> buffer address + offset
-    if let Some(carg) = value.downcast_ref::<CArgObject>() {
-        return Ok((carg.value.clone(), Some(value.to_owned())));
+fn argument_from_carg(carg: CArgObject, vm: &VirtualMachine) -> Argument {
+    let value = carg.value.clone();
+    Argument {
+        keep: Some(carg.into_ref(&vm.ctx).into()),
+        value,
     }
-
-    // 1. None -> NULL
-    if value.is(&vm.ctx.none) {
-        return Ok((CArgValue::pointer(0), None));
-    }
-
-    // 2. PyCArray -> buffer address (PyCArrayType_paramfunc)
-    if let Some(array) = value.downcast_ref::<PyCArray>() {
-        let addr = array.0.buffer.read().as_ptr() as usize;
-        return pointer(addr);
-    }
-
-    // 3. PyCPointer -> stored pointer value
-    if let Some(ptr) = value.downcast_ref::<PyCPointer>() {
-        return pointer(ptr.get_ptr_value());
-    }
-
-    // 4. PyCStructure -> buffer address
-    if let Some(struct_obj) = value.downcast_ref::<PyCStructure>() {
-        let addr = struct_obj.0.buffer.read().as_ptr() as usize;
-        return pointer(addr);
-    }
-
-    // 5. PyCSimple (c_void_p, c_char_p, etc.) -> value from buffer
-    if let Some(simple) = value.downcast_ref::<PyCSimple>() {
-        let buffer = simple.0.buffer.read();
-        if has_pointer_width(&buffer) {
-            let addr = rustpython_host_env::ctypes::read_pointer_from_buffer(&buffer);
-            return pointer(addr);
-        }
-    }
-
-    // 6. bytes -> owned, null-terminated buffer
-    if let Some(bytes) = value.downcast_ref::<crate::builtins::PyBytes>() {
-        let (owner, address) = super::base::ensure_z_null_terminated(bytes, vm);
-        return Ok((CArgValue::pointer(address), Some(owner)));
-    }
-
-    // 7. Integer -> direct value (PyLong_AsVoidPtr behavior)
-    if let Ok(int_val) = value.try_int(vm) {
-        let bigint = int_val.as_bigint();
-        // Negative values: use signed conversion (allows -1 as 0xFFFF...)
-        if bigint.is_negative() {
-            if let Some(signed_val) = bigint.to_isize() {
-                return pointer(signed_val as usize);
-            }
-        } else if let Some(unsigned_val) = bigint.to_usize() {
-            return pointer(unsigned_val);
-        }
-        // Value out of range - raise OverflowError
-        return Err(vm.new_overflow_error("int too large to convert to pointer"));
-    }
-
-    // 8. Check _as_parameter_ attribute ( recursive ConvParam)
-    if let Ok(as_param) = value.get_attr("_as_parameter_", vm) {
-        return convert_to_pointer(&as_param, vm);
-    }
-
-    Err(vm.new_type_error(format!(
-        "cannot convert '{}' to c_void_p",
-        value.class().name()
-    )))
 }
 
-/// ConvParam-like conversion for when argtypes is None
-/// Returns an Argument with value and optional keep object
-fn conv_param(value: &PyObject, vm: &VirtualMachine) -> PyResult<Argument> {
+/// ConvParam: convert one Python object into a foreign-call argument.
+/// `index` is 0-based; the "Don't know how to convert" message is 1-based.
+fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<Argument> {
     // 1. CArgObject (from byref() or paramfunc) -> use stored value
     if let Some(carg) = value.downcast_ref::<CArgObject>() {
         return Ok(Argument {
@@ -139,21 +74,16 @@ fn conv_param(value: &PyObject, vm: &VirtualMachine) -> PyResult<Argument> {
     }
 
     // 3. ctypes objects -> use paramfunc
-    if let Ok(carg) = super::base::call_paramfunc(value, vm) {
-        let value = carg.value.clone();
-        return Ok(Argument {
-            keep: Some(carg.into_ref(&vm.ctx).into()),
-            value,
-        });
+    if value.class().stg_info_opt().is_some() {
+        let carg = super::base::call_paramfunc(value, vm)?;
+        return Ok(argument_from_carg(carg, vm));
     }
 
     // 4. Python str -> wide string pointer (like PyUnicode_AsWideCharString)
     if let Some(s) = value.downcast_ref::<PyStr>() {
-        let wide_bytes: Vec<u8> = rustpython_host_env::ctypes::utf16z_bytes(s.as_wtf8());
-        let keep = vm.ctx.new_bytes(wide_bytes);
-        let addr = keep.as_bytes().as_ptr() as usize;
+        let (keep, addr) = super::base::str_to_wchar_bytes(s.as_wtf8(), vm);
         return Ok(Argument {
-            keep: Some(keep.into()),
+            keep: Some(keep),
             value: CArgValue::pointer(addr),
         });
     }
@@ -202,148 +132,74 @@ fn conv_param(value: &PyObject, vm: &VirtualMachine) -> PyResult<Argument> {
     }
 
     // 11. Check _as_parameter_ attribute
-    if let Ok(as_param) = value.get_attr("_as_parameter_", vm) {
-        return conv_param(&as_param, vm);
+    if let Some(as_param) = vm.get_attribute_opt(value, "_as_parameter_")? {
+        return vm.with_recursion(" while processing _as_parameter_", || {
+            conv_param(&as_param, index, vm)
+        });
     }
 
-    Err(vm.new_type_error(format!(
-        "Don't know how to convert parameter {}",
-        value.class().name()
-    )))
+    Err(vm.new_type_error(format!("Don't know how to convert parameter {}", index + 1)))
+}
+
+fn argument_error_type(vm: &VirtualMachine) -> Option<PyTypeRef> {
+    let module = vm.import("_ctypes", 0).ok()?;
+    module
+        .get_attr("ArgumentError", vm)
+        .ok()?
+        .downcast::<PyType>()
+        .ok()
+}
+
+fn new_argument_error(msg: String, vm: &VirtualMachine) -> PyBaseExceptionRef {
+    match argument_error_type(vm) {
+        Some(error_type) => vm.new_exception_msg(error_type, msg.into()),
+        None => vm.new_type_error(msg),
+    }
+}
+
+fn wrap_arg_error(
+    error: PyBaseExceptionRef,
+    index: usize,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    let Some(error_type) = argument_error_type(vm) else {
+        return error;
+    };
+    let msg_str = error
+        .as_object()
+        .str(vm)
+        .map_or_else(|_| "???".to_string(), |s| s.to_string());
+    let msg = format!(
+        "argument {}: {}: {msg_str}",
+        index + 1,
+        error.class().name()
+    );
+    vm.new_exception_msg(error_type, msg.into())
 }
 
 fn conv_param_for_call(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<Argument> {
-    match conv_param(value, vm) {
+    match conv_param(value, index, vm) {
         Ok(argument) => Ok(argument),
-        Err(error) => {
-            let error_type = vm
-                .import("_ctypes", 0)?
-                .get_attr("ArgumentError", vm)?
-                .downcast::<PyType>()
-                .map_err(|_| vm.new_type_error("ArgumentError is not a type"))?;
-            Err(vm.new_exception_msg(
-                error_type,
-                format!(
-                    "argument {}: {}: {}",
-                    index + 1,
-                    error.class().name(),
-                    error.as_object().str(vm)?,
-                )
-                .into(),
-            ))
-        }
+        Err(error) => Err(wrap_arg_error(error, index, vm)),
     }
 }
 
-trait ArgumentType {
-    /// Convert an argument for this type into a foreign-call value plus an
-    /// optional owner keeping any referenced memory alive.
-    fn convert_object(
-        &self,
-        value: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<(CArgValue, Option<PyObjectRef>)>;
-}
-
-impl ArgumentType for PyTypeRef {
-    fn convert_object(
-        &self,
-        value: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<(CArgValue, Option<PyObjectRef>)> {
-        // Validate the argument type up front (mirrors the pre-conversion
-        // check): pointer-like ctypes types are always acceptable; a simple
-        // type must carry a known _type_ code; anything else is unsupported.
-        let type_code = if self.fast_issubclass(CArgObject::static_type())
-            || self.fast_issubclass(PyCPointer::static_type())
-            || self.fast_issubclass(PyCFuncPtr::static_type())
-            || self.fast_issubclass(PyCStructure::static_type())
-            || self.fast_issubclass(PyCUnion::static_type())
-        {
-            None
-        } else {
-            // Converters belong to initialized storage, not mutable _type_.
-            let typ = self
-                .type_code(vm)
-                .ok_or_else(|| vm.new_type_error("Unsupported argument type"))?;
-            if ffi_type_from_code(&typ).is_none() {
-                return Err(vm.new_type_error(format!("Unsupported argument type: {typ}")));
-            }
-            Some(typ)
-        };
-
-        // Call from_param first to convert the value
-        // converter = PyTuple_GET_ITEM(argtypes, i);
-        // v = PyObject_CallOneArg(converter, arg);
-        let from_param = self
-            .as_object()
-            .get_attr(vm.ctx.intern_str("from_param"), vm)?;
-        let converted = from_param.call((value,), vm)?;
-
-        // Then pass the converted value to ConvParam logic
-        // CArgObject (from from_param) -> use stored value and keepalive directly
-        if let Some(carg) = converted.downcast_ref::<CArgObject>() {
-            return Ok((carg.value.clone(), Some(converted.clone())));
-        }
-
-        // None -> NULL pointer
-        if vm.is_none(&converted) {
-            return Ok((CArgValue::pointer(0), None));
-        }
-
-        if self.fast_issubclass(PyCFuncPtr::static_type()) {
-            let argument = conv_param(&converted, vm)?;
-            return Ok((argument.value, argument.keep));
-        }
-
-        // For pointer types (POINTER(T)), we need to pass the pointer VALUE stored in buffer
-        if self.fast_issubclass(PyCPointer::static_type()) {
-            if let Some(pointer) = converted.downcast_ref::<PyCPointer>() {
-                return Ok((
-                    CArgValue::pointer(pointer.get_ptr_value()),
-                    Some(converted.clone()),
-                ));
-            }
-            return convert_to_pointer(&converted, vm);
-        }
-
-        // For structure/union types, pass the aggregate by value: snapshot the
-        // instance bytes and build its call layout from the argtype. A byref()
-        // result is a CArgObject and was already handled above (stays a pointer).
-        if self.fast_issubclass(PyCStructure::static_type())
-            || self.fast_issubclass(PyCUnion::static_type())
-        {
-            if let Some(cdata) = converted.downcast_ref::<PyCData>() {
-                let bytes = cdata.buffer.read().to_vec();
-                let layout = self
-                    .stg_info_opt()
-                    .map_or(CTypeLayout::Opaque { size: bytes.len() }, |stg| {
-                        super::base::type_layout(&stg)
-                    });
-                // Keep the converted instance alive through the call: the
-                // snapshot may embed pointers into buffers its keep-alive set
-                // owns, which must outlive the foreign call.
-                return Ok((CArgValue::aggregate(layout, bytes), Some(converted.clone())));
-            }
-            return convert_to_pointer(&converted, vm);
-        }
-
-        // For pointer types (c_void_p, c_char_p, c_wchar_p), handle as pointer
-        if matches!(type_code.as_deref(), Some("P" | "z" | "Z")) {
-            return convert_to_pointer(&converted, vm);
-        }
-
-        // PyCSimple (already a ctypes instance from from_param)
-        if let Ok(simple) = converted.downcast::<PyCSimple>() {
-            let code = type_code
-                .as_deref()
-                .and_then(|s| s.chars().next())
-                .ok_or_else(|| vm.new_type_error("Unsupported argument type"))?;
-            return Ok((simple.to_carg_value(code), Some(simple.into())));
-        }
-
-        Err(vm.new_type_error("Unsupported argument type"))
-    }
+fn convert_arg_for_call(
+    converter: &PyObject,
+    arg: PyObjectRef,
+    index: usize,
+    vm: &VirtualMachine,
+) -> PyResult<Argument> {
+    let converted = match converter.call((arg,), vm) {
+        Ok(converted) => converted,
+        Err(error) => return Err(wrap_arg_error(error, index, vm)),
+    };
+    let mut argument = conv_param_for_call(&converted, index, vm)?;
+    argument.keep = Some(match argument.keep {
+        Some(inner) => vm.ctx.new_tuple(vec![converted, inner]).into(),
+        None => converted,
+    });
+    Ok(argument)
 }
 
 // PyCFuncPtrType - Metaclass for function pointer types
@@ -375,6 +231,12 @@ impl Initializer for PyCFuncPtrType {
         stg_info.argtypes = new_type.attributes.get(vm.ctx.intern_str("_argtypes_"));
         stg_info.restype = new_type.attributes.get(vm.ctx.intern_str("_restype_"));
         stg_info.checker = restype_checker(stg_info.restype.as_deref(), vm)?;
+
+        if let Some(ref argtypes) = stg_info.argtypes {
+            let (snapshot, converters) = snapshot_argtypes_and_converters(argtypes, vm)?;
+            stg_info.argtypes_snapshot = Some(snapshot);
+            stg_info.converters = Some(converters);
+        }
 
         let _ = new_type.init_traced_type_data(stg_info);
         Ok(())
@@ -432,10 +294,12 @@ pub(super) struct PyCFuncPtr {
     pub(super) thunk: PyRwLock<Option<PyRef<PyCThunk>>>,
     /// Original Python callable (for callbacks)
     pub(super) callable: PyRwLock<Option<PyObjectRef>>,
-    /// Converters cache
+    /// Tuple of from_param callables, or None to use the class converters
     pub(super) converters: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level argtypes override
     pub(super) argtypes: PyRwLock<Option<PyObjectRef>>,
+    /// Tuple of the items `argtypes` had when it was assigned
+    pub(super) argtypes_snapshot: PyRwLock<Option<PyObjectRef>>,
     /// Instance-level restype override
     pub(super) restype: PyRwLock<Option<PyObjectRef>>,
     /// Serialize restype updates while allowing Python finalizers to re-enter.
@@ -465,6 +329,7 @@ unsafe impl Traverse for PyCFuncPtr {
         self.callable.traverse(tracer);
         self.converters.traverse(tracer);
         self.argtypes.traverse(tracer);
+        self.argtypes_snapshot.traverse(tracer);
         self.restype.traverse(tracer);
         self.checker.traverse(tracer);
         self.errcheck.traverse(tracer);
@@ -485,6 +350,9 @@ unsafe impl Traverse for PyCFuncPtr {
             out.extend(value.take());
         }
         if let Some(mut value) = self.argtypes.try_write() {
+            out.extend(value.take());
+        }
+        if let Some(mut value) = self.argtypes_snapshot.try_write() {
             out.extend(value.take());
         }
         if let Some(mut value) = self.restype.try_write() {
@@ -781,6 +649,7 @@ impl PyCFuncPtr {
             callable: PyRwLock::new(None),
             converters: PyRwLock::new(None),
             argtypes: PyRwLock::new(None),
+            argtypes_snapshot: PyRwLock::new(None),
             restype: PyRwLock::new(None),
             restype_operation: PyOperation::new(vm),
             checker: PyRwLock::new(None),
@@ -861,6 +730,7 @@ impl Constructor for PyCFuncPtr {
 
             // args[2] is paramflags (tuple or None)
             let paramflags = args.args.get(2).filter(|arg| !vm.is_none(arg)).cloned();
+            validate_paramflags(&cls, paramflags.as_deref(), None, vm)?;
 
             return Self {
                 _base: PyCData::from_bytes(vec![0u8; ptr_size], None),
@@ -868,6 +738,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -891,6 +762,7 @@ impl Constructor for PyCFuncPtr {
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -952,12 +824,16 @@ impl Constructor for PyCFuncPtr {
                 }
             };
 
+            let paramflags = args.args.get(1).filter(|arg| !vm.is_none(arg)).cloned();
+            validate_paramflags(&cls, paramflags.as_deref(), None, vm)?;
+
             return Self {
                 _base: PyCData::from_bytes(Self::make_ptr_buffer(ptr_val), None),
                 thunk: PyRwLock::new(None),
                 callable: PyRwLock::new(None),
                 converters: PyRwLock::new(None),
                 argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(None),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(None),
@@ -966,7 +842,7 @@ impl Constructor for PyCFuncPtr {
                 index: PyRwLock::new(None),
                 #[cfg(windows)]
                 iid: PyRwLock::new(None),
-                paramflags: PyRwLock::new(None),
+                paramflags: PyRwLock::new(paramflags),
             }
             .into_ref_with_type(vm, cls)
             .map(Into::into);
@@ -975,10 +851,11 @@ impl Constructor for PyCFuncPtr {
         // Check if first argument is a Python callable (callback creation)
         if first_arg.is_callable() {
             // Get argument types and result type from the class
-            let (class_argtypes, class_restype, class_checker) =
+            let (class_argtypes, class_argtypes_snapshot, class_restype, class_checker) =
                 cls.stg_info_opt().map_or_default(|info| {
                     (
                         info.argtypes.clone(),
+                        info.argtypes_snapshot.clone(),
                         info.restype.clone(),
                         info.checker.clone(),
                     )
@@ -1002,7 +879,9 @@ impl Constructor for PyCFuncPtr {
             // Create the thunk (C-callable wrapper for the Python function)
             let thunk = PyCThunk::new(
                 first_arg.clone(),
-                class_argtypes.as_deref(),
+                class_argtypes_snapshot
+                    .as_deref()
+                    .or(class_argtypes.as_deref()),
                 class_restype.as_deref(),
                 class_flags,
                 vm,
@@ -1022,7 +901,8 @@ impl Constructor for PyCFuncPtr {
                 thunk: PyRwLock::new(Some(thunk_ref)),
                 callable: PyRwLock::new(Some(first_arg.clone())),
                 converters: PyRwLock::new(None),
-                argtypes: PyRwLock::new(class_argtypes),
+                argtypes: PyRwLock::new(None),
+                argtypes_snapshot: PyRwLock::new(None),
                 restype: PyRwLock::new(class_restype),
                 restype_operation: PyOperation::new(vm),
                 checker: PyRwLock::new(class_checker),
@@ -1116,7 +996,8 @@ enum RetSpec {
 
 /// Call information extracted from PyCFuncPtr (argtypes, restype, etc.)
 struct CallInfo {
-    explicit_arg_types: Option<Vec<PyTypeRef>>,
+    argtypes: Option<PyObjectRef>,
+    converters: Option<PyObjectRef>,
     restype_obj: Option<PyObjectRef>,
     checker: Option<PyObjectRef>,
     #[cfg(windows)]
@@ -1124,21 +1005,44 @@ struct CallInfo {
     ret: RetSpec,
 }
 
-fn extract_arg_types(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<PyTypeRef>> {
-    let error = || vm.new_type_error("_argtypes_ must be a sequence of types");
-    let sequence = argtypes.try_sequence(vm).map_err(|_| error())?;
-    let length = sequence.length(vm).map_err(|_| error())?;
-    let mut types = Vec::new();
-    types
-        .try_reserve(length)
-        .map_err(|_| vm.no_memory_error())?;
-
-    for index in 0..length {
-        let item = sequence.get_item(index as isize, vm).map_err(|_| error())?;
-        types.push(item.downcast::<PyType>().map_err(|_| error())?);
+fn snapshot_argtypes_and_converters(
+    argtypes: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<(PyObjectRef, PyObjectRef)> {
+    let items: Vec<PyObjectRef> = argtypes
+        .try_to_value(vm)
+        .map_err(|_| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
+    if items.len() > CTYPES_MAX_ARGCOUNT {
+        return Err(new_argument_error(
+            format!(
+                "_argtypes_ has too many arguments ({}), maximum is {CTYPES_MAX_ARGCOUNT}",
+                items.len()
+            ),
+            vm,
+        ));
     }
 
-    Ok(types)
+    let mut converters = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match vm.get_attribute_opt(item, "from_param")? {
+            Some(from_param) => converters.push(from_param),
+            None => {
+                return Err(vm.new_type_error(format!(
+                    "item {} in _argtypes_ has no from_param method",
+                    index + 1
+                )));
+            }
+        }
+    }
+    Ok((
+        vm.ctx.new_tuple(items).into(),
+        vm.ctx.new_tuple(converters).into(),
+    ))
+}
+
+#[cfg(test)]
+fn converters_from_argtypes(argtypes: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+    snapshot_argtypes_and_converters(argtypes, vm).map(|(_, converters)| converters)
 }
 
 /// Determine how to retrieve the return value from restype, reproducing the
@@ -1211,40 +1115,37 @@ fn restype_checker(
     }
 }
 
-/// Extract call information (argtypes, restype) from PyCFuncPtr
-fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> PyResult<CallInfo> {
-    // Clone before calling Python sequence methods, which can change argtypes.
-    let argtypes = zelf.argtypes.read().clone();
-    // Get argtypes from the instance, then cached class metadata.
-    let explicit_arg_types: Option<Vec<PyTypeRef>> = if let Some(argtypes_obj) = argtypes.as_ref() {
-        if !vm.is_none(argtypes_obj) {
-            Some(extract_arg_types(argtypes_obj, vm)?)
-        } else {
-            None // argtypes is None -> use ConvParam
-        }
-    } else if let Some(class_argtypes) = zelf
-        .class()
-        .stg_info_opt()
-        .and_then(|info| info.argtypes.clone())
-        && !vm.is_none(&class_argtypes)
-    {
-        Some(extract_arg_types(&class_argtypes, vm)?)
-    } else {
-        None // No argtypes -> use ConvParam
+/// Extract call information (argtypes, converters, restype) from PyCFuncPtr
+fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> CallInfo {
+    let (instance_argtypes, instance_converters) = {
+        let argtypes_guard = zelf.argtypes_snapshot.read();
+        let converters_guard = zelf.converters.read();
+        (argtypes_guard.clone(), converters_guard.clone())
     };
+
+    let (class_converters, class_argtypes, class_restype, class_checker) = {
+        let class = zelf.class();
+        if let Some(info) = class.stg_info_opt() {
+            (
+                info.converters.clone(),
+                info.argtypes_snapshot.clone(),
+                info.restype.clone(),
+                info.checker.clone(),
+            )
+        } else {
+            (None, None, None, None)
+        }
+    };
+    let converters = instance_converters.or(class_converters);
+    let argtypes = instance_argtypes.or(class_argtypes);
 
     // Retain both references before argument conversion can re-enter.
     let (restype_obj, checker) = {
         let restype = zelf.restype.read();
         let checker = zelf.checker.read();
-        let class_info = zelf.class().stg_info_opt();
         (
-            restype
-                .clone()
-                .or_else(|| class_info.as_ref().and_then(|info| info.restype.clone())),
-            checker
-                .clone()
-                .or_else(|| class_info.as_ref().and_then(|info| info.checker.clone())),
+            restype.clone().or(class_restype),
+            checker.clone().or(class_checker),
         )
     };
 
@@ -1252,58 +1153,127 @@ fn extract_call_info(zelf: &Py<PyCFuncPtr>, vm: &VirtualMachine) -> PyResult<Cal
     let restype_is_none = restype_obj.as_deref().is_some_and(|t| vm.is_none(t));
     let ret = compute_ret_spec(restype_is_none, restype_obj.as_deref(), vm);
 
-    Ok(CallInfo {
-        explicit_arg_types,
+    CallInfo {
+        argtypes,
+        converters,
         restype_obj,
         checker,
         #[cfg(windows)]
         check_hresult: Py::<PyCFuncPtr>::_flags_(zelf, vm) & StgInfoFlags::FUNCFLAG_HRESULT.bits()
             != 0,
         ret,
-    })
+    }
 }
 
-/// Parsed paramflags: (direction, name, default) tuples
-/// direction: 1=IN, 2=OUT, 4=IN|OUT (or 1|2=3)
-type ParsedParamFlags = Vec<(u32, Option<String>, Option<PyObjectRef>)>;
+const PARAMFLAG_FIN: u32 = 0x1;
+const PARAMFLAG_FOUT: u32 = 0x2;
+const PARAMFLAG_FLCID: u32 = 0x4;
+const PARAMFLAG_FIN_FOUT: u32 = PARAMFLAG_FIN | PARAMFLAG_FOUT;
+const PARAMFLAG_FIN_FLCID: u32 = PARAMFLAG_FIN | PARAMFLAG_FLCID;
 
-/// Parse paramflags from PyCFuncPtr
-fn parse_paramflags(
-    zelf: &Py<PyCFuncPtr>,
-    vm: &VirtualMachine,
-) -> PyResult<Option<ParsedParamFlags>> {
-    let Some(pf) = zelf.paramflags.read().as_ref().cloned() else {
-        return Ok(None);
-    };
+/// One `(flag[, name[, default]])` item of paramflags.
+struct ParamFlag<'a> {
+    flag: i32,
+    name: Option<&'a PyObject>,
+    default: Option<&'a PyObject>,
+}
 
-    let pf_vec = pf.try_to_value::<Vec<PyObjectRef>>(vm)?;
-    let parsed = pf_vec
-        .into_iter()
-        .map(|item| {
-            let Some(tuple) = item.downcast_ref::<PyTuple>() else {
-                // Single value means just the direction
-                let direction = item
-                    .try_int(vm)
-                    .ok()
-                    .and_then(|i| i.as_bigint().to_u32())
-                    .unwrap_or(1);
-                return (direction, None, None);
-            };
-            let direction = tuple
-                .as_slice()
-                .first()
-                .and_then(|d| d.try_int(vm).ok())
-                .and_then(|i| i.as_bigint().to_u32())
-                .unwrap_or(1);
-            let name = tuple
-                .as_slice()
-                .get(1)
-                .and_then(|n| n.downcast_ref::<PyStr>().map(|s| s.to_string()));
-            let default = tuple.as_slice().get(2).cloned();
-            (direction, name, default)
+impl<'a> ParamFlag<'a> {
+    fn parse(item: &'a PyObject, vm: &VirtualMachine) -> PyResult<Self> {
+        let error = || {
+            vm.new_type_error("paramflags must be a sequence of (int [,string [,value]]) tuples")
+        };
+        let fields = item
+            .downcast_ref::<PyTuple>()
+            .map(|tuple| tuple.as_slice())
+            .ok_or_else(error)?;
+        let (flag, name, default) = match fields {
+            [flag] => (flag, None, None),
+            [flag, name] => (flag, Some(name), None),
+            [flag, name, default] => (flag, Some(name), Some(default)),
+            _ => return Err(error()),
+        };
+        if name
+            .is_some_and(|name| !vm.is_none(name) && !name.fast_isinstance(vm.ctx.types.str_type))
+        {
+            return Err(error());
+        }
+        // The flag is parsed as a C int.
+        let flag = flag
+            .try_index_opt(vm)
+            .and_then(Result::ok)
+            .and_then(|flag| flag.as_bigint().to_i32())
+            .ok_or_else(error)?;
+        Ok(Self {
+            flag,
+            name: name.map(|name| &**name),
+            default: default.map(|default| &**default),
         })
-        .collect();
-    Ok(Some(parsed))
+    }
+
+    fn kind(&self) -> u32 {
+        self.flag as u32 & (PARAMFLAG_FIN | PARAMFLAG_FOUT | PARAMFLAG_FLCID)
+    }
+}
+
+/// _check_outarg_type
+fn check_outarg_type(arg: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<()> {
+    let ty = arg.downcast_ref::<PyType>();
+    if ty.is_some_and(|ty| {
+        ty.fast_issubclass(PyCPointer::static_type())
+            || ty.fast_issubclass(PyCArray::static_type())
+            || ty
+                .stg_info_opt()
+                .is_some_and(|info| matches!(info.scalar_code, Some('P' | 'z' | 'Z')))
+    }) {
+        return Ok(());
+    }
+    let class = arg.class();
+    Err(vm.new_type_error(format!(
+        "'out' parameter {} must be a pointer type, not {}",
+        index + 1,
+        ty.unwrap_or(class).name()
+    )))
+}
+
+/// _validate_paramflags: `argtypes` falls back to the argtypes of the class.
+fn validate_paramflags(
+    cls: &Py<PyType>,
+    paramflags: Option<&PyObject>,
+    argtypes: Option<&PyObject>,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    let class_argtypes = cls
+        .stg_info_opt()
+        .ok_or_else(|| vm.new_type_error("abstract class"))?
+        .argtypes_snapshot
+        .clone();
+    let (Some(paramflags), Some(argtypes)) = (paramflags, argtypes.or(class_argtypes.as_deref()))
+    else {
+        return Ok(());
+    };
+    let paramflags = paramflags
+        .downcast_ref::<PyTuple>()
+        .ok_or_else(|| vm.new_type_error("paramflags must be a tuple or None"))?;
+    let argtypes = argtypes
+        .downcast_ref::<PyTuple>()
+        .ok_or_else(|| vm.new_type_error("_argtypes_ must be a sequence of types"))?;
+    if paramflags.len() != argtypes.len() {
+        return Err(vm.new_value_error("paramflags must have the same length as argtypes"));
+    }
+    for (index, (item, argtype)) in paramflags.iter().zip(argtypes.iter()).enumerate() {
+        let param = ParamFlag::parse(item, vm)?;
+        match param.kind() {
+            0 | PARAMFLAG_FIN | PARAMFLAG_FIN_FLCID | PARAMFLAG_FIN_FOUT => {}
+            PARAMFLAG_FOUT => check_outarg_type(argtype, index, vm)?,
+            _ => {
+                return Err(
+                    vm.new_type_error(format!("paramflag value {} not supported", param.flag))
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve COM method pointer from vtable (Windows only)
@@ -1371,188 +1341,170 @@ enum OutValue {
 
 type OutBuffers = Vec<OutValue>;
 
-/// Get buffer address from a ctypes object
-fn get_buffer_addr(obj: &PyObject) -> Option<usize> {
-    obj.downcast_ref::<PyCSimple>()
-        .map(|s| s.0.buffer.read().as_ptr() as usize)
-        .or_else(|| {
-            obj.downcast_ref::<super::structure::PyCStructure>()
-                .map(|s| s.0.buffer.read().as_ptr() as usize)
-        })
-        .or_else(|| {
-            obj.downcast_ref::<PyCPointer>()
-                .map(|s| s.0.buffer.read().as_ptr() as usize)
-        })
-}
-
-/// Create OUT buffer for a parameter type
-fn create_out_buffer(arg_type: &Py<PyType>, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-    // For POINTER(T) types, create T instance (the pointed-to type)
-    if arg_type.fast_issubclass(PyCPointer::static_type()) {
-        // Constructing the pointed-to type can re-enter pointer type setup.
-        let proto = arg_type.stg_info_opt().and_then(|info| info.proto.clone());
-        if let Some(proto) = proto {
-            return proto.as_object().call((), vm);
-        }
-    }
-    // Not a pointer type or no proto, create instance directly
-    arg_type.as_object().call((), vm)
-}
-
-/// Build callargs when no argtypes specified (use ConvParam)
-fn build_callargs_no_argtypes(
-    args: &FuncArgs,
-    vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let arguments: Vec<Argument> = args
-        .args
-        .iter()
-        .enumerate()
-        .map(|(index, arg)| conv_param_for_call(arg, index, vm))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((arguments, Vec::new()))
-}
-
-/// Build callargs for regular function with argtypes (no paramflags)
-fn build_callargs_simple(
-    args: &FuncArgs,
-    arg_types: &[PyTypeRef],
-    allow_variadic: bool,
-    vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    if args.args.len() < arg_types.len() || (!allow_variadic && args.args.len() != arg_types.len())
-    {
-        return Err(vm.new_type_error(format!(
-            "this function takes {}{} argument{} ({} given)",
-            if allow_variadic { "at least " } else { "" },
-            arg_types.len(),
-            if arg_types.len() == 1 { "" } else { "s" },
-            args.args.len(),
-        )));
-    }
-    let arguments: Vec<Argument> = args
-        .args
-        .iter()
-        .enumerate()
-        .map(|(n, arg)| {
-            if let Some(arg_type) = arg_types.get(n) {
-                let (value, keep) = arg_type.convert_object(arg.clone(), vm)?;
-                Ok(Argument { value, keep })
-            } else {
-                conv_param_for_call(arg, n, vm)
-            }
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((arguments, Vec::new()))
-}
-
-/// Build callargs with paramflags (handles IN/OUT parameters)
-fn build_callargs_with_paramflags(
-    args: &FuncArgs,
-    arg_types: &[PyTypeRef],
-    paramflags: &ParsedParamFlags,
-    skip_first_arg: bool, // true for COM methods
-    vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let mut arguments = Vec::new();
-    let mut out_buffers = Vec::new();
-
-    // For COM methods, first arg is self (pointer)
-    let mut caller_arg_idx = if skip_first_arg {
-        if !args.args.is_empty() {
-            let arg = conv_param(&args.args[0], vm)?;
-            arguments.push(arg);
-        }
-        1usize
-    } else {
-        0usize
+/// Create the object receiving the value of an 'out' parameter.
+fn create_out_buffer(argtype: &PyObject, vm: &VirtualMachine) -> PyResult {
+    let unexpected = || vm.new_runtime_error("NULL stginfo unexpected");
+    let ty = argtype.downcast_ref::<PyType>().ok_or_else(unexpected)?;
+    let (is_simple, proto) = {
+        let info = ty.stg_info_opt().ok_or_else(unexpected)?;
+        (info.paramfunc == ParamFunc::Simple, info.proto.clone())
     };
-
-    // Process parameters based on paramflags
-    for (param_idx, (direction, _name, default)) in paramflags.iter().enumerate() {
-        let arg_type = arg_types
-            .get(param_idx)
-            .ok_or_else(|| vm.new_type_error("paramflags/argtypes mismatch"))?;
-
-        let is_out = (*direction & 2) != 0; // OUT flag
-        let is_in = (*direction & 1) != 0 || *direction == 0; // IN flag or default
-
-        if is_out && !is_in {
-            // Pure OUT parameter: create buffer, don't consume caller arg
-            let buffer = create_out_buffer(arg_type, vm)?;
-            let addr = get_buffer_addr(&buffer)
-                .ok_or_else(|| vm.new_type_error("Cannot create OUT buffer for this type"))?;
-            arguments.push(Argument {
-                keep: None,
-                value: CArgValue::pointer(addr),
-            });
-            out_buffers.push(OutValue::Out(buffer));
-        } else {
-            // IN or IN|OUT: get from caller args or default
-            let arg = if caller_arg_idx < args.args.len() {
-                caller_arg_idx += 1;
-                args.args[caller_arg_idx - 1].clone()
-            } else if let Some(def) = default {
-                def.clone()
-            } else {
-                return Err(vm.new_type_error(format!("required argument {param_idx} missing")));
-            };
-
-            if is_out {
-                // IN|OUT: track for return
-                out_buffers.push(OutValue::InOut(arg.clone()));
-            }
-            let (value, keep) = arg_type.convert_object(arg, vm)?;
-            arguments.push(Argument { value, keep });
-        }
-    }
-
-    if !arg_types.is_empty() && args.kwargs.is_empty() && caller_arg_idx < args.args.len() {
+    if is_simple {
         return Err(vm.new_type_error(format!(
-            "call takes exactly {} arguments ({} given)",
-            caller_arg_idx,
-            args.args.len(),
+            "{} 'out' parameter must be passed as default value",
+            ty.name()
         )));
     }
-
-    Ok((arguments, out_buffers))
+    if ty.fast_issubclass(PyCArray::static_type()) {
+        return argtype.call((), vm);
+    }
+    // Create an instance of the pointed-to type
+    proto.ok_or_else(unexpected)?.as_object().call((), vm)
 }
 
-/// Build call arguments (main dispatcher)
+/// _get_arg
+fn get_arg(
+    index: &mut usize,
+    param: &ParamFlag<'_>,
+    args: &FuncArgs,
+    vm: &VirtualMachine,
+) -> PyResult {
+    if let Some(arg) = args.args.get(*index) {
+        *index += 1;
+        return Ok(arg.clone());
+    }
+    if let Some(arg) = param
+        .name
+        .and_then(|name| name.downcast_ref::<PyStr>())
+        .and_then(|name| name.to_str())
+        .and_then(|name| args.kwargs.get(name))
+    {
+        *index += 1;
+        return Ok(arg.clone());
+    }
+    if let Some(default) = param.default {
+        return Ok(default.to_owned());
+    }
+    Err(vm.new_type_error(match param.name {
+        Some(name) => format!("required argument '{}' missing", name.str(vm)?),
+        None => "not enough arguments".to_owned(),
+    }))
+}
+
+/// _build_callargs: apply paramflags to the arguments of the caller.
+///
+/// Returns the tuple of arguments to convert, without the `this` pointer of a
+/// COM method, and the arguments to return to the caller.
 fn build_callargs(
     args: &FuncArgs,
-    call_info: &CallInfo,
-    paramflags: Option<&ParsedParamFlags>,
+    argtypes: Option<&PyObject>,
+    paramflags: Option<&PyObject>,
     is_com_method: bool,
+    vm: &VirtualMachine,
+) -> PyResult<(PyRef<PyTuple>, OutBuffers)> {
+    let mut inargs_index = usize::from(is_com_method);
+    let (Some(argtypes), Some(paramflags)) = (
+        argtypes
+            .and_then(|argtypes| argtypes.downcast_ref::<PyTuple>())
+            .filter(|argtypes| !argtypes.is_empty()),
+        paramflags.and_then(|flags| flags.downcast_ref::<PyTuple>()),
+    ) else {
+        let inargs = args.args.get(inargs_index..).unwrap_or_default();
+        return Ok((vm.ctx.new_tuple(inargs.to_vec()), Vec::new()));
+    };
+    let mut callargs = Vec::with_capacity(argtypes.len());
+    let mut out_buffers = Vec::new();
+    for (item, argtype) in paramflags.iter().zip(argtypes.iter()) {
+        let param = ParamFlag::parse(item, vm)?;
+        let arg = match param.kind() {
+            // ['in', 'lcid'] parameter. Always taken from the default value,
+            // if given, else the integer 0.
+            PARAMFLAG_FIN_FLCID => param
+                .default
+                .map_or_else(|| vm.ctx.new_int(0).into(), ToOwned::to_owned),
+            0 | PARAMFLAG_FIN => get_arg(&mut inargs_index, &param, args, vm)?,
+            PARAMFLAG_FIN_FOUT => {
+                let arg = get_arg(&mut inargs_index, &param, args, vm)?;
+                out_buffers.push(OutValue::InOut(arg.clone()));
+                arg
+            }
+            PARAMFLAG_FOUT => {
+                let arg = match param.default {
+                    Some(default) => default.to_owned(),
+                    None => create_out_buffer(argtype, vm)?,
+                };
+                out_buffers.push(OutValue::Out(arg.clone()));
+                arg
+            }
+            _ => {
+                return Err(
+                    vm.new_value_error(format!("paramflag {} not yet implemented", param.flag))
+                );
+            }
+        };
+        callargs.push(arg);
+    }
+
+    // `inargs_index` counts the consumed arguments. It must match the number of
+    // arguments supplied by the caller.
+    let actual_args = args.args.len() + args.kwargs.len();
+    if actual_args != inargs_index {
+        return Err(vm.new_type_error(format!(
+            "call takes exactly {inargs_index} arguments ({actual_args} given)"
+        )));
+    }
+    Ok((vm.ctx.new_tuple(callargs), out_buffers))
+}
+
+/// Check the number of arguments against argtypes. A cdecl function accepts
+/// more arguments than declared.
+fn check_argument_count(
+    required: usize,
+    actual: usize,
     allow_variadic: bool,
     vm: &VirtualMachine,
-) -> PyResult<(Vec<Argument>, OutBuffers)> {
-    let Some(ref arg_types) = call_info.explicit_arg_types else {
-        // No argtypes: use ConvParam
-        return build_callargs_no_argtypes(args, vm);
-    };
-
-    if let Some(pflags) = paramflags {
-        // Has paramflags: handle IN/OUT
-        build_callargs_with_paramflags(args, arg_types, pflags, is_com_method, vm)
-    } else if is_com_method {
-        // COM method without paramflags
-        let mut arguments = Vec::new();
-        if !args.args.is_empty() {
-            arguments.push(conv_param(&args.args[0], vm)?);
-        }
-        for (n, arg) in args.args.iter().skip(1).enumerate() {
-            let arg_type = arg_types
-                .get(n)
-                .ok_or_else(|| vm.new_type_error("argument amount mismatch"))?;
-            let (value, keep) = arg_type.convert_object(arg.clone(), vm)?;
-            arguments.push(Argument { value, keep });
-        }
-        Ok((arguments, Vec::new()))
-    } else {
-        // Regular function
-        build_callargs_simple(args, arg_types, allow_variadic, vm)
+) -> PyResult<()> {
+    if required == actual || (allow_variadic && required < actual) {
+        return Ok(());
     }
+    Err(vm.new_type_error(format!(
+        "this function takes {}{required} argument{} ({actual} given)",
+        if allow_variadic { "at least " } else { "" },
+        if required == 1 { "" } else { "s" },
+    )))
+}
+
+/// Convert the arguments, prepending the `this` pointer of a COM method.
+fn convert_callargs(
+    callargs: &Py<PyTuple>,
+    converters: Option<&[PyObjectRef]>,
+    this: Option<Argument>,
+    vm: &VirtualMachine,
+) -> PyResult<Vec<Argument>> {
+    let argcount = callargs.len() + usize::from(this.is_some());
+    if argcount > CTYPES_MAX_ARGCOUNT {
+        return Err(new_argument_error(
+            format!("too many arguments ({argcount}), maximum is {CTYPES_MAX_ARGCOUNT}"),
+            vm,
+        ));
+    }
+    let mut arguments = Vec::with_capacity(argcount);
+    arguments.extend(this);
+    for (index, arg) in callargs.iter().enumerate() {
+        arguments.push(
+            match converters.and_then(|converters| converters.get(index)) {
+                Some(converter) => convert_arg_for_call(converter, arg.clone(), index, vm)?,
+                None => conv_param_for_call(arg, index, vm)?,
+            },
+        );
+    }
+    Ok(arguments)
+}
+
+fn converters_as_slice(converters: &PyObject) -> Option<&[PyObjectRef]> {
+    converters
+        .downcast_ref::<PyTuple>()
+        .map(|tuple| tuple.as_slice())
 }
 
 /// Execute the foreign call through the unified `call` entry point.
@@ -1807,7 +1759,7 @@ fn build_result(
     call_info: &CallInfo,
     out_buffers: OutBuffers,
     zelf: &Py<PyCFuncPtr>,
-    args: &FuncArgs,
+    callargs: &Py<PyTuple>,
     #[cfg(windows)] com_ptr: Option<usize>,
     vm: &VirtualMachine,
 ) -> PyResult {
@@ -1848,12 +1800,11 @@ fn build_result(
     // Clone before calling Python so the callback can change errcheck.
     let errcheck = zelf.errcheck.read().clone();
     if let Some(errcheck) = errcheck.as_ref() {
-        let args_tuple = PyTuple::new_ref(args.args.clone(), &vm.ctx);
         let func_obj = zelf.as_object().to_owned();
         let result_obj = result.clone().unwrap_or_else(|| vm.ctx.none());
-        let checked = errcheck.call((result_obj, func_obj, args_tuple.clone()), vm)?;
-        // Returning the original args tuple requests normal result processing.
-        if !checked.is(&args_tuple) {
+        let checked = errcheck.call((result_obj, func_obj, callargs.to_owned()), vm)?;
+        // Returning the original callargs tuple requests normal result processing.
+        if !checked.is(callargs) {
             return Ok(checked);
         }
     }
@@ -1893,22 +1844,36 @@ impl Callable for PyCFuncPtr {
         let (func_ptr, is_com_method) = (None::<FfiCodePtr>, false);
 
         // 3. Extract call info (argtypes, restype)
-        let call_info = extract_call_info(zelf, vm)?;
+        let call_info = extract_call_info(zelf, vm);
 
-        // 4. Parse paramflags
-        let paramflags = parse_paramflags(zelf, vm)?;
-
-        // 5. Build call arguments
-        let flags = Py::<Self>::_flags_(zelf, vm);
-        let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
-        let (arguments, out_buffers) = build_callargs(
+        // 4. Apply paramflags
+        let paramflags = zelf.paramflags.read().clone();
+        let (callargs, out_buffers) = build_callargs(
             &args,
-            &call_info,
-            paramflags.as_ref(),
+            call_info.argtypes.as_deref(),
+            paramflags.as_deref(),
             is_com_method,
-            allow_variadic,
             vm,
         )?;
+
+        // 5. Convert the arguments
+        let flags = Py::<Self>::_flags_(zelf, vm);
+        let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
+        let converters = call_info
+            .converters
+            .as_deref()
+            .and_then(converters_as_slice);
+        if let Some(converters) = converters {
+            check_argument_count(converters.len(), callargs.len(), allow_variadic, vm)?;
+        }
+        #[cfg(windows)]
+        let this = com_ptr.map(|address| Argument {
+            value: CArgValue::pointer(address),
+            keep: args.args.first().cloned(),
+        });
+        #[cfg(not(windows))]
+        let this = None;
+        let arguments = convert_callargs(&callargs, converters, this, vm)?;
 
         // 6. Function address (usize); the unified `call` rejects a NULL address.
         let addr = match func_ptr {
@@ -1918,10 +1883,8 @@ impl Callable for PyCFuncPtr {
 
         // 7. Errno / last-error swap options from flags
         let options = CallOptions {
-            fixed_arg_count: call_info
-                .explicit_arg_types
-                .as_ref()
-                .map(Vec::len)
+            fixed_arg_count: converters
+                .map(<[PyObjectRef]>::len)
                 .filter(|&fixed| allow_variadic && fixed != 0 && arguments.len() > fixed),
             use_errno: flags & super::base::StgInfoFlags::FUNCFLAG_USE_ERRNO.bits() != 0,
             use_last_error: flags & super::base::StgInfoFlags::FUNCFLAG_USE_LASTERROR.bits() != 0,
@@ -1965,7 +1928,7 @@ impl Callable for PyCFuncPtr {
             &call_info,
             out_buffers,
             zelf,
-            &args,
+            &callargs,
             #[cfg(windows)]
             com_ptr,
             vm,
@@ -2074,15 +2037,32 @@ impl Py<PyCFuncPtr> {
     }
 
     #[pygetset(setter)]
-    fn set_argtypes(&self, value: PyObjectRef, vm: &VirtualMachine) {
-        let value = if vm.is_none(&value) {
-            None
-        } else {
-            // Store the argtypes object directly as it is
-            Some(value)
+    fn set_argtypes(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let (new_argtypes, new_snapshot, new_converters) = match value {
+            PySetterValue::Delete => (None, None, None),
+            PySetterValue::Assign(value) if vm.is_none(&value) => (None, None, None),
+            PySetterValue::Assign(value) => {
+                let (snapshot, converters) = snapshot_argtypes_and_converters(&value, vm)?;
+                // Verify paramflags again due to constraints with argtypes
+                let paramflags = self.paramflags.read().clone();
+                validate_paramflags(self.class(), paramflags.as_deref(), Some(&snapshot), vm)?;
+                (Some(value), Some(snapshot), Some(converters))
+            }
         };
-        let _old = core::mem::replace(&mut *self.argtypes.write(), value);
+        let (old_args, old_snapshot, old_conv) = {
+            let mut arg_guard = self.argtypes.write();
+            let mut snapshot_guard = self.argtypes_snapshot.write();
+            let mut conv_guard = self.converters.write();
+            let old_args = core::mem::replace(&mut *arg_guard, new_argtypes);
+            let old_conv = core::mem::replace(&mut *conv_guard, new_converters);
+            let old_snapshot = core::mem::replace(&mut *snapshot_guard, new_snapshot);
+            (old_args, old_snapshot, old_conv)
+        };
         // Finalizers on the previous value can re-enter this setter.
+        drop(old_args);
+        drop(old_snapshot);
+        drop(old_conv);
+        Ok(())
     }
 
     // errcheck getter/setter
@@ -2142,87 +2122,107 @@ impl AsNumber for PyCFuncPtr {
 struct ThunkUserData {
     /// The Python callable to invoke
     callable: PyObjectRef,
-    /// Argument types for conversion
-    arg_types: Vec<PyTypeRef>,
+    /// Argument types for conversion (the original argtypes items)
+    arg_types: Vec<PyObjectRef>,
     /// Result type for conversion (None means void)
     res_type: Option<PyTypeRef>,
     /// Function flags (FUNCFLAG_USE_ERRNO, etc.)
     flags: u32,
 }
 
-/// Check if ty is a subclass of a simple type (like MyInt(c_int)).
-fn is_simple_subclass(ty: &Py<PyType>, vm: &VirtualMachine) -> bool {
-    let Ok(base) = ty.as_object().get_attr(vm.ctx.intern_str("__base__"), vm) else {
-        return false;
-    };
-    base.get_attr(vm.ctx.intern_str("_type_"), vm).is_ok()
+/// _ctypes_get_ffi_type
+fn ctypes_get_ffi_type(obj: &PyObject) -> FfiType {
+    obj.downcast_ref::<PyType>()
+        .and_then(|ty| ty.stg_info_opt())
+        .and_then(|info| match super::base::type_layout(&info) {
+            CTypeLayout::Array { .. } => Some(ffi_pointer_type()),
+            layout => layout.to_ffi_type().ok(),
+        })
+        .unwrap_or_else(ffi_i32_type)
 }
 
-/// Convert a C value to a Python object based on the type code.
+fn cannot_build_parameter(cnv: &PyObject, vm: &VirtualMachine) -> PyResult {
+    let repr = cnv.repr(vm)?;
+    Err(vm.new_type_error(format!("cannot build parameter of type {repr}")))
+}
+
+/// Convert a C value to a Python object for a callback argument.
 fn ffi_to_python(
-    ty: &Py<PyType>,
+    cnv: &PyObject,
     args: *const *const c_void,
     index: usize,
     vm: &VirtualMachine,
 ) -> PyResult {
-    if ty.fast_issubclass(PyCPointer::static_type()) {
-        // POINTER(T) uses a pointer argument in the CIF, even though its
-        // `_type_` is a type object rather than a simple type code.
-        let rustpython_host_env::ctypes::DecodedValue::Pointer(address) =
-            (unsafe { rustpython_host_env::ctypes::callback_arg_value_at(Some("P"), args, index) })
-        else {
-            return Err(vm.new_type_error("invalid pointer callback argument"));
-        };
-        let instance = ty.as_object().call((), vm)?;
-        let pointer = instance
-            .downcast_ref::<PyCPointer>()
-            .ok_or_else(|| vm.new_type_error("pointer constructor returned a non-pointer"))?;
-        pointer.set_ptr_value(address);
-        return Ok(instance);
-    }
-
-    let type_code = ty.type_code(vm);
-    #[cfg(windows)]
-    if type_code.as_deref() == Some("X") && is_simple_subclass(ty, vm) {
-        // CPython constructs non-direct simple subclasses without arguments,
-        // then copies the slot. Decoding and reconstructing a BSTR would allocate
-        // a different COM string and lose the caller's pointer identity.
-        let rustpython_host_env::ctypes::DecodedValue::Pointer(address) =
-            (unsafe { rustpython_host_env::ctypes::callback_arg_value_at(Some("P"), args, index) })
-        else {
-            return Err(vm.new_type_error("invalid BSTR callback argument"));
-        };
-        let instance = ty.as_object().call((), vm)?;
-        let cdata = instance
-            .downcast_ref::<PyCData>()
-            .ok_or_else(|| vm.new_type_error("BSTR constructor returned a non-ctypes object"))?;
-        cdata.write_bytes_at_offset(0, &address.to_ne_bytes());
-        return Ok(instance);
-    }
-    let raw_value: PyObjectRef = match unsafe {
-        rustpython_host_env::ctypes::callback_arg_value_at(type_code.as_deref(), args, index)
-    } {
-        rustpython_host_env::ctypes::DecodedValue::Bytes(value) => vm.ctx.new_bytes(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Signed(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Unsigned(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Float(value) => vm.ctx.new_float(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Bool(value) => vm.ctx.new_bool(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::Pointer(value) => vm.ctx.new_int(value).into(),
-        rustpython_host_env::ctypes::DecodedValue::String(value) => vm.ctx.new_str(value).into(),
-        #[cfg(windows)]
-        rustpython_host_env::ctypes::DecodedValue::WideString(value) => {
-            vm.ctx.new_str(value).into()
-        }
-        rustpython_host_env::ctypes::DecodedValue::None => vm.ctx.none(),
+    let Some(ty) = cnv.downcast_ref::<PyType>() else {
+        return cannot_build_parameter(cnv, vm);
     };
+    let Some(info) = ty.stg_info_opt() else {
+        return cannot_build_parameter(cnv, vm);
+    };
+    let paramfunc = info.paramfunc;
+    let scalar_code = info.scalar_code;
+    let size = if scalar_code == Some('g') {
+        // `ffi_type_from_code` passes a long double as a double, so the slot is
+        // no larger than that.
+        core::mem::size_of::<f64>()
+    } else {
+        info.size
+    };
+    drop(info);
 
-    if !is_simple_subclass(ty, vm) {
-        return Ok(raw_value);
+    // SAFETY: libffi passes one valid argument slot per declared argument type.
+    let slot = unsafe { *args.add(index) };
+
+    if paramfunc == ParamFunc::Simple && scalar_code.is_some() && super::simple::returns_scalar(ty)
+    {
+        if scalar_code == Some('O') {
+            // SAFETY: a py_object slot holds a borrowed object pointer or NULL.
+            let object = unsafe { slot.cast::<*const PyObject>().read_unaligned().as_ref() };
+            return object
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| vm.new_value_error("PyObject is NULL"));
+        }
+        // SAFETY: the slot of a simple argument holds at least `size` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(slot.cast::<u8>(), size) };
+        return Ok(super::base::bytes_to_pyobject(ty, bytes, vm));
     }
-    Ok(ty
-        .as_object()
-        .call((raw_value.clone(),), vm)
-        .unwrap_or(raw_value))
+
+    let instance = ty.as_object().call((), vm)?;
+    let Some(cdata) = instance.downcast_ref::<PyCData>() else {
+        return Err(vm.new_type_error(format!(
+            "{} returned unexpected result of type {}",
+            cnv.repr(vm)?,
+            instance.class().name()
+        )));
+    };
+    if size != 0 {
+        let src = if paramfunc == ParamFunc::Array {
+            // An array argument decays to a pointer to its first element.
+            unsafe { *slot.cast::<*const c_void>() }
+        } else {
+            slot
+        };
+        if !src.is_null() {
+            let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), size) };
+            cdata.write_bytes_at_offset(0, bytes);
+        }
+    }
+    Ok(instance)
+}
+
+/// Clear the result slot when the callable could not be called
+fn zero_callback_result(ty: &Py<PyType>, result: *mut c_void, vm: &VirtualMachine) {
+    let Some(type_code) = ty.type_code(vm) else {
+        return;
+    };
+    let size = ty.stg_info_opt().map_or(0, |info| info.size);
+    if size == 0 {
+        return;
+    }
+    let zeros = vec![0u8; size];
+    unsafe {
+        rustpython_host_env::ctypes::write_callback_result_bytes(Some(&type_code), result, &zeros);
+    }
 }
 
 /// Convert a Python object to a C value and store it at the result pointer
@@ -2295,26 +2295,42 @@ unsafe extern "C" fn thunk_callback(
     with_current_vm(|vm| {
         vm.attach_for_callback(|| {
             let use_errno = userdata.flags & StgInfoFlags::FUNCFLAG_USE_ERRNO.bits() != 0;
+            let callable_repr = || {
+                userdata
+                    .callable
+                    .repr(vm)
+                    .map_or_else(|_| "<unknown>".to_string(), |s| s.to_string())
+            };
+
+            let mut py_args = Vec::with_capacity(userdata.arg_types.len());
+            for (i, ty) in userdata.arg_types.iter().enumerate() {
+                match ffi_to_python(ty, args, i, vm) {
+                    Ok(arg) => py_args.push(arg),
+                    Err(exc) => {
+                        let msg = format!(
+                            "Exception ignored while creating argument {i} for ctypes callback function {}",
+                            callable_repr()
+                        );
+                        vm.run_unraisable(exc, Some(msg), vm.ctx.none());
+                        if let Some(ref res_type) = userdata.res_type {
+                            zero_callback_result(res_type, result as *mut c_void, vm);
+                        }
+                        return;
+                    }
+                }
+            }
+
             let py_result =
                 rustpython_host_env::ctypes::with_callback_errno_preserved(use_errno, || {
-                    let py_args: Vec<PyObjectRef> = userdata
-                        .arg_types
-                        .iter()
-                        .enumerate()
-                        .map(|(i, ty)| ffi_to_python(ty, args, i, vm))
-                        .collect::<PyResult<Vec<_>>>()?;
-
                     userdata.callable.call(py_args, vm)
                 });
 
             // Call unraisable hook if exception occurred
             if let Err(exc) = &py_result {
-                let repr = userdata
-                    .callable
-                    .repr(vm)
-                    .map_or_else(|_| "<unknown>".to_string(), |s| s.to_string());
-                let msg =
-                    format!("Exception ignored while calling ctypes callback function {repr}");
+                let msg = format!(
+                    "Exception ignored while calling ctypes callback function {}",
+                    callable_repr()
+                );
                 vm.run_unraisable(exc.clone(), Some(msg), vm.ctx.none());
             }
 
@@ -2378,8 +2394,10 @@ impl PyCThunk {
         flags: u32,
         vm: &VirtualMachine,
     ) -> PyResult<Self> {
-        let arg_type_vec: Vec<PyTypeRef> = match arg_types {
-            Some(args) if !vm.is_none(args) => extract_arg_types(args, vm)?,
+        let arg_type_vec: Vec<PyObjectRef> = match arg_types {
+            Some(args) if !vm.is_none(args) => args
+                .try_to_value(vm)
+                .map_err(|_| vm.new_type_error("_argtypes_ must be a sequence of types"))?,
             _ => Vec::new(),
         };
 
@@ -2394,15 +2412,7 @@ impl PyCThunk {
 
         let ffi_arg_types: Vec<FfiType> = arg_type_vec
             .iter()
-            .map(|ty| {
-                if ty.fast_issubclass(PyCPointer::static_type()) {
-                    ffi_pointer_type()
-                } else {
-                    ty.type_code(vm)
-                        .and_then(|code| ffi_type_from_code(&code))
-                        .unwrap_or_else(ffi_pointer_type)
-                }
-            })
+            .map(|ty| ctypes_get_ffi_type(ty))
             .collect();
 
         let ffi_res_type = res_type_ref
@@ -2421,7 +2431,8 @@ impl PyCThunk {
                 flags,
             }),
             thunk_callback,
-        );
+        )
+        .map_err(|status| vm.new_runtime_error(format!("ffi_prep_cif failed with {status}")))?;
         let code_ptr = thunk_data.code_ptr();
 
         Ok(Self {
@@ -2547,9 +2558,9 @@ flags_two = ((2, "first"), (2, "second"))
                 "<ctypes native output fixture>",
             )
             .unwrap();
-            // The ordinary DLL constructor currently discards paramflags.
-            // Inject only that metadata, as the COM constructor does, then
-            // exercise the real Python -> libffi -> Python call path.
+            // The address constructor does not accept paramflags. Inject only
+            // that metadata, as the DLL constructor does, then exercise the
+            // real Python -> libffi -> Python call path.
             for (function, flags) in [
                 ("out_one", "flags_one"),
                 ("inout_one", "flags_inout"),
@@ -2629,6 +2640,380 @@ assert events == ["drop raw result", ("convert", 11)]
                 let borrowed = buffer.borrow_buf_unlocked(vm).unwrap();
                 assert_eq!(borrowed.as_ptr(), bytes.as_bytes().as_ptr());
             }
+        });
+    }
+
+    #[test]
+    fn custom_converter_argtypes_and_from_param() {
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            vm.import("_ctypes", 0).unwrap();
+            let scope = vm.new_scope_with_builtins();
+            let code = r#"
+import _ctypes
+
+class ValidConverter:
+    @classmethod
+    def from_param(cls, val):
+        return int(val)
+
+class InvalidConverter:
+    pass
+
+class c_int(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class Point(_ctypes.Structure):
+    _fields_ = [("x", c_int), ("y", c_int)]
+
+class PointConverter:
+    @classmethod
+    def from_param(cls, val):
+        return Point(val[0], val[1])
+
+class RaisingConverter:
+    def __getattr__(self, name):
+        raise ValueError("lookup failed")
+
+valid = ValidConverter
+invalid = InvalidConverter
+point_conv = PointConverter
+raising = RaisingConverter()
+"#;
+            vm.run_string(scope.clone(), code, "test.py").unwrap();
+            let valid = scope.globals.get_item("valid", vm).unwrap();
+            let invalid = scope.globals.get_item("invalid", vm).unwrap();
+            let point_conv = scope.globals.get_item("point_conv", vm).unwrap();
+            let raising = scope.globals.get_item("raising", vm).unwrap();
+
+            let tuple_valid = vm.ctx.new_tuple(vec![valid]);
+            let res = converters_from_argtypes(tuple_valid.as_object(), vm);
+            assert!(res.is_ok());
+            let converters = res.unwrap();
+            let converters = converters.downcast_ref::<PyTuple>().unwrap().as_slice();
+
+            let tuple_invalid = vm.ctx.new_tuple(vec![invalid]);
+            let err = converters_from_argtypes(tuple_invalid.as_object(), vm).unwrap_err();
+            assert!(
+                err.as_object()
+                    .str(vm)
+                    .unwrap()
+                    .to_string()
+                    .contains("has no from_param method")
+            );
+
+            // Non-AttributeError exceptions are propagated directly
+            let tuple_raising = vm.ctx.new_tuple(vec![raising]);
+            let err_raising = converters_from_argtypes(tuple_raising.as_object(), vm).unwrap_err();
+            assert!(err_raising.fast_isinstance(vm.ctx.exceptions.value_error));
+
+            let converted = converters[0]
+                .call((PyObjectRef::from(vm.ctx.new_int(42)),), vm)
+                .unwrap();
+            let argument = conv_param(&converted, 0, vm).unwrap();
+            match argument.value {
+                CArgValue::Int(i) => assert_eq!(i, 42),
+                other => panic!("expected CArgValue::Int, got {other:?}"),
+            }
+
+            // Custom converter returning Structure produces aggregate by value
+            let point_convs =
+                converters_from_argtypes(vm.ctx.new_tuple(vec![point_conv]).as_object(), vm)
+                    .unwrap();
+            let point_convs = point_convs.downcast_ref::<PyTuple>().unwrap().as_slice();
+            let pair = vm.ctx.new_tuple(vec![
+                PyObjectRef::from(vm.ctx.new_int(10)),
+                PyObjectRef::from(vm.ctx.new_int(20)),
+            ]);
+            let converted_point = point_convs[0].call((PyObjectRef::from(pair),), vm).unwrap();
+            let argument_point = conv_param(&converted_point, 0, vm).unwrap();
+            match argument_point.value {
+                CArgValue::Aggregate { bytes, .. } => {
+                    assert_eq!(bytes.len(), 8);
+                }
+                other => panic!("expected CArgValue::Aggregate, got {other:?}"),
+            }
+        });
+    }
+
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+    #[test]
+    fn aggregates_match_the_native_abi() {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Extended {
+            a: i32,
+            b: i64,
+            c: i64,
+        }
+        // `c` follows the padding of the base, which has `a` and `b`.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Inherited {
+            a: i32,
+            b: i8,
+            padding: [i8; 3],
+            c: i8,
+            end: [i8; 3],
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union InheritedUnion {
+            s: Inherited,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union Double {
+            d: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Nested {
+            a: i8,
+            u: Double,
+            b: i8,
+        }
+        // struct { int a : 4; int b : 4; int c, d, e; }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct BitField {
+            ab: i32,
+            c: i32,
+            d: i32,
+            e: i32,
+        }
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        struct Packed {
+            a: i8,
+            b: i32,
+            c: i16,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ZeroLength {
+            n: i32,
+            data: [u8; 0],
+        }
+
+        extern "C" fn take_extended(s: Extended, x: i32) -> f64 {
+            (s.a as i64 * 10000 + s.b * 1000 + s.c * 100 + i64::from(x)) as f64
+        }
+        extern "C" fn take_inherited(s: Inherited, x: i32) -> f64 {
+            f64::from(s.a * 10000 + i32::from(s.b) * 1000 + i32::from(s.c) * 100 + x)
+        }
+        extern "C" fn take_inherited_union(u: InheritedUnion, x: i32) -> f64 {
+            take_inherited(unsafe { u.s }, x)
+        }
+        extern "C" fn take_double(u: Double, x: i32) -> f64 {
+            let d = unsafe { u.d };
+            d * 100.0 + f64::from(x)
+        }
+        extern "C" fn take_nested(s: Nested, x: i32) -> f64 {
+            f64::from(s.a) * 10000.0
+                + unsafe { s.u.d } * 1000.0
+                + f64::from(s.b) * 100.0
+                + f64::from(x)
+        }
+        extern "C" fn take_bit_field(s: BitField, x: i32) -> f64 {
+            f64::from(s.ab * 1000000 + s.c * 10000 + s.d * 1000 + s.e * 100 + x)
+        }
+        extern "C" fn take_packed(s: Packed, x: i32) -> f64 {
+            let (a, b, c) = (s.a, s.b, s.c);
+            f64::from(i32::from(a) * 10000 + b * 1000 + i32::from(c) * 100 + x)
+        }
+        extern "C" fn take_zero_length(s: ZeroLength, x: i32) -> f64 {
+            f64::from(s.n * 100 + x)
+        }
+
+        type Callback<T> = extern "C" fn(T, i32) -> f64;
+        extern "C" fn call_double(f: Callback<Double>) -> f64 {
+            f(Double { d: 3.0 }, 42)
+        }
+        extern "C" fn call_nested(f: Callback<Nested>) -> f64 {
+            f(
+                Nested {
+                    a: 1,
+                    u: Double { d: 2.5 },
+                    b: 3,
+                },
+                42,
+            )
+        }
+        extern "C" fn call_bit_field(f: Callback<BitField>) -> f64 {
+            f(
+                BitField {
+                    ab: 1 | 2 << 4,
+                    c: 3,
+                    d: 4,
+                    e: 5,
+                },
+                42,
+            )
+        }
+        extern "C" fn call_packed(f: Callback<Packed>) -> f64 {
+            f(Packed { a: 1, b: 2, c: 3 }, 42)
+        }
+        extern "C" fn call_zero_length(f: Callback<ZeroLength>) -> f64 {
+            f(ZeroLength { n: 7, data: [] }, 42)
+        }
+
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            let scope = vm.new_scope_with_builtins();
+            for (name, address) in [
+                ("take_extended", take_extended as *const ()),
+                ("take_inherited", take_inherited as *const ()),
+                ("take_inherited_union", take_inherited_union as *const ()),
+                ("take_double", take_double as *const ()),
+                ("take_nested", take_nested as *const ()),
+                ("take_bit_field", take_bit_field as *const ()),
+                ("take_packed", take_packed as *const ()),
+                ("take_zero_length", take_zero_length as *const ()),
+                ("call_double", call_double as *const ()),
+                ("call_nested", call_nested as *const ()),
+                ("call_bit_field", call_bit_field as *const ()),
+                ("call_packed", call_packed as *const ()),
+                ("call_zero_length", call_zero_length as *const ()),
+            ] {
+                let address = vm.ctx.new_int(address as usize).into();
+                scope.globals.set_item(name, address, vm).unwrap();
+            }
+            // libffi classifies the unaligned fields of a packed struct as
+            // passed in registers, while the System V ABI passes it in memory.
+            let packed_by_value = cfg!(any(windows, not(target_arch = "x86_64")));
+            scope
+                .globals
+                .set_item("packed_by_value", vm.ctx.new_bool(packed_by_value).into(), vm)
+                .unwrap();
+            vm.run_string(
+                scope,
+                r#"
+import _ctypes
+
+def simple(code):
+    return type("simple_" + code, (_ctypes._SimpleCData,), {"_type_": code})
+
+c_byte, c_short, c_int, c_longlong, c_double, c_char = map(simple, "bhiqdc")
+
+class Base(_ctypes.Structure):
+    _fields_ = [("a", c_int)]
+
+class Extended(Base):
+    _fields_ = [("b", c_longlong), ("c", c_longlong)]
+
+class PaddedBase(_ctypes.Structure):
+    _fields_ = [("a", c_int), ("b", c_byte)]
+
+class Inherited(PaddedBase):
+    _fields_ = [("c", c_byte)]
+
+class InheritedUnion(_ctypes.Union):
+    _fields_ = [("s", Inherited)]
+
+class Double(_ctypes.Union):
+    _fields_ = [("d", c_double)]
+
+class Nested(_ctypes.Structure):
+    _fields_ = [("a", c_byte), ("u", Double), ("b", c_byte)]
+
+class BitField(_ctypes.Structure):
+    _fields_ = [("a", c_int, 4), ("b", c_int, 4), ("c", c_int), ("d", c_int), ("e", c_int)]
+
+class Packed(_ctypes.Structure):
+    _pack_ = 1
+    _layout_ = "ms"
+    _fields_ = [("a", c_byte), ("b", c_int), ("c", c_short)]
+
+class ZeroLength(_ctypes.Structure):
+    _fields_ = [("n", c_int), ("data", c_char * 0)]
+
+def prototype(*argtypes):
+    return type("Prototype", (_ctypes.CFuncPtr,), {
+        "_flags_": _ctypes.FUNCFLAG_CDECL,
+        "_restype_": c_double,
+        "_argtypes_": argtypes,
+    })
+
+def check(expected, actual):
+    assert expected == actual, (expected, actual)
+
+# A subclass instance is passed with its own layout, not the declared one.
+extended = Extended(1, 2, 3)
+check(12342, prototype(Base, c_int)(take_extended)(extended, 42))
+
+inherited = Inherited(1, 2, 3)
+check(12342, prototype(Inherited, c_int)(take_inherited)(inherited, 42))
+check(12342, prototype(InheritedUnion, c_int)(take_inherited_union)(InheritedUnion(inherited), 42))
+
+check(342, prototype(Double, c_int)(take_double)(Double(3.0), 42))
+check(12842, prototype(Nested, c_int)(take_nested)(Nested(1, Double(2.5), 3), 42))
+check(33034542, prototype(BitField, c_int)(take_bit_field)(BitField(1, 2, 3, 4, 5), 42))
+if packed_by_value:
+    check(12342, prototype(Packed, c_int)(take_packed)(Packed(1, 2, 3), 42))
+check(742, prototype(ZeroLength, c_int)(take_zero_length)(ZeroLength(7), 42))
+
+def check_callback(caller, struct, function, expected):
+    callback_type = prototype(struct, c_int)
+    callback = callback_type(function)
+    check(expected, prototype(callback_type)(caller)(callback))
+
+check_callback(call_double, Double, lambda u, x: u.d * 100 + x, 342)
+check_callback(call_nested, Nested, lambda s, x: s.a * 10000 + s.u.d * 1000 + s.b * 100 + x, 12842)
+check_callback(
+    call_bit_field,
+    BitField,
+    lambda s, x: s.a * 100000 + s.b * 10000 + s.c * 1000 + s.d * 100 + s.e * 10 + x,
+    123492,
+)
+if packed_by_value:
+    check_callback(call_packed, Packed, lambda s, x: s.a * 10000 + s.b * 1000 + s.c * 100 + x, 12342)
+check_callback(call_zero_length, ZeroLength, lambda s, x: s.n * 100 + x, 742)
+"#,
+                "<ctypes aggregate abi>",
+            )
+            .unwrap_or_else(|exc| {
+                vm.print_exception(&exc);
+                panic!("ctypes aggregate abi check failed");
+            });
+        });
+    }
+
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+    #[test]
+    fn class_argtypes_list_mutation_does_not_affect_callback_signature() {
+        let builder = crate::Interpreter::builder(Default::default());
+        let def = super::super::_ctypes::module_def(&builder.ctx);
+        builder.add_native_module(def).build().enter(|vm| {
+            vm.import("_ctypes", 0).unwrap();
+            let scope = vm.new_scope_with_builtins();
+            let code = r#"
+import _ctypes
+
+class c_int(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class c_double(_ctypes._SimpleCData):
+    _type_ = "d"
+
+arg_list = [c_int]
+
+class MutableCallback(_ctypes.CFuncPtr):
+    _flags_ = _ctypes.FUNCFLAG_CDECL
+    _restype_ = c_int
+    _argtypes_ = arg_list
+
+# Mutate the list in-place before constructing the callback.
+arg_list[0] = c_double
+arg_list.append(c_int)
+
+cb = MutableCallback(lambda x: x + 1)
+assert cb(41) == 42
+assert cb.argtypes is arg_list
+"#;
+            vm.run_string(scope, code, "test.py").unwrap();
         });
     }
 }

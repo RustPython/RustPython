@@ -559,14 +559,17 @@ mod _codecs {
         args: ExDecodeArgs,
         vm: &VirtualMachine,
     ) -> PyResult<(Wtf8Buf, usize, i32)> {
-        let ctx = PyDecodeContext::new(encodings::utf16::ENCODING_NAME, &args.data, vm);
+        let order = wide_order(args.byteorder);
+        // An explicit byte order also names the codec in an error, whatever
+        // BOM the data starts with.
+        let encoding = match order {
+            encodings::utf16::ByteOrder::Little => encodings::utf16::ENCODING_NAME_LE,
+            encodings::utf16::ByteOrder::Big => encodings::utf16::ENCODING_NAME_BE,
+            encodings::utf16::ByteOrder::Native => encodings::utf16::ENCODING_NAME,
+        };
+        let ctx = PyDecodeContext::new(encoding, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::utf16::decode(
-            ctx,
-            &errors,
-            wide_order(args.byteorder),
-            args.r#final.into_bool(),
-        )
+        encodings::utf16::decode(ctx, &errors, order, args.r#final.into_bool())
     }
 
     #[pyfunction]
@@ -644,14 +647,17 @@ mod _codecs {
         args: ExDecodeArgs,
         vm: &VirtualMachine,
     ) -> PyResult<(Wtf8Buf, usize, i32)> {
-        let ctx = PyDecodeContext::new(encodings::utf32::ENCODING_NAME, &args.data, vm);
+        let order = wide_order(args.byteorder);
+        // An explicit byte order also names the codec in an error, whatever
+        // BOM the data starts with.
+        let encoding = match order {
+            encodings::utf32::ByteOrder::Little => encodings::utf32::ENCODING_NAME_LE,
+            encodings::utf32::ByteOrder::Big => encodings::utf32::ENCODING_NAME_BE,
+            encodings::utf32::ByteOrder::Native => encodings::utf32::ENCODING_NAME,
+        };
+        let ctx = PyDecodeContext::new(encoding, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::utf32::decode(
-            ctx,
-            &errors,
-            wide_order(args.byteorder),
-            args.r#final.into_bool(),
-        )
+        encodings::utf32::decode(ctx, &errors, order, args.r#final.into_bool())
     }
 
     macro_rules! delegate_pycodecs {
