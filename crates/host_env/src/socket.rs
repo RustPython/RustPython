@@ -2097,24 +2097,6 @@ pub fn if_nameindex() -> io::Result<Vec<(u32, Wtf8Buf)>> {
         .collect()
 }
 
-#[cfg(test)]
-#[cfg(windows)]
-mod if_name_from_wide_tests {
-    use super::if_name_from_wide;
-    use rustpython_wtf8::Wtf8Buf;
-
-    #[test]
-    fn keeps_unpaired_surrogate() {
-        let units = [b'e' as u16, 0xD800, 0];
-        let name = if_name_from_wide(&units);
-        assert_eq!(name, Wtf8Buf::from_wide(&[b'e' as u16, 0xD800]));
-        assert_ne!(
-            name.as_bytes(),
-            String::from_utf16_lossy(&[b'e' as u16, 0xD800]).as_bytes()
-        );
-    }
-}
-
 /// `UuidFromStringW`. The status is the RPC code, not `GetLastError`.
 #[cfg(windows)]
 pub fn uuid_from_string_w(wide: &widestring::WideCStr) -> Result<windows_sys::core::GUID, u32> {
@@ -2271,4 +2253,22 @@ pub fn format_bdaddr(bdaddr: u64) -> String {
         octet(1),
         octet(0)
     )
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod if_name_from_wide_tests {
+    use super::if_name_from_wide;
+    use rustpython_wtf8::Wtf8Buf;
+
+    #[test]
+    fn keeps_unpaired_surrogate() {
+        let units = [b'e' as u16, 0xD800, 0];
+        let name = if_name_from_wide(&units);
+        assert_eq!(name, Wtf8Buf::from_wide(&[b'e' as u16, 0xD800]));
+        assert_ne!(
+            name.as_bytes(),
+            String::from_utf16_lossy(&[b'e' as u16, 0xD800]).as_bytes()
+        );
+    }
 }
