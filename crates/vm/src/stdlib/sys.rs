@@ -850,7 +850,7 @@ pub mod sys {
 
     #[pyfunction]
     fn exception(vm: &VirtualMachine) -> Option<PyBaseExceptionRef> {
-        vm.topmost_exception()
+        vm.topmost_exception().map(PyBaseExceptionRef::new)
     }
 
     fn displayhook_encoding_fallback(
@@ -1121,7 +1121,7 @@ pub mod sys {
     #[pyfunction]
     fn exc_info(vm: &VirtualMachine) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
         match vm.topmost_exception() {
-            Some(exception) => vm.split_exception(exception),
+            Some(exception) => vm.split_exception(PyBaseExceptionRef::new(exception)),
             None => (vm.ctx.none(), vm.ctx.none(), vm.ctx.none()),
         }
     }

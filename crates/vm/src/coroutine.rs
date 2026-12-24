@@ -195,7 +195,7 @@ pub(crate) fn flat_resume_enter(
     let gen_exc = unsafe { coro.exception.swap(None) };
     let frame_ref = coro.frame();
     let frame: *const Py<FrameObject> = &*frame_ref;
-    let link = match vm.gen_frame_link(&frame_ref, gen_exc.map(PyBaseExceptionRef::new)) {
+    let link = match vm.gen_frame_link(&frame_ref, gen_exc) {
         Ok(link) => link,
         Err(exc) => {
             // A resume that fails before the frame runs retires the
@@ -226,7 +226,7 @@ pub(crate) fn flat_resume_exit(
     let FlatResume { jen, frame, link } = state;
     let coro = as_builtin_coro(&jen).expect("flat resume of a non-generator");
     // SAFETY: exclusive access guaranteed by the claim taken on the way in.
-    let _old = unsafe { coro.exception.swap(vm.current_exception().map(Into::into)) };
+    let _old = unsafe { coro.exception.swap(vm.handled_exception()) };
     // SAFETY: `jen` still holds the frame alive.
     vm.gen_frame_unlink(unsafe { &*frame }, link);
     // Re-take the guard the enter half leaked, so the claim is released
@@ -373,7 +373,7 @@ impl Coro {
             self.started.store(true);
             let result = func(f);
             // SAFETY: exclusive access guaranteed by the claim
-            let _old = unsafe { (*exception_ptr).swap(vm.current_exception().map(Into::into)) };
+            let _old = unsafe { (*exception_ptr).swap(vm.handled_exception()) };
             result
         })
     }

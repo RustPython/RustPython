@@ -3757,10 +3757,10 @@ impl ExecutingFrame<'_> {
                     "unwinding an Except slot in a frame without exc-handling opcodes"
                 );
                 if vm.is_none(&exc_obj) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                 } else {
                     let exc = exc_obj.downcast::<PyBaseException>().ok();
-                    vm.set_exception(exc.map(PyBaseExceptionRef::new));
+                    vm.set_handled_exception(exc);
                 }
             }
             cur_stack = stack_analysis::pop_value(cur_stack);
@@ -4078,7 +4078,7 @@ impl ExecutingFrame<'_> {
                 // Instruction raised an exception
                 Err(exception) => {
                     // From here on Python can see it, so build it if nothing has yet.
-                    let exception = PyBaseExceptionRef::new(exception.into_exact());
+                    let exception = PyBaseExceptionRef::new(exception.into_built(vm));
                     #[cold]
                     fn prepare_exception(
                         frame: &ExecutingFrame<'_>,
@@ -4772,7 +4772,7 @@ impl ExecutingFrame<'_> {
                             exc.set_traceback(Some(tb.into_ref(&vm.ctx)));
                         }
                     }
-                    vm.set_exception(Some(PyBaseExceptionRef::new(exc.to_owned())));
+                    vm.set_handled_exception(Some(exc.to_owned()));
                 }
 
                 self.push_value(rest);
@@ -4996,7 +4996,7 @@ impl ExecutingFrame<'_> {
 
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
                     // StopAsyncIteration - normal end of async for loop
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                     Ok(None)
                 } else {
                     // Other exception - re-raise
@@ -5778,9 +5778,9 @@ impl ExecutingFrame<'_> {
                 // Pop prev_exc from value stack and restore it
                 let prev_exc = self.pop_value();
                 if vm.is_none(&prev_exc) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                 } else if let Ok(exc) = prev_exc.downcast::<PyBaseException>() {
-                    vm.set_exception(Some(PyBaseExceptionRef::new(exc)));
+                    vm.set_handled_exception(Some(exc));
                 }
 
                 // NOTE: We do NOT clear the traceback of the exception that was just handled.
@@ -5900,12 +5900,12 @@ impl ExecutingFrame<'_> {
                 // Stack: [exc] -> [prev_exc, exc]
                 let exc = self.pop_value();
                 let prev_exc = vm
-                    .current_exception()
+                    .handled_exception()
                     .map_or_else(|| vm.ctx.none(), |e| e.into());
 
                 // Set exc as the current exception
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>() {
-                    vm.set_exception(Some(PyBaseExceptionRef::new(exc_ref.to_owned())));
+                    vm.set_handled_exception(Some(exc_ref.to_owned()));
                 }
 
                 self.push_value(prev_exc);
@@ -5955,6 +5955,7 @@ impl ExecutingFrame<'_> {
                     // Fallback: use current exception if TOS is not an exception
                     let exc = vm
                         .topmost_exception()
+                        .map(PyBaseExceptionRef::new)
                         .ok_or_else(|| vm.new_runtime_error("No active exception to re-raise"))?;
                     Err(exc)
                 }
@@ -8451,7 +8452,7 @@ impl ExecutingFrame<'_> {
                     .downcast::<PyBaseException>()
                     .expect("EndAsyncFor expects exception on stack");
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                     Ok(None)
                 } else {
                     Err(PyBaseExceptionRef::new(exc))
@@ -9315,6 +9316,7 @@ impl ExecutingFrame<'_> {
             bytecode::RaiseKind::BareRaise => {
                 // RAISE_VARARGS 0: bare `raise` gets exception from VM state
                 vm.topmost_exception()
+                    .map(PyBaseExceptionRef::new)
                     .ok_or_else(|| vm.new_runtime_error("No active exception to reraise"))?
             }
             bytecode::RaiseKind::ReraiseFromStack => {

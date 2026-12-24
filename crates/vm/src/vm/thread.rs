@@ -1242,13 +1242,13 @@ pub fn get_current_frame() -> *const InterpreterFrame {
 /// Update the current thread's exception slot atomically (no locks).
 /// Called from push_exception/pop_exception/set_exception.
 #[cfg(feature = "threading")]
-pub fn update_thread_exception(exc: Option<PyBaseExceptionRef>) {
+pub fn update_thread_exception(exc: Option<crate::PyRef<crate::builtins::PyBaseException>>) {
     // Release the TLS borrow before dropping either exception: traceback
     // locals can finalize another interpreter and re-enter this thread slot.
     let slot = current_thread_slot();
     let _old = slot.and_then(|s| {
         // SAFETY: Called only from the owning thread.
-        unsafe { s.exception.swap(exc.map(Into::into)) }
+        unsafe { s.exception.swap(exc) }
     });
 }
 
@@ -1392,7 +1392,7 @@ pub fn reinit_frame_slot_after_fork(vm: &VirtualMachine) {
         top_iframe: AtomicUsize::new(top_iframe_ptr),
         #[cfg(not(unix))]
         frames: parking_lot::Mutex::new(current_frames),
-        exception: crate::PyAtomicRef::from(vm.topmost_exception().map(Into::into)),
+        exception: crate::PyAtomicRef::from(vm.topmost_exception()),
         trace_func: PyMutex::new(vm.trace_func.borrow().clone()),
         profile_func: PyMutex::new(vm.profile_func.borrow().clone()),
         state: core::sync::atomic::AtomicI32::new(ThreadState::Attached as i32),

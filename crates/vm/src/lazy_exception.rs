@@ -30,8 +30,51 @@ const _: () = assert!(size_of::<crate::PyResult<()>>() == size_of::<usize>());
 struct Head {
     typ: &'static Py<PyType>,
     built: OnceCell<PyRef<PyBaseException>>,
-    build: unsafe fn(NonNull<Self>, &VirtualMachine) -> PyRef<PyBaseException>,
-    free: unsafe fn(NonNull<Self>),
+    vtable: &'static VTable,
+}
+
+struct VTable {
+    /// Builds the exception of a recipe that others can still see.
+    build: unsafe fn(NonNull<Head>, &VirtualMachine) -> PyRef<PyBaseException>,
+    /// Frees an unbuilt recipe and builds its exception.
+    consume: unsafe fn(NonNull<Head>, &VirtualMachine) -> PyRef<PyBaseException>,
+    free: unsafe fn(NonNull<Head>),
+}
+
+impl<F: FnOnce(&VirtualMachine) -> PyRef<PyBaseException>> Recipe<F> {
+    const VTABLE: VTable = VTable {
+        build: Self::build,
+        consume: Self::consume,
+        free: Self::free,
+    };
+
+    unsafe fn build(head: NonNull<Head>, vm: &VirtualMachine) -> PyRef<PyBaseException> {
+        // SAFETY: `head` is the first field of a `Recipe<F>`, whose pointer this is.
+        let make = unsafe { &raw const (*head.cast::<Self>().as_ptr()).make };
+        // SAFETY: `Head::built` lets one caller in at a time, and only once.
+        let make = unsafe { (*UnsafeCell::raw_get(make)).take() };
+        make.expect("a recipe is used once")(vm)
+    }
+
+    unsafe fn consume(head: NonNull<Head>, vm: &VirtualMachine) -> PyRef<PyBaseException> {
+        let recipe = head.cast::<Self>();
+        // SAFETY: the caller owns the recipe, and `built` holds nothing to drop.
+        let make = unsafe { (&raw const (*recipe.as_ptr()).make).read() };
+        // SAFETY: `lazy` took this memory, and nothing in it is left to drop.
+        unsafe { recipe_memory::give_back(recipe) };
+        make.into_inner().expect("a recipe is used once")(vm)
+    }
+
+    unsafe fn free(head: NonNull<Head>) {
+        let recipe = head.cast::<Self>();
+        // Dropping what the recipe holds can run Python code, which can make
+        // another recipe, so this memory is given back only afterwards.
+        // SAFETY: the caller owns the recipe, whose memory `lazy` took.
+        unsafe {
+            recipe.drop_in_place();
+            recipe_memory::give_back(recipe);
+        }
+    }
 }
 
 #[repr(C)]
@@ -39,6 +82,84 @@ struct Recipe<F> {
     head: Head,
     /// Taken by the one call of `build`, which `Head::built` guards.
     make: UnsafeCell<Option<F>>,
+}
+
+/// Each thread keeps the memory of the last recipe it freed for its next one.
+/// Recipes rarely outlive the call that made them, so one block is enough to
+/// leave the allocator out of nearly every error.
+mod recipe_memory {
+    use alloc::alloc::{alloc, dealloc, handle_alloc_error};
+    use core::{alloc::Layout, cell::Cell, ptr::NonNull};
+
+    /// Fits the recipes of all errors that only have a type and a message.
+    const BLOCK: Layout = match Layout::from_size_align(96, 8) {
+        Ok(layout) => layout,
+        Err(_) => unreachable!(),
+    };
+
+    struct Spare(Cell<Option<NonNull<u8>>>);
+
+    impl Drop for Spare {
+        fn drop(&mut self) {
+            if let Some(block) = self.0.take() {
+                // SAFETY: only `give_back` fills the slot, with a `BLOCK`.
+                unsafe { dealloc(block.as_ptr(), BLOCK) }
+            }
+        }
+    }
+
+    std::thread_local! {
+        static SPARE: Spare = const { Spare(Cell::new(None)) };
+    }
+
+    const fn layout<T>() -> Layout {
+        let layout = Layout::new::<T>();
+        if layout.size() <= BLOCK.size() && layout.align() <= BLOCK.align() {
+            BLOCK
+        } else {
+            layout
+        }
+    }
+
+    const fn fits<T>() -> bool {
+        size_of::<T>() <= BLOCK.size() && align_of::<T>() <= BLOCK.align()
+    }
+
+    #[inline]
+    pub(super) fn take<T>() -> NonNull<T> {
+        const { assert!(size_of::<T>() != 0) };
+        if fits::<T>()
+            && let Ok(Some(block)) = SPARE.try_with(|spare| spare.0.take())
+        {
+            return block.cast();
+        }
+        let layout = layout::<T>();
+        // SAFETY: the size is not zero.
+        NonNull::new(unsafe { alloc(layout) })
+            .unwrap_or_else(|| handle_alloc_error(layout))
+            .cast()
+    }
+
+    /// # Safety
+    /// `memory` came from `take::<T>`, and nothing in it is used again.
+    #[inline]
+    pub(super) unsafe fn give_back<T>(memory: NonNull<T>) {
+        let memory = memory.cast::<u8>();
+        let kept = fits::<T>()
+            && SPARE
+                .try_with(|spare| {
+                    let empty = spare.0.get().is_none();
+                    if empty {
+                        spare.0.set(Some(memory));
+                    }
+                    empty
+                })
+                .unwrap_or(false);
+        if !kept {
+            // SAFETY: `take` allocated it with this layout.
+            unsafe { dealloc(memory.as_ptr(), layout::<T>()) }
+        }
+    }
 }
 
 // SAFETY: a recipe holds what an exception could hold: object references and
@@ -67,42 +188,25 @@ impl PyBaseExceptionRef {
     where
         F: FnOnce(&VirtualMachine) -> PyRef<PyBaseException> + PyThreadingConstraint + 'static,
     {
-        unsafe fn build<F>(head: NonNull<Head>, vm: &VirtualMachine) -> PyRef<PyBaseException>
-        where
-            F: FnOnce(&VirtualMachine) -> PyRef<PyBaseException>,
-        {
-            // SAFETY: `head` is the first field of a `Recipe<F>`, whose pointer this is.
-            let make = unsafe { &raw const (*head.cast::<Recipe<F>>().as_ptr()).make };
-            // SAFETY: `Head::built` lets one caller in at a time, and only once.
-            let make = unsafe { (*UnsafeCell::raw_get(make)).take() };
-            let make = make.expect("a recipe is used once");
-            make(vm)
-        }
-        unsafe fn free<F>(head: NonNull<Head>) {
-            // SAFETY: `lazy` leaked this box, and the caller owns it.
-            drop(unsafe { Box::from_raw(head.as_ptr().cast::<Recipe<F>>()) });
-        }
-        let recipe = Box::new(Recipe {
+        let recipe = Recipe {
             head: Head {
                 typ,
                 built: OnceCell::new(),
-                build: build::<F>,
-                free: free::<F>,
+                vtable: &Recipe::<F>::VTABLE,
             },
             make: UnsafeCell::new(Some(make)),
-        });
-        Self(
-            NonNull::from(Box::leak(recipe))
-                .cast::<PyObject>()
-                .map_addr(|addr| addr | LAZY),
-        )
+        };
+        let memory = recipe_memory::take::<Recipe<F>>();
+        // SAFETY: `take` returned memory for one `Recipe<F>`.
+        unsafe { memory.write(recipe) };
+        Self(memory.cast::<PyObject>().map_addr(|addr| addr | LAZY))
     }
 
     #[inline(always)]
     fn head(&self) -> Option<NonNull<Head>> {
         let addr = self.0.addr().get();
         (addr & LAZY != 0).then(|| {
-            // SAFETY: a tagged pointer came from a box in `lazy`.
+            // SAFETY: a tagged pointer came from `lazy`.
             unsafe { NonNull::new_unchecked(self.0.as_ptr().map_addr(|addr| addr & !LAZY).cast()) }
         })
     }
@@ -123,22 +227,47 @@ impl PyBaseExceptionRef {
         let head = unsafe { recipe.as_ref() };
         head.built.get_or_init(|| {
             // SAFETY: called by the one initializer of `built`.
-            with_current_vm(|vm| unsafe { (head.build)(recipe, vm) })
+            with_current_vm(|vm| unsafe { (head.vtable.build)(recipe, vm) })
         })
     }
 
     /// The exception itself.
+    #[inline]
     #[must_use]
     pub fn into_exact(self) -> PyRef<PyBaseException> {
+        if self.is_unbuilt() {
+            with_current_vm(|vm| self.into_built(vm))
+        } else {
+            self.unwrap_built()
+        }
+    }
+
+    /// [`into_exact`](Self::into_exact) for whoever has a `vm` at hand. Nothing
+    /// else can see the recipe here, so this takes no lock.
+    #[inline]
+    #[must_use]
+    pub fn into_built(self, vm: &VirtualMachine) -> PyRef<PyBaseException> {
+        if self.is_unbuilt()
+            && let Some(head) = self.head()
+        {
+            // SAFETY: the recipe is alive until `consume` takes it.
+            let consume = unsafe { head.as_ref() }.vtable.consume;
+            let _this = ManuallyDrop::new(self);
+            // SAFETY: `self` owned the recipe, and nothing has built it.
+            unsafe { consume(head, vm) }
+        } else {
+            self.unwrap_built()
+        }
+    }
+
+    #[inline]
+    fn unwrap_built(self) -> PyRef<PyBaseException> {
         match self.head() {
-            Some(mut head) => {
-                // SAFETY: `self` owns the recipe, and nothing else points to it.
-                let head = unsafe {
-                    Self::built(head);
-                    head.as_mut()
-                };
-                head.built.take().expect("just built")
-            }
+            // SAFETY: `self` owns the recipe, and nothing else points to it.
+            Some(mut head) => unsafe { head.as_mut() }
+                .built
+                .take()
+                .expect("the exception is built"),
             None => {
                 let ptr = ManuallyDrop::new(self).0;
                 // SAFETY: an untagged pointer is an owned exception.
@@ -179,7 +308,7 @@ impl Drop for PyBaseExceptionRef {
     fn drop(&mut self) {
         match self.head() {
             // SAFETY: `self` owns the recipe.
-            Some(head) => unsafe { (head.as_ref().free)(head) },
+            Some(head) => unsafe { (head.as_ref().vtable.free)(head) },
             // SAFETY: an untagged pointer is an owned exception.
             None => drop(unsafe { PyObjectRef::from_raw(self.0) }),
         }
