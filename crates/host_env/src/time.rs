@@ -852,60 +852,90 @@ pub fn mktime_tm_from_parts(parts: MktimeTmParts) -> Result<libc::tm, CheckedTmE
     target_os = "wasi",
     all(unix, not(any(target_os = "linux", target_os = "macos")))
 ))]
-pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    let fmt_c = CString::new(fmt).map_err(|_| CheckedTmError::EmbeddedNul)?;
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0u8; size];
-        let written = unsafe {
-            libc::strftime(
-                out.as_mut_ptr().cast(),
-                out.len(),
-                fmt_c.as_ptr(),
-                tm as *const libc::tm,
-            )
-        };
-        if written > 0 || size >= max_scale {
-            return Ok(String::from_utf8_lossy(&out[..written]).into_owned());
+type StrftimeChar = u8;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type StrftimeChar = libc::wchar_t;
+
+#[cfg(windows)]
+type StrftimeChar = u16;
+
+/// Scratch output retained across the chunks of one strftime call.
+#[cfg(any(unix, windows, target_os = "wasi"))]
+#[derive(Default)]
+pub struct StrftimeBuffer {
+    out: Vec<StrftimeChar>,
+}
+
+#[cfg(any(unix, windows, target_os = "wasi"))]
+impl StrftimeBuffer {
+    fn format_chunk(
+        &mut self,
+        fmt_len: usize,
+        mut format: impl FnMut(&mut [StrftimeChar]) -> usize,
+    ) -> &[StrftimeChar] {
+        if self.out.is_empty() {
+            self.out.resize(1024, 0);
         }
-        size = size.saturating_mul(2);
+        let max_scale = 256usize.saturating_mul(fmt_len);
+        loop {
+            let written = format(&mut self.out);
+            if written != 0 || self.out.len() >= max_scale {
+                return &self.out[..written];
+            }
+            self.out.resize(self.out.len().saturating_mul(2), 0);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "wasi",
+        all(unix, not(any(target_os = "linux", target_os = "macos")))
+    ))]
+    pub fn format_ascii(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        let fmt_c = CString::new(fmt).map_err(|_| CheckedTmError::EmbeddedNul)?;
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            libc::strftime(out.as_mut_ptr().cast(), out.len(), fmt_c.as_ptr(), tm)
+        });
+        Ok(String::from_utf8_lossy(out).into_owned())
+    }
+
+    // These Unix platforms provide wcsftime, which returns locale text as
+    // Unicode. Keep the narrow fallback on other targets, including OpenBSD
+    // (%V is broken in its wcsftime implementation; CPython also uses strftime).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn format_ascii(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        if fmt.contains('\0') {
+            return Err(CheckedTmError::EmbeddedNul);
+        }
+        let fmt_wide: Vec<libc::wchar_t> = fmt
+            .chars()
+            .map(|ch| ch as libc::wchar_t)
+            .chain([0])
+            .collect();
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            wcsftime(out.as_mut_ptr(), out.len(), fmt_wide.as_ptr(), tm)
+        });
+        Ok(out
+            .iter()
+            .map(|ch| char::from_u32(*ch as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect())
+    }
+
+    #[cfg(windows)]
+    pub fn format_ascii(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        let fmt_wide = widestring::WideCString::from_str(fmt)
+            .map_err(|_| CheckedTmError::EmbeddedNul)?
+            .into_vec_with_nul();
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            crate::suppress_iph!(wcsftime(out.as_mut_ptr(), out.len(), fmt_wide.as_ptr(), tm))
+        });
+        Ok(String::from_utf16_lossy(out))
     }
 }
 
-// These Unix platforms provide wcsftime, which returns locale text as Unicode.
-// Keep the narrow fallback on other targets, including OpenBSD (%V is broken
-// in its wcsftime implementation; CPython also uses strftime there).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    if fmt.contains('\0') {
-        return Err(CheckedTmError::EmbeddedNul);
-    }
-    let fmt_wide: Vec<libc::wchar_t> = fmt
-        .chars()
-        .map(|ch| ch as libc::wchar_t)
-        .chain([0])
-        .collect();
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0 as libc::wchar_t; size];
-        let written = unsafe {
-            wcsftime(
-                out.as_mut_ptr(),
-                out.len(),
-                fmt_wide.as_ptr(),
-                tm as *const libc::tm,
-            )
-        };
-        if written > 0 || size >= max_scale {
-            return Ok(out[..written]
-                .iter()
-                .map(|ch| char::from_u32(*ch as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect());
-        }
-        size = size.saturating_mul(2);
-    }
+    StrftimeBuffer::default().format_ascii(fmt, tm)
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -916,28 +946,4 @@ unsafe extern "C" {
         format: *const libc::wchar_t,
         tm: *const libc::tm,
     ) -> libc::size_t;
-}
-
-#[cfg(windows)]
-pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    let fmt_wide = widestring::WideCString::from_str(fmt)
-        .map_err(|_| CheckedTmError::EmbeddedNul)?
-        .into_vec_with_nul();
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0u16; size];
-        let written = unsafe {
-            crate::suppress_iph!(wcsftime(
-                out.as_mut_ptr(),
-                out.len(),
-                fmt_wide.as_ptr(),
-                tm as *const libc::tm,
-            ))
-        };
-        if written > 0 || size >= max_scale {
-            return Ok(String::from_utf16_lossy(&out[..written]));
-        }
-        size = size.saturating_mul(2);
-    }
 }

@@ -154,6 +154,23 @@ if sys.platform == "wasi":
     assert (time.timezone, time.altzone, time.daylight) == (0, 0, 0)
     assert time.tzname == ("UTC", "UTC")
 
+    # A failed directive must not discard literals already copied after a
+    # non-ASCII character or NUL. An all-ASCII chunk, by contrast, is
+    # returned by libc as a unit.
+    for literal in ("é", "\0", "\ud800"):
+        assert time.strftime(f"%Y{literal}abc%Q", x) == f"1970{literal}abc"
+        assert time.strftime(f"abc%{literal}", x) == literal
+        assert time.strftime(f"{literal}abc%%%Y", x) == f"{literal}abc%1970"
+
+    # Keep the grown libc buffer for later chunks. The short directive alone
+    # hits CPython's retry cutoff before its 3000 characters fit.
+    width_format = "%3000Y"
+    padded_year = "1970".zfill(3000)
+    assert time.strftime(width_format, x) == ""
+    assert time.strftime(f"1234567890{width_format}é{width_format}", x) == (
+        f"1234567890{padded_year}é{padded_year}"
+    )
+
 if sys.platform != "wasi":
     # TODO: WASI currently does not raise OverflowError for some out-of-range
     # struct_time values in asctime() and strftime().

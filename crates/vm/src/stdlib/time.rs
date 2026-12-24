@@ -487,35 +487,39 @@ mod decl {
 
         let mut out = Wtf8Buf::new();
         let mut ascii = String::new();
+        let mut buffer = host_time::StrftimeBuffer::default();
+        let mut literal = false;
 
         for codepoint in format.as_wtf8().code_points() {
-            if codepoint.to_u32() == 0 {
-                if !ascii.is_empty() {
-                    let part =
-                        host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
-                    out.extend(part.chars());
-                    ascii.clear();
-                }
+            // After NUL or non-ASCII text, CPython copies everything up to
+            // the next directive, including any ordinary ASCII literals.
+            if literal && codepoint.to_u32() != u32::from('%') {
                 out.push(codepoint);
                 continue;
             }
             if let Some(ch) = codepoint.to_char()
                 && ch.is_ascii()
+                && ch != '\0'
             {
+                literal = false;
                 ascii.push(ch);
                 continue;
             }
 
             if !ascii.is_empty() {
-                let part =
-                    host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+                let part = buffer
+                    .format_ascii(&ascii, &tm)
+                    .map_err(|e| e.to_pyexception(vm))?;
                 out.extend(part.chars());
                 ascii.clear();
             }
+            literal = true;
             out.push(codepoint);
         }
         if !ascii.is_empty() {
-            let part = host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+            let part = buffer
+                .format_ascii(&ascii, &tm)
+                .map_err(|e| e.to_pyexception(vm))?;
             out.extend(part.chars());
         }
         Ok(out.to_pyobject(vm))
