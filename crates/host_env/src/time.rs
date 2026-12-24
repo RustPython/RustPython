@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 use alloc::ffi::CString;
 use core::time::Duration;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
@@ -679,15 +679,15 @@ pub fn asctime_from_tm(tm: &libc::tm) -> String {
     )
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Debug)]
 pub struct CheckedTm {
     pub tm: libc::tm,
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     pub zone: Option<CString>,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Debug)]
 pub struct CheckedTmParts {
     pub year: i64,
@@ -699,9 +699,9 @@ pub struct CheckedTmParts {
     pub tm_wday: i32,
     pub tm_yday: i32,
     pub tm_isdst: i32,
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     pub zone: Option<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     pub gmtoff: Option<i64>,
 }
 
@@ -718,7 +718,7 @@ pub struct MktimeTmParts {
     pub tm_isdst: i32,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckedTmError {
     YearOutOfRange,
@@ -732,7 +732,7 @@ pub enum CheckedTmError {
     EmbeddedNul,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError> {
     if parts.year < i64::from(i32::MIN) + 1900 || parts.year > i64::from(i32::MAX) {
         return Err(CheckedTmError::YearOutOfRange);
@@ -749,7 +749,7 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
     tm.tm_yday = parts.tm_yday;
     tm.tm_isdst = parts.tm_isdst;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     {
         // tm_zone is a C string: CPython accepts an embedded NUL in the
         // Python string and the calendar functions see only its prefix.
@@ -762,10 +762,24 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
             CString::new(&bytes[..end]).expect("timezone prefix has no NUL")
         });
         if let Some(zone) = &zone {
-            tm.tm_zone = zone.as_ptr().cast_mut();
+            #[cfg(unix)]
+            {
+                tm.tm_zone = zone.as_ptr().cast_mut();
+            }
+            #[cfg(target_os = "wasi")]
+            {
+                tm.__tm_zone = zone.as_ptr();
+            }
         }
         if let Some(gmtoff) = parts.gmtoff {
-            tm.tm_gmtoff = gmtoff as _;
+            #[cfg(unix)]
+            {
+                tm.tm_gmtoff = gmtoff as _;
+            }
+            #[cfg(target_os = "wasi")]
+            {
+                tm.__tm_gmtoff = gmtoff as _;
+            }
         }
         Ok(CheckedTm { tm, zone })
     }
@@ -775,7 +789,7 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn check_tm(tm: &mut libc::tm) -> Result<(), CheckedTmError> {
     if tm.tm_mon == -1 {
         tm.tm_mon = 0;
@@ -808,7 +822,7 @@ pub fn check_tm(tm: &mut libc::tm) -> Result<(), CheckedTmError> {
     Ok(())
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn checked_tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError> {
     let mut checked = tm_from_parts(parts)?;
     check_tm(&mut checked.tm)?;
@@ -835,7 +849,10 @@ pub fn mktime_tm_from_parts(parts: MktimeTmParts) -> Result<libc::tm, CheckedTmE
     .map(|checked| checked.tm)
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(any(
+    target_os = "wasi",
+    all(unix, not(any(target_os = "linux", target_os = "macos")))
+))]
 pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
     let fmt_c = CString::new(fmt).map_err(|_| CheckedTmError::EmbeddedNul)?;
     let mut size = 1024usize;
