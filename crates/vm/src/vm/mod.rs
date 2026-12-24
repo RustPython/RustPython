@@ -3434,6 +3434,12 @@ impl VirtualMachine {
         #[cfg(all(not(unix), feature = "threading"))]
         crate::vm::thread::pop_thread_frame();
         self.recursion_depth.update(|d| d - 1);
+        // A thread that inspected the running chain may have linked `f_back`
+        // through a strong reference. The caller is not this frame's caller
+        // any more, and would stay alive as long as the generator.
+        if let Some(cold) = frame.iframe().cold_opt() {
+            let _back = cold.retained_back.lock().take();
+        }
     }
 
     /// FrameObject execution for generator/coroutine resume.

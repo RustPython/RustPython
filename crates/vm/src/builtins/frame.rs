@@ -733,14 +733,16 @@ impl Py<FrameObject> {
         // safely materialize the cross-thread frame chain.
         #[cfg(feature = "threading")]
         {
-            // Enter STW before dereferencing `prev` — the owning thread may
+            // Enter STW before dereferencing the caller — the owning thread may
             // return and free the stack-allocated iframe at any time.
             vm.state.stop_the_world.stop_the_world(&vm.state);
             scopeguard::defer! { vm.state.stop_the_world.start_the_world(&vm.state); }
+            // `prev` was read while the owning thread was running, which may
+            // have unlinked this frame and freed the caller since.
             // SAFETY: the world is stopped, preserving the live chain.
-            let prev = unsafe { crate::frame::first_complete_iframe(prev) };
+            let prev = unsafe { crate::frame::first_complete_iframe(self.previous_iframe()) };
             if prev.is_null() {
-                return None;
+                return self.iframe().cold().retained_back.lock().clone();
             }
             let prev_ref = unsafe { &*prev };
             // Fast path: already materialized.
