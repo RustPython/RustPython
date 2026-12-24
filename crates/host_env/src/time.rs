@@ -992,23 +992,37 @@ mod tests {
 
     #[test]
     fn strftime_preserves_owned_zone() {
-        let calendar = checked_tm_from_parts(CheckedTmParts {
-            year: 2026,
-            tm_mon: 11,
-            tm_mday: 25,
-            tm_hour: 9,
-            tm_min: 30,
-            tm_sec: 0,
-            tm_wday: 5,
-            tm_yday: 358,
-            tm_isdst: 0,
-            zone: Some("TST".to_owned()),
-            gmtoff: Some(3600),
-        })
-        .unwrap();
-        let copy = calendar.clone();
+        let copy = {
+            let calendar = checked_tm_from_parts(CheckedTmParts {
+                year: 2026,
+                tm_mon: 11,
+                tm_mday: 25,
+                tm_hour: 9,
+                tm_min: 30,
+                tm_sec: 0,
+                tm_wday: 5,
+                tm_yday: 358,
+                tm_isdst: 0,
+                zone: Some("TST".to_owned()),
+                gmtoff: Some(3600),
+            })
+            .unwrap();
+            calendar.clone()
+        };
         let mut buffer = StrftimeBuffer::default();
-        assert_eq!(buffer.format_ascii("%Y %Z", &calendar).unwrap(), "2026 TST");
-        assert_eq!(buffer.format_ascii("%H %z", &copy).unwrap(), "09 +0100");
+        assert_eq!(
+            buffer.format_ascii("%Y %H %Z", &copy).unwrap(),
+            "2026 09 TST"
+        );
+
+        // Some libc implementations use the process timezone for %z. Verify
+        // the supplied offset survives independently of how libc prints it.
+        let raw = copy.as_format_tm();
+        #[cfg(unix)]
+        assert_eq!(raw.tm_gmtoff, 3600);
+        #[cfg(target_os = "wasi")]
+        assert_eq!(raw.__tm_gmtoff, 3600);
+        #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi"))]
+        assert_eq!(buffer.format_ascii("%z", &copy).unwrap(), "+0100");
     }
 }

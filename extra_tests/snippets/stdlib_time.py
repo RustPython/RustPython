@@ -154,6 +154,13 @@ if sys.platform == "wasi":
     assert (time.timezone, time.altzone, time.daylight) == (0, 0, 0)
     assert time.tzname == ("UTC", "UTC")
 
+    # The explicit zone and offset come from the supplied struct_time.
+    artificial_zone = time.struct_time(
+        (2026, 12, 25, 9, 30, 0, 4, 359, 0),
+        {"tm_zone": "TST", "tm_gmtoff": 3600},
+    )
+    assert time.strftime("%Y %H %Z %z", artificial_zone) == "2026 09 TST +0100"
+
     # A failed directive must not discard literals already copied after a
     # non-ASCII character or NUL. An all-ASCII chunk, by contrast, is
     # returned by libc as a unit.
