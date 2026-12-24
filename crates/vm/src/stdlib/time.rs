@@ -245,6 +245,7 @@ mod decl {
     #[cfg(not(target_arch = "wasm32"))]
     #[pyfunction]
     fn tzset(vm: &VirtualMachine) -> PyResult<()> {
+        use crate::builtins::tuple::IntoPyTuple;
         // Import first so a failing importer leaves the libc timezone state untouched.
         let module = crate::import::import_module(vm, vm.ctx.intern_str("time"))?;
         // Like `PyModule_AddObjectRef`, write straight to the module dict so a
@@ -260,7 +261,8 @@ mod decl {
         dict.set_item("timezone", vm.ctx.new_int(info.timezone).into(), vm)?;
         dict.set_item("altzone", vm.ctx.new_int(info.altzone).into(), vm)?;
         dict.set_item("daylight", vm.ctx.new_int(info.daylight).into(), vm)?;
-        dict.set_item("tzname", tzname(vm).into(), vm)?;
+        // Same snapshot as the offsets: replacing the values above can run `__del__`.
+        dict.set_item("tzname", info.tzname.into_pytuple(vm).into(), vm)?;
         Ok(())
     }
 

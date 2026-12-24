@@ -69,11 +69,13 @@ pub mod tz {
         let year_start = (super::current_time_t() / YEAR) * YEAR;
         let (jan_zone, jan_name) =
             offset_and_name(year_start).unwrap_or_else(|| (0, String::from("UTC")));
-        // `checked_add`: with a 32-bit `time_t`, the July sample can overflow.
-        let (july_zone, july_name) = year_start
+        // With a 32-bit `time_t` this July can overflow; the previous one then
+        // still shows the other season.
+        let july = year_start
             .checked_add(YEAR / 2)
-            .and_then(offset_and_name)
-            .unwrap_or_else(|| (jan_zone, jan_name.clone()));
+            .unwrap_or_else(|| year_start - YEAR / 2);
+        let (july_zone, july_name) =
+            offset_and_name(july).unwrap_or_else(|| (jan_zone, jan_name.clone()));
 
         let daylight = core::ffi::c_int::from(jan_zone != july_zone);
         if jan_zone < july_zone {
