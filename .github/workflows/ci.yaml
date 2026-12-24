@@ -44,6 +44,7 @@ jobs:
       # Flag that is raised when any rust code is changed.
       rust_code: ${{ steps.check_rust_code.outputs.changed }}
       update_lib: ${{ steps.check_update_lib.outputs.changed }}
+      wasi_tests: ${{ steps.check_wasi_tests.outputs.changed }}
       # WASM demo / notebook / example_projects, independent of rust_code.
       wasm_code: ${{ steps.check_wasm_code.outputs.changed }}
       # Cross-target cargo check is skipped unless the diff can change
@@ -87,6 +88,24 @@ jobs:
               echo "changed=false" >> "$GITHUB_OUTPUT"
           else
               echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          MERGE_BASE: ${{ steps.merge_base.outputs.sha }}
+
+      - name: Check if WASI test selection changed
+        id: check_wasi_tests
+        run: |
+          if git diff --quiet "${MERGE_BASE}...HEAD" -- \
+            ':Lib/test/**' \
+            ':extra_tests/run_wasi_lib_tests.py' \
+            ':extra_tests/test_wasi_lib_selection.py' \
+            ':extra_tests/wasi_lib_exclude.txt' \
+            ':extra_tests/wasi_lib_required.txt' \
+            ':extra_tests/wasi_regrtest_report.py' \
+          ; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
         env:
           MERGE_BASE: ${{ steps.merge_base.outputs.sha }}
@@ -1074,8 +1093,7 @@ jobs:
           key: node-${{ runner.os }}-wasm-demo-${{ hashFiles('wasm/demo/package-lock.json') }}
 
   wasm-wasi:
-    # Required check: keep the job so a Lib-only PR still gets a green
-    # "Run snippets and cpython tests on wasm-wasi" status.
+    # Keep the required status for PRs that do not need a WASI run.
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip:ci') }}
     needs:
       - determine_changes
@@ -1084,7 +1102,9 @@ jobs:
     timeout-minutes: 30
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      RUN_WASM_WASI: ${{ needs.determine_changes.outputs.rust_code == 'true' || github.ref == 'refs/heads/main' }}
+      RUN_WASM_WASI: ${{ needs.determine_changes.outputs.rust_code == 'true'
+        || needs.determine_changes.outputs.wasi_tests == 'true'
+        || github.ref == 'refs/heads/main' }}
       # extra_tests/snippets files that still fail or hang under wasm32-wasip1;
       # every other snippet is discovered and run automatically.
       WASM_WASI_SNIPPET_EXCLUDE: >-
@@ -1136,164 +1156,10 @@ jobs:
         syntax_deep_nesting
         vm_frame_locals
         xfail_assert
-      # Passing Lib/test suites under wasm32-wasip1 with the default resource
-      # policy. CPU-heavy, network and other opt-in resources stay disabled.
-      WASM_WASI_TEST_FILES: >-
-        test_int
-        test_dict
-        test_exceptions
-        test_copy
-        test_structseq
-        test_isinstance
-        test_dynamic
-        test_dictviews
-        test_glob
-        test_class
-        test_genericpath
-        test_grammar
-        test_syntax
-        test_patma
-        test_ast
-        test_compile
-        test_unparse
-        test_type_comments
-        test_symtable
-        test_dis
-        test_fstring
-        test_tstring
-        test_type_aliases
-        test_type_params
-        test_type_annotations
-        test_annotationlib
-        test_genericalias
-        test_array
-        test_bool
-        test_bytes
-        test_codecs
-        test_charmapcodec
-        test_codeccallbacks
-        test_multibytecodec
-        test_codecencodings_kr
-        test_complex
-        test_enumerate
-        test_float
-        test_list
-        test_long
-        test_memoryview
-        test_range
-        test_set
-        test_slice
-        test_tuple
-        test_bisect
-        test_heapq
-        test_operator
-        test_functools
-        test_str
-        test_abc
-        test_base64
-        test_binascii
-        test_colorsys
-        test_copyreg
-        test_difflib
-        test_errno
-        test_fnmatch
-        test_fractions
-        test_html
-        test_ipaddress
-        test_json
-        test_keyword
-        test_pkgutil
-        test_pyclbr
-        test_runpy
-        test_numeric_tower
-        test_abstract_numbers
-        test_pprint
-        test_quopri
-        test_textwrap
-        test_urlparse
-        test_hmac
-        test_re
-        test_random
-        test_shlex
-        test_string
-        test_stringprep
-        test_weakref
-        test_reprlib
-        test_contains
-        test_unary
-        test_augassign
-        test_keywordonlyarg
-        test_positional_only_arg
-        test_named_expressions
-        test_scope
-        test_super
-        test_property
-        test_iter
-        test_iterlen
-        test_index
-        test_userlist
-        test_userdict
-        test_userstring
-        test_defaultdict
-        test_deque
-        test_listcomps
-        test_dictcomps
-        test_setcomps
-        test_genexps
-        test_generator_stop
-        test_decorators
-        test_except_star
-        test_funcattrs
-        test_pep646_syntax
-        test_compare
-        test_types
-        test_typechecks
-        test_collections
-        test_dataclasses
-        test_descr
-        test_enum
-        test_inspect
-        test_typing
-        test_richcmp
-        test_int_literal
-        test_unpack
-        test_unpack_ex
-        test_ntpath
-        test_calendar
-        test_math
-        test_cmath
-        test_hashlib
-        test_unicodedata
-        test_ucn
-        test_unicode_identifiers
-        test_utf8source
-        test_unicode_file
-        test_unicode_file_functions
-        test_baseexception
-        test_csv
-        test_configparser
-        test_tomllib
-        test_plistlib
-        test_netrc
-        test_itertools
-        test_pickletools
-        test_statistics
-        test_struct
-        test_tokenize
-        test_graphlib
-        test_mimetypes
-        test_tabnanny
-        test_string_literals
-        test_shutil
-        test_zipapp
-        test_contextlib
-        test_contextlib_async
-        test_context
-        test_with
     steps:
-      - name: Skip wasm-wasi when rust sources did not change
+      - name: Skip wasm-wasi when neither Rust nor WASI tests changed
         if: env.RUN_WASM_WASI != 'true'
-        run: echo "No rust source changes; skipping Rust build and tests."
+        run: echo "No Rust or WASI test changes; skipping WASI build and tests."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.RUN_WASM_WASI == 'true'
@@ -1352,7 +1218,7 @@ jobs:
         run: python -m pip install -r extra_tests/requirements.txt
 
       - name: run snippets
-        if: env.RUN_WASM_WASI == 'true'
+        if: needs.determine_changes.outputs.rust_code == 'true' || github.ref == 'refs/heads/main'
         working-directory: extra_tests
         env:
           RUSTPYTHON: ${{ github.workspace }}/extra_tests/rustpython_wasi.sh
@@ -1361,13 +1227,8 @@ jobs:
       - name: run cpython unittest
         if: env.RUN_WASM_WASI == 'true'
         run: |
-          for name in $WASM_WASI_TEST_FILES; do
-            echo "::group::Lib/test/${name}.py"
-            # Load the checkout's sources, including filenames and source lines
-            # used by traceback tests, rather than the frozen test modules.
-            extra_tests/rustpython_wasi.sh -X frozen_modules=off -m test -u none "$name"
-            echo "::endgroup::"
-          done
+          pytest -q extra_tests/test_wasi_lib_selection.py
+          python extra_tests/run_wasi_lib_tests.py --jobs 4
 
   cargo_doc:
     needs:
