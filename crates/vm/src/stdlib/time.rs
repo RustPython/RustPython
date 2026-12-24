@@ -101,6 +101,10 @@ mod decl {
                 false,
                 clock_getres(ClockId::CLOCK_REALTIME, vm)?,
             ),
+            "process_time" => {
+                get_process_time(vm)?;
+                (false, "clock()", true, host_time::PROCESS_CLOCK_RESOLUTION)
+            }
             _ => return Err(vm.new_value_error("unknown clock")),
         };
 
@@ -580,16 +584,19 @@ mod decl {
         target_os = "linux",
         target_os = "fuchsia",
         target_os = "emscripten",
+        target_os = "wasi",
     )))]
     fn get_thread_time(vm: &VirtualMachine) -> PyResult<Duration> {
         Err(vm.new_not_implemented_error("thread time unsupported in this system"))
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn thread_time(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_thread_time(vm)?.as_secs_f64())
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn thread_time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(get_thread_time(vm)?.as_nanos() as u64)
@@ -610,6 +617,15 @@ mod decl {
         Ok(Duration::from_secs_f64(times.user + times.system))
     }
 
+    #[cfg(target_os = "wasi")]
+    fn get_process_time(vm: &VirtualMachine) -> PyResult<Duration> {
+        host_time::process_clock().ok_or_else(|| {
+            vm.new_runtime_error(
+                "the processor time used is not available or its value cannot be represented",
+            )
+        })
+    }
+
     #[cfg(not(any(
         windows,
         target_os = "macos",
@@ -622,6 +638,7 @@ mod decl {
         target_os = "solaris",
         target_os = "openbsd",
         target_os = "redox",
+        target_os = "wasi",
         all(target_arch = "wasm32", target_os = "emscripten")
     )))]
     fn get_process_time(vm: &VirtualMachine) -> PyResult<Duration> {
