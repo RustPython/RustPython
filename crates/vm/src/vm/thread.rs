@@ -337,12 +337,17 @@ pub(crate) fn current_gc_state() -> Option<NonNull<crate::gc_state::GcInterprete
 }
 
 pub fn try_with_current_vm<R>(f: impl FnOnce(&VirtualMachine) -> R) -> Option<R> {
-    VM_STACK.with(|vms| {
-        let vm = vms.borrow().last().copied()?;
-        // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
-        // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
-        Some(f(unsafe { vm.as_ref() }))
-    })
+    // A thread-local destructor can run after VM_STACK is gone. No VM is
+    // current by then.
+    VM_STACK
+        .try_with(|vms| {
+            let vm = vms.borrow().last().copied()?;
+            // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
+            // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
+            Some(f(unsafe { vm.as_ref() }))
+        })
+        .ok()
+        .flatten()
 }
 
 pub fn enter_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
@@ -1623,6 +1628,42 @@ impl ThreadedVirtualMachine {
     }
 }
 
+/// The handle of a thread started with [`VirtualMachine::start_thread`].
+///
+/// It is a [`std::thread::JoinHandle`] whose `join` detaches the calling thread
+/// from its interpreter while it waits. The thread waited for can then stop the
+/// world, which it does to collect garbage; it would wait forever for a caller
+/// that is attached and blocked.
+#[cfg(feature = "threading")]
+#[derive(Debug)]
+pub struct ThreadJoinHandle<R>(std::thread::JoinHandle<R>);
+
+#[cfg(feature = "threading")]
+impl<R> ThreadJoinHandle<R> {
+    /// Wait for the thread to finish. See [`std::thread::JoinHandle::join`].
+    pub fn join(self) -> std::thread::Result<R> {
+        let mut handle = Some(self.0);
+        let mut join = || handle.take().expect("joined once").join();
+        try_with_current_vm(|vm| allow_threads(vm, &mut join)).unwrap_or_else(join)
+    }
+
+    /// The underlying handle. Call its `join` inside
+    /// [`VirtualMachine::allow_threads`] on a thread attached to an interpreter.
+    #[must_use]
+    pub fn into_inner(self) -> std::thread::JoinHandle<R> {
+        self.0
+    }
+}
+
+#[cfg(feature = "threading")]
+impl<R> core::ops::Deref for ThreadJoinHandle<R> {
+    type Target = std::thread::JoinHandle<R>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl VirtualMachine {
     /// Start a new thread with access to the same interpreter.
     ///
@@ -1633,13 +1674,15 @@ impl VirtualMachine {
     /// implementation tries to run the `__del__` destructor of a python object but finds that it's
     /// not in the context of any vm.
     #[cfg(feature = "threading")]
-    pub fn start_thread<F, R>(&self, f: F) -> std::thread::JoinHandle<R>
+    pub fn start_thread<F, R>(&self, f: F) -> ThreadJoinHandle<R>
     where
         F: Send + 'static + FnOnce(&Self) -> R,
         R: Send + 'static,
     {
         let func = self.new_thread().make_spawn_func(f);
-        std::thread::spawn(func)
+        let builder =
+            crate::stdlib::_thread::apply_thread_stack_size(std::thread::Builder::new(), self);
+        ThreadJoinHandle(builder.spawn(func).expect("failed to spawn thread"))
     }
 
     /// Create a new VM thread that can be passed to a function like [`std::thread::spawn`]
@@ -1656,7 +1699,9 @@ impl VirtualMachine {
     ///     .name("my thread :)".into())
     ///     .spawn(vm.new_thread().make_spawn_func(|vm| vm.ctx.none()))
     ///     .expect("couldn't spawn thread");
-    /// let returned_obj = handle.join().expect("thread panicked");
+    /// // The new thread may have to stop this one, to collect garbage for
+    /// // example, so detach while waiting for it.
+    /// let returned_obj = vm.allow_threads(|| handle.join()).expect("thread panicked");
     /// assert!(vm.is_none(&returned_obj));
     /// # })
     /// ```
