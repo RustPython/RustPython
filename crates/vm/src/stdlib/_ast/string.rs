@@ -1205,7 +1205,22 @@ fn template_part_to_element(
                 if source_file.retain_interpolation_string(node_index.load(), &str) {
                     ast::ConstantValue::None
                 } else {
+                    use rustpython_compiler_core::bytecode::ConstantData;
+
                     let value = super::constant::constant_object_to_constant_data(vm, str)?;
+                    // Ruff's string stores UTF-8; preserve the original code points
+                    // alongside the node for code generation and annotation unparsing.
+                    if let ConstantData::Str { value: text } = &value
+                        && text.as_str().is_err()
+                    {
+                        source_file.record_wtf8_constant(
+                            AstNodeRange {
+                                range,
+                                index: node_index.load(),
+                            },
+                            value.clone(),
+                        );
+                    }
                     super::constant::constant_data_to_ast_constant_value(value)
                 },
             );
