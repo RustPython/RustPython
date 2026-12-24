@@ -1,3 +1,4 @@
+import io
 import types
 import warnings
 
@@ -308,6 +309,55 @@ class SlotA2:
 
 slot_a = SlotA()
 slot_a.__class__ = SlotA2  # Should work
+
+
+# Native types with different payloads are not interchangeable, even when they
+# have the same base and the same size.
+class NameErrorSubclass(NameError):
+    __slots__ = ()
+
+
+class StopIterationSubclass(StopIteration):
+    __slots__ = ()
+
+
+for old_class, new_class in (
+    (NameErrorSubclass, StopIterationSubclass),
+    (StopIterationSubclass, NameErrorSubclass),
+):
+    native_obj = old_class()
+    with assert_raises(TypeError) as cm:
+        native_obj.__class__ = new_class
+    assert (
+        f"__class__ assignment: '{new_class.__name__}' object layout differs "
+        f"from '{old_class.__name__}'" in str(cm.exception)
+    )
+    assert type(native_obj) is old_class
+
+
+# The same payload stays interchangeable.
+class NameErrorSubclass2(NameError):
+    __slots__ = ()
+
+
+native_obj = NameErrorSubclass(name="x")
+native_obj.__class__ = NameErrorSubclass2
+assert native_obj.name == "x"
+
+
+buffered_types = (io.BufferedReader, io.BufferedWriter, io.BufferedRandom)
+for old_base in buffered_types:
+    for new_base in buffered_types:
+        old_class = type("Old", (old_base,), {})
+        new_class = type("New", (new_base,), {})
+        native_obj = old_class.__new__(old_class)
+        if old_base is new_base:
+            native_obj.__class__ = new_class
+            assert type(native_obj) is new_class
+        else:
+            with assert_raises(TypeError):
+                native_obj.__class__ = new_class
+            assert type(native_obj) is old_class
 
 
 assert type(Exception.args).__name__ == "getset_descriptor"
