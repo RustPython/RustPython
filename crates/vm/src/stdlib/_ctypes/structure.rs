@@ -8,6 +8,7 @@ use crate::types::{AsBuffer, AsSequence, Constructor, Initializer, SetAttr};
 use crate::{AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 use alloc::borrow::Cow;
 use core::fmt::Debug;
+use rustpython_host_env::ctypes::CTypeLayout;
 
 /// Calculate Structure type size from _fields_ (sum of field sizes)
 pub(super) fn calculate_struct_size(cls: &Py<PyType>, vm: &VirtualMachine) -> PyResult<usize> {
@@ -279,7 +280,13 @@ impl PyCStructType {
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASPOINTER),
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASUNION),
                     baseinfo.flags.contains(StgInfoFlags::TYPEFLAG_HASBITFIELD),
-                    baseinfo.field_layouts.clone(),
+                    // The fields start after the padding of the base, so keep
+                    // the base as one field.
+                    if baseinfo.size == 0 {
+                        Vec::new()
+                    } else {
+                        vec![super::base::type_layout(&baseinfo)]
+                    },
                 )
             } else {
                 (0, forced_alignment, false, false, false, Vec::new())
@@ -294,6 +301,7 @@ impl PyCStructType {
         let mut bitfield_bit_offset: u16 = 0; // Current bit position within bitfield group
         let mut last_field_bit_size: u16 = 0; // For MSVC: bit size of previous storage unit
         let use_msvc_bitfields = pack > 0; // MSVC layout when _pack_ is set
+        let mut layout_end = offset; // End of the bytes covered by field_layouts
 
         for (index, field) in fields.iter().enumerate() {
             let field_tuple = field
@@ -342,7 +350,7 @@ impl PyCStructType {
             max_align = max_align.max(effective_align);
 
             // Propagate type flags from field type (HASPOINTER, HASUNION, HASBITFIELD)
-            if let Some(type_obj) = field_type.downcast_ref::<PyType>()
+            let field_layout = if let Some(type_obj) = field_type.downcast_ref::<PyType>()
                 && let Some(field_stg) = type_obj.stg_info_opt()
             {
                 // HASPOINTER: propagate if field is pointer or contains pointer
@@ -359,8 +367,10 @@ impl PyCStructType {
                     has_bitfield = true;
                 }
                 // Collect the call layout for this field
-                field_layouts.push(super::base::type_layout(&field_stg));
-            }
+                Some(super::base::type_layout(&field_stg))
+            } else {
+                None
+            };
 
             // Mark field type as finalized (using type as field finalizes it)
             if let Some(type_obj) = field_type.downcast_ref::<PyType>() {
@@ -498,6 +508,15 @@ impl PyCStructType {
             if field_advances_offset {
                 last_end = offset + size;
                 offset += size;
+                field_layouts.extend(field_layout);
+                layout_end = offset;
+            } else if offset > layout_end {
+                // The bit-field shares the storage of the previous one, but its
+                // type is wider. Only the bytes that widen it are not covered yet.
+                field_layouts.push(CTypeLayout::Opaque {
+                    size: offset - layout_end,
+                });
+                layout_end = offset;
             }
         }
 
