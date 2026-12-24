@@ -3,6 +3,7 @@ import _md5
 import _sha1
 import array
 import hashlib
+import sys
 
 from testutils import assert_raises
 
@@ -80,3 +81,23 @@ for value, name in (
     with assert_raises(TypeError) as caught:
         _hashlib.new(value)
     assert str(caught.exception) == f"new() argument 'name' must be str, not {name}"
+
+# The built-in modules must work when _hashlib cannot be imported.
+if sys.platform not in ("wasi", "emscripten"):
+    import subprocess
+
+    code = """
+import sys
+sys.modules["_hashlib"] = None
+import hashlib
+for name in ("md5", "sha1", "sha3_256"):
+    getattr(hashlib, name)(b"a").hexdigest()
+hashlib.shake_128(b"a").hexdigest(4)
+if sys.implementation.name == "rustpython":
+    import _sha256
+    import _sha512
+
+    _sha256.sha256(b"a").hexdigest()
+    _sha512.sha512(b"a").hexdigest()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
