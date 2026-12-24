@@ -724,68 +724,89 @@ impl SymbolTableAnalyzer {
                 && class_entry.is_some()
                 && sub_tables.iter().any(|st| st.can_see_class_scope));
 
-        let class_symbols_clone = if is_class && needs_class_symbols {
-            Some(symbols.clone())
-        } else {
-            None
-        };
+        let mut class_symbols = (is_class && needs_class_symbols).then(|| symbols.clone());
 
-        // Collect (child_free, is_inlined) pairs from child scopes.
-        // We need to process inlined comprehensions after the closure
-        // when we have access to symbol_table.symbols.
-        let mut child_frees: Vec<(IndexSet<Name>, bool)> = Vec::new();
-        let mut annotation_free: Option<IndexSet<Name>> = None;
-
+        let mut child_frees: Vec<IndexSet<Name>> = Vec::new();
+        let mut annotation_free = None;
+        let mut inlined_cells = IndexSet::default();
         let mut info = (symbols, symbol_table.typ);
-        let class_scope_entry = if is_class {
-            class_symbols_clone.as_ref()
-        } else {
-            class_entry
-        };
         self.tables.with_append(&mut info, |list| {
             let inner_scope = unsafe { &mut *(list as *mut _ as *mut Self) };
-            for sub_table in sub_tables.iter_mut() {
-                let child_class_entry = sub_table
-                    .can_see_class_scope
-                    .then_some(class_scope_entry)
-                    .flatten();
-                let child_free = inner_scope.analyze_symbol_table(sub_table, child_class_entry)?;
-                child_frees.push((child_free, sub_table.comp_inlined));
+            let mut annotation = annotation_block
+                .as_deref_mut()
+                .filter(|block| !block.future_annotations);
+
+            for child in sub_tables.iter_mut() {
+                // AnnAssign's shared annotation block enters ste_children when
+                // first created. It observes earlier, but not later, inline
+                // comprehension bindings in its enclosing class.
+                if annotation
+                    .as_ref()
+                    .is_some_and(|ann| ann.block_index < child.block_index)
+                {
+                    let ann = annotation.take().unwrap();
+                    let entry = if is_class {
+                        class_symbols.as_ref()
+                    } else {
+                        class_entry
+                    };
+                    let entry = ann.can_see_class_scope.then_some(entry).flatten();
+                    annotation_free = Some(inner_scope.analyze_symbol_table(ann, entry)?);
+                }
+                let entry = if is_class {
+                    class_symbols.as_ref()
+                } else {
+                    class_entry
+                };
+                let entry = child.can_see_class_scope.then_some(entry).flatten();
+                let mut free = inner_scope.analyze_symbol_table(child, entry)?;
+                // CPython updates the enclosing class namespace before the
+                // next child's analysis, but not the outer binding set.
+                if child.comp_inlined
+                    && let Some(class_symbols) = &mut class_symbols
+                {
+                    let removed = inline_comprehension(
+                        class_symbols,
+                        child,
+                        &mut free,
+                        &mut inlined_cells,
+                        CompilerScope::Class,
+                    );
+                    for name in removed {
+                        child.symbols.shift_remove(name.as_str());
+                    }
+                }
+                child_frees.push(free);
             }
-            // PEP 649: Analyze annotation block if present
-            if let Some(annotation_table) = annotation_block
-                && !annotation_table.future_annotations
-            {
-                let ann_class_entry = annotation_table
-                    .can_see_class_scope
-                    .then_some(class_scope_entry)
-                    .flatten();
-                let child_free =
-                    inner_scope.analyze_symbol_table(annotation_table, ann_class_entry)?;
-                annotation_free = Some(child_free);
+            if let Some(ann) = annotation {
+                let entry = if is_class {
+                    class_symbols.as_ref()
+                } else {
+                    class_entry
+                };
+                let entry = ann.can_see_class_scope.then_some(entry).flatten();
+                annotation_free = Some(inner_scope.analyze_symbol_table(ann, entry)?);
             }
             Ok(())
         })?;
 
         symbol_table.symbols = info.0;
-
-        // PEP 709: Process inlined comprehensions.
-        // Merge symbols from inlined comps into parent scope without bail-out.
-        let mut inlined_cells: IndexSet<Name> = IndexSet::default();
+        let class_inlined = class_symbols.is_some();
+        if let Some(class_symbols) = class_symbols {
+            symbol_table.symbols.extend(class_symbols);
+        }
         let mut newfree = IndexSet::default();
-        for (idx, (mut child_free, is_inlined)) in child_frees.into_iter().enumerate() {
-            if is_inlined {
-                let removed_class_implicit = inline_comprehension(
+        for (child, mut child_free) in sub_tables.iter_mut().zip(child_frees) {
+            if child.comp_inlined && !class_inlined {
+                let removed = inline_comprehension(
                     &mut symbol_table.symbols,
-                    &symbol_table.sub_tables[idx],
+                    child,
                     &mut child_free,
                     &mut inlined_cells,
                     symbol_table.typ,
                 );
-                for name in removed_class_implicit {
-                    symbol_table.sub_tables[idx]
-                        .symbols
-                        .shift_remove(name.as_str());
+                for name in removed {
+                    child.symbols.shift_remove(name.as_str());
                 }
             }
             newfree.extend(child_free);
@@ -3718,6 +3739,44 @@ mod tests {
             let class = outer.sub_tables.iter().find(|st| st.name == "C").unwrap();
             let x = class.lookup(&"x".into()).unwrap();
             assert_eq!(x.flags.contains(SymbolFlags::DEF_FREE_CLASS), has_flag);
+        }
+    }
+
+    #[test]
+    fn class_annotation_and_alias_see_only_earlier_inlined_comprehensions() {
+        for (declaration, is_alias) in [
+            ("        item: x\n", false),
+            ("        type Item = x\n", true),
+        ] {
+            let comprehension = "        xs = [x for x in range(3)]\n";
+            for (before, after, scope) in [
+                (
+                    comprehension,
+                    declaration,
+                    super::SymbolScope::GlobalImplicit,
+                ),
+                (declaration, comprehension, super::SymbolScope::Free),
+            ] {
+                let top = scan_source(&format!(
+                    "x = 'module'\ndef f():\n    x = 'outer'\n    class C:\n{before}{after}"
+                ));
+                let f = top
+                    .sub_tables
+                    .iter()
+                    .find(|block| block.name == "f")
+                    .unwrap();
+                let class = f.sub_tables.iter().find(|block| block.name == "C").unwrap();
+                let child = if is_alias {
+                    class
+                        .sub_tables
+                        .iter()
+                        .find(|block| block.name == "Item")
+                        .unwrap()
+                } else {
+                    class.annotation_block.as_deref().unwrap()
+                };
+                assert_eq!(child.lookup(&"x".into()).unwrap().scope, scope);
+            }
         }
     }
 
