@@ -1,14 +1,14 @@
 // spell-checker: disable
 use super::{JitCompileError, JitSig, JitType};
 use alloc::collections::BTreeSet;
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
 use num_traits::cast::ToPrimitive;
 use rustpython_compiler_core::bytecode::{
     self, BinaryOperator, BorrowedConstant, CodeObject, ComparisonOperator, Instruction,
     IntrinsicFunction1, Label, OpArg, OpArgState, oparg,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[repr(u16)]
 enum CustomTrapCode {
@@ -22,7 +22,7 @@ struct Local {
     ty: JitType,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum JitValue {
     Int(Value),
     Float(Value),
@@ -53,12 +53,29 @@ impl JitValue {
         }
     }
 
+    /// Returns a new `JitValue` of the same type as `self`, holding `value`.
+    fn new_of_same_type(&self, value: Value) -> Self {
+        match self {
+            Self::Int(_) => Self::Int(value),
+            Self::Float(_) => Self::Float(value),
+            Self::Bool(_) => Self::Bool(value),
+            _ => unreachable!("{self:?} has no runtime value"),
+        }
+    }
+
     fn into_value(self) -> Option<Value> {
         match self {
             Self::Int(val) | Self::Float(val) | Self::Bool(val) => Some(val),
             Self::None | Self::Null | Self::Tuple(_) | Self::FuncRef(_) => None,
         }
     }
+}
+
+/// A block that starts at a label, entered by jumps or by falling through.
+struct LabeledBlock {
+    block: Block,
+    /// The full value stack at the start of `block`.
+    entry_stack: Vec<JitValue>,
 }
 
 #[derive(Clone)]
@@ -71,7 +88,7 @@ pub(crate) struct FunctionCompiler<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     stack: Vec<JitValue>,
     variables: Box<[Option<Local>]>,
-    label_to_block: HashMap<Label, Block>,
+    labeled_blocks: HashMap<Label, LabeledBlock>,
     pub(crate) sig: JitSig,
 }
 
@@ -87,7 +104,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             builder,
             stack: Vec::new(),
             variables: vec![None; num_variables].into_boxed_slice(),
-            label_to_block: HashMap::new(),
+            labeled_blocks: HashMap::new(),
             sig: JitSig {
                 args: arg_types.to_vec(),
                 ret: ret_type,
@@ -150,13 +167,50 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         }
     }
 
-    fn get_or_create_block(&mut self, label: Label) -> Block {
-        #[expect(clippy::mut_mut, reason = "This seems like a false positive")]
-        let builder = &mut self.builder;
-        *self
-            .label_to_block
-            .entry(label)
-            .or_insert_with(|| builder.create_block())
+    /// Creates or gets the block for `label`, and the arguments for entering it from the
+    /// current position, which pass on the values on the stack. All ways into a
+    /// label must have the same number and types of values on the stack.
+    fn labeled_block_and_args(
+        &mut self,
+        label: Label,
+    ) -> Result<(Block, Vec<BlockArg>), JitCompileError> {
+        let labeled = match self.labeled_blocks.entry(label) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let block = self.builder.create_block();
+                let mut entry_stack = Vec::with_capacity(self.stack.len());
+                for val in &self.stack {
+                    let ty = val.to_jit_type().and_then(|ty| ty.to_cranelift());
+                    entry_stack.push(match (val, ty) {
+                        (JitValue::Tuple(_), _) => return Err(JitCompileError::NotSupported),
+                        (_, Some(ty)) => {
+                            let param = self.builder.append_block_param(block, ty);
+                            val.new_of_same_type(param)
+                        }
+                        // Known at compile time, there is nothing to pass.
+                        (_, None) => val.clone(),
+                    });
+                }
+                entry.insert(LabeledBlock { block, entry_stack })
+            }
+        };
+
+        let same_types = self.stack.len() == labeled.entry_stack.len()
+            && self
+                .stack
+                .iter()
+                .zip(&labeled.entry_stack)
+                .all(|(a, b)| core::mem::discriminant(a) == core::mem::discriminant(b));
+        if !same_types {
+            return Err(JitCompileError::NotSupported);
+        }
+
+        let args = self
+            .stack
+            .iter()
+            .filter_map(|val| val.clone().into_value().map(BlockArg::from))
+            .collect();
+        Ok((labeled.block, args))
     }
 
     fn jump_target_forward(offset: u32, caches: u32, arg: OpArg) -> Result<Label, JitCompileError> {
@@ -243,29 +297,25 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             // If this is a label that some earlier jump can target,
             // treat it as the start of a new reachable block:
             if label_targets.contains(&label) {
-                // Create or get the block for this label:
-                let target_block = self.get_or_create_block(label);
-
                 // If the current block isn't terminated, add a fallthrough jump
-                if let Some(cur) = self.builder.current_block()
-                    && cur != target_block
-                {
-                    // Check if the block needs a terminator by examining the last instruction
-                    let needs_terminator = match self.builder.func.layout.last_inst(cur) {
-                        None => true, // Empty block needs terminator
-                        Some(inst) => {
-                            // Check if the last instruction is a terminator
-                            !self.builder.func.dfg.insts[inst].opcode().is_terminator()
-                        }
-                    };
-                    if needs_terminator {
-                        self.builder.ins().jump(target_block, &[]);
-                    }
+                if !in_unreachable_code {
+                    // Cranelift requires an explicit jump to fall through to the next block.
+
+                    // Create or get the block for this label:
+                    let (target_block, args) = self.labeled_block_and_args(label)?;
+                    self.builder.ins().jump(target_block, &args);
+                } else if !self.labeled_blocks.contains_key(&label) {
+                    // Only a later backward jump can lead here, so the stack
+                    // isn't known yet.
+                    return Err(JitCompileError::NotSupported);
                 }
+
+                let labeled = &self.labeled_blocks[&label];
                 // Switch to the target block
-                if self.builder.current_block() != Some(target_block) {
-                    self.builder.switch_to_block(target_block);
-                }
+                self.builder.switch_to_block(labeled.block);
+                // Continue with the stack the block starts with, not the one left
+                // over from the code before the label
+                self.stack.clone_from(&labeled.entry_stack);
 
                 // We are definitely reachable again at this label
                 in_unreachable_code = false;
@@ -667,8 +717,8 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             | Instruction::JumpForward { .. } => {
                 let target = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let target_block = self.get_or_create_block(target);
-                self.builder.ins().jump(target_block, &[]);
+                let (target_block, args) = self.labeled_block_and_args(target)?;
+                self.builder.ins().jump(target_block, &args);
                 Ok(())
             }
             Instruction::LoadConst { consti } => {
@@ -746,30 +796,32 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Instruction::PopJumpIfFalse { .. } => {
                 let cond = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let val = self.boolean_val(cond)?;
-                let then_label = Self::instruction_target(offset, instruction, arg)?
+                let jump_label = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let then_block = self.get_or_create_block(then_label);
-                let else_block = self.builder.create_block();
+                let (jump_block, jump_args) = self.labeled_block_and_args(jump_label)?;
+                // Only entered from here, so it needs no parameters.
+                let fallthrough_block = self.builder.create_block();
 
                 self.builder
                     .ins()
-                    .brif(val, else_block, &[], then_block, &[]);
-                self.builder.switch_to_block(else_block);
+                    .brif(val, fallthrough_block, &[], jump_block, &jump_args);
+                self.builder.switch_to_block(fallthrough_block);
 
                 Ok(())
             }
             Instruction::PopJumpIfTrue { .. } => {
                 let cond = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let val = self.boolean_val(cond)?;
-                let then_label = Self::instruction_target(offset, instruction, arg)?
+                let jump_label = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let then_block = self.get_or_create_block(then_label);
-                let else_block = self.builder.create_block();
+                let (jump_block, jump_args) = self.labeled_block_and_args(jump_label)?;
+                // Only entered from here, so it needs no parameters.
+                let fallthrough_block = self.builder.create_block();
 
                 self.builder
                     .ins()
-                    .brif(val, then_block, &[], else_block, &[]);
-                self.builder.switch_to_block(else_block);
+                    .brif(val, jump_block, &jump_args, fallthrough_block, &[]);
+                self.builder.switch_to_block(fallthrough_block);
 
                 Ok(())
             }

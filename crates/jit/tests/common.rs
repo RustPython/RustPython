@@ -2,7 +2,7 @@ use core::ops::ControlFlow;
 use rustpython_compiler_core::bytecode::{
     CodeObject, CommonConstant, ConstantData, Constants, Instruction, Names, OpArg, OpArgState,
 };
-use rustpython_jit::{CompiledCode, JitType};
+use rustpython_jit::{CompiledCode, JitCompileError, JitType};
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 use std::collections::HashMap;
 
@@ -14,6 +14,10 @@ pub(crate) struct Function {
 
 impl Function {
     pub(crate) fn compile(self) -> CompiledCode {
+        self.try_compile().expect("Compile failure")
+    }
+
+    pub(crate) fn try_compile(self) -> Result<CompiledCode, JitCompileError> {
         let mut arg_types = Vec::new();
         for arg in self.code.arg_names().args {
             let arg_type = match self.annotations.get(AsRef::<Wtf8>::as_ref(arg.as_str())) {
@@ -38,7 +42,7 @@ impl Function {
             _ => None,
         };
 
-        rustpython_jit::compile(&self.code, &arg_types, ret_type).expect("Compile failure")
+        rustpython_jit::compile(&self.code, &arg_types, ret_type)
     }
 }
 
@@ -318,7 +322,7 @@ impl StackMachine {
     }
 }
 
-macro_rules! jit_function {
+macro_rules! py_function {
     ($func_name:ident => $($t:tt)*) => {
         {
             let code = rustpython_derive::py_compile!(
@@ -328,8 +332,14 @@ macro_rules! jit_function {
             let code = code.decode(rustpython_compiler_core::bytecode::BasicBag);
             let mut machine = $crate::common::StackMachine::new();
             machine.run(code);
-            machine.get_function(stringify!($func_name)).compile()
+            machine.get_function(stringify!($func_name))
         }
+    };
+}
+
+macro_rules! jit_function {
+    ($func_name:ident => $($t:tt)*) => {
+        py_function!($func_name => $($t)*).compile()
     };
     ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> $ret_type:ty => $($t:tt)*) => {
         {
