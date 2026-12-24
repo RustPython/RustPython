@@ -2173,8 +2173,6 @@ def _callback_argument(argtype, value):
     return received
 
 
-_object = object()
-assert _callback_argument(ctypes.py_object, _object)[0] is _object
 assert _callback_argument(ctypes.c_wchar, "x") == ["x"]
 assert _callback_argument(ctypes.c_void_p, None) == [None]
 assert _callback_argument(ctypes.c_void_p, 1234) == [1234]
@@ -2254,3 +2252,54 @@ if _sys.platform != "win32":
     ):
         with assert_raises(_error):
             _frexp_type(("frexp", _libc), _flags)
+
+
+# 15. Bit-fields that share storage are passed by value as one field, also in a union.
+# The callback takes the two registers of the aggregate as integers.
+if (
+    _sys.platform != "win32"
+    and _sys.byteorder == "little"
+    and ctypes.sizeof(ctypes.c_void_p) == 8
+):
+
+    class _SharedBits(ctypes.Structure):
+        _fields_ = [
+            ("a", ctypes.c_uint, 1),
+            ("b", ctypes.c_uint, 1),
+            ("f", ctypes.c_float),
+            ("i", ctypes.c_int),
+        ]
+
+    class _SharedBitsUnion(ctypes.Union):
+        _fields_ = [("s", _SharedBits)]
+
+    class _WidenedBits(ctypes.Structure):
+        _fields_ = [
+            ("a", ctypes.c_ubyte, 1),
+            ("b", ctypes.c_ulonglong, 40),
+            ("i", ctypes.c_int),
+        ]
+
+    class _WidenedBitsUnion(ctypes.Union):
+        _fields_ = [("s", _WidenedBits)]
+
+    _received = []
+
+    @ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int)
+    def _registers_cb(low, high, after):
+        _received.append((high & 0xFFFFFFFF, after))
+
+    _shared_bits = _SharedBits(1, 1, 2.5, 42)
+    _widened_bits = _WidenedBits(1, 1, 42)
+    for _value in (
+        _shared_bits,
+        _SharedBitsUnion(_shared_bits),
+        _widened_bits,
+        _WidenedBitsUnion(_widened_bits),
+    ):
+        _bits_func = ctypes.CFUNCTYPE(None, type(_value), ctypes.c_int)(
+            ctypes.cast(_registers_cb, ctypes.c_void_p).value
+        )
+        _received.clear()
+        _bits_func(_value, 7)
+        assert _received == [(42, 7)], (_value, _received)

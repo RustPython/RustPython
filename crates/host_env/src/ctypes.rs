@@ -1589,7 +1589,8 @@ pub fn ffi_type_from_code(ty: &str) -> Option<Type> {
     not(any(target_env = "musl", target_env = "sgx"))
 ))]
 fn ffi_byte_struct(size: usize) -> Type {
-    Type::structure(core::iter::repeat_n(Type::u8(), size))
+    // Inside an outer type with a recorded size, libffi does not compute this one.
+    ffi_aggregate_type(core::iter::repeat_n(Type::u8(), size), size, 1)
 }
 
 /// Largest aggregate that may be passed in registers.
