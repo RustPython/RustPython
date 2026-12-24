@@ -471,15 +471,10 @@ mod decl {
         checked_tm: host_time::CheckedTm,
         vm: &VirtualMachine,
     ) -> PyResult {
-        #[cfg(any(unix, target_os = "wasi"))]
-        let _keep_zone_alive = &checked_tm.zone;
-        let mut tm = checked_tm.tm;
-        tm.tm_isdst = tm.tm_isdst.clamp(-1, 1);
-
         // MSVC strftime requires year in [1; 9999]
         #[cfg(windows)]
         {
-            let year = tm.tm_year + 1900;
+            let year = checked_tm.year();
             if !(1..=9999).contains(&year) {
                 return Err(vm.new_value_error("strftime() requires year in [1; 9999]"));
             }
@@ -508,7 +503,7 @@ mod decl {
 
             if !ascii.is_empty() {
                 let part = buffer
-                    .format_ascii(&ascii, &tm)
+                    .format_ascii(&ascii, &checked_tm)
                     .map_err(|e| e.to_pyexception(vm))?;
                 out.extend(part.chars());
                 ascii.clear();
@@ -518,7 +513,7 @@ mod decl {
         }
         if !ascii.is_empty() {
             let part = buffer
-                .format_ascii(&ascii, &tm)
+                .format_ascii(&ascii, &checked_tm)
                 .map_err(|e| e.to_pyexception(vm))?;
             out.extend(part.chars());
         }
@@ -545,10 +540,9 @@ mod decl {
                     #[cfg(target_os = "wasi")]
                     {
                         let now = host_time::current_time_t();
-                        let tm = host_time::localtime_from_timestamp(now).ok_or_else(|| {
+                        host_time::CheckedTm::from_local_timestamp(now).ok_or_else(|| {
                             vm.new_overflow_error("timestamp out of range for platform time_t")
-                        })?;
-                        host_time::CheckedTm { tm, zone: None }
+                        })?
                     }
                 }
             };
