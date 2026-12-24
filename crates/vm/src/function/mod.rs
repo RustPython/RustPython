@@ -56,7 +56,7 @@ use crate::{
     convert::{TryFromBorrowedObject, TryFromObject},
     exceptions::nul_char_error,
 };
-use builtin::{BorrowedParam, OwnedParam, RefParam};
+use builtin::{BorrowedParam, OwnedParam};
 
 /// A `str` argument whose conversion raises `ValueError` when it holds a
 /// null character.

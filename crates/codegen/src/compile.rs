@@ -13062,7 +13062,13 @@ impl<'warnings> Compiler<'warnings> {
         let (str, format_spec) = interpolation;
         self.compile_expression(&interp.expression)?;
         self.set_source_node(interp.range, &interp.node_index);
-        self.emit_load_const(ast_constant_value_to_constant_data(str.clone()));
+        let str = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(interp.node_index.load().as_u32()?))
+            .cloned()
+            .unwrap_or_else(|| ast_constant_value_to_constant_data(str.clone()));
+        self.emit_load_const(str);
 
         let conversion = match interp.conversion {
             ast::ConversionFlag::None => 0,

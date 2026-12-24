@@ -845,6 +845,7 @@ impl<'a> InterpolationBody<'a> {
         template: bool,
     ) {
         use alloc::borrow::Cow;
+        use rustpython_compiler_core::bytecode::ConstantData;
 
         let mut conversion = interpolation.conversion;
         let spec = interpolation.format_spec.as_deref();
@@ -867,8 +868,17 @@ impl<'a> InterpolationBody<'a> {
             None
         };
 
+        let original = if template {
+            self.locations.and_then(|locations| {
+                locations.wtf8_constant(interpolation.node_index.load().as_u32()?)
+            })
+        } else {
+            None
+        };
         let mut rendered;
-        let expression: &Wtf8 = if let Some(expression) = &expression {
+        let expression: &Wtf8 = if let Some(ConstantData::Str { value }) = original {
+            value
+        } else if let Some(expression) = &expression {
             expression.as_ref().into()
         } else {
             rendered = Wtf8Buf::new();

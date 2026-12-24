@@ -205,3 +205,20 @@ exec(compile(ast.fix_missing_locations(tree), "<test>", "exec"), namespace)
 assert namespace["annotated"].__annotations__["x"] == (
     r"t'{{literal}}\ud800{item +  1!r:>{width}}'"
 )
+
+
+# Keep synthetic Interpolation.str's code points in both compiler paths.
+for expression, expected in (
+    ("\ud800", r"t'{\ud800}'"),
+    ("{\udfff", r"t'{ {\udfff}'"),
+    ("\ufffd", "t'{\ufffd}'"),
+):
+    tree = ast.parse("from __future__ import annotations\ndef annotated(x: marker): pass")
+    template = ast.parse("t'{value}'", mode="eval")
+    template.body.values[0].str = expression
+    tree.body[1].args.args[0].annotation = template.body
+    namespace = {}
+    exec(compile(tree, "<test>", "exec"), namespace)
+    assert namespace["annotated"].__annotations__["x"] == expected
+    instance = eval(compile(template, "<test>", "eval"), {"value": 42})
+    assert instance.interpolations[0].expression == expression

@@ -113,6 +113,11 @@ pub struct StgInfo {
 
     // Cached pointer type (non-inheritable via descriptor)
     pub pointer_type: Option<PyObjectRef>,
+
+    // Tuple of from_param callables for PyCFuncPtrType
+    pub converters: Option<PyObjectRef>,
+    // Tuple snapshot of _argtypes_ captured when PyCFuncPtrType is initialized
+    pub(super) argtypes_snapshot: Option<PyObjectRef>,
 }
 
 // StgInfo is stored in type_data which requires Send + Sync.
@@ -138,6 +143,7 @@ impl core::fmt::Debug for StgInfo {
             .field("paramfunc", &self.paramfunc)
             .field("big_endian", &self.big_endian)
             .field("field_layouts", &self.field_layouts.len())
+            .field("converters", &self.converters.is_some())
             .finish()
     }
 }
@@ -163,6 +169,8 @@ impl Default for StgInfo {
             big_endian: cfg!(target_endian = "big"), // native endian by default
             field_layouts: Vec::new(),
             pointer_type: None,
+            converters: None,
+            argtypes_snapshot: None,
         }
     }
 }
@@ -176,6 +184,8 @@ unsafe impl Traverse for StgInfo {
         self.argtypes.traverse(tracer);
         self.restype.traverse(tracer);
         self.checker.traverse(tracer);
+        self.converters.traverse(tracer);
+        self.argtypes_snapshot.traverse(tracer);
     }
 
     fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
@@ -185,6 +195,8 @@ unsafe impl Traverse for StgInfo {
         out.extend(self.argtypes.take());
         out.extend(self.restype.take());
         out.extend(self.checker.take());
+        out.extend(self.converters.take());
+        out.extend(self.argtypes_snapshot.take());
     }
 }
 
@@ -209,6 +221,8 @@ impl StgInfo {
             big_endian: cfg!(target_endian = "big"), // native endian by default
             field_layouts: Vec::new(),
             pointer_type: None,
+            converters: None,
+            argtypes_snapshot: None,
         }
     }
 
@@ -265,6 +279,8 @@ impl StgInfo {
             big_endian: cfg!(target_endian = "big"), // native endian by default
             field_layouts: Vec::new(),
             pointer_type: None,
+            converters: None,
+            argtypes_snapshot: None,
         }
     }
 
@@ -290,10 +306,12 @@ pub(super) fn type_layout(stg: &StgInfo) -> CTypeLayout {
         ParamFunc::Structure => CTypeLayout::Struct {
             fields: stg.field_layouts.clone(),
             size: stg.size,
+            align: stg.align,
         },
         ParamFunc::Union => CTypeLayout::Union {
             fields: stg.field_layouts.clone(),
             size: stg.size,
+            align: stg.align,
         },
         ParamFunc::Array => {
             let element = stg
@@ -4001,21 +4019,9 @@ fn struct_union_paramfunc(obj: &PyObject, stg_info: &StgInfo, _vm: &VirtualMachi
         (Vec::new(), stg_info.size)
     };
 
-    let layout = if matches!(stg_info.paramfunc, ParamFunc::Union) {
-        CTypeLayout::Union {
-            fields: stg_info.field_layouts.clone(),
-            size: stg_info.size,
-        }
-    } else {
-        CTypeLayout::Struct {
-            fields: stg_info.field_layouts.clone(),
-            size: stg_info.size,
-        }
-    };
-
     CArgObject {
         tag: b'V',
-        value: CArgValue::aggregate(layout, bytes),
+        value: CArgValue::aggregate(type_layout(stg_info), bytes),
         obj: obj.to_owned(),
         keep: None,
         size,
