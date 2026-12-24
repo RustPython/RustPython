@@ -245,16 +245,36 @@ mod decl {
         host_time::get_tz_info()
     }
 
-    // #[pyfunction]
-    // fn tzset() {
-    //     unsafe { super::_tzset() };
-    // }
+    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[pyfunction]
+    fn tzset(vm: &VirtualMachine) -> PyResult<()> {
+        use crate::builtins::tuple::IntoPyTuple;
+        // Import first so a failing importer leaves the libc timezone state untouched.
+        let module = crate::import::import_module(vm, vm.ctx.intern_str("time"))?;
+        // Like `PyModule_AddObjectRef`, write straight to the module dict so a
+        // module subclass cannot intercept the update through `__setattr__`.
+        let module = module
+            .downcast::<crate::builtins::PyModule>()
+            .map_err(|_| {
+                vm.new_type_error("PyModule_AddObjectRef() first argument must be a module")
+            })?;
+        crate::host_env::time::tz::tzset();
+        let info = crate::host_env::time::tz::tz_info();
+        let dict = module.dict();
+        dict.set_item("timezone", vm.ctx.new_int(info.timezone).into(), vm)?;
+        dict.set_item("altzone", vm.ctx.new_int(info.altzone).into(), vm)?;
+        dict.set_item("daylight", vm.ctx.new_int(info.daylight).into(), vm)?;
+        // Same snapshot as the offsets: replacing the values above can run `__del__`.
+        dict.set_item("tzname", info.tzname.into_pytuple(vm).into(), vm)?;
+        Ok(())
+    }
 
     #[cfg(not(target_env = "msvc"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn altzone(_vm: &VirtualMachine) -> core::ffi::c_long {
-        crate::host_env::time::tz::altzone()
+        crate::host_env::time::tz::tz_info().altzone
     }
 
     #[cfg(target_env = "msvc")]
@@ -270,7 +290,7 @@ mod decl {
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn timezone(_vm: &VirtualMachine) -> core::ffi::c_long {
-        crate::host_env::time::tz::timezone()
+        crate::host_env::time::tz::tz_info().timezone
     }
 
     #[cfg(target_env = "msvc")]
@@ -282,12 +302,11 @@ mod decl {
         (info.bias + info.standard_bias) * 60
     }
 
-    #[cfg(not(target_os = "freebsd"))]
     #[cfg(not(target_env = "msvc"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn daylight(_vm: &VirtualMachine) -> core::ffi::c_int {
-        crate::host_env::time::tz::daylight()
+        crate::host_env::time::tz::tz_info().daylight
     }
 
     #[cfg(target_env = "msvc")]
@@ -304,7 +323,7 @@ mod decl {
     #[pyattr]
     fn tzname(vm: &VirtualMachine) -> crate::builtins::PyTupleRef {
         use crate::builtins::tuple::IntoPyTuple;
-        crate::host_env::time::tz::tzname_strings().into_pytuple(vm)
+        crate::host_env::time::tz::tz_info().tzname.into_pytuple(vm)
     }
 
     #[cfg(target_env = "msvc")]
