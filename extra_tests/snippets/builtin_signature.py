@@ -758,3 +758,54 @@ for arguments in ((), (object(),), (object(), object(), object())):
     namespace = type.__prepare__(*arguments, unexpected=object())
     assert namespace == {}
     assert namespace is not type.__prepare__(*arguments, unexpected=object())
+
+# The compiler test helpers use Clinic's named parameters, while the METH_O
+# helpers display one positional-only argument named object.
+try:
+    import _testinternalcapi
+except ImportError:
+    pass
+else:
+    for _name, _expected in (
+        ("compiler_cleandoc", "(doc)"),
+        ("compiler_codegen", "(ast, filename, optimize, compile_mode=0)"),
+        ("optimize_cfg", "(instructions, consts, nlocals)"),
+        ("assemble_code_object", "(filename, instructions, metadata)"),
+    ):
+        _helper = getattr(_testinternalcapi, _name, None)
+        if _helper is not None:
+            assert str(inspect.signature(_helper)) == _expected, _name
+    for _name in (
+        "code_returns_only_none",
+        "get_co_framesize",
+        "get_co_localskinds",
+        "has_inline_values",
+        "iframe_getcode",
+        "iframe_getlasti",
+        "iframe_getline",
+        "normalize_path",
+        "set_eval_frame_record",
+    ):
+        _helper = getattr(_testinternalcapi, _name, None)
+        if _helper is not None:
+            assert str(inspect.signature(_helper)) == "(object, /)", _name
+
+    assert _testinternalcapi.compiler_cleandoc(doc=" A\n    B") == "A\nB"
+    if hasattr(_testinternalcapi, "compiler_codegen"):
+        import ast
+
+        _seq, _meta = _testinternalcapi.compiler_codegen(
+            ast=ast.parse("x = 42"), filename="<test>", optimize=0
+        )
+        assert _meta["argcount"] == 0
+
+
+try:
+    import _thread
+except ImportError:
+    pass
+else:
+    assert str(inspect.signature(_thread.start_new_thread)) == (
+        "(function, args, kwargs={}, /)"
+    )
+    assert_raises(TypeError, _thread.start_new_thread, function=lambda: None, args=())

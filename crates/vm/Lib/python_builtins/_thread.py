@@ -48,7 +48,7 @@ _MAIN_THREAD_IDENT = -1
 error = RuntimeError
 
 
-def start_new_thread(function, args, kwargs={}):
+def start_new_thread(function, args, kwargs={}, /):
     """Dummy implementation of _thread.start_new_thread().
 
     Compatibility is maintained by making sure that ``args`` is a
