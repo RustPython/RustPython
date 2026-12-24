@@ -392,6 +392,17 @@ pub enum WaitStatusError {
     InvalidStatus(i32),
 }
 
+#[cfg(target_os = "wasi")]
+pub const PROCESS_CLOCK_RESOLUTION: f64 = 1.0 / SEC_TO_NS as f64;
+
+#[cfg(target_os = "wasi")]
+pub fn process_clock() -> Option<Duration> {
+    // WASI's process-clock emulation uses monotonic elapsed time, and its
+    // CLOCKS_PER_SEC is 1_000_000_000. Keep the tick count integral.
+    let ticks = unsafe { libc::clock() };
+    u64::try_from(ticks).ok().map(Duration::from_nanos)
+}
+
 #[cfg(any(unix, target_os = "wasi"))]
 pub fn process_times() -> std::io::Result<ProcessTimes> {
     let mut t = libc::tms {
