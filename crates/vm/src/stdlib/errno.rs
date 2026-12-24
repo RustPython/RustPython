@@ -164,6 +164,9 @@ const ERROR_CODES: &[(&str, i32)] = &[
         ENOANO
     ),
     e!(cfg(not(target_os = "wasi")), ESHUTDOWN),
+    // Like CPython, expose the EPIPE alias when WASI libc has no ESHUTDOWN.
+    #[cfg(target_os = "wasi")]
+    ("ESHUTDOWN", errors::EPIPE),
     e!(
         cfg(any(
             target_os = "android",
