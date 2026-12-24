@@ -5,7 +5,6 @@ test_bdb # Debugger event sequence differs (call event).
 test_code_module # Wasmer traps on guest stack exhaustion.
 test_compileall # Creating optimized bytecode hardlinks fails with FileExistsError.
 test_datetime # time.tzname is not available.
-test_exception_hierarchy # errno.ESHUTDOWN is not available.
 test_external_inspection # Socket construction is not available in the CI WASI build.
 test_fcntl # os.O_NONBLOCK and fcntl.flock are not available.
 test_filecmp # The copied-file modification timestamps do not match.
