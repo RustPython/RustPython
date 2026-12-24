@@ -1098,6 +1098,29 @@ for name in ("readinto", "readinto1"):
     assert destination == b"ab.."
 
 
+# The base close goes by its own flag, not by a `closed` that a subclass
+# overrides: it flushes once, whatever the property says.
+class OverriddenClosed(RawIOBase):
+    flushed = 0
+
+    def __init__(self, closed):
+        self.reported = closed
+
+    @property
+    def closed(self):
+        return self.reported
+
+    def flush(self):
+        self.flushed += 1
+
+
+for reported in (True, False):
+    overridden = OverriddenClosed(reported)
+    overridden.close()
+    overridden.close()
+    assert overridden.flushed == 1, (reported, overridden.flushed)
+
+
 class InvalidRawReadResult(RawIOBase):
     def read(self, size):
         return bytearray(b"ab")
