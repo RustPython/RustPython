@@ -4067,6 +4067,8 @@ fn optimize_code_unit(
     nparams: usize,
 ) -> crate::InternalResult<()> {
     // Phase 1: _PyCfg_OptimizeCodeUnit (flowgraph.c)
+    // compile.c optimize_and_assemble_code_unit passes
+    // u_instr_sequence directly into flowgraph.c _PyCfg_FromInstructionSequence().
     *blocks = cfg_from_instruction_sequence(instr_sequence, annotations)?;
     translate_jump_labels_to_targets(blocks)?;
     blocks.mark_except_handlers();

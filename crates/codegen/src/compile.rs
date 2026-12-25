@@ -2795,6 +2795,8 @@ impl<'warnings> Compiler<'warnings> {
         Ok(loop_fblock)
     }
 
+    // could take impl Into<Cow<str>>, but everything is borrowed from ast structs; we never
+    // actually have a `String` to pass
     fn name(&mut self, name: &str) -> CompileResult<bytecode::NameIdx> {
         Ok(oparg::NameIdx::from_u32(
             self._name_inner(name, |i| &mut i.metadata.names)?,
