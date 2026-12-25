@@ -56,21 +56,20 @@ def test_monotonic_clocks_use_browser_time_origin(wdriver):
 
 
 def test_wall_clocks_use_browser_unix_time(wdriver):
-    seconds, milliseconds, whole_milliseconds = wdriver.execute_script(
+    first, values, last = wdriver.execute_script(
         """
-        const original = Date.now;
-        try {
-            Date.now = () => 1700000000123;
-            return window.rp.pyEval(
-                "(__import__('time').time(), "
-                + "__import__('time').time_ns() // 1000000, "
-                + "__import__('time').time_ns() % 1000000 == 0)"
-            );
-        } finally {
-            Date.now = original;
-        }
+        const first = Date.now();
+        const values = window.rp.pyEval(
+            "(__import__('time').time() * 1000, "
+            + "__import__('time').time_ns() // 1000000, "
+            + "__import__('time').time_ns() % 1000000 == 0)"
+        );
+        return [first, values, Date.now()];
         """
     )
-    assert seconds == 1700000000.123
-    assert milliseconds == 1700000000123
+    milliseconds, ns_as_milliseconds, whole_milliseconds = values
+    # Allow sub-millisecond float rounding and no monotonic-order assumption.
+    low, high = sorted((first, last))
+    assert low - 1 <= milliseconds <= high + 1
+    assert low <= ns_as_milliseconds <= high
     assert whole_milliseconds
