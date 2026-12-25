@@ -390,11 +390,22 @@ pub(crate) mod _hashlib {
         }
     }
 
+    /// The name the hash engine uses. OpenSSL also puts the digest size in the
+    /// names of the BLAKE2 functions.
+    fn canonical_name(name: &str) -> String {
+        let name = name.to_lowercase();
+        match name.as_str() {
+            "blake2b512" => "blake2b".to_owned(),
+            "blake2s256" => "blake2s".to_owned(),
+            _ => name,
+        }
+    }
+
     fn resolve_digestmod(digestmod: &PyObject, vm: &VirtualMachine) -> PyResult<String> {
         if let Some(name) = digestmod.downcast_ref::<PyStr>()
             && let Some(name_str) = name.to_str()
         {
-            return Ok(name_str.to_lowercase());
+            return Ok(canonical_name(name_str));
         }
         if let Ok(name_obj) = digestmod.get_attr("__name__", vm)
             && let Some(name) = name_obj.downcast_ref::<PyStr>()
@@ -982,7 +993,7 @@ pub(crate) mod _hashlib {
     fn new(args: NewHashArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         let name = HashName::try_from_object(vm, args.name.clone())?;
         let data = convert_hash_data(&args.data, &args.usedforsecurity, &args.string, vm)?;
-        match name.0.as_str().to_lowercase().as_str() {
+        match canonical_name(name.0.as_str()).as_str() {
             "md5" => Ok(new_fixed_hasher("md5", data).into_pyobject(vm)),
             "sha1" => Ok(new_fixed_hasher("sha1", data).into_pyobject(vm)),
             "sha224" => Ok(new_fixed_hasher("sha224", data).into_pyobject(vm)),
@@ -1387,7 +1398,7 @@ pub(crate) mod _hashlib {
 
     #[pyfunction]
     fn pbkdf2_hmac(args: Pbkdf2HmacArgs, vm: &VirtualMachine) -> PyResult<PyBytes> {
-        let name = args.hash_name.as_str().to_lowercase();
+        let name = canonical_name(args.hash_name.as_str());
 
         if args.iterations < 1 {
             return Err(vm.new_value_error("iteration value must be greater than 0."));

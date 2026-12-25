@@ -55,6 +55,14 @@ assert (
     h.hexdigest() == "25738bfe4cc104131e1b45bece4dfd4e7e1d6f0dffda1211e996e9d5d3b66e81"
 )
 
+# OpenSSL's names for the BLAKE2 functions
+for openssl_name, name in (("blake2b512", "blake2b"), ("blake2s256", "blake2s")):
+    h = _hashlib.new(openssl_name, b"a")
+    assert h.name == name
+    assert h.digest() == hashlib.new(name, b"a").digest()
+    assert _hashlib.hmac_new(b"key", b"a", openssl_name).name == f"hmac-{name}"
+    assert hashlib.pbkdf2_hmac(openssl_name, b"password", b"salt", 1)
+
 # The single-algorithm modules set up their own types rather than relying on
 # hashlib having done it.
 
