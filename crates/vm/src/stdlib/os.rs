@@ -282,6 +282,8 @@ pub(super) mod _os {
     const RENAME_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const RMDIR_DIR_FD: bool = cfg!(not(windows));
     const SCANDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
+    const CHDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
+    const UTIME_FD: bool = cfg!(all(unix, not(target_os = "redox")));
 
     #[pyattr]
     use crate::host_env::os::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
@@ -1721,16 +1723,26 @@ pub(super) mod _os {
     }
 
     #[derive(FromArgs)]
-    struct ChdirArgs {
+    struct ChdirArgs<'fd> {
         #[pyarg(any)]
-        path: OsPath,
+        path: OsPathOrFd<'fd>,
     }
 
     #[pyfunction]
-    fn chdir(path: ChdirArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let path = path.path;
-        crate::host_env::os::set_current_dir(&path.path)
-            .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
+    fn chdir(args: ChdirArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
+        let path = args.path;
+        let result = match &path {
+            OsPathOrFd::Path(path) => crate::host_env::os::set_current_dir(&path.path),
+            #[cfg(all(unix, not(target_os = "redox")))]
+            OsPathOrFd::Fd(fd) => crate::host_env::posix::fchdir(fd.as_raw()),
+            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            OsPathOrFd::Fd(_) => {
+                return Err(vm.new_type_error(
+                    "chdir: path should be string, bytes or os.PathLike, not int",
+                ));
+            }
+        };
+        result.map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
 
     #[derive(FromArgs)]
@@ -1989,7 +2001,7 @@ pub(super) mod _os {
 
     #[derive(FromArgs)]
     struct UtimeArgs<'fd> {
-        path: OsPath,
+        path: OsPathOrFd<'fd>,
         #[pyarg(any, default = None)]
         times: Option<PyObjectRef>,
         #[pyarg(named, optional)]
@@ -2128,13 +2140,37 @@ pub(super) mod _os {
     }
 
     fn utime_impl(
-        path: OsPath,
+        path: OsPathOrFd<'_>,
         acc: FileTime,
         modif: FileTime,
         dir_fd: DirFd<'_, { UTIME_DIR_FD as usize }>,
         _follow_symlinks: FollowSymlinks,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
+        let path = match path {
+            OsPathOrFd::Path(path) => path,
+            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            OsPathOrFd::Fd(_) => {
+                return Err(vm.new_type_error(
+                    "utime: path should be string, bytes or os.PathLike, not int",
+                ));
+            }
+            #[cfg(all(unix, not(target_os = "redox")))]
+            OsPathOrFd::Fd(fd) => {
+                if dir_fd.get_opt().is_some() {
+                    return Err(
+                        vm.new_value_error("utime: can't specify dir_fd without matching path")
+                    );
+                }
+                if !_follow_symlinks.0 {
+                    return Err(
+                        vm.new_value_error("utime: cannot use fd and follow_symlinks together")
+                    );
+                }
+                return crate::host_env::posix::set_file_times(fd.as_raw(), acc, modif)
+                    .map_err(|err| OSErrorBuilder::with_filename(&err, OsPathOrFd::Fd(fd), vm));
+            }
+        };
         #[cfg(any(target_os = "wasi", unix))]
         {
             #[cfg(not(target_os = "redox"))]
@@ -2604,7 +2640,7 @@ pub(super) mod _os {
                     target_os = "vita",
                 )),
             )))),
-            SupportFunc::new("chdir", None, Some(false), Some(false)),
+            SupportFunc::new("chdir", Some(CHDIR_FD), Some(false), Some(false)),
             // chflags Some, None Some
             SupportFunc::new("link", Some(false), Some(cfg!(unix)), Some(cfg!(unix))),
             SupportFunc::new("listdir", Some(LISTDIR_FD), Some(false), Some(false)),
@@ -2627,7 +2663,7 @@ pub(super) mod _os {
             SupportFunc::new("fsync", Some(true), Some(false), Some(false)),
             SupportFunc::new(
                 "utime",
-                Some(false),
+                Some(UTIME_FD),
                 Some(UTIME_DIR_FD),
                 Some(cfg!(all(unix, not(target_os = "redox")))),
             ),
