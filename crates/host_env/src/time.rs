@@ -201,6 +201,15 @@ pub fn localtime_from_timestamp(when: TimeT) -> Option<libc::tm> {
 }
 
 #[cfg(target_os = "wasi")]
+pub fn wasi_localtime_from_timestamp(when: TimeT) -> std::io::Result<libc::tm> {
+    crate::os::clear_errno();
+    localtime_from_timestamp(when).ok_or_else(|| {
+        let errno = crate::os::get_errno();
+        std::io::Error::from_raw_os_error(if errno == 0 { libc::EINVAL } else { errno })
+    })
+}
+
+#[cfg(target_os = "wasi")]
 pub struct WasiTimeZoneInfo {
     pub timezone: i32,
     pub altzone: i32,
@@ -247,7 +256,7 @@ pub fn wasi_timezone_info() -> Option<WasiTimeZoneInfo> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 pub fn mktime(tm: &mut libc::tm) -> TimeT {
     unsafe { libc::mktime(tm) }
 }
@@ -747,7 +756,7 @@ pub fn get_process_times_100ns() -> Option<ProcessTimes100ns> {
         })
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn asctime_from_tm(tm: &libc::tm) -> String {
     const WDAY_NAME: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MON_NAME: [&str; 12] = [
@@ -761,7 +770,8 @@ pub fn asctime_from_tm(tm: &libc::tm) -> String {
         tm.tm_hour,
         tm.tm_min,
         tm.tm_sec,
-        tm.tm_year + 1900
+        // Match CPython's signed C int calendar-year conversion.
+        tm.tm_year.wrapping_add(1900)
     )
 }
 
@@ -781,8 +791,8 @@ impl CheckedTm {
     }
 
     #[cfg(target_os = "wasi")]
-    pub fn from_local_timestamp(when: TimeT) -> Option<Self> {
-        let mut tm = localtime_from_timestamp(when)?;
+    pub fn from_local_timestamp(when: TimeT) -> std::io::Result<Self> {
+        let mut tm = wasi_localtime_from_timestamp(when)?;
         let zone = if tm.__tm_zone.is_null() {
             None
         } else {
@@ -791,7 +801,7 @@ impl CheckedTm {
             Some(unsafe { core::ffi::CStr::from_ptr(tm.__tm_zone) }.to_owned())
         };
         tm.__tm_zone = core::ptr::null();
-        Some(Self { tm, zone })
+        Ok(Self { tm, zone })
     }
 
     fn as_format_tm(&self) -> libc::tm {
@@ -833,7 +843,7 @@ pub struct CheckedTmParts {
     pub gmtoff: Option<i64>,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Copy, Debug)]
 pub struct MktimeTmParts {
     pub year: i32,

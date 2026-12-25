@@ -165,6 +165,19 @@ if sys.platform == "wasi":
     assert (time.timezone, time.altzone, time.daylight) == (0, 0, 0)
     assert time.tzname == ("UTC", "UTC")
 
+    # libc normalizes overflowing calendar fields and accepts years beyond
+    # the fallback calendar's range. The same backend must round-trip them.
+    assert time.mktime(time.localtime(253_402_300_800)) == 253_402_300_800
+    for convert in (time.localtime, time.ctime):
+        with assert_raises(OverflowError):
+            convert(1 << 63)
+    assert time.mktime((2024, 1, 32, 0, 0, 0, -1, -1, -1)) == time.mktime(
+        (2024, 2, 1, 0, 0, 0, -1, -1, -1)
+    )
+    assert time.mktime((2024, 1, 1, 0, 0, 61, -1, -1, -1)) == time.mktime(
+        (2024, 1, 1, 0, 1, 1, -1, -1, -1)
+    )
+
     # The explicit zone and offset come from the supplied struct_time.
     artificial_zone = time.struct_time(
         (2026, 12, 25, 9, 30, 0, 4, 359, 0),
