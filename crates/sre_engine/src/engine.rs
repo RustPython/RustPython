@@ -1386,12 +1386,15 @@ fn charset(set: &[u32], ch: u32, locale: Locale) -> bool {
                 if ch < 0x10000 {
                     let set = &set[i + 2..];
                     let block_index = ch >> 8;
-                    let (_, block_indices, _) = unsafe { set.align_to::<u8>() };
+                    // Each code word packs four of the 256 block indices.
+                    let shift = if cfg!(target_endian = "big") {
+                        (!block_index & 3) * 8
+                    } else {
+                        (block_index & 3) * 8
+                    };
+                    let block = (set[(block_index >> 2) as usize] >> shift) & 0xff;
                     let blocks = &set[64..];
-                    let block = block_indices[block_index as usize];
-                    if blocks[((block as u32 * 256 + (ch & 255)) / 32) as usize]
-                        & (1u32 << (ch & 31))
-                        != 0
+                    if blocks[((block * 256 + (ch & 255)) / 32) as usize] & (1u32 << (ch & 31)) != 0
                     {
                         return ok;
                     }
