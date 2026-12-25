@@ -1852,8 +1852,10 @@ pub(crate) mod _thread {
                     return Ok(());
                 }
                 // Condvar waits are not interrupted by OS signals. Poll like lock
-                // acquisition does, retaining the original timeout budget.
+                // acquisition does.
                 let wait = wait.min(Duration::from_millis(50));
+                // Keep each Windows wait below INFINITE and retain the
+                // original timeout budget after a slice or spurious wakeup.
                 vm.allow_threads(|| cvar.wait_for(&mut done, wait));
                 if !*done {
                     // A signal handler may use this handle itself.
