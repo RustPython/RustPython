@@ -15,6 +15,18 @@ from io import (
 
 from testutils import assert_raises
 
+# The limit counts from the current position, not from the start of the chunk.
+text = TextIOWrapper(BytesIO(b"aaa\nb\nccccc\n"))
+assert [text.readline(3) for _ in range(7)] == [
+    "aaa",
+    "\n",
+    "b\n",
+    "ccc",
+    "cc\n",
+    "",
+    "",
+]
+
 # Overwriting replaces characters, even when their encoded widths differ.
 for initial, replacement in (
     ("abc", "é"),
