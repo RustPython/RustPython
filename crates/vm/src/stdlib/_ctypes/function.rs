@@ -6,8 +6,8 @@ use super::{
     _ctypes::CArgObject,
     PyCArray, PyCData, PyCPointer, StgInfo,
     base::{
-        CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags, ensure_z_null_terminated,
-        str_to_wchar_bytes,
+        CArgValue, CDATA_BUFFER_METHODS, CDataPin, ParamFunc, StgInfoFlags,
+        ensure_z_null_terminated, str_to_wchar_bytes,
     },
     simple::PyCSimple,
 };
@@ -485,6 +485,25 @@ fn extract_ptr_from_arg(
         "cannot convert '{}' to pointer",
         arg.class().name()
     )))
+}
+
+// Direct array arguments refer to the array's storage, not to a pointer
+// stored in it. Keep owned storage stable for the audited operation.
+type AuditedAddress<'a> = (usize, Option<PyObjectRef>, Option<CDataPin<'a>>);
+
+fn resolve_audited_address<'a>(
+    arg: &'a PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<AuditedAddress<'a>> {
+    if let Some(array) = arg.downcast_ref::<PyCArray>()
+        && let Some((address, pin)) = array.0.pin_owned_buffer()
+    {
+        return Ok((address, None, Some(pin)));
+    }
+    // Explicit addresses and pointers into unrelated storage carry no
+    // allocation provenance. Their validity remains the caller's responsibility.
+    let (address, owner) = extract_ptr_from_arg(arg, vm)?;
+    Ok((address, owner, None))
 }
 
 /// string_at implementation - read bytes from memory at ptr
@@ -1004,16 +1023,16 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
                 .unwrap_or(-1);
-            let (ptr, _owner) = if let Some(bytes) = ptr_arg.downcast_ref::<PyBytes>()
+            let (ptr, _owner, _pin) = if let Some(bytes) = ptr_arg.downcast_ref::<PyBytes>()
                 && usize::try_from(size).map_or_else(
                     |_| !bytes.as_bytes().contains(&0),
                     |size| size > bytes.len(),
                 ) {
                 // The read goes up to a null, which PyBytes doesn't store.
                 let (owner, address) = ensure_z_null_terminated(bytes, vm);
-                (address, Some(owner))
+                (address, Some(owner), None)
             } else {
-                extract_ptr_from_arg(&ptr_arg, vm)?
+                resolve_audited_address(&ptr_arg, vm)?
             };
             vm.audit("ctypes.string_at", || (ptr as isize, size))?;
             string_at_impl(ptr, size, vm)
@@ -1025,7 +1044,7 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
             audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
-            let (ptr, _owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let (ptr, _owner, _pin) = resolve_audited_address(&ptr_arg, vm)?;
             let size = size_arg
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
@@ -1040,8 +1059,8 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
             audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg, readonly_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
-            let (ptr, owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
-            let owner = owner.unwrap_or(ptr_arg);
+            let (ptr, owner, _pin) = resolve_audited_address(&ptr_arg, vm)?;
+            let owner = owner.unwrap_or_else(|| ptr_arg.clone());
             let size_int = size_arg.try_int(vm)?;
             let size = size_int
                 .as_bigint()
@@ -2561,6 +2580,20 @@ impl AsSequence for PyCFuncPtrType {
 mod tests {
     use super::*;
     use crate::{TryFromObject, class::PyClassImpl, function::ArgBytesLike};
+
+    #[test]
+    fn owned_ctypes_buffer_pin_is_scoped_and_nestable() {
+        let data = PyCData::from_bytes(vec![1, 2, 3], None);
+        assert!(!data.has_pinned_buffer());
+        let (address, first) = data.pin_owned_buffer().unwrap();
+        let (same_address, second) = data.pin_owned_buffer().unwrap();
+        assert_eq!(same_address, address);
+        assert!(data.has_pinned_buffer());
+        drop(first);
+        assert!(data.has_pinned_buffer());
+        drop(second);
+        assert!(!data.has_pinned_buffer());
+    }
 
     #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]

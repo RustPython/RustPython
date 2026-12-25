@@ -803,6 +803,9 @@ pub(crate) mod _ctypes {
         if new_size == buffer.len() {
             return Ok(());
         }
+        if cdata.has_pinned_buffer() {
+            return Err(vm.new_buffer_error("cannot resize a pinned ctypes buffer"));
+        }
         let old_data = buffer.to_vec();
         *buffer = Cow::Owned(rustpython_host_env::ctypes::resize_owned_bytes(
             &old_data, new_size,

@@ -2460,6 +2460,14 @@ def _check_foreign_audit():
         assert events[0][1][1] == args
         assert events[1][1] == args
 
+    for public_call, buffer, address, size, result in (
+        (ctypes.string_at, buf, address_of_buf, 5, b"owned"),
+        (ctypes.wstring_at, wide, address_of_wide, 4, "wide"),
+    ):
+        events.clear()
+        assert public_call(buffer, size) == result
+        assert events[-1][1] == (address, size)
+
     events.clear()
     view = ctypes.memoryview_at(address_of_buf, 5, 7)
     assert view.readonly and bytes(view) == b"owned"

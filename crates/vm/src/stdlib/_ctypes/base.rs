@@ -482,6 +482,8 @@ pub struct PyCData {
     /// Resizing the owner may invalidate the slice; locks on distinct views
     /// do not synchronize access to their shared storage.
     pub buffer: PyRwLock<Cow<'static, [u8]>>,
+    // Modified while holding the buffer lock when starting a pin.
+    pins: AtomicCell<usize>,
     /// pointer to base object or None (b_base)
     pub base: PyRwLock<Option<PyObjectRef>>,
     /// byte offset within base's buffer (for field access)
@@ -497,6 +499,15 @@ pub struct PyCData {
     /// RustPython's PyBytes lacks CPython's internal trailing null.
     /// Keyed by unique_key (hierarchical) so nested fields don't collide.
     kept_refs: PyRwLock<Option<Box<PrivateRefs>>>,
+}
+
+// Prevent allocation changes across Python callbacks without holding a buffer lock.
+pub(super) struct CDataPin<'a>(&'a PyCData);
+
+impl Drop for CDataPin<'_> {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1);
+    }
 }
 
 // SAFETY: visit each owned reference once; slot IDs are not additional owners.
@@ -1308,6 +1319,20 @@ impl CDataValue {
 }
 
 impl PyCData {
+    pub(super) fn pin_owned_buffer(&self) -> Option<(usize, CDataPin<'_>)> {
+        let buffer = self.buffer.read();
+        let Cow::Owned(bytes) = &*buffer else {
+            return None;
+        };
+        self.pins.fetch_add(1);
+        Some((bytes.as_ptr() as usize, CDataPin(self)))
+    }
+
+    // The caller must hold the write lock on buffer while checking this.
+    pub(super) fn has_pinned_buffer(&self) -> bool {
+        self.pins.load() != 0
+    }
+
     pub(super) fn from_param(cls: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         // If already an instance of the requested type, return it
         if value.is_instance(cls.as_object(), vm)? {
@@ -1356,6 +1381,7 @@ impl PyCData {
             objects: PyRwLock::new(None),
             length: AtomicCell::new(stg_info.length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1369,6 +1395,7 @@ impl PyCData {
             objects: PyRwLock::new(objects),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1386,6 +1413,7 @@ impl PyCData {
             objects: PyRwLock::new(objects),
             length: AtomicCell::new(length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1413,6 +1441,7 @@ impl PyCData {
             objects: PyRwLock::new(None),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1442,6 +1471,7 @@ impl PyCData {
             objects: PyRwLock::new(None),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1477,6 +1507,7 @@ impl PyCData {
             objects: PyRwLock::new(Some(objects_dict.into())),
             length: AtomicCell::new(length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
