@@ -423,7 +423,7 @@ pub fn compile_ast_with_syntax_warning_handler<'a>(
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
     let mut compiler = lower_ast(input, mode, opts, false, syntax_warning_handler)?;
-    Ok(compiler.exit_scope())
+    compiler.exit_scope()
 }
 
 // Like CPython's compiler_setup followed by compiler_codegen, keep the
@@ -2237,8 +2237,21 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
+    // compile.c optimize_and_assemble_code_unit propagates allocation errors.
+    fn finalize_code_scope(&self, code: ir::CodeInfo) -> CompileResult<CodeObject> {
+        match code.finalize_code(&self.opts) {
+            Err(InternalError::AllocationFailed) => Err(CodegenError {
+                error: CodegenErrorType::MemoryError,
+                location: None,
+                end_location: None,
+                source_path: String::new(),
+            }),
+            result => Ok(unwrap_internal(self, result)),
+        }
+    }
+
     // compiler_exit_scope
-    fn exit_scope(&mut self) -> CodeObject {
+    fn exit_scope(&mut self) -> CompileResult<CodeObject> {
         self.pop_symbol_table();
         // Various scopes can have sub_tables:
         // - ast::TypeParams scope can have sub_tables (the function body's symbol table)
@@ -2251,11 +2264,11 @@ impl<'warnings> Compiler<'warnings> {
         let nested = self
             .save_nested_seqs
             .then(|| stack_top.instr_sequence.clone());
-        let code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
+        let code = self.finalize_code_scope(stack_top)?;
         if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
             parent.instr_sequence.add_nested(nested);
         }
-        code
+        Ok(code)
     }
 
     fn expose_annotation_format_parameter(code: CodeObject) -> CodeObject {
@@ -2275,7 +2288,7 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// Exit a function signature annotation scope.
-    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CodeObject {
+    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CompileResult<CodeObject> {
         self.pop_annotation_symbol_table();
         self.ctx = saved_ctx;
         let pop = self.code_stack.pop();
@@ -2283,11 +2296,11 @@ impl<'warnings> Compiler<'warnings> {
         let nested = self
             .save_nested_seqs
             .then(|| stack_top.instr_sequence.clone());
-        let code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
+        let code = self.finalize_code_scope(stack_top)?;
         if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
             parent.instr_sequence.add_nested(nested);
         }
-        Self::expose_annotation_format_parameter(code)
+        Ok(Self::expose_annotation_format_parameter(code))
     }
 
     /// Enter a function signature annotation scope.
@@ -3919,7 +3932,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                     emit!(self, Instruction::ReturnValue);
 
-                    let code = self.exit_scope();
+                    let code = self.exit_scope()?;
                     self.ctx = prev_ctx;
                     self.set_source_node(statement.range(), statement.node_index());
                     self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
@@ -4089,7 +4102,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and create closure
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
         self.set_source_node(expr.range(), expr.node_index());
@@ -4131,7 +4144,7 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(alias_range);
         emit!(self, Instruction::ReturnValue);
 
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
         self.restore_source_span(alias_range);
         self.make_closure(
@@ -5052,7 +5065,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and create function object
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
         self.restore_source_span(closure_range);
@@ -5139,7 +5152,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit the annotation scope and get the code object
-        let annotate_code = self.exit_annotation_scope(saved_ctx);
+        let annotate_code = self.exit_annotation_scope(saved_ctx)?;
 
         // Make a closure from the code object
         self.restore_source_span(func_range);
@@ -5341,10 +5354,7 @@ impl<'warnings> Compiler<'warnings> {
         self.ctx = saved_ctx;
         // Exit code scope
         let pop = self.code_stack.pop();
-        let annotate_code = unwrap_internal(
-            self,
-            compiler_unwrap_option(self, pop).finalize_code(&self.opts),
-        );
+        let annotate_code = self.finalize_code_scope(compiler_unwrap_option(self, pop))?;
         let annotate_code = Self::expose_annotation_format_parameter(annotate_code);
 
         // Make a closure from the code object
@@ -5521,7 +5531,7 @@ impl<'warnings> Compiler<'warnings> {
             self.current_code_info().nparams = num_typeparam_args as usize;
 
             // Exit type params scope and create closure
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Make closure for type params code
@@ -5908,7 +5918,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and return the code object
-        Ok(self.exit_scope())
+        self.exit_scope()
     }
 
     fn compile_class_def(
@@ -6053,7 +6063,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_no_location();
 
             // Exit type params scope and wrap in function
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Execute the type params function
@@ -8833,7 +8843,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.emit_return_value();
                     self.emit_return_const_no_location(ConstantData::None);
                 }
-                let code = self.exit_scope();
+                let code = self.exit_scope()?;
 
                 // Create lambda function with closure
                 self.restore_source_span(expression_span);
@@ -10453,7 +10463,7 @@ impl<'warnings> Compiler<'warnings> {
         }
         self.emit_return_const_no_location(ConstantData::None);
 
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
 
         self.ctx = prev_ctx;
 
@@ -13457,7 +13467,7 @@ mod tests {
         let mut compiler =
             Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
         compiler.compile_program(&ast, symbol_table).unwrap();
-        compiler.exit_scope()
+        compiler.exit_scope().unwrap()
     }
 
     fn compile_module_instruction_infos(source: &str, mode: Mode) -> Vec<ir::InstructionInfo> {

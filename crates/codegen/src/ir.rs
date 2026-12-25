@@ -1542,7 +1542,7 @@ impl Block {
             if new_allocation > self.instructions.len() {
                 self.instructions
                     .try_reserve_exact(new_allocation - self.instructions.len())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                    .map_err(|_| InternalError::AllocationFailed)?;
                 self.instructions
                     .resize_with(new_allocation, InstructionInfo::empty);
             }
@@ -1769,7 +1769,7 @@ impl Block {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(depth)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.resize(depth, 0);
         let mut i = 0;
         while i < depth {
@@ -2380,7 +2380,7 @@ impl Blocks {
         let mut instr_flags = Vec::new();
         instr_flags
             .try_reserve_exact(max_instrs)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         instr_flags.resize(max_instrs, 0u8);
         let mut refs = RefStack {
             refs: Vec::new(),
@@ -2800,7 +2800,7 @@ impl Blocks {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(nblocks)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let stack = CfgTraversalStack {
             stack,
             capacity: nblocks,
@@ -2837,7 +2837,7 @@ impl Blocks {
         let mut index_map = Vec::new();
         index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         index_map.resize(nconsts, 0isize);
 
         index_map[1..nconsts].fill(-1);
@@ -2893,7 +2893,7 @@ impl Blocks {
         let mut reverse_index_map = Vec::new();
         reverse_index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         reverse_index_map.resize(nconsts, 0isize);
 
         reverse_index_map[..nconsts].fill(-1);
@@ -3622,7 +3622,7 @@ impl Blocks {
 
     fn blocks_new_block(&mut self) -> crate::InternalResult<BlockIdx> {
         self.try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let block_idx = BlockIdx::new(
             self.len()
                 .to_u32()
@@ -5438,7 +5438,7 @@ fn fold_tuple_of_constants(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(tuple_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -5498,7 +5498,7 @@ fn fold_constant_sequence_into_load_const(
             let mut elements = Vec::new();
             elements
                 .try_reserve_exact(consts_found)
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                .map_err(|_| InternalError::AllocationFailed)?;
             let end = if intrinsic { i } else { i + 1 };
             for idx in (pos..end).rev() {
                 if matches!(block.instructions[idx].instr.real(), Some(Instruction::Nop)) {
@@ -5592,7 +5592,7 @@ fn optimize_lists_and_sets(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(seq_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -6050,7 +6050,7 @@ fn ref_stack_push(stack: &mut RefStack, r: Ref) -> crate::InternalResult<()> {
         stack
             .refs
             .try_reserve_exact(new_cap - stack.capacity)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.refs.resize(new_cap, Ref { instr: 0, local: 0 });
         stack.capacity = new_cap;
     }
@@ -6178,19 +6178,18 @@ fn get_stack_effects(
 
 fn vec_try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> crate::InternalResult<()> {
     vec.try_reserve_exact(additional)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)
+        .map_err(|_| InternalError::AllocationFailed)
 }
 
 fn vec_try_resize_to_double_capacity<T>(vec: &mut Vec<T>) -> crate::InternalResult<()> {
     let capacity = vec.capacity();
     debug_assert!(capacity > 0);
-    let len = capacity
-        .checked_mul(core::mem::size_of::<T>())
-        .ok_or(InternalError::MalformedControlFlowGraph)?;
-    if capacity == 0 || len > usize::MAX / 2 {
+    if capacity == 0 {
         return Err(InternalError::MalformedControlFlowGraph);
     }
-    let new_capacity = capacity * 2;
+    let new_capacity = capacity
+        .checked_mul(2)
+        .ok_or(InternalError::AllocationFailed)?;
     let additional = new_capacity
         .checked_sub(vec.len())
         .ok_or(InternalError::MalformedControlFlowGraph)?;
@@ -6839,7 +6838,7 @@ fn fast_scan_many_locals(blocks: &mut Blocks, nlocals: usize) -> crate::Internal
     let mut states = Vec::new();
     states
         .try_reserve_exact(nlocals - LOCAL_UNSAFE_MASK_BITS)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     states.resize(nlocals - LOCAL_UNSAFE_MASK_BITS, 0usize);
     let mut blocknum = 0usize;
     let mut cursor = Some(BlockIdx::MIN);
@@ -7238,6 +7237,16 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn oversized_assembler_reservation_reports_allocation_failure() {
+        let mut output = Vec::<u8>::new();
+        assert!(matches!(
+            vec_try_reserve_exact(&mut output, usize::MAX),
+            Err(InternalError::AllocationFailed)
+        ));
+        assert!(output.is_empty());
+    }
 
     fn int_const(value: i32) -> ConstantData {
         ConstantData::Integer {
