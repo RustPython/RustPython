@@ -1935,15 +1935,7 @@ impl Callable for PyCFuncPtr {
             vm,
         )?;
 
-        // Resolve the same pointer that will be called and audit the
-        // post-paramflags argument tuple before running any converters.
-        let addr = match func_ptr {
-            Some(cp) => cp.0 as usize,
-            None => direct_addr,
-        };
-        audit_call(addr, || callargs.clone(), vm)?;
-
-        // 5. Convert the arguments
+        // 5. Validate arity before auditing, as PyCFuncPtr_call does.
         let flags = Py::<Self>::_flags_(zelf, vm);
         let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
         let converters = call_info
@@ -1953,6 +1945,16 @@ impl Callable for PyCFuncPtr {
         if let Some(converters) = converters {
             check_argument_count(converters.len(), callargs.len(), allow_variadic, vm)?;
         }
+
+        // Resolve the same pointer that will be called and audit the
+        // post-paramflags argument tuple before running any converters.
+        let addr = match func_ptr {
+            Some(cp) => cp.0 as usize,
+            None => direct_addr,
+        };
+        audit_call(addr, || callargs.clone(), vm)?;
+
+        // 6. Convert the arguments
         #[cfg(windows)]
         let this = com_ptr.map(|address| Argument {
             value: CArgValue::pointer(address),
@@ -1962,7 +1964,7 @@ impl Callable for PyCFuncPtr {
         let this = None;
         let arguments = convert_callargs(&callargs, converters, this, vm)?;
 
-        // 6. Errno / last-error swap options from flags
+        // 7. Errno / last-error swap options from flags
         let options = CallOptions {
             fixed_arg_count: converters
                 .map(<[PyObjectRef]>::len)
@@ -2003,7 +2005,7 @@ impl Callable for PyCFuncPtr {
             return Err(exception);
         }
 
-        // 7. Build result
+        // 8. Build result
         build_result(
             call_result,
             &call_info,

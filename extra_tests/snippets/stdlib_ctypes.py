@@ -2423,6 +2423,13 @@ def _check_foreign_audit():
 
     _sys.addaudithook(hook)
 
+    veto = "ctypes.call_function"
+    with assert_raises(TypeError):
+        typed()
+    assert not events
+    assert not callback_inputs
+    veto = None
+
     for invoke in (
         typed,
         lambda n: call_function(address, (n,)),
