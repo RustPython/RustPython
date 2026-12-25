@@ -921,16 +921,7 @@ impl Py<PyMemberDescriptor> {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let zelf = PyMemberDescriptor::_as_pyref(zelf, vm)?;
-
-        if !obj.class().fast_issubclass(&zelf.common.typ) {
-            return Err(vm.new_type_error(format!(
-                "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-                zelf.common.name,
-                zelf.common.typ.name(),
-                obj.class().name()
-            )));
-        }
-
+        descr_check(&zelf.common.typ, zelf.common.name, &obj, vm)?;
         zelf.set(obj, value, vm)
     }
 }
@@ -1571,19 +1562,43 @@ impl GetDescriptor for PyMemberDescriptor {
         let descr = Self::_as_pyref(zelf, vm)?;
         match obj {
             Some(x) => {
-                if !x.class().fast_issubclass(&descr.common.typ) {
-                    return Err(vm.new_type_error(format!(
-                        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-                        descr.common.name,
-                        descr.common.typ.name(),
-                        x.class().name()
-                    )));
-                }
+                descr_check(&descr.common.typ, descr.common.name, x, vm)?;
                 descr.get(x.to_owned(), vm)
             }
             None => Ok(zelf.to_owned()),
         }
     }
+}
+
+/// `descr_check`. `obj` must be an instance of the type that defines the
+/// descriptor (`d_type`).
+#[inline]
+pub(crate) fn descr_check(
+    typ: &Py<PyType>,
+    name: &PyStrInterned,
+    obj: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    if obj.fast_isinstance(typ) {
+        Ok(())
+    } else {
+        Err(descr_check_error(typ, name, obj, vm))
+    }
+}
+
+#[cold]
+fn descr_check_error(
+    typ: &Py<PyType>,
+    name: &PyStrInterned,
+    obj: &PyObject,
+    vm: &VirtualMachine,
+) -> crate::exceptions::types::PyBaseExceptionRef {
+    vm.new_type_error(format!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        name.as_str(),
+        typ.slot_name(),
+        obj.class().slot_name()
+    ))
 }
 
 fn method_descr_typecheck(
@@ -1593,16 +1608,10 @@ fn method_descr_typecheck(
 ) -> PyResult<()> {
     if descr.method.flags.contains(PyMethodFlags::STATIC)
         || descr.method.flags.contains(PyMethodFlags::CLASS)
-        || obj.fast_isinstance(descr.common.typ)
     {
         return Ok(());
     }
-    Err(vm.new_type_error(format!(
-        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-        descr.common.name.as_str(),
-        descr.common.typ.name(),
-        obj.class().name()
-    )))
+    descr_check(descr.common.typ, descr.common.name, obj, vm)
 }
 
 #[inline]
@@ -1694,8 +1703,8 @@ fn vectorcall_wrapper(
         return Err(vm.new_type_error(format!(
             "descriptor '{}' requires a '{}' object but received a '{}'",
             zelf.name.as_str(),
-            zelf.typ.name(),
-            obj.class().name()
+            zelf.typ.slot_name(),
+            obj.class().slot_name()
         )));
     }
     let rest = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
@@ -2087,6 +2096,7 @@ impl GetDescriptor for PyWrapper {
             None => Ok(zelf.to_owned()),
             Some(obj) => {
                 let zelf = zelf.to_owned().downcast::<Self>().unwrap();
+                descr_check(zelf.typ, zelf.name, obj, vm)?;
                 Ok(PyMethodWrapper {
                     wrapper: zelf,
                     obj: obj.to_owned(),
@@ -2108,8 +2118,8 @@ impl Callable for PyWrapper {
             return Err(vm.new_type_error(format!(
                 "descriptor '{}' requires a '{}' object but received a '{}'",
                 zelf.name.as_str(),
-                zelf.typ.name(),
-                obj.class().name()
+                zelf.typ.slot_name(),
+                obj.class().slot_name()
             )));
         }
 
@@ -2205,8 +2215,8 @@ impl Callable for PyMethodWrapper {
             return Err(vm.new_type_error(format!(
                 "descriptor '{}' requires a '{}' object but received a '{}'",
                 zelf.wrapper.name.as_str(),
-                zelf.wrapper.typ.name(),
-                zelf.obj.class().name()
+                zelf.wrapper.typ.slot_name(),
+                zelf.obj.class().slot_name()
             )));
         }
         zelf.wrapper.wrapped.call(zelf.obj.clone(), args, vm)

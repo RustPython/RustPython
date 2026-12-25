@@ -1,6 +1,6 @@
 //! Python `attribute` descriptor class. (PyGetSet)
 
-use super::PyType;
+use super::{PyType, descriptor::descr_check};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     class::PyClassImpl,
@@ -66,17 +66,18 @@ impl GetDescriptor for PyGetSet {
         _cls: Option<&PyObject>,
         vm: &VirtualMachine,
     ) -> PyResult {
-        let (zelf, obj) = match Self::_check(zelf, obj, vm) {
-            Some(obj) => obj,
-            None => return Ok(zelf.to_owned()),
+        let Some(obj) = obj else {
+            return Ok(zelf.to_owned());
         };
+        let zelf = Self::_as_pyref(zelf, vm)?;
+        descr_check(&zelf.class, zelf.name, obj, vm)?;
         if let Some(ref f) = zelf.getter {
             f(vm, obj.to_owned())
         } else {
             Err(vm.new_attribute_error(format!(
                 "attribute '{}' of '{}' objects is not readable",
                 zelf.name.as_str(),
-                Self::class(&vm.ctx).name()
+                zelf.class.slot_name()
             )))
         }
     }
@@ -143,13 +144,14 @@ impl Py<PyGetSet> {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let zelf = zelf.try_to_ref::<PyGetSet>(vm)?;
+        descr_check(&zelf.class, zelf.name, &obj, vm)?;
         if let Some(ref f) = zelf.setter {
             f(vm, obj, value)
         } else {
             Err(vm.new_attribute_error(format!(
                 "attribute '{}' of '{}' objects is not writable",
                 zelf.name.as_str(),
-                obj.class().name()
+                zelf.class.slot_name()
             )))
         }
     }
