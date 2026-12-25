@@ -1799,8 +1799,8 @@ impl PyObjectRef {
     /// another downcast can be attempted without unnecessary cloning.
     #[inline]
     pub fn downcast_exact<T: PyPayload>(self, vm: &VirtualMachine) -> Result<PyRefExact<T>, Self> {
-        if self.is_exact_payload::<T>(vm) {
-            // SAFETY: is_exact_payload just checked it.
+        if self.class().is(T::class(&vm.ctx)) && self.downcastable::<T>() {
+            // SAFETY: just checked that downcastable::<T>()
             Ok(unsafe { PyRefExact::new_unchecked(PyRef::from_obj_unchecked(self)) })
         } else {
             Err(self)
@@ -2094,21 +2094,14 @@ impl PyObject {
 
     #[inline(always)]
     pub fn downcast_ref_if_exact<T: PyPayload>(&self, vm: &VirtualMachine) -> Option<&Py<T>> {
-        self.is_exact_payload::<T>(vm)
-            // SAFETY: is_exact_payload just checked it.
-            .then(|| unsafe { self.downcast_unchecked_ref::<T>() })
-    }
-
-    /// Whether the class is exactly `T::class` and the payload is a valid `T`.
-    ///
-    /// [`PyRef::new_ref`] requires the payload that the class promises, so the
-    /// class decides, unless `T` narrows a class that it shares with another
-    /// payload.
-    #[inline(always)]
-    fn is_exact_payload<T: PyPayload>(&self, vm: &VirtualMachine) -> bool {
-        self.class().is(T::class(&vm.ctx))
+        // PyRef::new_ref requires the payload that the class promises, so the
+        // class decides, unless T narrows a class that it shares with another
+        // payload.
+        let is_exact = self.class().is(T::class(&vm.ctx))
             // SAFETY: the class promises a payload rooted at T::PAYLOAD_TYPE_ID.
-            && (!T::NARROWS_CLASS || unsafe { T::validate_downcastable_from(self) })
+            && (!T::NARROWS_CLASS || unsafe { T::validate_downcastable_from(self) });
+        // SAFETY: just checked that the payload is a valid T.
+        is_exact.then(|| unsafe { self.downcast_unchecked_ref::<T>() })
     }
 
     /// # Safety
@@ -3914,6 +3907,17 @@ mod tests {
                 let exact = obj.to_owned().downcast_exact::<PyUtf8Str>(vm);
                 assert_eq!(exact.is_ok(), is_utf8);
             }
+        });
+    }
+
+    #[test]
+    fn owning_exact_downcast_validates_a_payload_that_borrows_its_class() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            // RefProbe::class is `object`, which does not promise a RefProbe.
+            let object = vm
+                .ctx
+                .new_base_object(vm.ctx.types.object_type.to_owned(), None);
+            assert!(object.downcast_exact::<RefProbe>(vm).is_err());
         });
     }
 
