@@ -178,6 +178,25 @@ if sys.platform == "wasi":
         (2024, 1, 1, 0, 1, 1, -1, -1, -1)
     )
 
+    # asctime formats the supplied fields, not a normalized civil date.
+    # The seconds may denote a leap second, and weekday is not recomputed.
+    assert time.asctime((2024, 2, 31, 0, 0, 60, 6, 1, -1)) == (
+        "Sun Feb 31 00:00:60 2024"
+    )
+    for year in (-(2**31) + 1900, 2**31 - 1):
+        assert time.asctime((year, 6, 1, 0, 0, 0, 0, 1, -1)) == (
+            f"Mon Jun  1 00:00:00 {year}"
+        )
+    for year in (-(2**31) + 1899, 2**31):
+        with assert_raises(OverflowError):
+            time.asctime((year, 6, 1, 0, 0, 0, 0, 1, -1))
+
+    before = time.ctime()
+    now = time.asctime()
+    after = time.ctime()
+    if before == after:
+        assert now == before
+
     # The explicit zone and offset come from the supplied struct_time.
     artificial_zone = time.struct_time(
         (2026, 12, 25, 9, 30, 0, 4, 359, 0),
@@ -203,9 +222,7 @@ if sys.platform == "wasi":
     )
 
 if sys.platform != "wasi":
-    # TODO: WASI currently does not raise OverflowError for some out-of-range
-    # struct_time values in asctime() and strftime().
-    # Re-enable this regression on WASI once the non-Unix time conversion path is fixed.
+    # The WASI asctime bounds are checked separately above.
 
     # Regression test for RustPython issue #4938:
     # struct_time field overflow should raise OverflowError (matching CPython),
