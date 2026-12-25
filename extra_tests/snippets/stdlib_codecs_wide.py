@@ -33,6 +33,30 @@ assert (
     == "h"
 )
 
+# An explicit byte order wins over the BOM of the other one, in the error too.
+for decode, order, data, encoding in (
+    (_codecs.utf_16_ex_decode, -1, b"\xfe\xff\x00\xd8", "utf-16-le"),
+    (_codecs.utf_16_ex_decode, 1, b"\xff\xfe\xd8\x00", "utf-16-be"),
+    (_codecs.utf_32_ex_decode, -1, b"\x00\x00\xfe\xff", "utf-32-le"),
+    (_codecs.utf_32_ex_decode, 1, b"\xff\xfe\x00\x00", "utf-32-be"),
+):
+    try:
+        decode(data, "strict", order, True)
+    except UnicodeDecodeError as e:
+        assert e.encoding == encoding, (order, data, e.encoding)
+    else:
+        assert False, (order, data)
+assert _codecs.utf_16_ex_decode(b"\xfe\xff\x00\xd8", "surrogatepass", -1, True) == (
+    "\ufffe\ud800",
+    4,
+    -1,
+)
+assert _codecs.utf_16_ex_decode(b"\xff\xfe\xd8\x00", "surrogatepass", 1, True) == (
+    "\ufffe\ud800",
+    4,
+    1,
+)
+
 # `final` is converted by truth value, not by type.
 assert _codecs.utf_8_decode(b"\xc3", "strict", None) == ("", 0)
 assert _codecs.utf_8_decode(b"a", "strict", "x") == ("a", 1)

@@ -11,9 +11,11 @@ Workers therefore run ordinary Python calls (which publish a frame) in a tight
 loop while the main thread hammers _current_frames().
 """
 
+import gc
 import sys
 import threading
 import time
+import weakref
 
 DURATION = 1.5
 
@@ -142,6 +144,45 @@ def release_deep_snapshot():
 release_deep_snapshot()
 
 
+# Module and class code has fast locals only while an inlined comprehension
+# runs. Before and after it, `f_locals` is the namespace.
+def foreign_locals(source, name):
+    ready = threading.Event()
+    hold = threading.Event()
+    namespace = {"ready": ready, "hold": hold}
+    t = threading.Thread(target=exec, args=(source, namespace))
+    t.start()
+    try:
+        assert ready.wait(30), "worker did not start"
+        f = sys._current_frames()[t.ident]
+        while f.f_code.co_name != name:
+            f = f.f_back
+        found = f.f_locals
+        return found, dict(found), namespace
+    finally:
+        hold.set()
+        t.join(30)
+        assert not t.is_alive(), "worker did not finish"
+
+
+found, values, namespace = foreign_locals(
+    "y = [i for i in range(3)]\nready.set()\nhold.wait(30)\n", "<module>"
+)
+assert found is namespace, found
+assert values["y"] == [0, 1, 2], values
+
+_, values, _ = foreign_locals(
+    "class C:\n    y = [i for i in range(3)]\n    ready.set()\n    hold.wait(30)\n",
+    "C",
+)
+assert values["y"] == [0, 1, 2], values
+
+_, values, _ = foreign_locals(
+    "y = [(i, ready.set(), hold.wait(30)) for i in (7,)]\n", "<module>"
+)
+assert values["i"] == 7, values
+
+
 # A frame taken for another still-running thread follows that thread's
 # position, and is the same object the owner gets from sys._getframe().
 step = threading.Event()
@@ -196,5 +237,48 @@ while f.f_code.co_name != "worker_locals":
 assert f.f_locals.get("secret") == 123, f.f_locals
 hold.set()
 t.join()
+
+
+# Looking at a running generator from another thread must not tie the
+# generator to the caller it had at that moment.
+class Token:
+    pass
+
+
+def paused_generator():
+    ready.set()
+    hold.wait(30)
+    yield
+    yield
+
+
+def resume_once():
+    token = Token()
+    tokens.append(weakref.ref(token))
+    generator = paused_generator()
+    generators.append(generator)
+    next(generator)
+
+
+ready = threading.Event()
+hold = threading.Event()
+tokens = []
+generators = []
+t = threading.Thread(target=resume_once)
+t.start()
+try:
+    assert ready.wait(30), "generator did not start"
+    f = sys._current_frames()[t.ident]
+    while f.f_code.co_name != "paused_generator":
+        f = f.f_back
+    assert f.f_back.f_code.co_name == "resume_once", f.f_back
+finally:
+    hold.set()
+    t.join(30)
+assert not t.is_alive(), "generator did not suspend"
+assert f is generators[0].gi_frame
+assert f.f_back is None, f.f_back
+gc.collect()
+assert tokens[0]() is None, "a suspended generator kept its old caller alive"
 
 print("ok")

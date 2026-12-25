@@ -30,22 +30,22 @@ mod _warnings {
 
     #[pyattr]
     fn filters(vm: &VirtualMachine) -> PyListRef {
-        vm.state.warnings.filters.to_owned()
+        vm.state.warnings().filters.to_owned()
     }
 
     #[pyattr]
     fn _defaultaction(vm: &VirtualMachine) -> PyStrRef {
-        vm.state.warnings.default_action.to_owned()
+        vm.state.warnings().default_action.to_owned()
     }
 
     #[pyattr]
     fn _onceregistry(vm: &VirtualMachine) -> PyDictRef {
-        vm.state.warnings.once_registry.to_owned()
+        vm.state.warnings().once_registry.to_owned()
     }
 
     #[pyattr]
     fn _warnings_context(vm: &VirtualMachine) -> PyObjectRef {
-        if let Some(ctx) = vm.state.warnings.context_var.get() {
+        if let Some(ctx) = vm.state.warnings().context_var.get() {
             return ctx.clone();
         }
         // _warnings is initialized before _contextvars may be importable.
@@ -56,9 +56,9 @@ mod _warnings {
             .and_then(|m| m.get_attr("ContextVar", vm).ok())
             .and_then(|cv_cls| cv_cls.call(("_warnings_context",), vm).ok());
         match created {
-            Some(cv) => match vm.state.warnings.context_var.set(cv.clone()) {
+            Some(cv) => match vm.state.warnings().context_var.set(cv.clone()) {
                 Ok(()) => cv,
-                Err(_) => vm.state.warnings.context_var.get().cloned().unwrap_or(cv),
+                Err(_) => vm.state.warnings().context_var.get().cloned().unwrap_or(cv),
             },
             None => vm.ctx.none(),
         }
@@ -66,12 +66,12 @@ mod _warnings {
 
     #[pyfunction]
     fn _acquire_lock(vm: &VirtualMachine) {
-        vm.state.warnings.acquire_lock();
+        vm.state.warnings().acquire_lock();
     }
 
     #[pyfunction]
     fn _release_lock(vm: &VirtualMachine) -> PyResult<()> {
-        if !vm.state.warnings.release_lock() {
+        if !vm.state.warnings().release_lock() {
             return Err(vm.new_runtime_error("cannot release un-acquired lock"));
         }
         Ok(())
@@ -79,7 +79,7 @@ mod _warnings {
 
     #[pyfunction]
     fn _filters_mutated_lock_held(vm: &VirtualMachine) {
-        vm.state.warnings.filters_mutated();
+        vm.state.warnings().filters_mutated();
     }
 
     #[derive(FromArgs)]

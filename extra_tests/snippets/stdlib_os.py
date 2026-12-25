@@ -514,6 +514,16 @@ with TestWithTempDir() as tmpdir:
     os.fsync(fd)
     os.close(fd)
 
+    # an object with fileno() stands for its descriptor
+    with open(fname, "rb+") as f:
+        os.fsync(f)
+    # the call keeps the object, and so the descriptor, alive
+    os.fsync(open(fname, "rb+", buffering=0))
+    with assert_raises(TypeError):
+        os.fsync("1")
+    with assert_raises(ValueError):
+        os.fsync(-1)
+
     # retrieve update file stats
     stat_res = os.stat(fname)
     print(stat_res.st_atime)
@@ -1365,3 +1375,8 @@ def test_scandir_warning_preserves_source():
 
 
 test_scandir_warning_preserves_source()
+
+# A size that cannot be allocated raises instead of aborting the process.
+if sys.maxsize >= 2**62:
+    with assert_raises(MemoryError):
+        os.urandom(2**62)

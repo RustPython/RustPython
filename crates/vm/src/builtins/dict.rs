@@ -18,8 +18,8 @@ use crate::{
     protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
     types::{
-        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, DefaultConstructor,
-        Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Initializer, IterNext,
+        Iterable, PyComparisonOp, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -871,6 +871,11 @@ impl PyDict {
     flags(BASETYPE, MAPPING, _MATCH_SELF, DICT_SUBCLASS)
 )]
 impl PyDict {
+    #[pyslot]
+    fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+        Self::default().into_ref_with_type(vm, cls).map(Into::into)
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -1005,7 +1010,20 @@ impl PyRef<PyDict> {
     }
 }
 
-impl DefaultConstructor for PyDict {}
+impl Constructor for PyDict {
+    type Args = FuncArgs;
+
+    /// dict_new. tp_alloc decides on the payload, so a type that only sets its
+    /// own tp_alloc, as defaultdict and OrderedDict do, inherits this function.
+    fn slot_new(cls: PyTypeRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        let alloc = cls.slots.alloc.load().unwrap_or(Self::slot_alloc);
+        alloc(cls, 0, vm)
+    }
+
+    fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+        unimplemented!("use slot_new")
+    }
+}
 
 impl Initializer for PyDict {
     type Args = (OptionalArg<PyObjectRef>, KwArgs);
@@ -2671,7 +2689,7 @@ fn vectorcall_dict(
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyDict::default().into_ref_with_type(vm, zelf.to_owned())?;
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PyDict::slot_init(obj.as_object(), func_args, vm)?;
     Ok(obj.into())
 }
@@ -2693,7 +2711,7 @@ fn vectorcall_frozendict(
     }
     PyFrozenDict::slot_new(
         zelf.downcast_ref::<PyType>().unwrap().to_owned(),
-        FuncArgs::from_vectorcall_owned(args, nargs, kwnames),
+        FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?,
         vm,
     )
 }

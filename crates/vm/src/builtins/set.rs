@@ -1908,7 +1908,7 @@ fn vectorcall_set(
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PySet::default().into_ref_with_type(vm, zelf.to_owned())?;
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PySet::slot_init(obj.as_object(), func_args, vm)?;
     Ok(obj.into())
 }
@@ -1921,7 +1921,7 @@ fn vectorcall_frozenset(
     vm: &VirtualMachine,
 ) -> PyResult {
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     (zelf.slots.new.load().unwrap())(zelf.to_owned(), func_args, vm)
 }
 

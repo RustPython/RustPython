@@ -725,8 +725,8 @@ mod tests {
                                   vm: &VirtualMachine|
                                   -> crate::PyResult {
                                 // Stream repair can reenter Python. Its native
-                                // callback must be able to acquire a fresh STW
-                                // transaction after core child repair.
+                                // callback must be able to stop the world again
+                                // after core child repair.
                                 let mut stopped = StopTheWorldGroup::new();
                                 stopped.restart();
                                 lookups.fetch_add(1, Ordering::Relaxed);
@@ -753,7 +753,7 @@ mod tests {
                                 with(vm, &worker_lock, || {});
                             });
                             assert!(inner.is_locked());
-                            // The inherited shared transaction was released.
+                            // The inherited permit was released.
                             let mut stopped = StopTheWorldGroup::new();
                             stopped.restart();
                             // SAFETY: this owned child must not return into the

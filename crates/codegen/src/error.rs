@@ -40,6 +40,7 @@ impl fmt::Display for CodegenError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InternalError {
+    AllocationFailed,
     StackUnderflow,
     InconsistentStackDepth,
     InvalidStackEffect,
@@ -51,6 +52,7 @@ pub enum InternalError {
 impl Display for InternalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationFailed => write!(f, "compiler allocation failed"),
             Self::StackUnderflow => write!(f, "Invalid CFG, stack underflow"),
             Self::InconsistentStackDepth => write!(f, "Invalid CFG, inconsistent stackdepth"),
             Self::InvalidStackEffect => write!(f, "Invalid stack effect"),
@@ -101,6 +103,7 @@ pub enum CodegenErrorType {
     InvalidFutureFeature(String),
     InvalidFutureBraces,
     RecursionError,
+    MemoryError,
     DocstringContainsSurrogate(rustpython_wtf8::Wtf8Buf),
     AstLocation(rustpython_compiler_core::AstLocationError),
     /// A partial internal AST location map reached a span operation.
@@ -180,6 +183,7 @@ impl fmt::Display for CodegenErrorType {
             Self::DocstringContainsSurrogate(_) => {
                 write!(f, "docstring contains surrogate code points")
             }
+            Self::MemoryError => write!(f, "compiler allocation failed"),
             Self::RecursionError => {
                 write!(f, "maximum recursion depth exceeded during compilation")
             }

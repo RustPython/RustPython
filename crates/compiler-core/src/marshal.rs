@@ -31,6 +31,8 @@ pub enum MarshalError {
     NullObject,
     /// A container length that is negative or does not fit, named by what it counts
     BadSize(&'static str),
+    /// Bytecode failed stack-depth or jump-target checks
+    CodeVerify(BytecodeValidationError),
 }
 
 impl core::fmt::Display for MarshalError {
@@ -47,7 +49,14 @@ impl core::fmt::Display for MarshalError {
             Self::InvalidRef => f.write_str("invalid reference"),
             Self::NullObject => f.write_str("NULL object in marshal data for object"),
             Self::BadSize(what) => write!(f, "{what} size out of range"),
+            Self::CodeVerify(error) => write!(f, "invalid bytecode: {error}"),
         }
+    }
+}
+
+impl From<BytecodeValidationError> for MarshalError {
+    fn from(error: BytecodeValidationError) -> Self {
+        Self::CodeVerify(error)
     }
 }
 
@@ -224,7 +233,7 @@ impl<B: AsRef<[u8]>> Read for Cursor<B> {
 pub fn deserialize_code<R: Read, Bag: ConstantBag>(
     rdr: &mut R,
     bag: Bag,
-) -> Result<CodeObject<Bag::Constant>> {
+) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     let mut refs: Vec<Option<Bag::Constant>> = Vec::new();
     deserialize_code_inner(rdr, bag, MAX_MARSHAL_STACK_DEPTH, &mut refs)
 }
@@ -237,7 +246,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     bag: Bag,
     depth: usize,
     refs: &mut Vec<Option<Bag::Constant>>,
-) -> Result<CodeObject<Bag::Constant>> {
+) -> Result<UnverifiedCodeObject<Bag::Constant>> {
     if depth == 0 {
         return Err(MarshalError::InvalidBytecode);
     }
@@ -299,7 +308,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
     // Use original localspluskinds from marshal data (preserves CO_FAST_HIDDEN etc.)
     let localspluskinds = localspluskinds.into_boxed_slice();
 
-    Ok(CodeObject {
+    Ok(UnverifiedCodeObject {
         instructions,
         locations,
         flags,
@@ -542,6 +551,7 @@ fn read_const_value<R: Read, Bag: ConstantBag>(
     let typ = Type::try_from(type_code)?;
     let value = if matches!(typ, Type::Code) {
         let code = deserialize_code_inner(rdr, bag, depth - 1, refs)?;
+        let code = code.verify()?;
         bag.make_code(code)
     } else {
         deserialize_value_typed(rdr, bag, depth, refs, typ, slot)?
@@ -593,7 +603,7 @@ pub trait MarshalBag: Copy {
     /// object-valued fields that `code` was decoded from.
     fn make_code(
         &self,
-        code: CodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
+        code: UnverifiedCodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
         fields: CodeFields<Self::Value>,
     ) -> Result<Self::Value>;
 
@@ -773,10 +783,10 @@ impl<Bag: ConstantBag> MarshalBag for Bag {
 
     fn make_code(
         &self,
-        code: CodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
+        code: UnverifiedCodeObject<<Self::ConstantBag as ConstantBag>::Constant>,
         _fields: CodeFields<Self::Value>,
     ) -> Result<Self::Value> {
-        Ok(self.make_code(code))
+        Ok(self.make_code(code.verify()?))
     }
 
     fn make_stop_iter(&self) -> Result<Self::Value> {
@@ -1009,7 +1019,7 @@ fn deserialize_code_value_inner<R: Read, Bag: MarshalBag>(
     let instructions = bag.code_units_from_bytes(&code_bytes)?;
     let locations = linetable_to_locations(&linetable, first_line_raw, instructions.len());
     let constant_bag = bag.constant_bag();
-    let code = CodeObject {
+    let code = UnverifiedCodeObject {
         instructions,
         locations,
         flags,
@@ -1649,6 +1659,8 @@ pub struct LocalsPlusResult<S> {
     pub deref_map: Vec<u32>,
 }
 
+/// Split `co_localsplusnames` into the names of locals, cells and free
+/// variables according to `co_localspluskinds`.
 pub fn split_localplus<S: Clone>(
     names: &[S],
     kinds: &[u8],
@@ -1747,6 +1759,11 @@ pub fn split_localplus<S: Clone>(
     })
 }
 
+/// Decode `linetable` into one location per instruction.
+///
+/// The result always has `num_instructions` entries: a table that is too long
+/// is cut off, and instructions after the end of the table or after a malformed
+/// entry are on `first_line`. Line numbers wrap around on overflow.
 #[must_use]
 pub fn linetable_to_locations(
     linetable: &[u8],
@@ -1820,7 +1837,7 @@ pub fn linetable_to_locations(
                 _ => (0, 0, None, None),
             };
 
-        line += line_delta;
+        line = line.wrapping_add(line_delta);
         let mk = |l: i32| {
             if l > 0 {
                 OneIndexed::new(l as usize).unwrap_or(OneIndexed::MIN)
@@ -1845,7 +1862,7 @@ pub fn linetable_to_locations(
                         character_offset: OneIndexed::from_zero_indexed(col.unwrap_or(0) as usize),
                     },
                     SourceLocation {
-                        line: mk(line + end_line_delta),
+                        line: mk(line.wrapping_add(end_line_delta)),
                         character_offset: OneIndexed::from_zero_indexed(
                             end_col.unwrap_or(0) as usize
                         ),
@@ -1870,18 +1887,18 @@ fn lt_byte(data: &[u8], pos: &mut usize) -> u8 {
     }
 }
 
-/// Linetable uses little-endian varint.
+/// Linetable uses little-endian varint. Bits that do not fit are dropped.
 fn lt_read_varint(data: &[u8], pos: &mut usize) -> u32 {
     let mut result: u32 = 0;
-    let mut shift = 0;
+    let mut shift = 0u32;
     loop {
         if *pos >= data.len() {
             break;
         }
         let b = data[*pos];
         *pos += 1;
-        result |= ((b & 0x3f) as u32) << shift;
-        shift += 6;
+        result |= u32::from(b & 0x3f).checked_shl(shift).unwrap_or(0);
+        shift = (shift + 6).min(u32::BITS);
         if b & 0x40 == 0 {
             break;
         }
@@ -1912,7 +1929,10 @@ mod tests {
 
     fn decode_code(hex: &str) -> CodeObject<ConstantData> {
         let bytes = hex_to_bytes(hex);
-        let value = deserialize_value(&mut &bytes[..], BasicBag).expect("decode failed");
+        let mut data: &[u8] = &bytes;
+        let mut refs = Vec::new();
+        let value = read_const_value(&mut data, BasicBag, MAX_MARSHAL_STACK_DEPTH, &mut refs)
+            .expect("decode failed");
         match value {
             ConstantData::Code { code } => *code,
             other => panic!("expected Code, got {other:?}"),
@@ -1921,21 +1941,39 @@ mod tests {
 
     fn decode_tuple(hex: &str) -> Vec<ConstantData> {
         let bytes = hex_to_bytes(hex);
-        let value = deserialize_value(&mut &bytes[..], BasicBag).expect("decode failed");
-        match value {
-            ConstantData::Tuple { elements } => elements,
-            other => panic!("expected Tuple, got {other:?}"),
+        let mut data: &[u8] = &bytes;
+        let mut refs = Vec::new();
+        let raw = data.read_u8().expect("type byte");
+        let flag = raw & FLAG_REF != 0;
+        let type_code = raw & !FLAG_REF;
+        let n = match type_code {
+            b'(' => data.read_len("tuple").expect("tuple len"),
+            b')' => data.read_u8().expect("small tuple len") as usize,
+            other => panic!("expected tuple type, got {other:#x}"),
+        };
+        let slot = reserve_ref_slot(flag, &mut refs);
+        let items: Vec<ConstantData> = (0..n)
+            .map(|_| {
+                read_const_value(&mut data, BasicBag, MAX_MARSHAL_STACK_DEPTH - 1, &mut refs)
+                    .expect("decode failed")
+            })
+            .collect();
+        if let Some(idx) = slot {
+            refs[idx] = Some(ConstantData::Tuple {
+                elements: items.clone(),
+            });
         }
+        items
     }
 
-    /// CPython 3.14 marshal output for: `compile("x = 1", "<t>", "exec")`.
+    /// CPython 3.15 marshal output for: `compile("x = 1", "<t>", "exec")`.
     /// Exercises FLAG_REF on the code object and TYPE_REF for qualname
     /// pointing back at the obj_name slot.
     #[test]
-    fn cpython_314_trivial_assignment() {
-        let hex = "e30000000000000000000000000100000000000000f30a00000080005e017400520123002902\
-                   e9010000004e2901da0178a900f300000000da033c743eda083c6d6f64756c653e72070000000100\
-                   0000730a000000f003010101d8040582017205000000";
+    fn cpython_315_trivial_assignment() {
+        let hex = "e30000000000000000000000000100000000000000f30c000000800000005d017300500721002901\
+                   e9010000002901da0178a900f300000000da033c743eda083c6d6f64756c653e7207000000010000\
+                   00730a000000f103010101d8040582017205000000";
         let code = decode_code(hex);
         assert_eq!(code.obj_name.as_str(), "<module>");
         assert_eq!(code.qualname.as_str(), "<module>");
@@ -1944,34 +1982,33 @@ mod tests {
         assert_eq!(code.max_stackdepth, 1);
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
-        assert_eq!(code.constants.len(), 2);
-        // (1, None)
+        assert_eq!(code.constants.len(), 1);
+        // (1,)
         let consts: &[ConstantData] = &code.constants;
         assert!(matches!(
             consts[0],
             ConstantData::Integer { ref value } if *value == 1.into(),
         ));
-        assert!(matches!(consts[1], ConstantData::None));
     }
 
-    /// CPython 3.14 marshal output for a module with a nested function
+    /// CPython 3.15 marshal output for a module with a nested function
     /// and a string constant. Verifies that nested code objects inside
     /// a const tuple share the surrounding code's ref space.
     #[test]
-    fn cpython_314_nested_code_and_string_const() {
-        let hex = "e30000000000000000000000000100000000000000f310000000800052001700740052017401\
-                   520223002903630200000000000000000000000200000003000000f3120000008000570\
-                   12c0000000000000000000000230029014ea9002902da0161da016273020000002626da033c743e\
-                   da0361646472070000000200000073090000008000d80b0c8d35804cf300000000da0568656c6c\
-                   6f4e29027207000000da084752454554494e47720300000072080000007206000000da083c6d6f\
-                   64756c653e720b000000010000007311000000f003010101f204010111f006000c1382087208000000";
+    fn cpython_315_nested_code_and_string_const() {
+        let hex = "e30000000000000000000000000100000000000000f3120000008000000051001500730051017301\
+                   500721002902630200000000000000000000000200000003000000f3140000008000000056012a00\
+                   00000000000000000000210029014ea9002902da0161da016273020000002626da033c743eda0361\
+                   646472070000000200000073090000008100d80b0c8d35804cf300000000da0568656c6c6f290272\
+                   07000000da084752454554494e47720300000072080000007206000000da083c6d6f64756c653e72\
+                   0b000000010000007311000000f103010101f204010111f006000c1382087208000000";
         let code = decode_code(hex);
         assert_eq!(code.obj_name.as_str(), "<module>");
         assert_eq!(code.names.len(), 2);
         assert_eq!(code.names.as_slice()[0].as_str(), "add");
         assert_eq!(code.names.as_slice()[1].as_str(), "GREETING");
-        assert_eq!(code.constants.len(), 3);
-        // Inner code, "hello", None
+        assert_eq!(code.constants.len(), 2);
+        // Inner code, "hello"
         let consts: &[ConstantData] = &code.constants;
         let inner = match &consts[0] {
             ConstantData::Code { code } => code,
@@ -1987,18 +2024,17 @@ mod tests {
             consts[1],
             ConstantData::Str { ref value } if value.as_str().ok() == Some("hello"),
         ));
-        assert!(matches!(consts[2], ConstantData::None));
     }
 
-    /// CPython 3.14 marshal output for:
+    /// CPython 3.15 marshal output for:
     /// `(compile("x = 1", "<t>", "exec"),)`.
     /// The outer tuple occupies ref slot 0 and the code object occupies
     /// slot 1, so code-object fields must preserve that global ref offset.
     #[test]
-    fn cpython_314_code_inside_tuple_preserves_ref_indexes() {
-        let hex = "a901630000000000000000000000000100000000000000f30a00000080005e017400\
-                   520123002902e9010000004e2901da0178a900f300000000da033c743eda083c6d6f\
-                   64756c653e720700000001000000730a000000f003010101d8040582017205000000";
+    fn cpython_315_code_inside_tuple_preserves_ref_indexes() {
+        let hex = "a901630000000000000000000000000100000000000000f30c000000800000005d01730050072100\
+                   2901e9010000002901da0178a900f300000000da033c743eda083c6d6f64756c653e720700000001\
+                   000000730a000000f103010101d8040582017205000000";
         let tuple = decode_tuple(hex);
         assert_eq!(tuple.len(), 1);
         let code = match &tuple[0] {
@@ -2010,6 +2046,157 @@ mod tests {
         assert_eq!(code.source_path.as_str(), "<t>");
         assert_eq!(code.names.len(), 1);
         assert_eq!(code.names.as_slice()[0].as_str(), "x");
-        assert_eq!(code.constants.len(), 2);
+        assert_eq!(code.constants.len(), 1);
+    }
+
+    fn lines(locations: &[(SourceLocation, SourceLocation)]) -> Vec<(usize, usize)> {
+        locations
+            .iter()
+            .map(|(start, end)| (start.line.get(), end.line.get()))
+            .collect()
+    }
+
+    /// Header of an entry covering `length` code units.
+    fn entry(kind: PyCodeLocationInfoKind, length: u8) -> u8 {
+        0x80 | ((kind as u8) << 3) | (length - 1)
+    }
+
+    #[test]
+    fn linetable_to_locations_fills_a_short_table() {
+        use PyCodeLocationInfoKind::OneLine2;
+        let table = [entry(OneLine2, 2), 3, 5];
+        let locations = linetable_to_locations(&table, 10, 4);
+        assert_eq!(lines(&locations), [(12, 12), (12, 12), (10, 10), (10, 10)]);
+        assert_eq!(locations[0].0.character_offset.to_zero_indexed(), 3);
+        assert_eq!(locations[0].1.character_offset.to_zero_indexed(), 5);
+        assert_eq!(lines(&linetable_to_locations(&[], 10, 2)), [(10, 10); 2]);
+    }
+
+    #[test]
+    fn linetable_to_locations_cuts_off_a_long_table() {
+        use PyCodeLocationInfoKind::OneLine1;
+        let table = [entry(OneLine1, 8), 0, 0, entry(OneLine1, 8), 0, 0];
+        assert_eq!(lines(&linetable_to_locations(&table, 1, 3)), [(2, 2); 3]);
+        assert!(linetable_to_locations(&table, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn linetable_to_locations_has_one_entry_per_instruction() {
+        for num_instructions in [0, 1, 7, 8, 9, 40] {
+            for first in 0..=u8::MAX {
+                for second in 0..=u8::MAX {
+                    let table = [first, second, 0x7f, second, first, 0x7f];
+                    for end in 0..=table.len() {
+                        let locations =
+                            linetable_to_locations(&table[..end], i32::MAX, num_instructions);
+                        assert_eq!(locations.len(), num_instructions);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linetable_to_locations_wraps_line_numbers() {
+        use PyCodeLocationInfoKind::{Long, NoColumns};
+        // i32::MAX and -i32::MAX as signed varints
+        let up = [0x7e, 0x7f, 0x7f, 0x7f, 0x7f, 0x03];
+        let down = [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x03];
+        for delta in [up, down] {
+            for first_line in [i32::MIN, -1, 0, 1, i32::MAX] {
+                let mut table = Vec::new();
+                for _ in 0..3 {
+                    table.push(entry(NoColumns, 1));
+                    table.extend(delta);
+                    table.push(entry(Long, 1));
+                    table.extend(delta);
+                    table.extend(up);
+                    table.extend([0, 0]);
+                }
+                assert_eq!(linetable_to_locations(&table, first_line, 6).len(), 6);
+            }
+        }
+        let mut table = alloc::vec![entry(NoColumns, 1)];
+        table.extend(up);
+        // Past the largest line number there is no valid line.
+        assert_eq!(lines(&linetable_to_locations(&table, 5, 1)), [(1, 1)]);
+    }
+
+    #[test]
+    fn linetable_to_locations_accepts_overlong_varints() {
+        use PyCodeLocationInfoKind::NoColumns;
+        // A line delta of 1 followed by redundant groups, then by excess bits.
+        for (group, last) in [(0x40, 0), (0x40, 0x3f)] {
+            let mut table = alloc::vec![entry(NoColumns, 1), 0x42];
+            table.extend([group; 100]);
+            table.push(last);
+            assert_eq!(lines(&linetable_to_locations(&table, 5, 1)), [(6, 6)]);
+        }
+    }
+
+    fn unverified_code(
+        units: Vec<CodeUnit>,
+        max_stackdepth: u32,
+        constants: Constants<ConstantData>,
+    ) -> UnverifiedCodeObject {
+        let n = units.len();
+        let loc = SourceLocation {
+            line: OneIndexed::MIN,
+            character_offset: OneIndexed::from_zero_indexed(0),
+        };
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from(units),
+            locations: alloc::vec![(loc, loc); n].into_boxed_slice(),
+            flags: CodeFlags::empty(),
+            posonlyarg_count: 0,
+            arg_count: 0,
+            kwonlyarg_count: 0,
+            source_path: alloc::string::String::from("<test>"),
+            first_line_number: Some(OneIndexed::MIN),
+            max_stackdepth,
+            obj_name: alloc::string::String::from("<test>"),
+            qualname: alloc::string::String::from("<test>"),
+            constants,
+            names: Names::from_iter(core::iter::empty::<alloc::string::String>()),
+            varnames: Box::new([]),
+            cellvars: Box::new([]),
+            freevars: Box::new([]),
+            localspluskinds: Box::new([]),
+            linetable: Box::new([]),
+            exceptiontable: Box::new([]),
+        }
+    }
+
+    fn unit(op: Opcode, arg: u8) -> CodeUnit {
+        CodeUnit::new(op.as_instruction(), OpArgByte::new(arg))
+    }
+
+    #[test]
+    fn deserialize_code_verifies_nested_code_objects() {
+        let nested = unverified_code(
+            alloc::vec![unit(Opcode::Nop, 0), unit(Opcode::Copy, 100)],
+            1,
+            Constants::from_iter([ConstantData::None]),
+        );
+        // SAFETY: test fixture assembled only to exercise marshal verification.
+        let nested = unsafe { nested.unchecked_verified() };
+        let outer = unverified_code(
+            alloc::vec![unit(Opcode::LoadConst, 0), unit(Opcode::ReturnValue, 0)],
+            1,
+            Constants::from_iter([ConstantData::Code {
+                code: Box::new(nested),
+            }]),
+        );
+        // SAFETY: test fixture assembled only to exercise marshal verification.
+        let outer = unsafe { outer.unchecked_verified() };
+
+        let mut buf = Vec::new();
+        serialize_code(&mut buf, &outer);
+
+        let err = match deserialize_code(&mut &buf[..], BasicBag) {
+            Err(err) => err,
+            Ok(_) => panic!("nested COPY 100 must fail verification"),
+        };
+        assert!(matches!(err, MarshalError::CodeVerify(_)), "{err:?}");
     }
 }

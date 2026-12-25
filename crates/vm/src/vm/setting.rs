@@ -152,6 +152,8 @@ pub struct Settings {
     pub utf8_mode: i8,
     /// Windows-only legacy filesystem bytes codec (PEP 529).
     pub legacy_windows_fs_encoding: bool,
+    /// Use file streams and the console code page instead of Unicode console I/O.
+    pub legacy_windows_stdio: bool,
     /// --check-hash-based-pycs
     pub check_hash_pycs_mode: CheckHashPycsMode,
 
@@ -256,6 +258,7 @@ impl Default for Settings {
             stdio_errors: None,
             utf8_mode: -1,
             legacy_windows_fs_encoding: false,
+            legacy_windows_stdio: false,
             int_max_str_digits: 4300,
             cpu_count: None,
             #[cfg(feature = "flame-it")]

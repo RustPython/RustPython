@@ -113,6 +113,17 @@ if sys.platform == "win32":
         assert time.gmtime(timestamp) == (2040, 1, 1, 0, 0, 0, 6, 1, 0)
 
 
+if sys.platform == "wasi":
+    far_future = time.gmtime(253_402_300_800)
+    assert far_future == (10000, 1, 1, 0, 0, 0, 5, 1, 0)
+    assert far_future.tm_zone == "UTC"
+    assert far_future.tm_gmtoff == 0
+    assert time.gmtime(-0.25) == (1969, 12, 31, 23, 59, 59, 2, 365, 0)
+    with assert_raises(OverflowError):
+        time.gmtime(1 << 63)
+    with assert_raises(OSError):
+        time.gmtime(1 << 62)
+
 x = time.gmtime(1000)
 
 assert x.tm_year == 1970
@@ -153,6 +164,43 @@ assert x2.tm_min == 16
 if sys.platform == "wasi":
     assert (time.timezone, time.altzone, time.daylight) == (0, 0, 0)
     assert time.tzname == ("UTC", "UTC")
+
+    # libc normalizes overflowing calendar fields and accepts years beyond
+    # the fallback calendar's range. The same backend must round-trip them.
+    assert time.mktime(time.localtime(253_402_300_800)) == 253_402_300_800
+    for convert in (time.localtime, time.ctime):
+        with assert_raises(OverflowError):
+            convert(1 << 63)
+    assert time.mktime((2024, 1, 32, 0, 0, 0, -1, -1, -1)) == time.mktime(
+        (2024, 2, 1, 0, 0, 0, -1, -1, -1)
+    )
+    assert time.mktime((2024, 1, 1, 0, 0, 61, -1, -1, -1)) == time.mktime(
+        (2024, 1, 1, 0, 1, 1, -1, -1, -1)
+    )
+
+    # The explicit zone and offset come from the supplied struct_time.
+    artificial_zone = time.struct_time(
+        (2026, 12, 25, 9, 30, 0, 4, 359, 0),
+        {"tm_zone": "TST", "tm_gmtoff": 3600},
+    )
+    assert time.strftime("%Y %H %Z %z", artificial_zone) == "2026 09 TST +0100"
+
+    # A failed directive must not discard literals already copied after a
+    # non-ASCII character or NUL. An all-ASCII chunk, by contrast, is
+    # returned by libc as a unit.
+    for literal in ("é", "\0", "\ud800"):
+        assert time.strftime(f"%Y{literal}abc%Q", x) == f"1970{literal}abc"
+        assert time.strftime(f"abc%{literal}", x) == literal
+        assert time.strftime(f"{literal}abc%%%Y", x) == f"{literal}abc%1970"
+
+    # Keep the grown libc buffer for later chunks. The short directive alone
+    # hits CPython's retry cutoff before its 3000 characters fit.
+    width_format = "%3000Y"
+    padded_year = "1970".zfill(3000)
+    assert time.strftime(width_format, x) == ""
+    assert time.strftime(f"1234567890{width_format}é{width_format}", x) == (
+        f"1234567890{padded_year}é{padded_year}"
+    )
 
 if sys.platform != "wasi":
     # TODO: WASI currently does not raise OverflowError for some out-of-range

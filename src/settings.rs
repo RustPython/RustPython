@@ -265,17 +265,21 @@ pub fn parse_opts() -> Result<(Settings, RunMode), lexopt::Error> {
     #[cfg(windows)]
     {
         // _Py_get_env_flag: nonzero integers and invalid values enable the flag.
-        // spell-checker:ignore PYTHONLEGACYWINDOWSFSENCODING
-        settings.legacy_windows_fs_encoding = get_env("PYTHONLEGACYWINDOWSFSENCODING")
-            .filter(|value| !value.is_empty())
-            .is_some_and(|value| {
-                value.to_str().and_then(|value| {
-                    value
-                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                        .parse::<i32>()
-                        .ok()
-                }) != Some(0)
-            });
+        let get_env_flag = |name| {
+            get_env(name)
+                .filter(|value| !value.is_empty())
+                .is_some_and(|value| {
+                    value.to_str().and_then(|value| {
+                        value
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                            .parse::<i32>()
+                            .ok()
+                    }) != Some(0)
+                })
+        };
+        // spell-checker:ignore PYTHONLEGACYWINDOWSFSENCODING PYTHONLEGACYWINDOWSSTDIO
+        settings.legacy_windows_fs_encoding = get_env_flag("PYTHONLEGACYWINDOWSFSENCODING");
+        settings.legacy_windows_stdio = get_env_flag("PYTHONLEGACYWINDOWSSTDIO");
     }
 
     let env_bool = |env| get_env(env).is_some_and(|v| !v.is_empty());

@@ -31,10 +31,12 @@ pub use crate::bytecode::{
         LoadSuperAttr, MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState,
         OpArgType, RaiseKind, SpecialMethod, UnpackExArgs,
     },
+    validate::BytecodeValidationError,
 };
 
 mod instruction;
 mod opcode_metadata;
+mod validate;
 
 pub mod oparg;
 
@@ -289,6 +291,9 @@ pub trait Constant: Sized + Clone {
     /// Storage of a code object's constants (`co_consts`).
     type Tuple: Clone + Deref<Target = [Self]> + FromIterator<Self>;
 
+    /// What tells two names apart.
+    fn name_key(name: &Self::Name) -> impl Ord + '_;
+
     /// Transforms the given Constant to a BorrowedConstant
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self>;
 }
@@ -296,6 +301,10 @@ pub trait Constant: Sized + Clone {
 impl Constant for ConstantData {
     type Name = String;
     type Tuple = Box<[Self]>;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.as_str()
+    }
 
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         match self {
@@ -518,8 +527,72 @@ pub const CO_FAST_FREE: u8 = CoFastFlags::from_element(CoFastFlag::Free).bits();
 
 /// Primary container of a single code object. Each python function has
 /// a code object. Also a module has a code object.
+///
+/// The contents satisfy what [`UnverifiedCodeObject::verify`] checks. Fields
+/// are read through [`Deref`]; only the methods of this type change them, and
+/// none of those can break what was verified.
+///
+/// ```
+/// use rustpython_compiler_core::bytecode::{
+///     BytecodeValidationError, CodeObject, UnverifiedCodeObject,
+/// };
+///
+/// fn grow_stack(code: CodeObject) -> Result<CodeObject, BytecodeValidationError> {
+///     let mut code: UnverifiedCodeObject = code.into_unverified();
+///     code.max_stackdepth += 1;
+///     code.verify()
+/// }
+/// ```
+///
+/// A field cannot be assigned:
+///
+/// ```compile_fail,E0594
+/// use rustpython_compiler_core::bytecode::CodeObject;
+///
+/// fn grow_stack(code: &mut CodeObject) {
+///     code.max_stackdepth += 1;
+/// }
+/// ```
+///
+/// Verification cannot be skipped by wrapping the fields directly:
+///
+/// ```compile_fail,E0423
+/// use rustpython_compiler_core::bytecode::{CodeObject, UnverifiedCodeObject};
+///
+/// fn wrap(code: UnverifiedCodeObject) -> CodeObject {
+///     CodeObject(code)
+/// }
+/// ```
+///
+/// The layout is that of [`UnverifiedCodeObject`], so the offset of a field in
+/// one is its offset in the other.
+#[repr(transparent)]
+pub struct CodeObject<C: Constant = ConstantData>(UnverifiedCodeObject<C>);
+
+impl<C: Constant> Clone for CodeObject<C>
+where
+    C::Name: Clone,
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<C: Constant> Deref for CodeObject<C> {
+    type Target = UnverifiedCodeObject<C>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// A [`CodeObject`] that has not yet been verified. All fields may hold any
+/// value.
+///
+/// A [`CodeObject`] is obtained only through [`Self::verify`] or the unsafe
+/// [`Self::unchecked_verified`].
 #[derive(Clone)]
-pub struct CodeObject<C: Constant = ConstantData> {
+pub struct UnverifiedCodeObject<C: Constant = ConstantData> {
     pub instructions: CodeUnits,
     pub locations: Box<[(SourceLocation, SourceLocation)]>,
     pub flags: CodeFlags,
@@ -837,6 +910,7 @@ impl CodeUnits {
     ///
     /// # Safety
     /// - `index` must be in bounds.
+    /// - `new_op` must have the same arg semantics as `expected`.
     pub unsafe fn compare_exchange_op(
         &self,
         index: usize,
@@ -1406,49 +1480,64 @@ impl<C: Constant> CodeObject<C> {
 
     /// Map this CodeObject to one that holds a Bag::Constant
     pub fn map_bag<Bag: ConstantBag>(self, bag: Bag) -> CodeObject<Bag::Constant> {
+        let code = self.0;
         let map_names = |names: Box<[C::Name]>| {
             names
                 .iter()
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect::<Box<[_]>>()
         };
-        CodeObject {
-            constants: self
+        // The result is verified because `self` is: constants and names are
+        // converted one by one, a name keeps its text, and everything else is
+        // kept as it is, so every length and index stays valid.
+        CodeObject(UnverifiedCodeObject {
+            instructions: code.instructions,
+            locations: code.locations,
+            flags: code.flags,
+            posonlyarg_count: code.posonlyarg_count,
+            arg_count: code.arg_count,
+            kwonlyarg_count: code.kwonlyarg_count,
+            source_path: bag.make_name(code.source_path.as_ref()),
+            first_line_number: code.first_line_number,
+            max_stackdepth: code.max_stackdepth,
+            obj_name: bag.make_name(code.obj_name.as_ref()),
+            qualname: bag.make_name(code.qualname.as_ref()),
+            constants: code
                 .constants
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: self
+            names: code
                 .names
                 .iter()
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect(),
-            varnames: map_names(self.varnames),
-            cellvars: map_names(self.cellvars),
-            freevars: map_names(self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
-
-            instructions: self.instructions,
-            locations: self.locations,
-            flags: self.flags,
-            posonlyarg_count: self.posonlyarg_count,
-            arg_count: self.arg_count,
-            kwonlyarg_count: self.kwonlyarg_count,
-            first_line_number: self.first_line_number,
-            max_stackdepth: self.max_stackdepth,
-            localspluskinds: self.localspluskinds,
-            linetable: self.linetable,
-            exceptiontable: self.exceptiontable,
-        }
+            varnames: map_names(code.varnames),
+            cellvars: map_names(code.cellvars),
+            freevars: map_names(code.freevars),
+            localspluskinds: code.localspluskinds,
+            linetable: code.linetable,
+            exceptiontable: code.exceptiontable,
+        })
     }
 
     /// Same as `map_bag` but clones `self`
     pub fn map_clone_bag<Bag: ConstantBag>(&self, bag: &Bag) -> CodeObject<Bag::Constant> {
         let map_names =
             |names: &[C::Name]| names.iter().map(|x| bag.make_name(x.as_ref())).collect();
-        CodeObject {
+        // Verified for the same reason as in `map_bag`.
+        CodeObject(UnverifiedCodeObject {
+            instructions: self.instructions.clone(),
+            locations: self.locations.clone(),
+            flags: self.flags,
+            posonlyarg_count: self.posonlyarg_count,
+            arg_count: self.arg_count,
+            kwonlyarg_count: self.kwonlyarg_count,
+            source_path: bag.make_name(self.source_path.as_ref()),
+            first_line_number: self.first_line_number,
+            max_stackdepth: self.max_stackdepth,
+            obj_name: bag.make_name(self.obj_name.as_ref()),
+            qualname: bag.make_name(self.qualname.as_ref()),
             constants: self
                 .constants
                 .iter()
@@ -1462,22 +1551,74 @@ impl<C: Constant> CodeObject<C> {
             varnames: map_names(&self.varnames),
             cellvars: map_names(&self.cellvars),
             freevars: map_names(&self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
-
-            instructions: self.instructions.clone(),
-            locations: self.locations.clone(),
-            flags: self.flags,
-            posonlyarg_count: self.posonlyarg_count,
-            arg_count: self.arg_count,
-            kwonlyarg_count: self.kwonlyarg_count,
-            first_line_number: self.first_line_number,
-            max_stackdepth: self.max_stackdepth,
             localspluskinds: self.localspluskinds.clone(),
             linetable: self.linetable.clone(),
             exceptiontable: self.exceptiontable.clone(),
+        })
+    }
+
+    /// Drop the guarantee of verification to make every field changeable.
+    #[must_use]
+    pub fn into_unverified(self) -> UnverifiedCodeObject<C> {
+        self.0
+    }
+
+    /// [`CodeUnits::fixup_get_iter`] with the flags of this code object.
+    ///
+    /// Only the mode of a `GET_ITER` that already had one changes, which
+    /// affects neither its stack effect nor any jump.
+    pub fn fixup_get_iter(&mut self) {
+        let flags = self.0.flags;
+        self.0.instructions.fixup_get_iter(flags);
+    }
+
+    /// Replace the constants by as many others, so that every constant index
+    /// stays valid.
+    ///
+    /// # Panics
+    /// Panics if the number of constants differs.
+    pub fn replace_constants(&mut self, constants: Constants<C>) {
+        assert_eq!(
+            constants.len(),
+            self.0.constants.len(),
+            "replace_constants: number of constants differs"
+        );
+        self.0.constants = constants;
+    }
+
+    /// Drop the column information, with `linetable` as the line number table
+    /// that has none. The number of locations does not change.
+    pub fn remove_columns(&mut self, linetable: Box<[u8]>) {
+        self.0.linetable = linetable;
+        for (start, end) in &mut self.0.locations {
+            start.character_offset = OneIndexed::MIN;
+            *end = *start;
         }
+    }
+}
+
+impl<C: Constant> UnverifiedCodeObject<C> {
+    /// Prove what the interpreter assumes about the bytecode without checking
+    /// it, then return a [`CodeObject`].
+    ///
+    /// This covers stack depths, NULL and typed operands, borrowed references,
+    /// indices, jump targets, exception handlers and the frame layout. There
+    /// must be one location for each instruction.
+    pub fn verify(self) -> Result<CodeObject<C>, BytecodeValidationError> {
+        validate::verify(&self)?;
+        Ok(CodeObject(self))
+    }
+
+    /// Skip verification.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees the code satisfies what [`Self::verify`] checks
+    /// (for example compiler output, or frozen bytecode produced by our compiler
+    /// at build time).
+    #[must_use]
+    pub unsafe fn unchecked_verified(self) -> CodeObject<C> {
+        CodeObject(self)
     }
 }
 
@@ -1611,5 +1752,63 @@ mod tests {
 
         // At end boundary (exclusive)
         assert!(find_exception_handler(&encoded, 15).is_none());
+    }
+
+    fn return_none() -> CodeObject {
+        let loc = SourceLocation {
+            line: OneIndexed::MIN,
+            character_offset: OneIndexed::from_zero_indexed(4),
+        };
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from([
+                CodeUnit::new(Opcode::LoadConst.as_instruction(), OpArgByte::new(0)),
+                CodeUnit::new(Opcode::ReturnValue.as_instruction(), OpArgByte::new(0)),
+            ]),
+            locations: vec![(loc, loc); 2].into_boxed_slice(),
+            flags: CodeFlags::empty(),
+            posonlyarg_count: 0,
+            arg_count: 0,
+            kwonlyarg_count: 0,
+            source_path: String::from("<test>"),
+            first_line_number: Some(OneIndexed::MIN),
+            max_stackdepth: 1,
+            obj_name: String::from("<test>"),
+            qualname: String::from("<test>"),
+            constants: Constants::from_iter([ConstantData::None]),
+            names: Names::from_iter([]),
+            varnames: Box::new([]),
+            cellvars: Box::new([]),
+            freevars: Box::new([]),
+            localspluskinds: Box::new([]),
+            linetable: Box::new([]),
+            exceptiontable: Box::new([]),
+        }
+        .verify()
+        .expect("valid bytecode")
+    }
+
+    #[test]
+    fn replace_constants_keeps_length() {
+        let mut code = return_none();
+        code.replace_constants(Constants::from_iter([ConstantData::Ellipsis]));
+        assert_eq!(&*code.constants, &[ConstantData::Ellipsis]);
+    }
+
+    #[test]
+    #[should_panic(expected = "number of constants differs")]
+    fn replace_constants_rejects_other_length() {
+        return_none().replace_constants(Constants::from_iter([]));
+    }
+
+    #[test]
+    fn remove_columns_keeps_number_of_locations() {
+        let mut code = return_none();
+        code.remove_columns(Box::new([0xe9, 0]));
+        assert_eq!(&*code.linetable, &[0xe9, 0]);
+        assert_eq!(code.locations.len(), code.instructions.len());
+        for (start, end) in &code.locations {
+            assert_eq!(start, end);
+            assert_eq!(start.character_offset, OneIndexed::MIN);
+        }
     }
 }

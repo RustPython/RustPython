@@ -246,6 +246,7 @@ pub(super) mod _os {
         ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
         protocol::PyIterReturn,
         recursion::ReprGuard,
+        stdlib::_io::Fildes,
         types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
@@ -418,14 +419,19 @@ pub(super) mod _os {
     }
 
     #[derive(FromArgs)]
-    struct FsyncArgs<'a> {
+    struct FsyncArgs {
         #[pyarg(any)]
-        fd: crt_fd::Borrowed<'a>,
+        fd: PyObjectRef,
     }
 
     #[pyfunction]
-    fn fsync(fd: FsyncArgs<'_>) -> io::Result<()> {
-        crt_fd::fsync(fd.fd)
+    fn fsync(args: FsyncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        // `args` keeps an object that owns the descriptor open for the call.
+        let Fildes(fd) = (*args.fd).to_owned().try_into_value(vm)?;
+        // SAFETY: the caller of os.fsync() vouches for the descriptor.
+        unsafe { crt_fd::Borrowed::try_borrow_raw(fd) }
+            .and_then(crt_fd::fsync)
+            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -1847,7 +1853,9 @@ pub(super) mod _os {
         if size < 0 {
             return Err(vm.new_value_error("negative argument not allowed"));
         }
-        crate::host_env::os::urandom(size as usize).map_err(|e| e.into_pyexception(vm))
+        let mut buf = vm.new_zeroed_bytes(size as usize)?;
+        crate::host_env::os::urandom(&mut buf).map_err(|e| e.into_pyexception(vm))?;
+        Ok(buf)
     }
 
     #[pyfunction]
@@ -2174,7 +2182,7 @@ pub(super) mod _os {
         }
     }
 
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[derive(Debug)]
     #[pystruct_sequence_data]
     struct TimesResultData {
@@ -2190,12 +2198,12 @@ pub(super) mod _os {
     #[pystruct_sequence(name = "times_result", module = "nt", data = "TimesResultData")]
     struct PyTimesResult;
 
-    #[cfg(all(unix, not(windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
     #[pyattr]
     #[pystruct_sequence(name = "times_result", module = "posix", data = "TimesResultData")]
     struct PyTimesResult;
 
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[pyclass(with(PyStructSequence))]
     impl PyTimesResult {}
 
@@ -2203,7 +2211,7 @@ pub(super) mod _os {
         clippy::unnecessary_wraps,
         reason = "Can return an error on some platforms"
     )]
-    #[cfg(all(any(unix, windows), not(target_os = "redox")))]
+    #[cfg(all(any(unix, windows, target_os = "wasi"), not(target_os = "redox")))]
     #[pyfunction]
     fn times(vm: &VirtualMachine) -> PyResult {
         #[cfg(windows)]
@@ -2221,10 +2229,10 @@ pub(super) mod _os {
 
             Ok(times_result.to_pyobject(vm))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         {
-            let times = crate::host_env::time::process_times()
-                .map_err(|_| vm.new_os_error("Fail to get times"))?;
+            let times =
+                crate::host_env::time::process_times().map_err(|err| err.into_pyexception(vm))?;
 
             let times_result = TimesResultData {
                 user: times.user,

@@ -2175,6 +2175,7 @@ impl ItemMeta for MemberItemMeta {
         "audit_read",
         "name",
         "path",
+        "transparent",
         "doc",
         "offset",
     ];
@@ -2236,6 +2237,10 @@ impl MemberItemMeta {
 
     fn writable(&self) -> Result<bool> {
         self.inner()._bool("writable")
+    }
+
+    fn transparent(&self) -> Result<bool> {
+        self.inner()._bool("transparent")
     }
 
     fn audit_read(&self) -> Result<bool> {
@@ -2571,6 +2576,13 @@ fn build_member(
             "#[pymember(path = ...)] is only valid on a field",
         ));
     }
+    let transparent = meta.transparent()?;
+    if transparent && path.is_none() {
+        return Err(syn::Error::new(
+            attr.span(),
+            "#[pymember(transparent)] is only valid with `path`",
+        ));
+    }
     let (offset, check, kind_tokens, atomic_flag) = if let Some((field, index)) = field {
         let index_tokens = match &field.ident {
             Some(ident) => ident.to_token_stream(),
@@ -2579,11 +2591,34 @@ fn build_member(
         let field_tokens = if let Some(path) = &path {
             quote!(#index_tokens.#path)
         } else {
-            index_tokens
+            index_tokens.clone()
+        };
+        // `offset_of!` and `addr_of!` do not look through `Deref`, so the
+        // subfields of a transparent wrapper are named on the wrapped type.
+        let (field_offset, field_ptr) = if transparent {
+            let field_ty = &field.ty;
+            let inner_ty =
+                quote!(<#field_ty as ::rustpython_vm::builtins::descriptor::MemberWrapper>::Inner);
+            (
+                quote! {
+                    (::core::mem::offset_of!(Self, #index_tokens)
+                        + ::core::mem::offset_of!(#inner_ty, #path))
+                },
+                quote! {
+                    core::ptr::addr_of!(
+                        (*core::ptr::addr_of!((*payload).#index_tokens).cast::<#inner_ty>()).#path
+                    )
+                },
+            )
+        } else {
+            (
+                quote!(::core::mem::offset_of!(Self, #field_tokens)),
+                quote!(core::ptr::addr_of!((*payload).#field_tokens)),
+            )
         };
         let offset = quote_spanned! { attr.span() =>
             ::rustpython_vm::object::payload_offset::<Self>() as isize
-                + ::core::mem::offset_of!(Self, #field_tokens) as isize
+                + #field_offset as isize
         };
         let layout = member_layout_tokens(readonly);
         let atomic_flag = member_atomic_flag(&field_tokens);
@@ -2594,7 +2629,7 @@ fn build_member(
                 fn assert_member_field<T: #layout>(_: *const T) {}
                 // SAFETY: `payload` is not dereferenced. `addr_of`
                 // only names the field so its type can be checked.
-                let field = unsafe { core::ptr::addr_of!((*payload).#field_tokens) };
+                let field = unsafe { #field_ptr };
                 assert_member_field(field);
             };
         };

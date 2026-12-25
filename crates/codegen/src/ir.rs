@@ -19,7 +19,8 @@ use rustpython_compiler_core::{
         AnyInstruction, AnyOpcode, CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL,
         CO_FAST_FREE, CO_FAST_HIDDEN, CO_FAST_LOCAL, CodeFlags, CodeObject, CodeUnit, CodeUnits,
         ConstantData, InstrDisplayContext, Instruction, IntrinsicFunction1, OpArg, OpArgByte,
-        Opcode, PseudoInstruction, PseudoOpcode, PyCodeLocationInfoKind, oparg,
+        Opcode, PseudoInstruction, PseudoOpcode, PyCodeLocationInfoKind, UnverifiedCodeObject,
+        oparg,
     },
     varint::{write_signed_varint, write_varint},
 };
@@ -925,11 +926,7 @@ fn instruction_sequence_next_inst(seq: &mut InstructionSequence) -> crate::Inter
         INITIAL_INSTR_SEQUENCE_SIZE,
     )?;
     if new_allocation > seq.instr_allocation {
-        if new_allocation > seq.instrs.capacity() {
-            seq.instrs
-                .try_reserve_exact(new_allocation - seq.instrs.capacity())
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        }
+        vec_try_reserve_capacity(&mut seq.instrs, new_allocation)?;
         if new_allocation > seq.instrs.len() {
             seq.instrs.resize(
                 new_allocation,
@@ -983,16 +980,10 @@ fn instruction_sequence_use_label(
     )?;
     if new_allocation > seq.label_map_allocation {
         if let Some(label_map) = &mut seq.label_map {
-            if new_allocation > label_map.capacity() {
-                label_map
-                    .try_reserve_exact(new_allocation - label_map.capacity())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-            }
+            vec_try_reserve_capacity(label_map, new_allocation)?;
         } else {
             let mut label_map = Vec::new();
-            label_map
-                .try_reserve_exact(new_allocation)
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            vec_try_reserve_capacity(&mut label_map, new_allocation)?;
             seq.label_map = Some(label_map);
         }
         seq.label_map_allocation = new_allocation;
@@ -1541,7 +1532,7 @@ impl Block {
             if new_allocation > self.instructions.len() {
                 self.instructions
                     .try_reserve_exact(new_allocation - self.instructions.len())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                    .map_err(|_| InternalError::AllocationFailed)?;
                 self.instructions
                     .resize_with(new_allocation, InstructionInfo::empty);
             }
@@ -1768,7 +1759,7 @@ impl Block {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(depth)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.resize(depth, 0);
         let mut i = 0;
         while i < depth {
@@ -2379,7 +2370,7 @@ impl Blocks {
         let mut instr_flags = Vec::new();
         instr_flags
             .try_reserve_exact(max_instrs)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         instr_flags.resize(max_instrs, 0u8);
         let mut refs = RefStack {
             refs: Vec::new(),
@@ -2799,7 +2790,7 @@ impl Blocks {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(nblocks)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let stack = CfgTraversalStack {
             stack,
             capacity: nblocks,
@@ -2836,7 +2827,7 @@ impl Blocks {
         let mut index_map = Vec::new();
         index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         index_map.resize(nconsts, 0isize);
 
         index_map[1..nconsts].fill(-1);
@@ -2892,7 +2883,7 @@ impl Blocks {
         let mut reverse_index_map = Vec::new();
         reverse_index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         reverse_index_map.resize(nconsts, 0isize);
 
         reverse_index_map[..nconsts].fill(-1);
@@ -3621,7 +3612,7 @@ impl Blocks {
 
     fn blocks_new_block(&mut self) -> crate::InternalResult<BlockIdx> {
         self.try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let block_idx = BlockIdx::new(
             self.len()
                 .to_u32()
@@ -3736,11 +3727,7 @@ fn instruction_sequence_label_map_register_label(
         INITIAL_INSTR_SEQUENCE_LABELS_MAP_SIZE,
     )?;
     if new_allocation > old_size {
-        if new_allocation > map.cpython_block_by_label.capacity() {
-            map.cpython_block_by_label
-                .try_reserve_exact(new_allocation - map.cpython_block_by_label.capacity())
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        }
+        vec_try_reserve_capacity(&mut map.cpython_block_by_label, new_allocation)?;
         map.cpython_block_by_label.resize(new_allocation, None);
         for i in old_size..map.cpython_block_by_label.len() {
             map.cpython_block_by_label[i] = None;
@@ -4283,27 +4270,31 @@ fn assemble_code_object(
         first_line_number.get() as i32,
         assembled.instructions.len(),
     );
-    Ok(CodeObject {
-        flags,
-        posonlyarg_count,
-        arg_count: code_arg_count,
-        kwonlyarg_count,
-        source_path,
-        first_line_number: Some(first_line_number),
-        obj_name: obj_name.clone(),
-        qualname: qualname.unwrap_or(obj_name),
-        // Room for one value is always reserved, even where nothing is pushed.
-        max_stackdepth: max_stackdepth.max(1),
-        instructions: CodeUnits::from(assembled.instructions),
-        locations,
-        constants: constants.into_iter().collect(),
-        names: name_cache.into_iter().collect(),
-        varnames: varname_cache.into_iter().collect(),
-        cellvars: localsplusinfo.cellvars,
-        freevars: freevar_cache.into_iter().collect(),
-        localspluskinds: localsplusinfo.kinds,
-        linetable: assembled.linetable,
-        exceptiontable: assembled.exceptiontable,
+    Ok(unsafe {
+        // SAFETY: the compiler emits valid bytecode.
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from(assembled.instructions),
+            locations,
+            flags,
+            posonlyarg_count,
+            arg_count: code_arg_count,
+            kwonlyarg_count,
+            source_path,
+            first_line_number: Some(first_line_number),
+            // Room for one value is always reserved, even where nothing is pushed.
+            max_stackdepth: max_stackdepth.max(1),
+            obj_name: obj_name.clone(),
+            qualname: qualname.unwrap_or(obj_name),
+            constants: constants.into_iter().collect(),
+            names: name_cache.into_iter().collect(),
+            varnames: varname_cache.into_iter().collect(),
+            cellvars: localsplusinfo.cellvars,
+            freevars: freevar_cache.into_iter().collect(),
+            localspluskinds: localsplusinfo.kinds,
+            linetable: assembled.linetable,
+            exceptiontable: assembled.exceptiontable,
+        }
+        .unchecked_verified()
     })
 }
 impl CodeInfo {
@@ -5433,7 +5424,7 @@ fn fold_tuple_of_constants(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(tuple_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -5493,7 +5484,7 @@ fn fold_constant_sequence_into_load_const(
             let mut elements = Vec::new();
             elements
                 .try_reserve_exact(consts_found)
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                .map_err(|_| InternalError::AllocationFailed)?;
             let end = if intrinsic { i } else { i + 1 };
             for idx in (pos..end).rev() {
                 if matches!(block.instructions[idx].instr.real(), Some(Instruction::Nop)) {
@@ -5587,7 +5578,7 @@ fn optimize_lists_and_sets(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(seq_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -5697,25 +5688,26 @@ fn basicblock_optimize_load_const(
             let next = block.instructions[i + 1];
             let next_arg = next.arg;
 
-            if let Some(is_true) = load_const_truthiness(const_instr, const_arg, metadata) {
-                let const_jump = match (next.instr.real_opcode(), next.instr.pseudo_opcode()) {
-                    (_, Some(PseudoOpcode::JumpIfTrue)) => Some((true, false)),
-                    (_, Some(PseudoOpcode::JumpIfFalse)) => Some((false, false)),
-                    (Some(Opcode::PopJumpIfTrue), _) => Some((true, true)),
-                    (Some(Opcode::PopJumpIfFalse), _) => Some((false, true)),
-                    _ => None,
-                };
-                if let Some((jump_if_true, pops_condition)) = const_jump {
-                    if pops_condition {
-                        block.instructions[i].set_to_nop();
-                    }
-                    if is_true == jump_if_true {
-                        block.instructions[i + 1].instr = PseudoOpcode::Jump.into();
-                    } else {
-                        block.instructions[i + 1].set_to_nop();
-                    }
-                    break 'instruction;
+            // Like CPython, only inspect truthiness for a conditional jump or TO_BOOL.
+            let const_jump = match (next.instr.real_opcode(), next.instr.pseudo_opcode()) {
+                (_, Some(PseudoOpcode::JumpIfTrue)) => Some((true, false)),
+                (_, Some(PseudoOpcode::JumpIfFalse)) => Some((false, false)),
+                (Some(Opcode::PopJumpIfTrue), _) => Some((true, true)),
+                (Some(Opcode::PopJumpIfFalse), _) => Some((false, true)),
+                _ => None,
+            };
+            if let Some((jump_if_true, pops_condition)) = const_jump
+                && let Some(is_true) = load_const_truthiness(const_instr, const_arg, metadata)
+            {
+                if pops_condition {
+                    block.instructions[i].set_to_nop();
                 }
+                if is_true == jump_if_true {
+                    block.instructions[i + 1].instr = PseudoOpcode::Jump.into();
+                } else {
+                    block.instructions[i + 1].set_to_nop();
+                }
+                break 'instruction;
             }
 
             // The remaining combinations require both instructions to be real.
@@ -5723,17 +5715,20 @@ fn basicblock_optimize_load_const(
                 break 'instruction;
             };
 
-            let is_none = match const_instr {
-                Instruction::LoadConst { consti } => matches!(
-                    &metadata.consts[consti.get(const_arg).as_usize()],
-                    ConstantData::None
-                ),
-                Instruction::LoadCommonConstant { idx } => {
-                    idx.get(const_arg) == oparg::CommonConstant::None
+            if let Instruction::IsOp { invert } = next_instr {
+                let is_none = match const_instr {
+                    Instruction::LoadConst { consti } => matches!(
+                        &metadata.consts[consti.get(const_arg).as_usize()],
+                        ConstantData::None
+                    ),
+                    Instruction::LoadCommonConstant { idx } => {
+                        idx.get(const_arg) == oparg::CommonConstant::None
+                    }
+                    _ => false,
+                };
+                if !is_none {
+                    break 'instruction;
                 }
-                _ => false,
-            };
-            if is_none && let Instruction::IsOp { invert } = next_instr {
                 let mut jump_idx = i + 2;
                 if jump_idx >= block.instruction_used {
                     break 'instruction;
@@ -6041,7 +6036,7 @@ fn ref_stack_push(stack: &mut RefStack, r: Ref) -> crate::InternalResult<()> {
         stack
             .refs
             .try_reserve_exact(new_cap - stack.capacity)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.refs.resize(new_cap, Ref { instr: 0, local: 0 });
         stack.capacity = new_cap;
     }
@@ -6169,19 +6164,27 @@ fn get_stack_effects(
 
 fn vec_try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> crate::InternalResult<()> {
     vec.try_reserve_exact(additional)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)
+        .map_err(|_| InternalError::AllocationFailed)
+}
+
+// C array growth takes an absolute element count. Rust's reserve argument is
+// additional to the initialized length, not to the previous allocation.
+fn vec_try_reserve_capacity<T>(vec: &mut Vec<T>, capacity: usize) -> crate::InternalResult<()> {
+    if capacity > vec.capacity() {
+        vec_try_reserve_exact(vec, capacity - vec.len())?;
+    }
+    Ok(())
 }
 
 fn vec_try_resize_to_double_capacity<T>(vec: &mut Vec<T>) -> crate::InternalResult<()> {
     let capacity = vec.capacity();
     debug_assert!(capacity > 0);
-    let len = capacity
-        .checked_mul(core::mem::size_of::<T>())
-        .ok_or(InternalError::MalformedControlFlowGraph)?;
-    if capacity == 0 || len > usize::MAX / 2 {
+    if capacity == 0 {
         return Err(InternalError::MalformedControlFlowGraph);
     }
-    let new_capacity = capacity * 2;
+    let new_capacity = capacity
+        .checked_mul(2)
+        .ok_or(InternalError::AllocationFailed)?;
     let additional = new_capacity
         .checked_sub(vec.len())
         .ok_or(InternalError::MalformedControlFlowGraph)?;
@@ -6830,7 +6833,7 @@ fn fast_scan_many_locals(blocks: &mut Blocks, nlocals: usize) -> crate::Internal
     let mut states = Vec::new();
     states
         .try_reserve_exact(nlocals - LOCAL_UNSAFE_MASK_BITS)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     states.resize(nlocals - LOCAL_UNSAFE_MASK_BITS, 0usize);
     let mut blocknum = 0usize;
     let mut cursor = Some(BlockIdx::MIN);
@@ -7229,6 +7232,28 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn oversized_assembler_reservation_reports_allocation_failure() {
+        let mut output = Vec::<u8>::new();
+        assert!(matches!(
+            vec_try_reserve_exact(&mut output, usize::MAX),
+            Err(InternalError::AllocationFailed)
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn sequence_reservation_accounts_for_unused_capacity() {
+        let mut entries = Vec::with_capacity(4);
+        entries.extend([1_u8, 2]);
+        let needed = entries.capacity() + 1;
+
+        vec_try_reserve_capacity(&mut entries, needed).unwrap();
+
+        assert!(entries.capacity() >= needed);
+        assert_eq!(entries, [1, 2]);
+    }
 
     fn int_const(value: i32) -> ConstantData {
         ConstantData::Integer {
@@ -8424,6 +8449,57 @@ mod tests {
             code.blocks[0].instructions[3].instr.real(),
             Some(Instruction::ToBool)
         ));
+    }
+
+    #[test]
+    fn optimize_load_const_folds_none_identity_before_conditional_jump() {
+        for (invert, jump, expected) in [
+            (0, Opcode::PopJumpIfTrue, Opcode::PopJumpIfNone),
+            (1, Opcode::PopJumpIfFalse, Opcode::PopJumpIfNone),
+            (0, Opcode::PopJumpIfFalse, Opcode::PopJumpIfNotNone),
+            (1, Opcode::PopJumpIfTrue, Opcode::PopJumpIfNotNone),
+        ] {
+            for with_to_bool in [false, true] {
+                for is_none in [false, true] {
+                    let mut block = Block::default();
+                    test_block_push(&mut block, test_instr(Opcode::LoadConst.into(), 90));
+                    let mut is_op = test_instr(Opcode::IsOp.into(), 90);
+                    is_op.arg = OpArg::new(invert);
+                    test_block_push(&mut block, is_op);
+                    if with_to_bool {
+                        test_block_push(&mut block, test_instr(Instruction::ToBool, 90));
+                    }
+                    test_block_push(&mut block, test_instr(jump.into(), 90));
+
+                    let mut code = test_code_info(block);
+                    let constant = if is_none {
+                        ConstantData::None
+                    } else {
+                        ConstantData::Boolean { value: true }
+                    };
+                    let (const_idx, _) = code.metadata.consts.insert_full(constant);
+                    code.blocks[0].instructions[0].arg = OpArg::new(const_idx as u32);
+                    optimize_load_const(&mut code.metadata, &mut code.blocks).unwrap();
+
+                    let jump_idx = if with_to_bool { 3 } else { 2 };
+                    let instrs = &code.blocks[0].instructions;
+                    assert_eq!(
+                        instrs[jump_idx].instr.real_opcode(),
+                        Some(if is_none { expected } else { jump })
+                    );
+                    if is_none {
+                        for instr in &instrs[..jump_idx] {
+                            assert_eq!(instr.instr.real_opcode(), Some(Opcode::Nop));
+                        }
+                    } else {
+                        assert_eq!(instrs[1].instr.real_opcode(), Some(Opcode::IsOp));
+                        if with_to_bool {
+                            assert_eq!(instrs[2].instr.real_opcode(), Some(Opcode::ToBool));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

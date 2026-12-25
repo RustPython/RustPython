@@ -4,6 +4,7 @@ use crate::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, convert
 
 #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
 pub(crate) use sys::SandboxStdio;
+pub(crate) use sys::clear_tracing;
 pub use sys::{COPYRIGHT, PLATFORM};
 pub(crate) use sys::{DOC, MAXSIZE, RUST_MULTIARCH, UnraisableHookArgsData, module_def, multiarch};
 
@@ -627,7 +628,7 @@ pub mod sys {
         "zoneinfo",
     ];
 
-    #[pyattr(once)]
+    #[pyattr]
     fn stdlib_module_names(vm: &VirtualMachine) -> PyObjectRef {
         let names = STDLIB_MODULE_NAMES
             .iter()
@@ -1535,6 +1536,12 @@ pub mod sys {
         drop(old_slot);
     }
 
+    /// Drop the calling thread's trace and profile functions.
+    pub(crate) fn clear_tracing(vm: &VirtualMachine) {
+        settrace(vm.ctx.none(), vm);
+        setprofile(vm.ctx.none(), vm);
+    }
+
     #[pyfunction]
     #[cfg_attr(
         not(feature = "threading"),
@@ -1543,7 +1550,7 @@ pub mod sys {
             reason = "threading builds can fail to reserve callback storage"
         )
     )]
-    fn _settraceallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    pub(crate) fn _settraceallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         let func = (!vm.is_none(&function)).then(|| function.clone());
         // Retain replaced callbacks until every registry and slot lock has
         // been released: their finalizers can reenter these APIs.
@@ -1589,7 +1596,10 @@ pub mod sys {
             reason = "threading builds can fail to reserve callback storage"
         )
     )]
-    fn _setprofileallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    pub(crate) fn _setprofileallthreads(
+        function: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         let func = (!vm.is_none(&function)).then(|| function.clone());
         // Retain replaced callbacks until every registry and slot lock has
         // been released: their finalizers can reenter these APIs.

@@ -60,10 +60,11 @@ mod _sqlite3 {
         AsObject, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject, VirtualMachine, atomic_func,
         builtins::{
-            PyBaseException, PyBaseExceptionRef, PyByteArray, PyBytes, PyDict, PyDictRef, PyFloat,
-            PyInt, PyIntRef, PyModule, PySlice, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType,
-            PyTypeRef, PyUtf8Str, PyUtf8StrRef,
+            PyBaseExceptionRef, PyByteArray, PyBytes, PyDict, PyDictRef, PyFloat, PyInt, PyIntRef,
+            PyModule, PySlice, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
+            PyUtf8StrRef,
         },
+        class::StaticType,
         function::{
             ArgCallable, ArgIntoBool, ArgIntoFloat, ArgIterable, ArgStrOrBytesLike, ArgStrictInt,
             ArgumentError, FromArgs, FsPath, FuncArgs, KwArgs, OptionalArg, Param,
@@ -555,12 +556,16 @@ mod _sqlite3 {
 
     struct CallbackData {
         obj: NonNull<PyObject>,
+        // Shared with the module state. SQLite owns this data where the
+        // collector cannot see it, so it must not hold the state object.
+        enable_tracebacks: PyRc<PyAtomic<bool>>,
     }
 
     impl CallbackData {
-        fn new(obj: PyObjectRef, vm: &VirtualMachine) -> Option<Self> {
-            (!vm.is_none(&obj)).then_some(Self {
+        fn new(obj: PyObjectRef, state: &SqliteState, vm: &VirtualMachine) -> Option<Self> {
+            (!vm.is_none(&obj)).then(|| Self {
                 obj: obj.into_raw(),
+                enable_tracebacks: state.enable_callback_tracebacks.clone(),
             })
         }
 
@@ -571,11 +576,11 @@ mod _sqlite3 {
             rustpython_vm::vm::thread::with_vm(obj, |vm| f(obj, vm))
         }
 
-        fn report_exception(callable: &PyObject, exc: PyBaseExceptionRef) {
-            if !enable_traceback().load(Ordering::Relaxed) {
+        fn report_exception(&self, exc: PyBaseExceptionRef) {
+            if !self.enable_tracebacks.load(Ordering::Relaxed) {
                 return;
             }
-            let callable = callable.to_owned();
+            let callable = unsafe { self.obj.as_ref() }.to_owned();
             // Both repr() and sys.unraisablehook can re-enter SQLite. The
             // surrounding operation releases its cursor/statement locks first.
             try_defer_drop(move || {
@@ -791,7 +796,7 @@ mod _sqlite3 {
                 };
 
                 f().unwrap_or_else(|exc| {
-                    Self::report_exception(callable, exc);
+                    data.report_exception(exc);
                     SQLITE_DENY
                 })
             })
@@ -817,13 +822,10 @@ mod _sqlite3 {
                             if unsafe { sqlite3_errcode(db) } == SQLITE_NOMEM {
                                 return Err(vm.new_memory_error(""));
                             }
-                            Self::report_exception(
-                                callable,
-                                vm.new_exception_msg(
-                                    data_error_type().to_owned(),
-                                    "Expanded SQL string exceeds the maximum string length".into(),
-                                ),
-                            );
+                            data.report_exception(vm.new_exception_msg(
+                                data_error_type().to_owned(),
+                                "Expanded SQL string exceeds the maximum string length".into(),
+                            ));
                             ptr_to_str(sql.cast(), vm)?
                         } else {
                             ptr_to_str(*expanded, vm)?
@@ -834,7 +836,7 @@ mod _sqlite3 {
                     Ok(())
                 };
                 if let Err(exc) = f() {
-                    Self::report_exception(callable, exc);
+                    data.report_exception(exc);
                 }
                 0
             })
@@ -847,7 +849,7 @@ mod _sqlite3 {
                 match callable.call((), vm).and_then(|val| val.is_true(vm)) {
                     Ok(val) => val as c_int,
                     Err(exc) => {
-                        Self::report_exception(callable, exc);
+                        data.report_exception(exc);
                         -1
                     }
                 }
@@ -980,39 +982,57 @@ mod _sqlite3 {
     }
 
     #[pyfunction]
-    fn enable_callback_tracebacks(enable: c_int) {
-        enable_traceback().store(enable != 0, Ordering::Relaxed);
+    fn enable_callback_tracebacks(
+        module: &Py<PyModule>,
+        enable: c_int,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        module_state(module, vm)?
+            .enable_callback_tracebacks
+            .store(enable != 0, Ordering::Relaxed);
+        Ok(())
     }
 
     #[pyfunction]
     fn register_adapter(
+        module: &Py<PyModule>,
         r#type: PyTypeRef,
         adapter: ArgCallable,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
+        let state = module_state(module, vm)?;
         if r#type.is(PyInt::class(&vm.ctx))
             || r#type.is(PyFloat::class(&vm.ctx))
             || r#type.is(PyStr::class(&vm.ctx))
             || r#type.is(PyByteArray::class(&vm.ctx))
         {
-            let _ = BASE_TYPE_ADAPTED.set(());
+            state.base_type_adapted.store(true, Ordering::Relaxed);
         }
         let protocol = PrepareProtocol::class(&vm.ctx).to_owned();
         let key = vm.ctx.new_tuple(vec![r#type.into(), protocol.into()]);
-        adapters().set_item(key.as_object(), adapter.into(), vm)
+        state.adapters.set_item(key.as_object(), adapter.into(), vm)
     }
 
     #[pyfunction]
     fn register_converter(
+        module: &Py<PyModule>,
         typename: PyStrRef,
         converter: ArgCallable,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let name = typename.expect_str().to_uppercase();
-        converters().set_item(&name, converter.into(), vm)
+        module_state(module, vm)?
+            .converters
+            .set_item(&name, converter.into(), vm)
     }
 
-    fn _adapt<F>(obj: &PyObject, proto: PyTypeRef, alt: F, vm: &VirtualMachine) -> PyResult
+    fn _adapt<F>(
+        state: &SqliteState,
+        obj: &PyObject,
+        proto: PyTypeRef,
+        alt: F,
+        vm: &VirtualMachine,
+    ) -> PyResult
     where
         F: FnOnce(&PyObject) -> PyResult,
     {
@@ -1021,7 +1041,7 @@ mod _sqlite3 {
             .ctx
             .new_tuple(vec![obj.class().to_owned().into(), proto.clone()]);
 
-        if let Some(adapter) = adapters().get_item_opt(key.as_object(), vm)? {
+        if let Some(adapter) = state.adapters.get_item_opt(key.as_object(), vm)? {
             return adapter.call((obj,), vm);
         }
         if let Ok(adapter) = proto.get_attr("__adapt__", vm) {
@@ -1067,7 +1087,11 @@ mod _sqlite3 {
     }
 
     #[pyfunction]
-    fn adapt(AdaptArgs { obj, proto, alt }: AdaptArgs, vm: &VirtualMachine) -> PyResult {
+    fn adapt(
+        module: &Py<PyModule>,
+        AdaptArgs { obj, proto, alt }: AdaptArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult {
         if matches!(proto, OptionalArg::Present(None)) {
             return if let OptionalArg::Present(alt) = alt {
                 Ok(alt)
@@ -1080,7 +1104,9 @@ mod _sqlite3 {
             .flatten()
             .unwrap_or_else(|| PrepareProtocol::class(&vm.ctx).to_owned());
 
+        let state = module_state(module, vm)?;
         _adapt(
+            &state,
             &obj,
             proto,
             |_| {
@@ -1094,8 +1120,8 @@ mod _sqlite3 {
         )
     }
 
-    fn need_adapt(obj: &PyObject, vm: &VirtualMachine) -> bool {
-        if BASE_TYPE_ADAPTED.get().is_some() {
+    fn need_adapt(state: &SqliteState, obj: &PyObject, vm: &VirtualMachine) -> bool {
+        if state.base_type_adapted.load(Ordering::Relaxed) {
             true
         } else {
             let cls = obj.class();
@@ -1106,32 +1132,39 @@ mod _sqlite3 {
         }
     }
 
-    static_cell! {
-        static CONVERTERS: PyDictRef;
-        static ADAPTERS: PyDictRef;
-        static BASE_TYPE_ADAPTED: ();
-        static USER_FUNCTION_EXCEPTION: PyAtomicRef<Option<PyBaseException>>;
-        static ENABLE_TRACEBACK: PyAtomic<bool>;
+    #[pyclass(no_attr, module = "_sqlite3", name = "_sqlite3_state", traverse)]
+    #[derive(Debug, PyPayload)]
+    struct SqliteState {
+        converters: PyDictRef,
+        adapters: PyDictRef,
+        #[pytraverse(skip)]
+        base_type_adapted: PyAtomic<bool>,
+        #[pytraverse(skip)]
+        enable_callback_tracebacks: PyRc<PyAtomic<bool>>,
     }
 
-    fn converters() -> &'static Py<PyDict> {
-        CONVERTERS.get().expect("converters not initialize")
+    #[pyclass(flags(DISALLOW_INSTANTIATION))]
+    impl SqliteState {}
+
+    fn module_state(module: &Py<PyModule>, vm: &VirtualMachine) -> PyResult<PyRef<SqliteState>> {
+        module
+            .native_state()
+            .and_then(|state| state.downcast::<SqliteState>().ok())
+            .ok_or_else(|| vm.new_runtime_error("missing _sqlite3 module state"))
     }
 
-    fn adapters() -> &'static Py<PyDict> {
-        ADAPTERS.get().expect("adapters not initialize")
-    }
-
-    fn user_function_exception() -> &'static PyAtomicRef<Option<PyBaseException>> {
-        USER_FUNCTION_EXCEPTION
-            .get()
-            .expect("user function exception not initialize")
-    }
-
-    fn enable_traceback() -> &'static PyAtomic<bool> {
-        ENABLE_TRACEBACK
-            .get()
-            .expect("enable traceback not initialize")
+    // The types are shared by every interpreter, so a new connection finds the
+    // state through the module its interpreter imported.
+    fn current_module_state(vm: &VirtualMachine) -> PyResult<PyRef<SqliteState>> {
+        let modules = vm.sys_module.get_attr("modules", vm)?;
+        let module = match modules.get_item("_sqlite3", vm) {
+            Ok(module) => module,
+            Err(_) => vm.import("_sqlite3", 0)?,
+        };
+        let module = module
+            .downcast_ref::<PyModule>()
+            .ok_or_else(|| vm.new_runtime_error("missing _sqlite3 module state"))?;
+        module_state(module, vm)
     }
 
     pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
@@ -1145,21 +1178,26 @@ mod _sqlite3 {
 
         setup_module_exceptions(module.as_object(), vm);
 
-        let _ = CONVERTERS.set(vm.ctx.new_dict());
-        let _ = ADAPTERS.set(vm.ctx.new_dict());
-        let _ = USER_FUNCTION_EXCEPTION.set(PyAtomicRef::from(None));
-        let _ = ENABLE_TRACEBACK.set(Radium::new(false));
-
-        module.set_attr("converters", converters().to_owned(), vm)?;
-        module.set_attr("adapters", adapters().to_owned(), vm)?;
+        let converters = vm.ctx.new_dict();
+        let adapters = vm.ctx.new_dict();
+        module.set_attr("converters", converters.clone(), vm)?;
+        module.set_attr("adapters", adapters.clone(), vm)?;
+        let state = SqliteState {
+            converters,
+            adapters,
+            base_type_adapted: Radium::new(false),
+            enable_callback_tracebacks: PyRc::new(Radium::new(false)),
+        };
+        module.set_native_state(state.into_ref(&vm.ctx).into());
 
         Ok(())
     }
 
     #[pyattr]
-    #[pyclass(name)]
+    #[pyclass(name, traverse = "manual")]
     #[derive(PyPayload)]
     struct Connection {
+        state: PyRef<SqliteState>,
         db: PyMutex<Option<PyRc<Sqlite>>>,
         statement_cache: PyMutex<StatementCache>,
         initialized: PyAtomic<bool>,
@@ -1170,6 +1208,23 @@ mod _sqlite3 {
         row_factory: PyAtomicRef<Option<PyObject>>,
         text_factory: PyAtomicRef<PyObject>,
         autocommit: PyMutex<AutocommitMode>,
+    }
+
+    // SAFETY: each visited field owns exactly one reference. Statements and the
+    // callables registered with SQLite are not visited.
+    unsafe impl Traverse for Connection {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.state.traverse(tracer_fn);
+            self.row_factory.traverse(tracer_fn);
+            self.text_factory.traverse(tracer_fn);
+        }
+
+        // The state stays: clearing its dictionaries breaks cycles through it.
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.extend(unsafe { self.row_factory.swap(None) });
+            let text_factory = PyStr::static_type().to_owned().into_object();
+            out.push(unsafe { self.text_factory.swap(text_factory) });
+        }
     }
 
     impl Debug for Connection {
@@ -1184,6 +1239,7 @@ mod _sqlite3 {
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
             let text_factory = PyStr::class(&vm.ctx).to_owned().into_object();
             Ok(Self {
+                state: current_module_state(vm)?,
                 db: PyMutex::new(None),
                 statement_cache: PyMutex::new(StatementCache::new(0)),
                 initialized: Radium::new(false),
@@ -1795,7 +1851,7 @@ mod _sqlite3 {
             };
             let db = zelf.db_lock(vm)?;
             check_num_params(&db, args.narg, "narg", vm)?;
-            let Some(data) = CallbackData::new(args.func, vm) else {
+            let Some(data) = CallbackData::new(args.func, &zelf.state, vm) else {
                 return db.create_function(
                     &name,
                     args.narg,
@@ -1839,7 +1895,7 @@ mod _sqlite3 {
             let name = args.name;
             let db = zelf.db_lock(vm)?;
             check_num_params(&db, args.n_arg, "n_arg", vm)?;
-            let Some(data) = CallbackData::new(args.aggregate_class, vm) else {
+            let Some(data) = CallbackData::new(args.aggregate_class, &zelf.state, vm) else {
                 return db.create_function(
                     &name,
                     args.n_arg,
@@ -1882,7 +1938,7 @@ mod _sqlite3 {
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let db = zelf.db_lock(vm)?;
-            let Some(data) = CallbackData::new(callable.clone(), vm) else {
+            let Some(data) = CallbackData::new(callable.clone(), &zelf.state, vm) else {
                 unsafe {
                     sqlite3_create_collation_v2(
                         db.db,
@@ -1944,7 +2000,7 @@ mod _sqlite3 {
         ) -> PyResult<()> {
             let db = zelf.db_lock(vm)?;
             check_num_params(&db, narg, "num_params", vm)?;
-            let Some(data) = CallbackData::new(aggregate_class, vm) else {
+            let Some(data) = CallbackData::new(aggregate_class, &zelf.state, vm) else {
                 unsafe {
                     sqlite3_create_window_function(
                         db.db,
@@ -2015,7 +2071,7 @@ mod _sqlite3 {
         ) -> PyResult<()> {
             with_deferred_drops(|| {
                 let db = self.db_lock(vm)?;
-                let mut data = CallbackData::new(callable, vm).map(PyRc::new);
+                let mut data = CallbackData::new(callable, &self.state, vm).map(PyRc::new);
                 let pointer = data
                     .as_ref()
                     .map_or(null_mut(), |data| PyRc::as_ptr(data).cast_mut());
@@ -2624,7 +2680,7 @@ mod _sqlite3 {
             let params_needed = st.bind_parameter_count();
 
             if let OptionalArg::Present(parameters) = parameters {
-                st.bind_parameters(&parameters, vm)?;
+                st.bind_parameters(&zelf.connection.state, &parameters, vm)?;
             } else if params_needed > 0 {
                 let msg = format!(
                     "Incorrect number of bindings supplied. The current statement uses {params_needed}, and 0 were supplied."
@@ -2635,10 +2691,7 @@ mod _sqlite3 {
             zelf.connection.check_open(vm)?;
             let ret = st.step();
             zelf.connection.check_open(vm)?;
-            let ret = ret.map_err(|error| {
-                unsafe { user_function_exception().swap(None) }
-                    .map_or_else(|| error.into_exception(vm), PyBaseExceptionRef::new)
-            })?;
+            let ret = ret.map_err(|error| error.into_exception(vm))?;
 
             inner.row_cast_map = zelf.build_row_cast_map(&st, vm)?;
 
@@ -2718,7 +2771,7 @@ mod _sqlite3 {
             for params in iter {
                 let params = params?;
                 zelf.connection.check_open(vm)?;
-                st.bind_parameters(&params, vm)?;
+                st.bind_parameters(&zelf.connection.state, &params, vm)?;
                 zelf.connection.check_open(vm)?;
 
                 let ret = st.step_checked(vm);
@@ -2730,10 +2783,6 @@ mod _sqlite3 {
                     }
                     st.reset();
                 }
-
-                // if let Some(exc) = unsafe { user_function_exception().swap(None) } {
-                //     return Err(exc);
-                // }
             }
 
             zelf.connection.check_open(vm)?;
@@ -2950,6 +2999,7 @@ mod _sqlite3 {
                 return Ok(vec![]);
             }
 
+            let converters = &self.connection.state.converters;
             let mut cast_map = vec![];
             let num_cols = st.column_count();
 
@@ -2968,7 +3018,7 @@ mod _sqlite3 {
                     });
                     if let Some(type_name) = type_name
                         && let Some(converter) =
-                            converters().get_item_opt(&type_name.to_uppercase(), vm)?
+                            converters.get_item_opt(&type_name.to_uppercase(), vm)?
                     {
                         cast_map.push(Some(converter));
                         continue;
@@ -2983,7 +3033,7 @@ mod _sqlite3 {
                             .next()
                     {
                         let decltype = decltype.to_uppercase();
-                        if let Some(converter) = converters().get_item_opt(&decltype, vm)? {
+                        if let Some(converter) = converters.get_item_opt(&decltype, vm)? {
                             cast_map.push(Some(converter));
                             continue;
                         }
@@ -4598,13 +4648,7 @@ mod _sqlite3 {
         }
 
         fn step_checked(self, vm: &VirtualMachine) -> PyResult<SqliteStep> {
-            let ret = self.step();
-
-            if let Some(exc) = unsafe { user_function_exception().swap(None) } {
-                Err(PyBaseExceptionRef::new(exc))
-            } else {
-                ret.map_err(|err| err.into_exception(vm))
-            }
+            self.step().map_err(|err| err.into_exception(vm))
         }
 
         fn reset(self) {
@@ -4617,13 +4661,15 @@ mod _sqlite3 {
 
         fn bind_parameter(
             self,
+            state: &SqliteState,
             pos: c_int,
             parameter: &PyObject,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let adapted;
-            let obj = if need_adapt(parameter, vm) {
+            let obj = if need_adapt(state, parameter, vm) {
                 adapted = _adapt(
+                    state,
                     parameter,
                     PrepareProtocol::class(&vm.ctx).to_owned(),
                     |x| Ok(x.to_owned()),
@@ -4666,11 +4712,16 @@ mod _sqlite3 {
             db.check(ret, vm)
         }
 
-        fn bind_parameters(self, parameters: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+        fn bind_parameters(
+            self,
+            state: &SqliteState,
+            parameters: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
             if let Some(dict) = parameters.downcast_ref::<PyDict>() {
-                self.bind_parameters_name(dict, vm)
+                self.bind_parameters_name(state, dict, vm)
             } else if let Ok(seq) = parameters.try_sequence(vm) {
-                self.bind_parameters_sequence(seq, vm)
+                self.bind_parameters_sequence(state, seq, vm)
             } else {
                 Err(new_programming_error(
                     vm,
@@ -4679,7 +4730,12 @@ mod _sqlite3 {
             }
         }
 
-        fn bind_parameters_name(self, dict: &Py<PyDict>, vm: &VirtualMachine) -> PyResult<()> {
+        fn bind_parameters_name(
+            self,
+            state: &SqliteState,
+            dict: &Py<PyDict>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
             let num_needed = unsafe { sqlite3_bind_parameter_count(self.st) };
 
             for i in 1..=num_needed {
@@ -4700,7 +4756,7 @@ mod _sqlite3 {
                     }
                 };
 
-                self.bind_parameter(i, &val, vm)?;
+                self.bind_parameter(state, i, &val, vm)?;
             }
             Ok(())
         }
@@ -4711,6 +4767,7 @@ mod _sqlite3 {
 
         fn bind_parameters_sequence(
             self,
+            state: &SqliteState,
             seq: PySequence<'_>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
@@ -4738,7 +4795,7 @@ mod _sqlite3 {
                     ));
                 }
                 let val = seq.get_item(i as isize - 1, vm)?;
-                self.bind_parameter(i, &val, vm)?;
+                self.bind_parameter(state, i, &val, vm)?;
             }
             Ok(())
         }
@@ -4906,8 +4963,8 @@ mod _sqlite3 {
             } else {
                 unsafe { sqlite3_result_error(self.ctx, msg.as_ptr(), -1) }
             }
-            let callable = unsafe { (*self.user_data::<CallbackData>()).obj.as_ref() };
-            CallbackData::report_exception(callable, exc);
+            let data = unsafe { &*self.user_data::<CallbackData>() };
+            data.report_exception(exc);
         }
 
         fn db_handle(self) -> *mut sqlite3 {

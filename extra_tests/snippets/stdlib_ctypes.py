@@ -9,6 +9,8 @@ from _ctypes import RTLD_GLOBAL, RTLD_LOCAL, Array, _SimpleCData, sizeof
 from _ctypes import CFuncPtr as _CFuncPtr
 from struct import calcsize as _calcsize
 
+from testutils import assert_raises
+
 assert Array.__class__.__name__ == "PyCArrayType"
 assert Array.__base__.__name__ == "_CData"
 
@@ -459,6 +461,103 @@ except MemoryError:
     pass
 else:
     raise AssertionError("an unallocatable array was created")
+
+# Text made of digits is a pointer to the text, and only an int is an address.
+digits = b"123"
+digits_pointer = ctypes.cast(digits, ctypes.POINTER(ctypes.c_char))
+assert digits_pointer[:3] == b"123"
+assert ctypes.cast(digits, ctypes.c_char_p).value == digits
+assert ctypes.cast(-1, ctypes.c_void_p).value == ctypes.c_void_p(-1).value
+assert ctypes.string_at(digits, 4) == b"123\0"
+assert ctypes.string_at(b"12\0" + digits) == b"12"
+assert ctypes.string_at(digits + b"\0", 5) == b"123\0\0"
+assert ctypes.wstring_at("wide", 4) == "wide"
+# The address is one in the bytes, so it outlives the result of the cast.
+source = b"s" * 1000
+source_address = ctypes.cast(source, ctypes.c_void_p).value
+source_others = [bytearray(1001) for _ in range(100)]
+assert ctypes.string_at(source_address, 1000) == source
+
+
+class Parameter:
+    def __init__(self, value):
+        self._as_parameter_ = value
+
+
+parameter_buffer = ctypes.create_string_buffer(b"parameter")
+for as_parameter in (
+    parameter_buffer,
+    ctypes.addressof(parameter_buffer),
+    Parameter(parameter_buffer),
+):
+    wrapper = Parameter(as_parameter)
+    assert ctypes.cast(wrapper, ctypes.c_char_p).value == b"parameter"
+    assert ctypes.string_at(wrapper) == b"parameter"
+
+# CPython doesn't keep the memory in these cases.
+if _sys.implementation.name == "rustpython":
+    # A view of a str owns the buffer that was made for it.
+    wide_size = 1000 * ctypes.sizeof(ctypes.c_wchar)
+    wide_view = ctypes.memoryview_at("w" * 1000, wide_size)
+    wide_others = [bytearray(wide_size) for _ in range(100)]
+    assert bytes(wide_view) == bytes(ctypes.create_unicode_buffer("w" * 1000, 1000))
+
+    # A view keeps the object that _as_parameter_ returned.
+    kept_view = ctypes.memoryview_at(
+        Parameter(ctypes.create_string_buffer(b"p" * 200)), 200
+    )
+    gc.collect()
+    kept_others = [bytearray(201) for _ in range(200)]
+    assert bytes(kept_view) == b"p" * 200
+
+    # The reference is one that the garbage collector sees.
+    class ViewedArray(ctypes.Array):
+        _type_ = ctypes.c_char
+        _length_ = 8
+
+    viewed = ViewedArray()
+    viewed.view = ctypes.memoryview_at(viewed, 8)
+    viewed_ref = weakref.ref(viewed)
+    del viewed
+    gc.collect()
+    assert viewed_ref() is None
+
+    # The result keeps the object that _as_parameter_ returned.
+    kept_cast = ctypes.cast(
+        Parameter(ctypes.create_string_buffer(b"p" * 200)), ctypes.c_char_p
+    )
+    gc.collect()
+    kept_others = [bytearray(201) for _ in range(200)]
+    assert kept_cast.value == b"p" * 200
+
+function_type = ctypes.CFUNCTYPE(ctypes.c_int)
+assert ctypes.string_at(function_type(ctypes.addressof(parameter_buffer))) == (
+    b"parameter"
+)
+
+
+class NotAPointer(ctypes.Structure):
+    _fields_ = [("address", ctypes.c_size_t)]
+
+
+for not_an_address in (
+    3.7,
+    bytearray(b"123"),
+    object(),
+    ctypes.c_size_t(123),
+    Parameter(ctypes.c_size_t(123)),
+    NotAPointer(123),
+):
+    for convert in (
+        lambda value: ctypes.cast(value, ctypes.c_void_p),
+        lambda value: ctypes.string_at(value, 1),
+    ):
+        try:
+            convert(not_an_address)
+        except ctypes.ArgumentError as e:
+            assert str(e).startswith("argument 1: TypeError: "), e
+        else:
+            assert False, not_an_address
 
 # A function-pointer cast retains the callback and its executable address.
 Unary = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
@@ -1981,3 +2080,313 @@ if _sys.platform == "win32":
         assert ctypes.get_last_error() == -(1 << 31)
     finally:
         ctypes.set_last_error(original)
+
+
+# Tests for argtypes validation and custom converters (Issue #8341)
+@ctypes.CFUNCTYPE(None, ctypes.c_uint)
+def test_cfunc(val):
+    pass
+
+
+class ValidConverter:
+    called = 0
+
+    @classmethod
+    def from_param(cls, val):
+        cls.called += 1
+        return int(val)
+
+
+class FailingConverter:
+    @classmethod
+    def from_param(cls, val):
+        raise ValueError("failing conversion")
+
+
+# 1. Custom converter class in argtypes
+test_cfunc.argtypes = [ValidConverter]
+test_cfunc(10)
+assert ValidConverter.called == 1
+
+# 2. Conversion failure wraps in ArgumentError without chaining __cause__
+test_cfunc.argtypes = [FailingConverter]
+try:
+    test_cfunc(30)
+except Exception as e:
+    assert type(e).__name__ == "ArgumentError"
+    assert "argument 1: ValueError: failing conversion" in str(e)
+    assert e.__cause__ is None
+else:
+    raise AssertionError("expected ArgumentError from failing converter")
+
+
+# 3. Cached converter resolved at assignment (mutating from_param afterwards does not affect calls)
+class MutatingConverter:
+    @classmethod
+    def from_param(cls, val):
+        return int(val)
+
+
+test_cfunc.argtypes = [MutatingConverter]
+MutatingConverter.from_param = None
+test_cfunc(40)
+
+# 4. In-place mutation of assigned argtypes list does not affect converters
+assigned_list = [ctypes.c_uint]
+test_cfunc.argtypes = assigned_list
+assigned_list.append(ctypes.c_int)
+# Function call uses converters resolved at assignment (1 argument);
+# getter returns the original list object
+test_cfunc(50)
+assert test_cfunc.argtypes == assigned_list
+assert test_cfunc.argtypes is assigned_list
+
+
+# 5. Callback construction accepts any object and does not query from_param
+class CallbackArgType(ctypes.c_int):
+    @classmethod
+    def from_param(cls, val):
+        raise RuntimeError("should not be called during callback construction")
+
+
+CB = ctypes.CFUNCTYPE(None, CallbackArgType)
+cb_inst = CB(lambda x: None)
+
+
+class AnyArg:
+    def from_param(self, val):
+        return val
+
+
+CB_any = ctypes.CFUNCTYPE(None, AnyArg())
+cb_any = CB_any(lambda x: None)
+
+
+# 6. Prototype with class-level _argtypes_ resolves converters when prototype type is created
+class ProtoConverter:
+    called = 0
+
+    @classmethod
+    def from_param(cls, val):
+        cls.called += 1
+        return int(val)
+
+
+Proto = ctypes.CFUNCTYPE(None, ProtoConverter)
+# Invalidate from_param before any instance is constructed
+ProtoConverter.from_param = None
+
+# Case A: constructed from function address
+proto_func = Proto(ctypes.cast(test_cfunc, ctypes.c_void_p).value)
+proto_func(60)
+assert ProtoConverter.called == 1
+
+# Case B: constructed via ctypes.cast (into_view / from_cdata path)
+proto_cast = ctypes.cast(test_cfunc, Proto)
+proto_cast(70)
+assert ProtoConverter.called == 2
+
+# 7. Reset argtypes
+test_cfunc.argtypes = [ctypes.c_uint]
+test_cfunc(0)
+
+# 8. Windows-specific test for Issue #8341: custom converter returning a Structure
+if _sys.platform == "win32":
+    from ctypes import wintypes
+
+    class WindowsCoordinates(tuple):
+        col: int
+        row: int
+
+        @classmethod
+        def from_param(cls, value):
+            return wintypes._COORD(value[0], value[1])
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    fill_char = kernel32.FillConsoleOutputCharacterW
+    fill_char.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_wchar,
+        wintypes.DWORD,
+        WindowsCoordinates,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    fill_char.restype = wintypes.BOOL
+
+    # Call with dummy handle; should fail with 0 (invalid handle) rather than
+    # crashing with "TypeError: Unsupported argument type".
+    written = wintypes.DWORD()
+    ret = fill_char(
+        wintypes.HANDLE(0),
+        " ",
+        1,
+        WindowsCoordinates((0, 0)),
+        ctypes.byref(written),
+    )
+    assert ret == 0
+
+
+# 9. An aggregate subclass instance is passed with its own layout
+class _AggregateBase(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_int)]
+
+
+class _AggregateSub(_AggregateBase):
+    _fields_ = [("b", ctypes.c_longlong), ("c", ctypes.c_longlong)]
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, _AggregateSub, ctypes.c_int)
+def _agg_cb(value, x):
+    return value.a * 100 + value.b * 10 + value.c + x
+
+
+_agg_sub = _AggregateSub(1, 2, 3)
+assert _AggregateBase.from_param(_agg_sub) is _agg_sub
+_agg_func = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.cast(_agg_cb, ctypes.c_void_p).value)
+_agg_func.argtypes = [_AggregateBase, ctypes.c_int]
+assert _agg_func(_agg_sub, 1000) == 1123
+
+
+# 10. A str converted without a ctypes type is passed as a wchar_t string
+class _PassThrough:
+    @staticmethod
+    def from_param(value):
+        return value
+
+
+_received = []
+_wide_cb = ctypes.CFUNCTYPE(None, ctypes.c_wchar_p)(_received.append)
+_wide_func = ctypes.CFUNCTYPE(None)(ctypes.cast(_wide_cb, ctypes.c_void_p).value)
+_wide_func("h\xe9llo")
+_wide_func.argtypes = [_PassThrough]
+_wide_func("w\xf6rld")
+assert _received == ["h\xe9llo", "w\xf6rld"]
+
+
+# 11. Callback arguments of simple types use the getter of the type
+def _callback_argument(argtype, value):
+    received = []
+    ctypes.CFUNCTYPE(None, argtype)(received.append)(value)
+    return received
+
+
+assert _callback_argument(ctypes.c_wchar, "x") == ["x"]
+assert _callback_argument(ctypes.c_void_p, None) == [None]
+assert _callback_argument(ctypes.c_void_p, 1234) == [1234]
+
+
+# 12. An unsupported callback signature raises, and zero-length arrays are supported
+class _Empty(ctypes.Structure):
+    _fields_ = []
+
+
+class _Flexible(ctypes.Structure):
+    _fields_ = [("n", ctypes.c_int), ("data", ctypes.c_char * 0)]
+
+
+with assert_raises(RuntimeError) as _raised:
+    ctypes.CFUNCTYPE(None, _Empty)(lambda value: None)
+assert str(_raised.exception) == "ffi_prep_cif failed with 1"
+_received = []
+ctypes.CFUNCTYPE(None, _Flexible)(lambda value: _received.append(value.n))(_Flexible(7))
+assert _received == [7]
+
+
+# 13. More arguments than the limit are rejected
+_noop_cb = ctypes.CFUNCTYPE(None)(lambda: None)
+_noop = ctypes.CFUNCTYPE(None)(ctypes.cast(_noop_cb, ctypes.c_void_p).value)
+with assert_raises(ctypes.ArgumentError):
+    _noop(*range(1025))
+
+
+# 14. paramflags of functions exported by a library
+if _sys.platform != "win32":
+    _libc = ctypes.CDLL(None)
+    _abs_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+    _abs = _abs_type(("abs", _libc), ((1, "x", -9),))
+    assert _abs() == 9
+    assert _abs(-3) == 3
+    assert _abs(x=-4) == 4
+    with assert_raises(TypeError):
+        _abs(1, 2)
+    with assert_raises(TypeError):
+        _abs(y=1)
+
+    _frexp_type = ctypes.CFUNCTYPE(
+        ctypes.c_double, ctypes.c_double, ctypes.POINTER(ctypes.c_int)
+    )
+    _frexp = _frexp_type(("frexp", _libc), ((1, "x"), (2, "exponent")))
+    assert _frexp(8.0) == 4
+
+    # Mutating the assigned list affects neither the converters nor 'out' arguments.
+    # CPython crashes when paramflags are used with a list.
+    if _sys.implementation.name == "rustpython":
+        _argtypes = [ctypes.c_double, ctypes.POINTER(ctypes.c_int)]
+        _frexp.argtypes = _argtypes
+        _argtypes[1] = ctypes.POINTER(ctypes.c_short)
+        assert _frexp(8.0) == 4
+    _errcheck_args = []
+
+    def _errcheck(result, function, args):
+        _errcheck_args.append(args)
+        return result
+
+    _frexp.errcheck = _errcheck
+    assert _frexp(8.0) == 0.5
+    assert len(_errcheck_args[0]) == 2
+    assert _errcheck_args[0][1].value == 4
+
+    for _flags in ([(1,), (2,)], ((1,), 2), ((1,), (4,))):
+        with assert_raises(TypeError):
+            _frexp_type(("frexp", _libc), _flags)
+
+
+# 15. Bit-fields that share storage are passed by value as one field, also in a union.
+# The callback takes the two registers of the aggregate as integers.
+if (
+    _sys.platform != "win32"
+    and _sys.byteorder == "little"
+    and ctypes.sizeof(ctypes.c_void_p) == 8
+):
+
+    class _SharedBits(ctypes.Structure):
+        _fields_ = [
+            ("a", ctypes.c_uint, 1),
+            ("b", ctypes.c_uint, 1),
+            ("f", ctypes.c_float),
+            ("i", ctypes.c_int),
+        ]
+
+    class _SharedBitsUnion(ctypes.Union):
+        _fields_ = [("s", _SharedBits)]
+
+    class _WidenedBits(ctypes.Structure):
+        _fields_ = [
+            ("a", ctypes.c_ubyte, 1),
+            ("b", ctypes.c_ulonglong, 40),
+            ("i", ctypes.c_int),
+        ]
+
+    class _WidenedBitsUnion(ctypes.Union):
+        _fields_ = [("s", _WidenedBits)]
+
+    _received = []
+
+    @ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int)
+    def _registers_cb(low, high, after):
+        _received.append((high & 0xFFFFFFFF, after))
+
+    _shared_bits = _SharedBits(1, 1, 2.5, 42)
+    _widened_bits = _WidenedBits(1, 1, 42)
+    for _value in (
+        _shared_bits,
+        _SharedBitsUnion(_shared_bits),
+        _widened_bits,
+        _WidenedBitsUnion(_widened_bits),
+    ):
+        _bits_func = ctypes.CFUNCTYPE(None, type(_value), ctypes.c_int)(
+            ctypes.cast(_registers_cb, ctypes.c_void_p).value
+        )
+        _received.clear()
+        _bits_func(_value, 7)
+        assert _received == [(42, 7)], (_value, _received)

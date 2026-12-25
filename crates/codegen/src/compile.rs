@@ -423,7 +423,7 @@ pub fn compile_ast_with_syntax_warning_handler<'a>(
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
     let mut compiler = lower_ast(input, mode, opts, false, syntax_warning_handler)?;
-    Ok(compiler.exit_scope())
+    compiler.exit_scope()
 }
 
 // Like CPython's compiler_setup followed by compiler_codegen, keep the
@@ -596,29 +596,57 @@ pub fn compile_codegen_ast<'a>(
     })
 }
 
-/// Compile a standard Python program to bytecode
+// These compatibility entry points borrow their input. Clone it before the
+// shared mutable AST preprocessing pass; the owned compile_top path doesn't
+// need this copy.
+
+/// Compile a standard Python program to bytecode.
 pub fn compile_program(
     ast: &ast::ModModule,
     source_file: SourceFile,
     opts: CompileOpts,
 ) -> CompileResult<CodeObject> {
-    compile_program_with_syntax_warning_handler(ast, source_file, opts, None)
+    compile_top(ast::Mod::Module(ast.clone()), source_file, Mode::Exec, opts)
 }
 
-fn scan_module_symbols(
+/// Compile a Python program to bytecode for the context of a REPL.
+pub fn compile_program_single(
     ast: &ast::ModModule,
-    source_file: &SourceFile,
-    opts: &CompileOpts,
-) -> CompileResult<SymbolTable> {
-    SymbolTable::scan_program_with_options(
-        ast,
-        source_file.clone(),
-        opts.allow_top_level_await,
-        opts.future_features
-            .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS),
-        opts.recursion_limit,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::Single,
+        opts,
     )
-    .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
+}
+
+pub fn compile_block_expression(
+    ast: &ast::ModModule,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::BlockExpr,
+        opts,
+    )
+}
+
+pub fn compile_expression(
+    ast: &ast::ModExpression,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Expression(ast.clone()),
+        source_file,
+        Mode::Eval,
+        opts,
+    )
 }
 
 fn scan_expr_symbols(
@@ -635,112 +663,6 @@ fn scan_expr_symbols(
         opts.recursion_limit,
     )
     .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
-}
-
-fn compile_program_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-/// Compile a Python program to bytecode for the context of a REPL
-pub fn compile_program_single(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_program_single_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_program_single_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program_single(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_block_expression(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_block_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_block_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    mut opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    opts.future_features |= preprocess::checked_future_features_in_body(&ast.body)
-        .map_err(|error| error.into_codegen_error(&source_file))?;
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_block_expr(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_expression(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_expr_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_eval(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    Ok(code)
 }
 
 macro_rules! emit {
@@ -2315,8 +2237,21 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
+    // compile.c optimize_and_assemble_code_unit propagates allocation errors.
+    fn finalize_code_scope(&self, code: ir::CodeInfo) -> CompileResult<CodeObject> {
+        match code.finalize_code(&self.opts) {
+            Err(InternalError::AllocationFailed) => Err(CodegenError {
+                error: CodegenErrorType::MemoryError,
+                location: None,
+                end_location: None,
+                source_path: String::new(),
+            }),
+            result => Ok(unwrap_internal(self, result)),
+        }
+    }
+
     // compiler_exit_scope
-    fn exit_scope(&mut self) -> CodeObject {
+    fn exit_scope(&mut self) -> CompileResult<CodeObject> {
         self.pop_symbol_table();
         // Various scopes can have sub_tables:
         // - ast::TypeParams scope can have sub_tables (the function body's symbol table)
@@ -2329,17 +2264,21 @@ impl<'warnings> Compiler<'warnings> {
         let nested = self
             .save_nested_seqs
             .then(|| stack_top.instr_sequence.clone());
-        let code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
+        let code = self.finalize_code_scope(stack_top)?;
         if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
             parent.instr_sequence.add_nested(nested);
         }
-        code
+        Ok(code)
     }
 
-    fn expose_annotation_format_parameter(code: &mut CodeObject) {
+    fn expose_annotation_format_parameter(code: CodeObject) -> CodeObject {
+        let mut code = code.into_unverified();
         if let Some(first) = code.varnames.first_mut() {
             *first = String::from("format");
         }
+        // SAFETY: the compiler emits valid bytecode, and only the text of a
+        // name has changed since.
+        unsafe { code.unchecked_verified() }
     }
 
     fn configure_annotation_format_parameter(&mut self) {
@@ -2349,7 +2288,7 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// Exit a function signature annotation scope.
-    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CodeObject {
+    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CompileResult<CodeObject> {
         self.pop_annotation_symbol_table();
         self.ctx = saved_ctx;
         let pop = self.code_stack.pop();
@@ -2357,12 +2296,11 @@ impl<'warnings> Compiler<'warnings> {
         let nested = self
             .save_nested_seqs
             .then(|| stack_top.instr_sequence.clone());
-        let mut code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
+        let code = self.finalize_code_scope(stack_top)?;
         if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
             parent.instr_sequence.add_nested(nested);
         }
-        Self::expose_annotation_format_parameter(&mut code);
-        code
+        Ok(Self::expose_annotation_format_parameter(code))
     }
 
     /// Enter a function signature annotation scope.
@@ -3850,7 +3788,6 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 let prev_source_range = self.current_source_span;
-                let stmt_range = statement.range();
                 match value {
                     Some(v) => {
                         if self.ctx.func == FunctionContext::AsyncFunction
@@ -3867,21 +3804,30 @@ impl<'warnings> Compiler<'warnings> {
                             None
                         };
                         let preserve_tos = folded_constant.is_none();
-                        let mut return_span = self.node_span(statement);
+                        let statement_span = self.node_span(statement);
+                        let value_span = self.node_span(v.as_ref());
+                        let mut return_span = statement_span;
                         if preserve_tos {
                             self.compile_expression(v)?;
                         } else {
-                            return_span = self.node_span(v.as_ref());
-                            self.set_source_node(v.range(), v.node_index());
+                            return_span = value_span;
+                            self.restore_source_span(value_span);
                             emit!(self, Instruction::Nop);
                         }
 
+                        // codegen_return compares the AST lineno fields. A
+                        // synthetic location's line zero can share Ruff's
+                        // navigation line with an explicit line one.
                         let source = self.source_file.to_source_code();
-                        if source.line_index(v.range().start())
-                            != source.line_index(stmt_range.start())
-                        {
-                            return_span = self.node_span(statement);
-                            self.set_source_node(statement.range(), statement.node_index());
+                        let lineno = |span: CompilerSourceSpan| {
+                            span.location.map_or_else(
+                                || source.line_index(span.range.start()).get() as i64,
+                                |location| i64::from(location.line),
+                            )
+                        };
+                        if lineno(value_span) != lineno(statement_span) {
+                            return_span = statement_span;
+                            self.restore_source_span(statement_span);
                             emit!(self, Instruction::Nop);
                         }
                         self.restore_source_span(return_span);
@@ -3983,22 +3929,10 @@ impl<'warnings> Compiler<'warnings> {
                         value: name_string.as_str().into(),
                     });
                     self.compile_type_params(type_params)?;
-                    self.compile_typealias_value_closure(
-                        name_string,
-                        value,
-                        self.node_span(statement),
-                    )?;
-                    self.set_source_node(statement.range(), statement.node_index());
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                     emit!(self, Instruction::ReturnValue);
 
-                    let code = self.exit_scope();
+                    let code = self.exit_scope()?;
                     self.ctx = prev_ctx;
                     self.set_source_node(statement.range(), statement.node_index());
                     self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
@@ -4010,19 +3944,7 @@ impl<'warnings> Compiler<'warnings> {
                         value: name_string.as_str().into(),
                     });
                     self.emit_load_const(ConstantData::None);
-                    self.compile_typealias_value_closure(
-                        name_string,
-                        value,
-                        self.node_span(statement),
-                    )?;
-                    self.set_source_node(statement.range(), statement.node_index());
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                 }
 
                 self.set_source_node(statement.range(), statement.node_index());
@@ -4180,7 +4102,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and create closure
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
         self.set_source_node(expr.range(), expr.node_index());
@@ -4192,7 +4114,8 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    fn compile_typealias_value_closure(
+    // = codegen_typealias_body
+    fn compile_typealias_body(
         &mut self,
         alias_name: &str,
         value: &ast::Expr,
@@ -4221,7 +4144,7 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(alias_range);
         emit!(self, Instruction::ReturnValue);
 
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
         self.restore_source_span(alias_range);
         self.make_closure(
@@ -4229,164 +4152,91 @@ impl<'warnings> Compiler<'warnings> {
             bytecode::MakeFunctionFlags::from([bytecode::MakeFunctionFlag::Defaults]),
         )?;
 
+        emit!(self, Instruction::BuildTuple { count: 3 });
+        emit!(
+            self,
+            Instruction::CallIntrinsic1 {
+                func: bytecode::IntrinsicFunction1::TypeAlias
+            }
+        );
+
         Ok(())
     }
 
     /// Store each type parameter so it is accessible to the current scope, and leave a tuple of
     /// all the type parameters on the stack. Handles default values per PEP 695.
+    // = codegen_type_params
     fn compile_type_params(&mut self, type_params: &ast::TypeParams) -> CompileResult<()> {
+        use bytecode::{IntrinsicFunction1, IntrinsicFunction2};
+
         let mut seen_default = false;
-        // First, compile each type parameter and store it
         for type_param in &type_params.type_params {
-            match type_param {
-                ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
-                    name,
-                    bound,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-
-                    if let Some(expr) = &bound {
-                        self.compile_type_param_bound_or_default(expr, name.as_str(), false)?;
-
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        let intrinsic = if expr.is_tuple_expr() {
-                            bytecode::IntrinsicFunction2::TypeVarWithConstraint
-                        } else {
-                            bytecode::IntrinsicFunction2::TypeVarWithBound
-                        };
-                        emit!(self, Instruction::CallIntrinsic2 { func: intrinsic });
-                    } else {
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic1 {
-                                func: bytecode::IntrinsicFunction1::TypeVar
-                            }
-                        );
-                    }
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::ParamSpec
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeVarTuple
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        // TypeVarTuple allows starred expressions
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            true,
-                        )?;
-                        self.set_source_node(type_param.range(), type_param.node_index());
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                        seen_default = true;
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_node(type_param.range(), type_param.node_index());
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
+            let (intrinsic, bound, default, allow_starred_default) = match type_param {
+                ast::TypeParam::TypeVar(param) => (
+                    IntrinsicFunction1::TypeVar,
+                    param.bound.as_deref(),
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::ParamSpec(param) => (
+                    IntrinsicFunction1::ParamSpec,
+                    None,
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::TypeVarTuple(param) => (
+                    IntrinsicFunction1::TypeVarTuple,
+                    None,
+                    param.default.as_deref(),
+                    true,
+                ),
             };
+            let name = type_param.name();
+            let range = type_param.range();
+            let node_index = type_param.node_index();
+            self.set_source_node(range, node_index);
+            self.emit_load_const(ConstantData::Str {
+                value: name.as_str().into(),
+            });
+
+            if let Some(bound) = bound {
+                self.compile_type_param_bound_or_default(bound, name.as_str(), false)?;
+                self.set_source_node(range, node_index);
+                let func = if bound.is_tuple_expr() {
+                    IntrinsicFunction2::TypeVarWithConstraint
+                } else {
+                    IntrinsicFunction2::TypeVarWithBound
+                };
+                emit!(self, Instruction::CallIntrinsic2 { func });
+            } else {
+                emit!(self, Instruction::CallIntrinsic1 { func: intrinsic });
+            }
+
+            if let Some(default) = default {
+                self.compile_type_param_bound_or_default(
+                    default,
+                    name.as_str(),
+                    allow_starred_default,
+                )?;
+                self.set_source_node(range, node_index);
+                emit!(
+                    self,
+                    Instruction::CallIntrinsic2 {
+                        func: IntrinsicFunction2::SetTypeparamDefault
+                    }
+                );
+                seen_default = true;
+            } else if seen_default {
+                return Err(self.error_ranged(
+                    CodegenErrorType::SyntaxError(format!(
+                        "non-default type parameter '{name}' follows default type parameter"
+                    )),
+                    range,
+                ));
+            }
+
+            emit!(self, Instruction::Copy { i: 1 });
+            self.store_name(name.id())?;
         }
         if let Some(first) = type_params.type_params.first() {
             self.set_source_node(first.range(), first.node_index());
@@ -5215,7 +5065,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and create function object
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
         self.restore_source_span(closure_range);
@@ -5302,7 +5152,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit the annotation scope and get the code object
-        let annotate_code = self.exit_annotation_scope(saved_ctx);
+        let annotate_code = self.exit_annotation_scope(saved_ctx)?;
 
         // Make a closure from the code object
         self.restore_source_span(func_range);
@@ -5504,11 +5354,8 @@ impl<'warnings> Compiler<'warnings> {
         self.ctx = saved_ctx;
         // Exit code scope
         let pop = self.code_stack.pop();
-        let mut annotate_code = unwrap_internal(
-            self,
-            compiler_unwrap_option(self, pop).finalize_code(&self.opts),
-        );
-        Self::expose_annotation_format_parameter(&mut annotate_code);
+        let annotate_code = self.finalize_code_scope(compiler_unwrap_option(self, pop))?;
+        let annotate_code = Self::expose_annotation_format_parameter(annotate_code);
 
         // Make a closure from the code object
         self.restore_source_span(loc);
@@ -5684,7 +5531,7 @@ impl<'warnings> Compiler<'warnings> {
             self.current_code_info().nparams = num_typeparam_args as usize;
 
             // Exit type params scope and create closure
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Make closure for type params code
@@ -6071,7 +5918,7 @@ impl<'warnings> Compiler<'warnings> {
         self.emit_return_const_no_location(ConstantData::None);
 
         // Exit scope and return the code object
-        Ok(self.exit_scope())
+        self.exit_scope()
     }
 
     fn compile_class_def(
@@ -6216,7 +6063,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_no_location();
 
             // Exit type params scope and wrap in function
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Execute the type params function
@@ -8996,7 +8843,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.emit_return_value();
                     self.emit_return_const_no_location(ConstantData::None);
                 }
-                let code = self.exit_scope();
+                let code = self.exit_scope()?;
 
                 // Create lambda function with closure
                 self.restore_source_span(expression_span);
@@ -10616,7 +10463,7 @@ impl<'warnings> Compiler<'warnings> {
         }
         self.emit_return_const_no_location(ConstantData::None);
 
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
 
         self.ctx = prev_ctx;
 
@@ -13059,7 +12906,13 @@ impl<'warnings> Compiler<'warnings> {
         let (str, format_spec) = interpolation;
         self.compile_expression(&interp.expression)?;
         self.set_source_node(interp.range, &interp.node_index);
-        self.emit_load_const(ast_constant_value_to_constant_data(str.clone()));
+        let str = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(interp.node_index.load().as_u32()?))
+            .cloned()
+            .unwrap_or_else(|| ast_constant_value_to_constant_data(str.clone()));
+        self.emit_load_const(str);
 
         let conversion = match interp.conversion {
             ast::ConversionFlag::None => 0,
@@ -13430,6 +13283,47 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_ast_entry_points_use_the_shared_preprocessor() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "result = '%s' % (value,)"),
+            (Mode::Single, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::BlockExpr, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::Eval, ParseMode::Expression, "'%s' % (value,)"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let opts = CompileOpts::default();
+            let borrowed = match &ast {
+                ast::Mod::Module(module) => match mode {
+                    Mode::Exec => compile_program(module, source.clone(), opts.clone()),
+                    Mode::Single => compile_program_single(module, source.clone(), opts.clone()),
+                    Mode::BlockExpr => {
+                        compile_block_expression(module, source.clone(), opts.clone())
+                    }
+                    Mode::Eval => unreachable!(),
+                },
+                ast::Mod::Expression(expr) => {
+                    compile_expression(expr, source.clone(), opts.clone())
+                }
+            }
+            .unwrap();
+            let owned = compile_top(ast, source, mode, opts).unwrap();
+            let instruction_bytes = |code: &CodeObject| {
+                code.instructions
+                    .iter()
+                    .map(|unit| (unit.op.as_opcode(), u8::from(unit.arg)))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(instruction_bytes(&borrowed), instruction_bytes(&owned));
+            assert_eq!(borrowed.locations, owned.locations);
+        }
+    }
+
+    #[test]
     fn anonymous_scope_annotation_placeholder_shares_resume_location() {
         use ruff_python_parser::Mode as ParseMode;
 
@@ -13573,7 +13467,7 @@ mod tests {
         let mut compiler =
             Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
         compiler.compile_program(&ast, symbol_table).unwrap();
-        compiler.exit_scope()
+        compiler.exit_scope().unwrap()
     }
 
     fn compile_module_instruction_infos(source: &str, mode: Mode) -> Vec<ir::InstructionInfo> {
@@ -31789,6 +31683,31 @@ def f():
             "expected outer explicit global in class annotation to use LOAD_FROM_DICT_OR_GLOBALS, got instructions={:?}",
             annotate.instructions
         );
+    }
+
+    #[test]
+    fn class_comprehension_target_does_not_hide_synthetic_classdict() {
+        let comp = "    xs = [__classdict__ for __classdict__ in ()]\n";
+        for body in [
+            "    type T = int\n",
+            "    type T[U: int] = U\n",
+            "    value: int\n",
+            "    def method(self, x: int) -> int: pass\n",
+        ] {
+            for source in [
+                format!("class C:\n{comp}{body}"),
+                format!("class C:\n{body}{comp}"),
+            ] {
+                let code = compile_exec(&source);
+                let class = find_code(&code, "C").expect("missing class code");
+                assert!(
+                    class
+                        .cellvars
+                        .iter()
+                        .any(|name| name.as_str() == "__classdict__")
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,75 @@
+# wasm32-wasip1 exclusions for Lib/test (default resources: -u none).
+# Use an exact regrtest module name and a reason. Module-level skips need no entry.
+test__locale # _locale is not available.
+test_bdb # Debugger event sequence differs (call event).
+test_code_module # Wasmer traps on guest stack exhaustion.
+test_compileall # Creating optimized bytecode hardlinks fails with FileExistsError.
+test_datetime # time.tzname is not available.
+test_external_inspection # Socket construction is not available in the CI WASI build.
+test_fcntl # os.O_NONBLOCK and fcntl.flock are not available.
+test_filecmp # The copied-file modification timestamps do not match.
+test_format # Large format allocation aborts the guest.
+test_free_threading.test_capi # _ctypes is not available.
+test_free_threading.test_iteration # Does not finish within the per-suite timeout.
+test_free_threading.test_monitoring # Does not finish within the per-suite timeout.
+test_free_threading.test_sys # Does not finish within the per-suite timeout.
+test_ftplib # Socket construction is not available in the CI WASI build.
+test_gc # GC timing counters remain zero.
+test_httplib # Socket construction is not available in the CI WASI build.
+test_httpservers # Socket construction is not available in the CI WASI build.
+test_imaplib # Socket construction is not available in the CI WASI build.
+test_importlib # InspectLoader failure cases do not raise ImportError.
+test_io.test_bufferedio # os.set_inheritable is not available.
+test_io.test_file # os.set_inheritable is not available.
+test_io.test_fileio # os.set_inheritable is not available.
+test_io.test_general # os.set_inheritable is not available.
+test_io.test_largefile # Socket construction is not available in the CI WASI build.
+test_io.test_textio # os.set_inheritable is not available.
+test_io.test_univnewlines # os.set_inheritable is not available.
+test_locale # _locale is missing and locale error handling differs.
+test_logging # Socket construction is not available in the CI WASI build.
+test_mailbox # Socket construction is not available in the CI WASI build.
+test_marshal # Wasmer traps on guest stack exhaustion.
+test_multiprocessing_fork.test_manager # Socket construction is not available in the CI WASI build.
+test_multiprocessing_fork.test_misc # Socket construction is not available in the CI WASI build.
+test_multiprocessing_fork.test_processes # Socket construction is not available in the CI WASI build.
+test_multiprocessing_fork.test_threads # Socket construction is not available in the CI WASI build.
+test_multiprocessing_spawn.test_manager # Socket construction is not available in the CI WASI build.
+test_multiprocessing_spawn.test_misc # Socket construction is not available in the CI WASI build.
+test_multiprocessing_spawn.test_processes # Socket construction is not available in the CI WASI build.
+test_multiprocessing_spawn.test_threads # Socket construction is not available in the CI WASI build.
+test_os.test_os # Socket construction is not available in the CI WASI build.
+test_os.test_posix # os.sched_getscheduler is not available.
+test_pathlib # gethostname is missing and POSIX device and mount checks fail.
+test_pickle # Pickle tests fail on this WASI build.
+test_platform # os.uname is not available.
+test_poplib # Socket construction is not available in the CI WASI build.
+test_posixpath # POSIX path assertions fail on this WASI build.
+test_profiling # Socket construction is not available in the CI WASI build.
+test_robotparser # Socket construction is not available in the CI WASI build.
+test_selectors # Socket construction is not available in the CI WASI build.
+test_signal # POSIX signal constants including SIGHUP are missing.
+test_site # Socket construction is not available in the CI WASI build.
+test_smtplib # Socket construction is not available in the CI WASI build.
+test_smtpnet # Socket construction is not available in the CI WASI build.
+test_socket # Socket construction is not available in the CI WASI build.
+test_socketserver # Socket construction is not available in the CI WASI build.
+test_ssl # Socket construction is not available in the CI WASI build.
+test_stat # Socket construction is not available in the CI WASI build.
+test_strptime # time.tzname is not available.
+test_support # Socket construction is not available in the CI WASI build.
+test_sys # Socket construction is not available in the CI WASI build.
+test_sysconfig # Required build configuration variables are empty.
+test_tarfile # Archive extraction assertions fail on this WASI build.
+test_threadsignals # sys.thread_info is not available.
+test_time # Timezone attributes are missing and mktime rejects some years.
+test_timeout # Socket construction is not available in the CI WASI build.
+test_trace # Trace cannot locate the built-in _thread module.
+test_urllib # Socket construction is not available in the CI WASI build.
+test_urllib2 # Socket construction is not available in the CI WASI build.
+test_urllib2net # Socket construction is not available in the CI WASI build.
+test_urllibnet # Socket construction is not available in the CI WASI build.
+test_wsgiref # Socket construction is not available in the CI WASI build.
+test_xml_dom_xmlbuilder # Socket construction is not available in the CI WASI build.
+test_xmlrpc # Socket construction is not available in the CI WASI build.
+test_zipfile # os.access is not implemented on WASI.

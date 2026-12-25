@@ -276,7 +276,11 @@ mod decl {
         struct PollRegisterArgs {
             #[pyarg(positional)]
             fd: PyObjectRef,
-            #[pyarg(positional, optional)]
+            #[pyarg(
+                positional,
+                optional,
+                py_default = "select.POLLIN | select.POLLPRI | select.POLLOUT"
+            )]
             eventmask: OptionalArg<PyObjectRef>,
         }
 
@@ -286,6 +290,12 @@ mod decl {
             fd: PyObjectRef,
             #[pyarg(positional)]
             eventmask: PyObjectRef,
+        }
+
+        #[derive(FromArgs)]
+        struct PollArgs {
+            #[pyarg(positional, default, py_default = "None")]
+            timeout: Option<PyObjectRef>,
         }
 
         const DEFAULT_EVENTS: i16 =
@@ -340,14 +350,10 @@ mod decl {
             #[pymethod]
             fn poll(
                 zelf: &Py<Self>,
-                timeout: OptionalArg<PyObjectRef>,
+                args: PollArgs,
                 vm: &VirtualMachine,
             ) -> PyResult<Vec<PyObjectRef>> {
-                let timeout = timeout_nanoseconds(
-                    timeout.as_ref().into_option().map(|obj| &**obj),
-                    true,
-                    vm,
-                )?;
+                let timeout = timeout_nanoseconds(args.timeout.as_deref(), true, vm)?;
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 if let Some(ns) = timeout {
                     i32::try_from(Round::Up.divide(ns, 1_000_000))

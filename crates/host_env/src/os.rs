@@ -473,6 +473,22 @@ pub fn alloc_granularity() -> usize {
     info.dwAllocationGranularity as _
 }
 
+#[cfg(windows)]
+fn windows_code_page_encoding(cp: u32) -> Option<String> {
+    match cp {
+        0 => None,
+        65001 => Some("utf-8".to_owned()),
+        _ => Some(format!("cp{cp}")),
+    }
+}
+
+/// Default stdio encoding in legacy Windows console mode, if a console is attached.
+#[cfg(windows)]
+pub fn console_output_encoding() -> Option<String> {
+    // SAFETY: GetConsoleOutputCP takes no arguments and returns zero on failure.
+    windows_code_page_encoding(unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() })
+}
+
 pub fn device_encoding(_fd: i32) -> Option<String> {
     #[cfg(any(
         target_os = "android",
@@ -508,11 +524,7 @@ pub fn device_encoding(_fd: i32) -> Option<String> {
                 Console::GetConsoleOutputCP()
             }
         };
-        match cp {
-            0 => None,
-            65001 => Some("utf-8".to_owned()),
-            _ => Some(format!("cp{cp}")),
-        }
+        windows_code_page_encoding(cp)
     }
 
     #[cfg(not(any(
@@ -569,11 +581,9 @@ pub fn abort() -> ! {
     unsafe { abort() }
 }
 
-/// Read `size` cryptographically random bytes from the OS.
-pub fn urandom(size: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; size];
-    getrandom::fill(&mut buf).map_err(io::Error::from)?;
-    Ok(buf)
+/// Fill `buf` with cryptographically random bytes from the OS.
+pub fn urandom(buf: &mut [u8]) -> io::Result<()> {
+    getrandom::fill(buf).map_err(io::Error::from)
 }
 
 #[cfg(any(unix, windows, target_os = "wasi"))]

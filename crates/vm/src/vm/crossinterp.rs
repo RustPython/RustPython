@@ -21,6 +21,7 @@ use crate::{
 };
 use core::{
     borrow::Borrow,
+    mem::ManuallyDrop,
     sync::atomic::{AtomicBool, Ordering},
 };
 use num_traits::ToPrimitive;
@@ -151,6 +152,65 @@ impl SharedChannel {
     }
 }
 
+/// A buffer that other interpreters may use, but only the one that acquired it
+/// may release.
+#[derive(Debug)]
+pub struct SharedBuffer {
+    buffer: ManuallyDrop<PyBuffer>,
+    #[cfg(feature = "threading")]
+    interpreter_id: i64,
+}
+
+impl SharedBuffer {
+    /// Share a buffer acquired in the current interpreter.
+    fn new(buffer: PyBuffer, _vm: &VirtualMachine) -> Self {
+        Self {
+            buffer: ManuallyDrop::new(buffer),
+            #[cfg(feature = "threading")]
+            interpreter_id: _vm.state.interpreter_id,
+        }
+    }
+}
+
+impl core::ops::Deref for SharedBuffer {
+    type Target = PyBuffer;
+
+    fn deref(&self) -> &PyBuffer {
+        &self.buffer
+    }
+}
+
+impl Clone for SharedBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            #[cfg(feature = "threading")]
+            interpreter_id: self.interpreter_id,
+        }
+    }
+}
+
+impl Drop for SharedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `buffer` is not used again.
+        let buffer = unsafe { ManuallyDrop::take(&mut self.buffer) };
+        #[cfg(feature = "threading")]
+        {
+            let is_own = crate::vm::thread::try_with_current_vm(|vm| {
+                vm.state.interpreter_id == self.interpreter_id
+            });
+            // Once the interpreter is gone, nothing else uses its objects.
+            if is_own != Some(true)
+                && let Some(state) = super::runtime::lookup_interpreter(self.interpreter_id)
+            {
+                state.gc.schedule_release(buffer);
+                return;
+            }
+        }
+        drop(buffer);
+    }
+}
+
 /// Interpreter-neutral payload that can be materialized in any interpreter
 /// sharing the process-wide [`crate::Context`].
 #[derive(Clone)]
@@ -165,7 +225,7 @@ pub enum SharedValue {
     Channel(SharedChannel),
     Queue(SharedQueueId),
     #[cfg(feature = "threading")]
-    Buffer(PyBuffer),
+    Buffer(SharedBuffer),
     #[cfg(not(feature = "threading"))]
     Buffer(Vec<u8>, BufferDescriptor),
     /// Marshalled code object.
@@ -323,7 +383,7 @@ impl SharedValue {
         let view = PyMemoryView::from_object(obj, vm)?;
         #[cfg(feature = "threading")]
         {
-            Ok(Self::Buffer(view.clone_buffer()))
+            Ok(Self::Buffer(SharedBuffer::new(view.clone_buffer(), vm)))
         }
         #[cfg(not(feature = "threading"))]
         {
@@ -364,7 +424,7 @@ impl SharedValue {
                 let buffer = VecBuffer::from(bytes)
                     .into_ref(&vm.ctx)
                     .into_pybuffer_with_descriptor(desc);
-                memoryview_from_buffer(buffer, vm)
+                memoryview_from_buffer(SharedBuffer::new(buffer, vm), vm)
             }
             Self::Code(data) => marshal_loads(&data, vm),
             Self::Function(data) => {
@@ -402,7 +462,7 @@ fn marshal_loads(data: &[u8], vm: &VirtualMachine) -> PyResult {
 }
 
 /// `_memoryview_from_xid`.
-fn memoryview_from_buffer(buffer: PyBuffer, vm: &VirtualMachine) -> PyResult {
+fn memoryview_from_buffer(buffer: SharedBuffer, vm: &VirtualMachine) -> PyResult {
     let view = crate::stdlib::_interpreters::xibufferview_from_buffer(buffer, vm);
     let mv = PyMemoryView::from_object(&view, vm)?;
     Ok(mv.into_pyobject(vm))

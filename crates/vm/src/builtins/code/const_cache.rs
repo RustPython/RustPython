@@ -62,7 +62,8 @@ impl CompileBag<'_> {
         code.co_linetable = self.merge_one(code.co_linetable);
         code.co_names = self.merge_one(code.co_names);
         let consts = self.merge_one(code.code.constants.as_tuple().as_pytuple().clone());
-        code.code.constants = bytecode::Constants::new(LiteralTuple(consts));
+        code.code
+            .replace_constants(bytecode::Constants::new(LiteralTuple(consts)));
         code.co_localsplusnames = self.merge_one(code.co_localsplusnames);
         // _PyCode_New drops columns after assembly and constant-cache merging.
         code.apply_debug_ranges(self.vm);

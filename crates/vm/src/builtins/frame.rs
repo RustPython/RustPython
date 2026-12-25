@@ -733,14 +733,16 @@ impl Py<FrameObject> {
         // safely materialize the cross-thread frame chain.
         #[cfg(feature = "threading")]
         {
-            // Enter STW before dereferencing `prev` — the owning thread may
+            // Enter STW before dereferencing the caller — the owning thread may
             // return and free the stack-allocated iframe at any time.
             vm.state.stop_the_world.stop_the_world(&vm.state);
             scopeguard::defer! { vm.state.stop_the_world.start_the_world(&vm.state); }
+            // `prev` was read while the owning thread was running, which may
+            // have unlinked this frame and freed the caller since.
             // SAFETY: the world is stopped, preserving the live chain.
-            let prev = unsafe { crate::frame::first_complete_iframe(prev) };
+            let prev = unsafe { crate::frame::first_complete_iframe(self.previous_iframe()) };
             if prev.is_null() {
-                return None;
+                return self.iframe().cold().retained_back.lock().clone();
             }
             let prev_ref = unsafe { &*prev };
             // Fast path: already materialized.
@@ -841,6 +843,27 @@ impl Py<FrameObject> {
             }
         }
 
+        // The iframe to change: the live one if this frame is executing.
+        let live = self.find_live_source_iframe();
+        let target = if !live.is_null() {
+            unsafe { &*live }
+        } else {
+            self.iframe()
+        };
+        let fired_event = core::ptr::from_ref(target) as usize == vm.what_event_frame.get();
+        if !fired_event {
+            // Only the frame that fired the event finishes the jump. A frame
+            // further out is in the middle of an instruction. Resuming a
+            // suspended frame pushes the value sent to it, and throwing into
+            // it looks up the handler of the instruction before the target.
+            if !live.is_null() || self.is_executing_on_other_thread() {
+                return Err(vm.new_value_error("can't jump during a call"));
+            }
+            if FrameOwner::from_i8(self.iframe().owner.load(Relaxed)) == FrameOwner::Generator {
+                return Err(vm.new_value_error("f_lineno can only be set in a trace function"));
+            }
+        }
+
         let first_line = self
             .iframe()
             .code()
@@ -873,14 +896,9 @@ impl Py<FrameObject> {
         // instruction that triggered this trace event, which is the current
         // evaluation stack.  Read from the live iframe when available so the
         // value reflects the actual execution position.
-        let live = self.find_live_source_iframe();
-        let current_lasti = if !live.is_null() {
-            (unsafe { (*live).lasti.load(Relaxed) }) as usize
-        } else {
-            self.lasti() as usize
-        };
+        let current_lasti = target.lasti.load(Relaxed) as usize;
         let start_idx = current_lasti.saturating_sub(1);
-        let mut start_stack = if start_idx < stacks.len() {
+        let start_stack = if start_idx < stacks.len() {
             stacks[start_idx]
         } else {
             OVERFLOWED
@@ -916,18 +934,6 @@ impl Py<FrameObject> {
             return Err(vm.new_value_error(msg.to_owned()));
         }
 
-        // Yield leaves the yielded value on the modeled stack; the eval
-        // loop has already popped it for a suspended generator.
-        let is_suspended = live.is_null()
-            && current_lasti > 0
-            && matches!(
-                FrameOwner::from_i8(self.iframe().owner.load(Relaxed)),
-                FrameOwner::Generator
-            );
-        if is_suspended {
-            start_stack = pop_value(start_stack);
-        }
-
         // Count how many entries to pop
         let mut pop_count = 0usize;
         {
@@ -938,22 +944,11 @@ impl Py<FrameObject> {
             }
         }
 
-        // Store the pending unwind and new lasti. When this frame is backed
-        // by a live stack-allocated iframe, write to the live iframe so the
-        // execution loop picks up the jump target.  Reuse `live` from above.
-        let target = if !live.is_null() {
-            unsafe { &*live }
-        } else {
-            self.iframe()
-        };
-        target
-            .cold()
-            .pending_stack_pops
-            .store(pop_count as u32, Relaxed);
-        target
-            .cold()
-            .pending_unwind_from_stack
-            .store(start_stack, Relaxed);
+        // The model does not tell what an object on the stack is.
+        if fired_event && !target.stack_allows_jump(best_addr as usize, pop_count, vm) {
+            return Err(vm.new_value_error("incompatible stacks"));
+        }
+
         // Bind None into any NULL localsplus slots the jump target may
         // assume exist, rather than leaving LOAD_FAST to raise later.
         let unbound = {
@@ -985,6 +980,11 @@ impl Py<FrameObject> {
             }
         }
 
+        // Store the pending unwind and new lasti together: the warning above can
+        // raise, and an earlier callback can have requested a jump already.
+        let cold = target.cold();
+        cold.pending_stack_pops.store(pop_count as u32, Relaxed);
+        cold.pending_unwind_from_stack.store(start_stack, Relaxed);
         target.lasti.store(best_addr as u32, Relaxed);
         Ok(())
     }

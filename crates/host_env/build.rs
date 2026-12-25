@@ -15,7 +15,7 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target = env::var("TARGET").unwrap_or_default();
 
-    link_wasi_emulated_signal(&target);
+    link_wasi_emulation_libraries(&target);
 
     if target_env == "msvc" || target_arch == "wasm32" {
         return;
@@ -32,35 +32,24 @@ fn main() {
     }
 }
 
-/// WASI targets with a vendored `libwasi-emulated-signal.a`.
-///
-/// `src/signal.rs` declares wasi-libc's `signal`, `raise`, `__SIG_IGN` and
-/// `__SIG_ERR` on every WASI target. wasi-libc ships them in a separate
-/// library that is neither in `libc.a` nor in Rust's self-contained WASI
-/// sysroot, so this crate links its own copy. Linking it here rather than
-/// from `.cargo/config.toml` reaches every crate that depends on
-/// `rustpython-host_env`: Cargo never reads a dependency's config file.
-/// A WASI target missing from this list fails to link with undefined
-/// symbols until its copy is vendored.
-const WASI_EMULATED_SIGNAL_TARGETS: &[&str] = &["wasm32-wasip1", "wasm32-wasip2"];
-
-/// Link the vendored wasi-libc signal emulation for `target`, if vendored.
-///
-/// The `static` kind bundles the archive into this crate's rlib, so the
-/// final link of a dependent crate needs no search path of its own.
-fn link_wasi_emulated_signal(target: &str) {
-    if !WASI_EMULATED_SIGNAL_TARGETS.contains(&target) {
+/// Link and bundle the same wasi-libc emulation libraries as CPython's WASI build.
+/// Neither archive ships in Rust's self-contained WASI sysroot. The `static`
+/// kind bundles them into this crate's rlib so downstream crates need no setup.
+fn link_wasi_emulation_libraries(target: &str) {
+    if !matches!(target, "wasm32-wasip1" | "wasm32-wasip2") {
         return;
     }
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let vendor_dir = manifest_dir.join("vendor").join(target);
-    println!(
-        "cargo:rerun-if-changed={}",
-        vendor_dir.join("libwasi-emulated-signal.a").display()
-    );
     println!("cargo:rustc-link-search=native={}", vendor_dir.display());
-    println!("cargo:rustc-link-lib=static=wasi-emulated-signal");
+    for library in ["wasi-emulated-signal", "wasi-emulated-process-clocks"] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            vendor_dir.join(format!("lib{library}.a")).display()
+        );
+        println!("cargo:rustc-link-lib=static={library}");
+    }
 }
 
 /// Whether any compiler env var that `cc::Build` would consult for the target is set.

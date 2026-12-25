@@ -14,7 +14,7 @@ pub(crate) use decl::perf_counter_ns as profiler_time;
 mod decl {
     #![allow(unreachable_pub)]
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     use crate::convert::{ToPyException, ToPyObject};
     use crate::{
         AsObject, Py, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
@@ -28,13 +28,14 @@ mod decl {
     use crate::{
         PyRef,
         builtins::{PyNamespace, PyUtf8StrRef},
+        convert::IntoPyException,
     };
     use core::time::Duration;
     #[cfg(not(any(unix, windows)))]
     use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
     #[cfg(target_os = "wasi")]
     use rustpython_host_env::time::ClockId;
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     use rustpython_host_env::time::asctime_from_tm;
     use rustpython_host_env::time::{self as host_time};
 
@@ -55,6 +56,11 @@ mod decl {
     #[allow(dead_code)]
     pub(super) const NS_TO_US: i64 = host_time::NS_TO_US;
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    )))]
     fn duration_since_system_now(vm: &VirtualMachine) -> PyResult<Duration> {
         host_time::duration_since_system_now()
             .map_err(|e| vm.new_value_error(format!("Time error: {e:?}")))
@@ -101,6 +107,10 @@ mod decl {
                 false,
                 clock_getres(ClockId::CLOCK_REALTIME, vm)?,
             ),
+            "process_time" => {
+                get_process_time(vm)?;
+                (false, "clock()", true, host_time::PROCESS_CLOCK_RESOLUTION)
+            }
             _ => return Err(vm.new_value_error("unknown clock")),
         };
 
@@ -114,12 +124,32 @@ mod decl {
 
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn get_monotonic_time(vm: &VirtualMachine) -> PyResult<Duration> {
-        duration_since_system_now(vm)
+        cfg_select! {
+            all(
+                target_arch = "wasm32",
+                feature = "wasmbind",
+                not(any(target_os = "emscripten", target_os = "wasi")),
+            ) => {
+                use wasm_bindgen::prelude::*;
+
+                #[wasm_bindgen]
+                extern "C" {
+                    #[wasm_bindgen(catch, js_namespace = performance, js_name = now)]
+                    fn performance_now() -> Result<f64, JsValue>;
+                }
+
+                let milliseconds = performance_now()
+                    .map_err(|_| vm.new_runtime_error("performance.now() failed"))?;
+                Duration::try_from_secs_f64(milliseconds / 1000.0)
+                    .map_err(|_| vm.new_runtime_error("invalid performance.now() timestamp"))
+            }
+            _ => duration_since_system_now(vm),
+        }
     }
 
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn get_perf_time(vm: &VirtualMachine) -> PyResult<Duration> {
-        duration_since_system_now(vm)
+        get_monotonic_time(vm)
     }
 
     #[pyfunction(signature_from_flags)]
@@ -171,9 +201,26 @@ mod decl {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    )))]
     #[pyfunction(signature_from_flags)]
     fn time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(duration_since_system_now(vm)?.as_nanos() as u64)
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    ))]
+    #[pyfunction(signature_from_flags)]
+    fn time_ns() -> i128 {
+        // Date.now() supplies whole milliseconds. Scale the integer to
+        // nanoseconds without losing bits to float rounding.
+        i128::from(browser_wall_time_millis() as i64) * 1_000_000
     }
 
     #[pyfunction(signature_from_flags)]
@@ -194,7 +241,7 @@ mod decl {
         feature = "wasmbind",
         not(any(target_os = "emscripten", target_os = "wasi"))
     ))]
-    fn _time(_vm: &VirtualMachine) -> PyResult<f64> {
+    fn browser_wall_time_millis() -> f64 {
         use wasm_bindgen::prelude::*;
         #[wasm_bindgen]
         extern "C" {
@@ -202,8 +249,16 @@ mod decl {
             #[wasm_bindgen(static_method_of = Date)]
             fn now() -> f64;
         }
-        // Date.now returns unix time in milliseconds, we want it in seconds
-        Ok(Date::now() / 1000.0)
+        Date::now()
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    ))]
+    fn _time(_vm: &VirtualMachine) -> PyResult<f64> {
+        Ok(browser_wall_time_millis() / 1000.0)
     }
 
     #[cfg(all(
@@ -241,16 +296,36 @@ mod decl {
         host_time::get_tz_info()
     }
 
-    // #[pyfunction]
-    // fn tzset() {
-    //     unsafe { super::_tzset() };
-    // }
+    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[pyfunction]
+    fn tzset(vm: &VirtualMachine) -> PyResult<()> {
+        use crate::builtins::tuple::IntoPyTuple;
+        // Import first so a failing importer leaves the libc timezone state untouched.
+        let module = crate::import::import_module(vm, vm.ctx.intern_str("time"))?;
+        // Like `PyModule_AddObjectRef`, write straight to the module dict so a
+        // module subclass cannot intercept the update through `__setattr__`.
+        let module = module
+            .downcast::<crate::builtins::PyModule>()
+            .map_err(|_| {
+                vm.new_type_error("PyModule_AddObjectRef() first argument must be a module")
+            })?;
+        crate::host_env::time::tz::tzset();
+        let info = crate::host_env::time::tz::tz_info();
+        let dict = module.dict();
+        dict.set_item("timezone", vm.ctx.new_int(info.timezone).into(), vm)?;
+        dict.set_item("altzone", vm.ctx.new_int(info.altzone).into(), vm)?;
+        dict.set_item("daylight", vm.ctx.new_int(info.daylight).into(), vm)?;
+        // Same snapshot as the offsets: replacing the values above can run `__del__`.
+        dict.set_item("tzname", info.tzname.into_pytuple(vm).into(), vm)?;
+        Ok(())
+    }
 
     #[cfg(not(target_env = "msvc"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn altzone(_vm: &VirtualMachine) -> core::ffi::c_long {
-        crate::host_env::time::tz::altzone()
+        crate::host_env::time::tz::tz_info().altzone
     }
 
     #[cfg(target_env = "msvc")]
@@ -266,7 +341,7 @@ mod decl {
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn timezone(_vm: &VirtualMachine) -> core::ffi::c_long {
-        crate::host_env::time::tz::timezone()
+        crate::host_env::time::tz::tz_info().timezone
     }
 
     #[cfg(target_env = "msvc")]
@@ -278,12 +353,11 @@ mod decl {
         (info.bias + info.standard_bias) * 60
     }
 
-    #[cfg(not(target_os = "freebsd"))]
     #[cfg(not(target_env = "msvc"))]
     #[cfg(not(target_arch = "wasm32"))]
     #[pyattr]
     fn daylight(_vm: &VirtualMachine) -> core::ffi::c_int {
-        crate::host_env::time::tz::daylight()
+        crate::host_env::time::tz::tz_info().daylight
     }
 
     #[cfg(target_env = "msvc")]
@@ -300,7 +374,7 @@ mod decl {
     #[pyattr]
     fn tzname(vm: &VirtualMachine) -> crate::builtins::PyTupleRef {
         use crate::builtins::tuple::IntoPyTuple;
-        crate::host_env::time::tz::tzname_strings().into_pytuple(vm)
+        crate::host_env::time::tz::tz_info().tzname.into_pytuple(vm)
     }
 
     #[cfg(target_env = "msvc")]
@@ -320,7 +394,7 @@ mod decl {
             .map_err(|_| vm.new_overflow_error("timestamp out of range for platform time_t"))
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn naive_or_local(secs: Option<PyObjectRef>, vm: &VirtualMachine) -> PyResult<ZonedDateTime> {
         Ok(match secs {
             Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned_datetime(TimeZone::system()),
@@ -328,7 +402,7 @@ mod decl {
         })
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     fn checked_tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
@@ -348,6 +422,36 @@ mod decl {
         }
     }
 
+    #[cfg(any(unix, target_os = "wasi"))]
+    pub(super) fn struct_time_from_native_tm(vm: &VirtualMachine, tm: libc::tm) -> StructTimeData {
+        #[cfg(unix)]
+        let (zone, offset): (*const core::ffi::c_char, _) = (tm.tm_zone, tm.tm_gmtoff);
+        #[cfg(target_os = "wasi")]
+        let (zone, offset) = (tm.__tm_zone, tm.__tm_gmtoff);
+        let zone = unsafe {
+            if zone.is_null() {
+                String::new()
+            } else {
+                core::ffi::CStr::from_ptr(zone)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        StructTimeData {
+            tm_year: vm.ctx.new_int(tm.tm_year.wrapping_add(1900)).into(),
+            tm_mon: vm.ctx.new_int(tm.tm_mon + 1).into(),
+            tm_mday: vm.ctx.new_int(tm.tm_mday).into(),
+            tm_hour: vm.ctx.new_int(tm.tm_hour).into(),
+            tm_min: vm.ctx.new_int(tm.tm_min).into(),
+            tm_sec: vm.ctx.new_int(tm.tm_sec).into(),
+            tm_wday: vm.ctx.new_int((tm.tm_wday + 6) % 7).into(),
+            tm_yday: vm.ctx.new_int(tm.tm_yday + 1).into(),
+            tm_isdst: vm.ctx.new_int(tm.tm_isdst).into(),
+            tm_zone: vm.ctx.new_str(zone).into(),
+            tm_gmtoff: vm.ctx.new_int(offset).into(),
+        }
+    }
+
     // https://docs.python.org/3/library/time.html?highlight=gmtime#time.gmtime
     #[pyfunction]
     fn gmtime(secs: OptionalOption<PyObjectRef>, vm: &VirtualMachine) -> PyResult<StructTimeData> {
@@ -360,6 +464,17 @@ mod decl {
                     None => current_time_t(),
                 };
                 gmtime_from_timestamp(ts, vm)
+            }
+            target_os = "wasi" => {
+                use crate::convert::IntoPyException;
+
+                let ts = match secs {
+                    Some(value) => pyobj_to_time_t(value, vm)?,
+                    None => host_time::current_time_t(),
+                };
+                let tm = host_time::wasi_gmtime_from_timestamp(ts)
+                    .map_err(|error| error.into_pyexception(vm))?;
+                Ok(struct_time_from_native_tm(vm, tm))
             }
             _ => {
                 let instant = match secs {
@@ -386,6 +501,15 @@ mod decl {
                 };
                 localtime_from_timestamp(ts, vm)
             }
+            target_os = "wasi" => {
+                let ts = match secs {
+                    Some(value) => pyobj_to_time_t(value, vm)?,
+                    None => host_time::current_time_t(),
+                };
+                let tm = host_time::wasi_localtime_from_timestamp(ts)
+                    .map_err(|error| error.into_pyexception(vm))?;
+                Ok(struct_time_from_native_tm(vm, tm))
+            }
             _ => {
                 let instant = naive_or_local(secs, vm)?;
                 StructTimeData::new_local(vm, instant.into(), 0)
@@ -395,17 +519,20 @@ mod decl {
 
     #[pyfunction(signature_from_flags)]
     fn mktime(object: StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         {
-            unix_mktime(&object, vm)
+            let mut checked = tm_from_struct_time(&object, vm)?;
+            let tm = &mut checked.tm;
+            tm.tm_wday = -1;
+            let timestamp = host_time::mktime(tm);
+            // -1 is also a valid timestamp; only failure leaves the weekday unchanged.
+            if timestamp == -1 && tm.tm_wday == -1 {
+                return Err(vm.new_overflow_error("mktime argument out of range"));
+            }
+            Ok(timestamp as f64)
         }
 
-        #[cfg(windows)]
-        {
-            win_mktime(&object, vm)
-        }
-
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             let datetime = object.to_date_time(vm)?;
             // mktime interprets struct_time as local time
@@ -458,28 +585,34 @@ mod decl {
             Ok(asctime_from_tm(&tm))
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(target_os = "wasi")]
+        {
+            let ts = match secs {
+                Some(value) => pyobj_to_time_t(value, vm)?,
+                None => host_time::current_time_t(),
+            };
+            let tm = host_time::wasi_localtime_from_timestamp(ts)
+                .map_err(|error| error.into_pyexception(vm))?;
+            Ok(asctime_from_tm(&tm))
+        }
+
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             let instant = naive_or_local(secs, vm)?;
             Ok(instant.strftime(CFMT).to_string())
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     fn strftime_crt(
         format: &Py<PyStr>,
         checked_tm: host_time::CheckedTm,
         vm: &VirtualMachine,
     ) -> PyResult {
-        #[cfg(unix)]
-        let _keep_zone_alive = &checked_tm.zone;
-        let mut tm = checked_tm.tm;
-        tm.tm_isdst = tm.tm_isdst.clamp(-1, 1);
-
         // MSVC strftime requires year in [1; 9999]
         #[cfg(windows)]
         {
-            let year = tm.tm_year + 1900;
+            let year = checked_tm.year();
             if !(1..=9999).contains(&year) {
                 return Err(vm.new_value_error("strftime() requires year in [1; 9999]"));
             }
@@ -487,57 +620,73 @@ mod decl {
 
         let mut out = Wtf8Buf::new();
         let mut ascii = String::new();
+        let mut buffer = host_time::StrftimeBuffer::default();
+        let mut literal = false;
 
         for codepoint in format.as_wtf8().code_points() {
-            if codepoint.to_u32() == 0 {
-                if !ascii.is_empty() {
-                    let part =
-                        host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
-                    out.extend(part.chars());
-                    ascii.clear();
-                }
+            // After NUL or non-ASCII text, CPython copies everything up to
+            // the next directive, including any ordinary ASCII literals.
+            if literal && codepoint.to_u32() != u32::from('%') {
                 out.push(codepoint);
                 continue;
             }
             if let Some(ch) = codepoint.to_char()
                 && ch.is_ascii()
+                && ch != '\0'
             {
+                literal = false;
                 ascii.push(ch);
                 continue;
             }
 
             if !ascii.is_empty() {
-                let part =
-                    host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+                let part = buffer
+                    .format_ascii(&ascii, &checked_tm)
+                    .map_err(|e| e.to_pyexception(vm))?;
                 out.extend(part.chars());
                 ascii.clear();
             }
+            literal = true;
             out.push(codepoint);
         }
         if !ascii.is_empty() {
-            let part = host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+            let part = buffer
+                .format_ascii(&ascii, &checked_tm)
+                .map_err(|e| e.to_pyexception(vm))?;
             out.extend(part.chars());
         }
         Ok(out.to_pyobject(vm))
     }
 
     #[pyfunction]
-    #[cfg_attr(not(any(unix, windows)), expect(clippy::unnecessary_wraps,))]
+    #[cfg_attr(
+        not(any(unix, windows, target_os = "wasi")),
+        expect(clippy::unnecessary_wraps,)
+    )]
     fn strftime(format: PyStrRef, t: OptionalArg<StructTimeData>, vm: &VirtualMachine) -> PyResult {
-        #[cfg(any(unix, windows))]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         {
             let checked_tm = match t {
                 OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm)?,
                 OptionalArg::Missing => {
-                    let now = current_time_t();
-                    let local = localtime_from_timestamp(now, vm)?;
-                    checked_tm_from_struct_time(&local, vm)?
+                    #[cfg(any(unix, windows))]
+                    {
+                        let now = current_time_t();
+                        let local = localtime_from_timestamp(now, vm)?;
+                        checked_tm_from_struct_time(&local, vm)?
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        let now = host_time::current_time_t();
+                        host_time::CheckedTm::from_local_timestamp(now)
+                            .map_err(|error| error.into_pyexception(vm))?
+                    }
                 }
             };
             strftime_crt(&format, checked_tm, vm)
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             use core::fmt::Write;
 
@@ -580,16 +729,19 @@ mod decl {
         target_os = "linux",
         target_os = "fuchsia",
         target_os = "emscripten",
+        target_os = "wasi",
     )))]
     fn get_thread_time(vm: &VirtualMachine) -> PyResult<Duration> {
         Err(vm.new_not_implemented_error("thread time unsupported in this system"))
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn thread_time(vm: &VirtualMachine) -> PyResult<f64> {
         Ok(get_thread_time(vm)?.as_secs_f64())
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn thread_time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(get_thread_time(vm)?.as_nanos() as u64)
@@ -610,6 +762,15 @@ mod decl {
         Ok(Duration::from_secs_f64(times.user + times.system))
     }
 
+    #[cfg(target_os = "wasi")]
+    fn get_process_time(vm: &VirtualMachine) -> PyResult<Duration> {
+        host_time::process_clock().ok_or_else(|| {
+            vm.new_runtime_error(
+                "the processor time used is not available or its value cannot be represented",
+            )
+        })
+    }
+
     #[cfg(not(any(
         windows,
         target_os = "macos",
@@ -622,6 +783,7 @@ mod decl {
         target_os = "solaris",
         target_os = "openbsd",
         target_os = "redox",
+        target_os = "wasi",
         all(target_arch = "wasm32", target_os = "emscripten")
     )))]
     fn get_process_time(vm: &VirtualMachine) -> PyResult<Duration> {
@@ -672,7 +834,7 @@ mod decl {
                 tm_hour: vm.ctx.new_int(tm.hour()).into(),
                 tm_min: vm.ctx.new_int(tm.minute()).into(),
                 tm_sec: vm.ctx.new_int(tm.second()).into(),
-                tm_wday: vm.ctx.new_int(tm.weekday().to_sunday_zero_offset()).into(),
+                tm_wday: vm.ctx.new_int(tm.weekday().to_monday_zero_offset()).into(),
                 tm_yday: vm.ctx.new_int(tm.day_of_year()).into(),
                 tm_isdst: vm.ctx.new_int(isdst).into(),
                 tm_zone: vm.ctx.new_str(tm.strftime("%Z").to_string()).into(),
@@ -681,13 +843,13 @@ mod decl {
         }
 
         /// Create struct_time for UTC (gmtime)
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         fn new_utc(vm: &VirtualMachine, tm: ZonedDateTime) -> Self {
             Self::new_inner(vm, tm, 0)
         }
 
         /// Create struct_time for local timezone (localtime)
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         fn new_local(vm: &VirtualMachine, tm: DateTime, isdst: i32) -> PyResult<Self> {
             tm.to_zoned_datetime(TimeZone::system())
                 .map(|tm| Self::new_inner(vm, tm, isdst))
@@ -773,7 +935,7 @@ mod decl {
     // Match CPython: convert all nine fields in tuple order, then check the
     // adjusted year, then read the optional timezone fields. Do not replace
     // exceptions raised by user-defined __index__ implementations.
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     pub(super) fn tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
@@ -790,14 +952,14 @@ mod decl {
         if year < i32::MIN + 1900 {
             return Err(vm.new_overflow_error("year out of range"));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         let zone = if vm.is_none(&t.tm_zone) {
             None
         } else {
             let zone: crate::builtins::PyUtf8StrRef = t.tm_zone.clone().try_into_value(vm)?;
             Some(zone.as_str().to_owned())
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         #[allow(clippy::unnecessary_cast)] // c_long is 32-bit on some Unix targets.
         let gmtoff = if vm.is_none(&t.tm_gmtoff) {
             None
@@ -814,15 +976,15 @@ mod decl {
             tm_wday: tm_wday.wrapping_add(1) % 7,
             tm_yday: tm_yday.wrapping_sub(1),
             tm_isdst,
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             zone,
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             gmtoff,
         })
         .map_err(|err| err.to_pyexception(vm))
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     #[cfg_attr(target_env = "musl", allow(deprecated))]
     fn pyobj_to_time_t(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<host_time::TimeT> {
         super::pytime::object_to_time_t(&value, super::pytime::Round::Floor, vm)
@@ -866,7 +1028,7 @@ mod decl {
 #[pymodule(sub, name = "time")]
 mod platform {
     #[allow(unused_imports)]
-    use super::decl::{SEC_TO_NS, StructTimeData, US_TO_NS};
+    use super::decl::{SEC_TO_NS, StructTimeData, US_TO_NS, struct_time_from_native_tm};
     #[cfg_attr(target_os = "macos", allow(unused_imports))]
     use crate::{
         PyObject, PyRef, PyResult, TryFromBorrowedObject, VirtualMachine,
@@ -925,31 +1087,6 @@ mod platform {
         }
     }
 
-    fn struct_time_from_tm(vm: &VirtualMachine, tm: libc::tm) -> StructTimeData {
-        let zone = unsafe {
-            if tm.tm_zone.is_null() {
-                String::new()
-            } else {
-                core::ffi::CStr::from_ptr(tm.tm_zone)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        StructTimeData {
-            tm_year: vm.ctx.new_int(tm.tm_year + 1900).into(),
-            tm_mon: vm.ctx.new_int(tm.tm_mon + 1).into(),
-            tm_mday: vm.ctx.new_int(tm.tm_mday).into(),
-            tm_hour: vm.ctx.new_int(tm.tm_hour).into(),
-            tm_min: vm.ctx.new_int(tm.tm_min).into(),
-            tm_sec: vm.ctx.new_int(tm.tm_sec).into(),
-            tm_wday: vm.ctx.new_int((tm.tm_wday + 6) % 7).into(),
-            tm_yday: vm.ctx.new_int(tm.tm_yday + 1).into(),
-            tm_isdst: vm.ctx.new_int(tm.tm_isdst).into(),
-            tm_zone: vm.ctx.new_str(zone).into(),
-            tm_gmtoff: vm.ctx.new_int(tm.tm_gmtoff).into(),
-        }
-    }
-
     pub(super) fn current_time_t() -> host_time::TimeT {
         host_time::current_time_t()
     }
@@ -961,7 +1098,7 @@ mod platform {
         let Some(tm) = host_time::gmtime_from_timestamp(when) else {
             return Err(vm.new_overflow_error("timestamp out of range for platform time_t"));
         };
-        Ok(struct_time_from_tm(vm, tm))
+        Ok(struct_time_from_native_tm(vm, tm))
     }
 
     pub(super) fn localtime_from_timestamp(
@@ -971,18 +1108,7 @@ mod platform {
         let Some(tm) = host_time::localtime_from_timestamp(when) else {
             return Err(vm.new_overflow_error("timestamp out of range for platform time_t"));
         };
-        Ok(struct_time_from_tm(vm, tm))
-    }
-
-    pub(super) fn unix_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
-        let tm = &mut checked.tm;
-        tm.tm_wday = -1;
-        let timestamp = host_time::mktime(tm);
-        if timestamp == -1 && tm.tm_wday == -1 {
-            return Err(vm.new_overflow_error("mktime argument out of range"));
-        }
-        Ok(timestamp as f64)
+        Ok(struct_time_from_native_tm(vm, tm))
     }
 
     fn get_clock_time(clk_id: ClockId, vm: &VirtualMachine) -> PyResult<Duration> {
@@ -1237,17 +1363,6 @@ mod platform {
         };
 
         Ok(struct_time_from_tm(vm, tm, name, gmtoff))
-    }
-
-    pub(super) fn win_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
-        let tm = &mut checked.tm;
-        tm.tm_wday = -1;
-        let timestamp = host_time::mktime(tm);
-        if timestamp == -1 && tm.tm_wday == -1 {
-            return Err(vm.new_overflow_error("mktime argument out of range"));
-        }
-        Ok(timestamp as f64)
     }
 
     fn win_perf_counter_frequency(vm: &VirtualMachine) -> PyResult<i64> {

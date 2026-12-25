@@ -24,7 +24,7 @@ pub(crate) mod _interpreters {
         types::{AsBuffer, Constructor},
         vm::{
             InterpreterConfig, InterpreterGil, InterpreterWhence,
-            crossinterp::{self, ExcInfo, Fallback, SharedValue},
+            crossinterp::{self, ExcInfo, Fallback, SharedBuffer, SharedValue},
             runtime,
         },
     };
@@ -75,7 +75,7 @@ pub(crate) mod _interpreters {
     #[pyclass(name = "CrossInterpreterBufferView", module = "_interpreters")]
     #[derive(Debug, PyPayload)]
     pub(crate) struct XiBufferView {
-        view: PyBuffer,
+        view: SharedBuffer,
     }
 
     static XI_BUFFER_VIEW_METHODS: BufferMethods = BufferMethods {
@@ -102,7 +102,7 @@ pub(crate) mod _interpreters {
     }
 
     /// `xibufferview_from_buffer`.
-    pub(crate) fn xibufferview_from_buffer(view: PyBuffer, vm: &VirtualMachine) -> PyObjectRef {
+    pub(crate) fn xibufferview_from_buffer(view: SharedBuffer, vm: &VirtualMachine) -> PyObjectRef {
         XiBufferView { view }.into_pyobject(vm)
     }
 

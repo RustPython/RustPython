@@ -3771,6 +3771,23 @@ mod escape_warnings {
         use super::*;
         use crate::{Interpreter, builtins::PyTuple};
 
+        #[test]
+        fn compiler_allocation_failure_becomes_argumentless_memory_error() {
+            use compiler::codegen::error::{CodegenError, CodegenErrorType};
+
+            Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let error = compiler::CompileError::Codegen(CodegenError {
+                    location: None,
+                    end_location: None,
+                    error: CodegenErrorType::MemoryError,
+                    source_path: String::new(),
+                });
+                let exception = VmCompileError::Compile(error).into_pyexception(vm, Some("x = 1"));
+                assert!(exception.fast_isinstance(vm.ctx.exceptions.memory_error));
+                assert!(exception.args().as_slice().is_empty());
+            });
+        }
+
         fn install_syntax_warning_error_filter(vm: &VirtualMachine) {
             let error_filter = PyTuple::new_ref(
                 vec![
@@ -3783,11 +3800,11 @@ mod escape_warnings {
                 &vm.ctx,
             );
             vm.state
-                .warnings
+                .warnings()
                 .filters
                 .borrow_vec_mut()
                 .insert(0, error_filter.into());
-            vm.state.warnings.filters_mutated();
+            vm.state.warnings().filters_mutated();
         }
 
         fn first_compiler_warning(source: &str) -> String {

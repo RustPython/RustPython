@@ -187,7 +187,19 @@ impl CodecsRegistry {
         unsafe { crate::common::lock::reinit_rwlock_after_fork(&self.inner) };
     }
 
-    pub(crate) fn new(ctx: &Context) -> Self {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: PyRwLock::new(RegistryInner {
+                search_path: Vec::new(),
+                search_cache: HashMap::new(),
+                errors: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Register the builtin error handlers. Runs once the interpreter that owns
+    /// this registry is current, so that it owns the handlers too.
+    pub(crate) fn init(&self, ctx: &Context) {
         ::rustpython_vm::common::static_cell! {
             static METHODS: Box<[PyMethodDef]>;
         }
@@ -239,15 +251,22 @@ impl CodecsRegistry {
         .map(|(name, f)| (name.to_owned(), f.into()))
         .collect();
 
-        let inner = RegistryInner {
-            search_path: Vec::new(),
-            search_cache: HashMap::new(),
-            errors,
-        };
+        self.inner.write().errors = errors;
+    }
 
-        Self {
-            inner: PyRwLock::new(inner),
-        }
+    /// `_PyCodec_Fini`: drop every search function, codec and error handler.
+    /// Later lookups fail as they do for an unknown name.
+    pub(crate) fn clear(&self) {
+        let old = {
+            let mut inner = self.inner.write();
+            (
+                core::mem::take(&mut inner.search_path),
+                core::mem::take(&mut inner.search_cache),
+                core::mem::take(&mut inner.errors),
+            )
+        };
+        // Finalizers may use the registry, so its lock is released by now.
+        drop(old);
     }
 
     fn check_text_encoding_errors(

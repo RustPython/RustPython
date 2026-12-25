@@ -212,13 +212,11 @@ pub(super) unsafe fn default_dealloc<T: PyPayload>(obj: *mut PyObject) {
     if tracked {
         let ptr = unsafe { NonNull::new_unchecked(obj) };
         unsafe {
-            crate::gc_state::gc_state().untrack_object(ptr);
+            crate::gc_state::untrack_object(ptr);
         }
-        // Verify untrack cleared the tracked flag and generation
-        debug_assert!(
-            !obj_ref.is_gc_tracked(),
-            "object still tracked after untrack_object"
-        );
+        // The tracked flag can still be set, if the interpreter that tracked
+        // the object went away after its last reference did. The generation is
+        // what says whether it is on a list.
         debug_assert_eq!(
             obj_ref.gc_generation(),
             crate::object::GC_UNTRACKED,
@@ -364,17 +362,15 @@ bitflags::bitflags! {
 /// GC generation constants
 pub(crate) const GC_UNTRACKED: u8 = 0xFF;
 pub(crate) const GC_PERMANENT: u8 = 3;
-/// Width of an interpreter's `gc_owner` tag.
+/// Width of the `gc_owner` tag, which names the lists of one interpreter.
 ///
 /// Sized to the padding the header alignment already forces, so the tag costs
-/// no space on either pointer width. Running out of tags is not an error: an
-/// interpreter that gets none uses [`GC_NO_OWNER`] and its objects stay
-/// collectable by every interpreter, which is how they behaved before tagging.
+/// no space on either pointer width. A tag is reused once its interpreter is
+/// gone, so it only has to tell apart the interpreters alive at once.
 pub(crate) type GcOwner = u16;
 
-/// `gc_owner` of an object that belongs to no single interpreter: everything
-/// the shared context allocates, and anything allocated with no interpreter
-/// current. Every interpreter collects these.
+/// `gc_owner` of an object that was never tracked, and so is on no list. No
+/// interpreter has this tag.
 pub(crate) const GC_NO_OWNER: GcOwner = 0;
 
 /// `gc_refs` of an object a running collection has proved reachable. One past
@@ -500,8 +496,9 @@ pub struct Py<T> {
     /// GC generation index (0-2=gen, GC_PERMANENT=permanent, GC_UNTRACKED=not tracked).
     /// Uses PyAtomic for interior mutability (writes happen through &self under list locks).
     pub(super) gc_generation: PyAtomic<u8>,
-    /// Interpreter that tracked this object, or `GC_NO_OWNER`. Written by
-    /// `track_object`; read to scope a collection to one interpreter.
+    /// Whose lists this object is on, while `gc_generation` is not
+    /// `GC_UNTRACKED`. Written by `track_object`; read to find those lists when
+    /// untracking, where no interpreter is in scope.
     /// Sits in what would otherwise be padding, so it costs no space.
     pub(super) gc_owner: PyAtomic<GcOwner>,
     /// The count a running collection is working with: the strong count with
@@ -2159,15 +2156,29 @@ impl PyObject {
         self.0.gc_generation.store(generation, Ordering::Relaxed);
     }
 
-    /// The interpreter whose collections consider this object.
+    /// [`Self::gc_generation`], ordered after everything that preceded
+    /// [`Self::set_gc_untracked_release`].
+    #[inline]
+    pub(crate) fn gc_generation_acquire(&self) -> u8 {
+        self.0.gc_generation.load(Ordering::Acquire)
+    }
+
+    /// Mark an object as being on no list, as the last access to it by a thread
+    /// that holds no reference. Must be called under the list's write lock.
+    #[inline]
+    pub(crate) fn set_gc_untracked_release(&self) {
+        self.0.gc_generation.store(GC_UNTRACKED, Ordering::Release);
+    }
+
+    /// The tag of the interpreter that tracks this object. Stale once the object
+    /// is untracked.
     #[inline]
     pub(crate) fn gc_owner(&self) -> GcOwner {
         self.0.gc_owner.load(Ordering::Relaxed)
     }
 
     /// Set the owning interpreter. Written by `track_object` before the object
-    /// enters a generation list, and reset to `GC_NO_OWNER` when the owning
-    /// interpreter goes away.
+    /// enters a generation list.
     #[inline]
     pub(crate) fn set_gc_owner(&self, owner: GcOwner) {
         self.0.gc_owner.store(owner, Ordering::Relaxed);
@@ -2420,6 +2431,15 @@ impl PyObject {
         // SAFETY: `byte_offset` addresses an object-pointer cell. Nullable and
         // non-null cells share this layout; member loads go through the nullable view.
         unsafe { &*ptr }
+    }
+
+    /// `PyObject_GC_UnTrack`: take this object off the GC lists. No-op if it is
+    /// not tracked.
+    pub fn gc_untrack(&self) {
+        if self.is_gc_tracked() {
+            // SAFETY: `self` is alive, so its GC links are valid.
+            unsafe { crate::gc_state::untrack_object(NonNull::from(self)) };
+        }
     }
 
     /// _PyObject_GC_IS_TRACKED
@@ -3091,7 +3111,21 @@ impl<T: PyPayload> PyRef<T> {
 impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
     #[inline(always)]
     pub fn new_ref(payload: T, typ: crate::builtins::PyTypeRef, dict: Option<PyDictRef>) -> Self {
-        Self::new_ref_impl(payload, typ, dict, true)
+        Self::new_ref_impl(payload, typ, dict, true, true)
+    }
+
+    /// Allocate without putting the object on a GC list.
+    ///
+    /// For objects every interpreter shares, such as static types and the tuples
+    /// they own, and for objects allocated before the interpreter that will own
+    /// them is current.
+    #[inline(always)]
+    pub(crate) fn new_ref_untracked(
+        payload: T,
+        typ: crate::builtins::PyTypeRef,
+        dict: Option<PyDictRef>,
+    ) -> Self {
+        Self::new_ref_impl(payload, typ, dict, false, false)
     }
 
     /// Allocate and track internal storage without running collection during
@@ -3111,7 +3145,7 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
     ) -> Self {
-        Self::new_ref_impl(payload, typ, dict, false)
+        Self::new_ref_impl(payload, typ, dict, false, true)
     }
 
     #[inline(always)]
@@ -3120,10 +3154,12 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
         allow_collection: bool,
+        allow_tracking: bool,
     ) -> Self {
         let has_dict = dict.is_some();
         let is_heaptype = typ.heaptype_ext.is_some();
-        let track = !T::NEW_REF_UNTRACKED
+        let track = allow_tracking
+            && !T::NEW_REF_UNTRACKED
             && (has_dict || is_heaptype || (T::HAS_TRAVERSE && payload.needs_gc(&typ)));
 
         // Try to reuse from freelist (no dict, no heaptype)
@@ -3554,12 +3590,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
     register_static(&tuple_type);
 
     let weakref_bases =
-        PyTuple::new_ref_typed_with_type(vec![object_type.clone()], tuple_type.clone());
-    unsafe {
-        crate::gc_state::gc_state()
-            .untrack_object(NonNull::from(weakref_bases.as_untyped().as_object()));
-    }
-    weakref_bases.as_untyped().as_object().clear_gc_tracked();
+        PyTuple::new_ref_typed_untracked(vec![object_type.clone()], tuple_type.clone());
     let weakref_payload = PyType {
         base: Some(object_type.clone()).into(),
         bases: PyRwLock::new(weakref_bases),
@@ -3572,13 +3603,7 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
-    let weakref_type = PyRef::new_ref(weakref_payload, type_type.clone(), None);
-    // Static type: untrack from GC (was tracked by new_ref because PyType has HAS_TRAVERSE)
-    unsafe {
-        crate::gc_state::gc_state()
-            .untrack_object(core::ptr::NonNull::from(weakref_type.as_object()));
-    }
-    weakref_type.as_object().clear_gc_tracked();
+    let weakref_type = PyRef::new_ref_untracked(weakref_payload, type_type.clone(), None);
     // weakref's mro is [weakref, object]
     weakref_type.mro.write().insert(0, weakref_type.clone());
     register_static(&weakref_type);
@@ -3712,7 +3737,7 @@ mod tests {
             let mut elements = Vec::with_capacity(4);
             elements.push(item.clone());
             let tuple = if explicit_type {
-                PyTuple::new_ref_typed_with_type(elements, ctx.types.tuple_type.to_owned())
+                PyTuple::new_ref_typed_untracked(elements, ctx.types.tuple_type.to_owned())
             } else {
                 PyTuple::new_ref_typed(elements, ctx)
             };

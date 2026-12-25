@@ -498,10 +498,9 @@ pub mod module {
 
     #[cfg(not(target_os = "redox"))]
     #[pyfunction]
-    fn fchdir(fd: FchdirArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let fd = fd.fd;
-        warn_if_bool_fd(&fd, vm)?;
-        let fd = i32::try_from_object(vm, fd)?;
+    fn fchdir(args: FchdirArgs, vm: &VirtualMachine) -> PyResult<()> {
+        // `args` keeps an object that owns the descriptor open for the call.
+        let Fildes(fd) = (*args.fd).to_owned().try_into_value(vm)?;
         rustpython_host_env::posix::fchdir(fd).map_err(|err| err.into_pyexception(vm))
     }
 
@@ -706,9 +705,10 @@ pub mod module {
     #[cfg(feature = "threading")]
     use crate::vm::stop_the_world::ForkStopTheWorld;
     #[cfg(not(feature = "threading"))]
-    struct ForkStopTheWorld;
+    pub struct ForkStopTheWorld;
 
-    fn py_os_before_fork(vm: &VirtualMachine) -> ForkStopTheWorld {
+    /// `PyOS_BeforeFork`. Pass the result to the after-fork call of each process.
+    pub fn py_os_before_fork(vm: &VirtualMachine) -> ForkStopTheWorld {
         let before_forkers: Vec<PyObjectRef> = vm.state.before_forkers.lock().clone();
         // functions must be executed in reversed order as they are registered
         // only for before_forkers, refer: test_register_at_fork in test_posix
@@ -728,7 +728,12 @@ pub mod module {
         }
     }
 
-    fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
+    /// `PyOS_AfterFork_Child`.
+    ///
+    /// # Safety
+    /// Call only in the child, right after the `fork()` that `_stopped` was
+    /// made for, while the calling thread is the only one.
+    pub unsafe fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         unsafe {
             _stopped.begin_child_repair();
@@ -752,9 +757,9 @@ pub mod module {
         #[cfg(feature = "threading")]
         _stopped.retain_thread_slots(&vm.state);
 
-        // The collector stops every interpreter, so interpreters other than the
-        // forking one must be repaired too; otherwise the child's first
-        // collection waits for threads that did not survive the fork.
+        // Interpreters other than the forking one must be repaired too;
+        // otherwise the child waits for threads that did not survive the fork
+        // the first time it stops one of them.
         #[cfg(all(unix, feature = "threading"))]
         reinit_other_interpreters_after_fork(vm, _stopped);
 
@@ -811,8 +816,9 @@ pub mod module {
         // BufferedReader/Writer/TextIOWrapper use PyThreadMutex which can be
         // held by dead parent threads, causing deadlocks on any IO in the child.
         // Lookup can call Python (for example sys.__getattr__), so core repair
-        // and transaction release must precede it. Such hooks must still avoid
-        // using inherited IO locks before this existing repair completes.
+        // and releasing the stop-the-world permit must precede it. Such hooks
+        // must still avoid using inherited IO locks before this existing repair
+        // completes.
         #[cfg(feature = "threading")]
         unsafe {
             crate::stdlib::_io::reinit_std_streams_after_fork(vm)
@@ -855,9 +861,9 @@ pub mod module {
             // Codec registry RwLock
             vm.state.codec_registry.reinit_after_fork();
 
-            // GC state (multiple Mutex + RwLock), shared lists and this
-            // interpreter's own policy state.
-            crate::gc_state::gc_state().reinit_after_fork();
+            // GC state (multiple Mutex + RwLock): the lists no interpreter
+            // holds, and this interpreter's own.
+            crate::gc_state::reinit_lists_after_fork();
             vm.state.gc.reinit_after_fork();
 
             // Import lock (RawReentrantMutex<RawMutex, RawThreadId>)
@@ -870,8 +876,8 @@ pub mod module {
     /// Only the forking thread survives, so each other interpreter is left with
     /// slots for threads that no longer exist (still ATTACHED if they were
     /// running bytecode) and possibly locks or stop-the-world flags held by
-    /// them. Since a collection stops all interpreters, that state would hang
-    /// the child's first collection.
+    /// them. That state would hang the child's first collection in such an
+    /// interpreter, and its first fork.
     ///
     /// # Safety
     /// Must only be called after `fork()` in the child, when no other threads exist.
@@ -915,7 +921,8 @@ pub mod module {
         crate::vm::thread::purge_other_interpreter_slots_after_fork(vm.state.interpreter_id);
     }
 
-    fn py_os_after_fork_parent(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
+    /// `PyOS_AfterFork_Parent`. Call also when `fork()` failed.
+    pub fn py_os_after_fork_parent(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         _stopped.restart();
 
@@ -1007,7 +1014,8 @@ pub mod module {
 
         match pid {
             Ok(0) => {
-                py_os_after_fork_child(vm, &mut stopped);
+                // SAFETY: this is the child of the fork above.
+                unsafe { py_os_after_fork_child(vm, &mut stopped) };
                 Ok(0)
             }
             Ok(pid) => {
@@ -1052,7 +1060,8 @@ pub mod module {
 
         match result {
             Ok((0, master)) => {
-                py_os_after_fork_child(vm, &mut stopped);
+                // SAFETY: this is the child of the fork above.
+                unsafe { py_os_after_fork_child(vm, &mut stopped) };
                 Ok((0, master))
             }
             Ok((pid, master)) => {

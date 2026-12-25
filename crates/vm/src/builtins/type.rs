@@ -86,8 +86,8 @@ pub struct PyType {
     #[pymember(name = "__flags__", path = "flags")]
     pub slots: PyTypeSlots,
     pub heaptype_ext: Option<Pin<Box<HeapTypeExt>>>,
-    /// 0 = heap type. 1-based index into `StaticTypesState` / the process-wide
-    /// managed-static table. Analog of `_Py_TPFLAGS_STATIC_BUILTIN` plus the
+    /// 0 = heap type of one interpreter. 1-based index into `StaticTypesState` /
+    /// the process-wide managed-static table. Analog of `_Py_TPFLAGS_STATIC_BUILTIN` plus the
     /// index stored in `tp_subclasses`.
     pub static_type_index: AtomicU32,
     /// Type version tag for inline caching. 0 means unassigned/invalidated.
@@ -113,6 +113,14 @@ pub(crate) struct ManagedStaticTypeState {
     attributes: OnceCell<TypeNamespace>,
     /// Per-interpreter list of weakrefs to this static type (`tp_weaklist`).
     pub(crate) weaklist: crate::object::WeakRefList,
+}
+
+impl ManagedStaticTypeState {
+    fn namespace_dict(&self) -> Option<&Py<PyDict>> {
+        self.ready
+            .load(Ordering::Acquire)
+            .then(|| self.attributes.get()?.as_dict())?
+    }
 }
 
 impl Default for ManagedStaticTypeState {
@@ -243,12 +251,35 @@ impl StaticTypesState {
 
     pub(crate) fn clear_attributes(&self) {
         self.for_each_slot_rev(|slot| {
-            if slot.ready.load(Ordering::Acquire)
-                && let Some(ns) = slot.attributes.get()
-                && let Some(dict) = ns.as_dict()
-            {
+            if let Some(dict) = slot.namespace_dict() {
                 dict.clear();
             }
+        });
+    }
+
+    /// Clear the attributes of the static types whose attributes Python code
+    /// can set. The other static types stay usable, and Python code can run
+    /// afterwards.
+    pub(crate) fn clear_mutable_attributes(&self, vm: &VirtualMachine) {
+        self.for_each_slot(|index, slot| {
+            let Some(dict) = slot.namespace_dict() else {
+                return;
+            };
+            let typ = managed_static_runtime().types.lock()[index].typ;
+            let Some(typ) =
+                typ.filter(|typ| !typ.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE))
+            else {
+                return;
+            };
+            // As when setting one attribute: invalidate cached lookups before
+            // the change, and drop the old values outside the type lock.
+            let old: Vec<_> = PyType::with_type_lock(vm, || {
+                typ.modified_inner();
+                let old = dict.into_iter().collect();
+                dict.clear();
+                old
+            });
+            drop(old);
         });
     }
 
@@ -966,6 +997,12 @@ impl PyType {
         table[i].typ = Some(typ);
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_each_managed_static(f: impl FnMut(&'static Py<Self>)) {
+        let table = managed_static_runtime().types.lock();
+        table.iter().filter_map(|record| record.typ).for_each(f);
+    }
+
     // Entries are exact, callback-free weakrefs; checking death must not
     // upgrade a referent and release its last strong reference under the lock.
     fn push_subclass(subclasses: &mut Vec<PyRef<PyWeak>>, weak: PyRef<PyWeak>) {
@@ -1193,7 +1230,12 @@ impl PyType {
 
     /// Invalidate this type's version tag and cascade to all subclasses.
     fn modified_inner(&self) {
-        if self.tp_version_tag.load(Ordering::Acquire) == 0 {
+        // A heap type without a version has no subclass with one. A type that
+        // interpreters share can have lost its version to another interpreter,
+        // which only reached its own subclasses.
+        if self.tp_version_tag.load(Ordering::Acquire) == 0
+            && self.static_type_index.load(Ordering::Relaxed) == 0
+        {
             return;
         }
         let subclasses = self.with_subclass_list(Self::collect_subclass_types);
@@ -1259,6 +1301,77 @@ impl PyType {
         metaclass: PyRef<Self>,
         ctx: &Context,
     ) -> Result<PyRef<Self>, String> {
+        let interpreter_id = HeapTypeExt::creating_interpreter_id();
+        Self::new_named_heap(
+            name,
+            bases,
+            attrs,
+            slots,
+            metaclass,
+            ctx,
+            interpreter_id,
+            false,
+        )
+    }
+
+    /// Create a heap type that every interpreter shares, for a process-wide
+    /// cell. It is never freed.
+    ///
+    /// Like a static type it is on no GC list, and each interpreter has its own
+    /// `tp_dict`, `tp_subclasses` and `tp_weaklist` for it: what one interpreter
+    /// stores on the type must not be reachable from another. `attrs` is what
+    /// every namespace starts with, so its values must be immutable.
+    pub fn new_shared_heap(
+        name: &str,
+        bases: Vec<PyRef<Self>>,
+        attrs: PyAttributes,
+        slots: PyTypeSlots,
+        metaclass: PyRef<Self>,
+        ctx: &Context,
+    ) -> Result<PyRef<Self>, String> {
+        let mro = Self::resolve_mro(&bases)?;
+        // Deferring the MRO also leaves the type out of the subclass lists of
+        // its bases; `ensure_static_type_state` adds it to each interpreter's.
+        let typ = Self::new_named_heap(name, bases, attrs, slots, metaclass, ctx, None, true)?;
+        *typ.mro.write() = core::iter::once(typ.clone()).chain(mro).collect();
+        typ.init_slots(ctx);
+
+        typ.as_object().gc_untrack();
+        typ.bases.read().as_untyped().as_object().gc_untrack();
+        if let Some(dict) = typ.attributes.as_dict() {
+            dict.as_object().gc_untrack();
+        }
+        typ.as_object().make_immortal();
+
+        typ.static_type_index
+            .store(Self::alloc_static_type_index(), Ordering::Relaxed);
+        Self::register_as_managed_static(&typ);
+        Self::store_static_dict_fill(
+            &typ,
+            |ctx, typ, _| {
+                for (name, value) in typ.attributes.attributes(ctx) {
+                    typ.set_attr(name, value);
+                }
+            },
+            Default::default(),
+        );
+        crate::vm::thread::try_with_current_vm(|vm| {
+            Self::ensure_static_type_state(&typ, vm);
+        });
+        Ok(typ)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_named_heap(
+        name: &str,
+        bases: Vec<PyRef<Self>>,
+        attrs: PyAttributes,
+        slots: PyTypeSlots,
+        metaclass: PyRef<Self>,
+        ctx: &Context,
+        interpreter_id: Option<i64>,
+        defer_mro: bool,
+    ) -> Result<PyRef<Self>, String> {
         // TODO: ensure clean slot name
         // assert_eq!(slots.name.borrow(), "");
 
@@ -1274,7 +1387,7 @@ impl PyType {
             type_data: PyRwLock::new(None),
             c_slots: PyRwLock::new(None),
             specialization_cache: TypeSpecializationCache::new(),
-            interpreter_id: HeapTypeExt::creating_interpreter_id(),
+            interpreter_id,
         };
         let bases = PyTuple::new_ref_typed(bases, ctx);
         let base = bases.as_slice()[0].clone();
@@ -1287,7 +1400,7 @@ impl PyType {
             heaptype_ext,
             metaclass,
             ctx,
-            false,
+            defer_mro,
         )
     }
 
@@ -1614,36 +1727,25 @@ impl PyType {
         }
 
         let bases =
-            PyTuple::new_ref_typed_with_type(vec![base.clone()], PyTuple::static_type().to_owned());
+            PyTuple::new_ref_typed_untracked(vec![base.clone()], PyTuple::static_type().to_owned());
         let mro = base.mro_map_collect(|x| x.to_owned());
 
-        let new_type = PyRef::new_ref(
-            Self {
-                base: Some(base).into(),
-                bases: PyRwLock::new(bases),
-                mro: PyRwLock::new(mro),
-                subclasses: PyRwLock::default(),
-                attributes: attrs.into(),
-                slots,
-                heaptype_ext: None,
-                static_type_index: AtomicU32::new(Self::alloc_static_type_index()),
-                tp_version_tag: AtomicU32::new(0),
-                tp_versions_used: AtomicU16::new(0),
-            },
-            metaclass,
-            None,
-        );
-
-        // Static types are not tracked by GC.
-        // They are immortal and never participate in collectable cycles.
-        // Heap types from PyType_FromSpec stay tracked.
-        if !new_type.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
-            unsafe {
-                crate::gc_state::gc_state()
-                    .untrack_object(core::ptr::NonNull::from(new_type.as_object()));
-            }
-            new_type.as_object().clear_gc_tracked();
-        }
+        let payload = Self {
+            base: Some(base).into(),
+            bases: PyRwLock::new(bases),
+            mro: PyRwLock::new(mro),
+            subclasses: PyRwLock::default(),
+            attributes: attrs.into(),
+            slots,
+            heaptype_ext: None,
+            static_type_index: AtomicU32::new(Self::alloc_static_type_index()),
+            tp_version_tag: AtomicU32::new(0),
+            tp_versions_used: AtomicU16::new(0),
+        };
+        // Static types, those that stand for a type from PyType_FromSpec too,
+        // and every `bases` tuple built here are shared by all interpreters, so
+        // they are not collection candidates for any of them.
+        let new_type = PyRef::new_ref_untracked(payload, metaclass, None);
 
         new_type.mro.write().insert(0, new_type.clone());
 
@@ -1728,9 +1830,10 @@ impl PyType {
 
     /// type_ready_set_new: a static type with no tp_new whose base is object
     /// gets DISALLOW_INSTANTIATION and keeps tp_new unset. Heap types inherit
-    /// the base's tp_new. A static type that inherits a non-NULL tp_new must
-    /// have the same basicsize as that base, because the inherited function
-    /// allocates the base payload. Heap types, including native types flagged
+    /// the base's tp_new. The inherited function allocates through tp_alloc if
+    /// it follows CPython, and the base payload otherwise, so a static type that
+    /// inherits a non-NULL tp_new must set its own tp_alloc or have the same
+    /// basicsize as that base. Heap types, including native types flagged
     /// HEAPTYPE, reuse the base payload like classes created at runtime.
     fn set_new(slots: &PyTypeSlots, base: Option<&Py<Self>>, heap: bool) {
         let is_heap = heap || slots.flags.has_feature(PyTypeFlags::HEAPTYPE);
@@ -1748,6 +1851,7 @@ impl PyType {
         } else if slots.new.load().is_none() {
             let inherited = base.and_then(|base| base.slots.new.load());
             if !is_heap
+                && slots.alloc.load().is_none()
                 && inherited.is_some()
                 && let Some(base) = base
                 && slots.basicsize != base.slots.basicsize
@@ -1899,6 +2003,25 @@ impl PyType {
         })
     }
 
+    /// Interpreters that share a type also share its `__name__` and
+    /// `__qualname__`, which then cannot be instances of a class of one of them.
+    fn name_to_store(&self, name: PyStrRef, vm: &VirtualMachine) -> PyStrRef {
+        if self.static_type_index.load(Ordering::Relaxed) == 0
+            || name.class().is(vm.ctx.types.str_type)
+        {
+            name
+        } else {
+            vm.ctx.new_str(name.as_wtf8())
+        }
+    }
+
+    /// Where to cache functions for specialization. A type that interpreters
+    /// share has no such place: the functions belong to one of them.
+    fn specialization_ext(&self) -> Option<&HeapTypeExt> {
+        (self.static_type_index.load(Ordering::Relaxed) == 0)
+            .then_some(self.heaptype_ext.as_deref())?
+    }
+
     /// Cache __init__ for CALL_ALLOC_AND_ENTER_INIT specialization.
     /// The cache is valid only when guarded by the type version check.
     pub(crate) fn cache_init_for_specialization(
@@ -1907,7 +2030,7 @@ impl PyType {
         tp_version: u32,
         vm: &VirtualMachine,
     ) -> bool {
-        let Some(ext) = self.heaptype_ext.as_ref() else {
+        let Some(ext) = self.specialization_ext() else {
             return false;
         };
         if tp_version == 0 {
@@ -1961,7 +2084,7 @@ impl PyType {
         tp_version: u32,
         vm: &VirtualMachine,
     ) -> bool {
-        let Some(ext) = self.heaptype_ext.as_ref() else {
+        let Some(ext) = self.specialization_ext() else {
             return false;
         };
         if tp_version == 0 {
@@ -2915,7 +3038,7 @@ impl Constructor for PyType {
             if !typ.attributes.contains(__dict__) && !has_inherited_dict {
                 typ.attributes.set(
                     __dict__,
-                    vm.state.common_type_descriptors.dict.clone().into(),
+                    vm.state.common_type_descriptors().dict.clone().into(),
                 );
             }
         }
@@ -2932,7 +3055,7 @@ impl Constructor for PyType {
             if !typ.attributes.contains(__weakref__) && !has_inherited_weakref {
                 typ.attributes.set(
                     __weakref__,
-                    vm.state.common_type_descriptors.weakref.clone().into(),
+                    vm.state.common_type_descriptors().weakref.clone().into(),
                 );
             }
         }
@@ -3293,6 +3416,14 @@ impl Py<PyType> {
         }
         let bases = bases_tuple.try_into_typed::<PyType>(vm)?;
 
+        // Interpreters share the bases and the MRO of a static type.
+        if zelf.static_type_index.load(Ordering::Relaxed) != 0 {
+            return Err(vm.new_type_error(format!(
+                "cannot assign to __bases__ of static type '{}'",
+                zelf.name()
+            )));
+        }
+
         // Compute the new solid base before committing anything. This also
         // validates the new bases (BASETYPE flag, no instance layout
         // conflict), the same checks type creation performs.
@@ -3516,6 +3647,7 @@ impl Py<PyType> {
                 value.class().slot_name(),
             ))
         })?;
+        let str_value = self.name_to_store(str_value, vm);
 
         let heap_type = self.heaptype_ext.as_ref().ok_or_else(|| {
             vm.new_type_error(format!(
@@ -3789,7 +3921,7 @@ impl Py<PyType> {
         if name.as_bytes().contains(&0) {
             return Err(vm.new_value_error("type name must not contain null characters"));
         }
-        let name = name.try_into_utf8(vm)?;
+        let name = self.name_to_store(name, vm).try_into_utf8(vm)?;
 
         let heap_type = self.heaptype_ext.as_ref().ok_or_else(|| {
             vm.new_type_error(format!(
@@ -4135,7 +4267,7 @@ fn vectorcall_type(
     }
 
     // Fallback: construct FuncArgs and use standard call
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     PyType::call(zelf, func_args, vm)
 }
 
@@ -4508,9 +4640,18 @@ fn layout_solid_base(mut typ: &Py<PyType>, set_class: bool) -> &Py<PyType> {
 
 /// Returns true if `a` and `b`, which share the same base, added the same
 /// instance layout (`__dict__`, `__weakref__`, and `__slots__`).
+///
+/// Those additions live outside `basicsize`, so a type that is larger than its
+/// base has a native payload of its own. Such payloads are never
+/// interchangeable, even when their sizes happen to be equal.
 fn same_slots_added(a: &Py<PyType>, b: &Py<PyType>, set_class: bool) -> bool {
-    if a.slots.basicsize != b.slots.basicsize
-        || a.slots.itemsize != b.slots.itemsize
+    let adds_payload = |typ: &Py<PyType>| {
+        typ.base.deref().is_none_or(|base| {
+            typ.slots.basicsize != base.slots.basicsize || typ.slots.itemsize != base.slots.itemsize
+        })
+    };
+    if adds_payload(a)
+        || adds_payload(b)
         || a.slots.member_count != b.slots.member_count
         || (set_class
             && (type_has_dict(a) != type_has_dict(b) || type_has_weakref(a) != type_has_weakref(b)))

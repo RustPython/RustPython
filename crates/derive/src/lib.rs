@@ -309,6 +309,8 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 /// - `audit_read`: audit `object.__getattr__` before the load.
 /// - `name`: Python attribute name. Defaults to the field name.
 /// - `path`: subfield of the annotated field (`value` with `path = "re"`).
+/// - `transparent`: `path` names a subfield of the type that the annotated field
+///   wraps, for a wrapper that implements `MemberWrapper`.
 /// - `doc`: only `doc = false`, which stores no docstring. Otherwise the
 ///   docstring is the field's `///` comment when present, and the stored
 ///   attribute documentation when the field has no `///` comment. Every

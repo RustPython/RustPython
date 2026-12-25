@@ -140,9 +140,6 @@ pub struct OwnedParam<T>(PhantomData<T>);
 pub struct BorrowedParam<T>(PhantomData<T>);
 
 #[doc(hidden)]
-pub struct RefParam<T>(PhantomData<T>);
-
-#[doc(hidden)]
 pub struct BorrowedArgsParam<T>(PhantomData<T>);
 
 impl<F, T, R> PyNativeFnInternal<BorrowedArgsParam<T>, R, VirtualMachine> for F
@@ -174,6 +171,10 @@ where
 /// Common typed adapter for an out-of-band native receiver.
 /// The receiver is supplied by the native call ABI and is never a Python
 /// argument. Argument metadata and validation describe only those arguments.
+///
+/// Use `&Py<T>` for a borrowed receiver. It dereferences to `T` without
+/// cloning or retaining the receiver. A payload-only `&T` callback can be
+/// wrapped in a typed closure that borrows the payload from `&Py<T>`.
 #[doc(hidden)]
 pub struct ReceiverFunction<F>(pub F);
 
@@ -287,31 +288,6 @@ macro_rules! into_py_native_fn_tuple {
             }
         }
 
-        impl<F, S, $($T,)* R> IntoPyNativeFn<ReceiverFunctionKind<(RefParam<S>, $(OwnedParam<$T>,)*), R, VirtualMachine>> for ReceiverFunction<F>
-        where
-            F: Fn(&S, $($T,)* &VirtualMachine) -> R + PyThreadingConstraint + 'static,
-            S: PyPayload,
-            $($T: FromArgs,)*
-            R: ToPyResult,
-        {
-            const ARGS: &'static [SigArg] = &[$(SigArg::from_arg::<$T>("")),*];
-
-            fn call(
-                &self,
-                vm: &VirtualMachine,
-                receiver: Option<&PyObject>,
-                args: FuncArgs,
-                callee: Callee,
-            ) -> PyResult {
-                let receiver = native_receiver(receiver, callee, vm)?;
-                // Even when binding checked the Python class, the Rust payload
-                // still needs validation for safe manual registrations.
-                let zelf = receiver.try_downcast_ref::<S>(vm)?;
-                let ($($n,)*) = args.bind_for::<($($T,)*)>(vm, callee)?;
-                (self.0)(zelf, $($n,)* vm).to_pyresult(vm)
-            }
-        }
-
         impl<F, S, $($T,)* R> IntoPyNativeFn<ReceiverFunctionKind<(OwnedParam<S>, $(OwnedParam<$T>,)*), R, ()>> for ReceiverFunction<F>
         where
             F: Fn(S, $($T,)* ) -> R + PyThreadingConstraint + 'static,
@@ -340,31 +316,6 @@ macro_rules! into_py_native_fn_tuple {
         impl<F, S, $($T,)* R> IntoPyNativeFn<ReceiverFunctionKind<(BorrowedParam<S>, $(OwnedParam<$T>,)*), R, ()>> for ReceiverFunction<F>
         where
             F: Fn(&Py<S>, $($T,)* ) -> R + PyThreadingConstraint + 'static,
-            S: PyPayload,
-            $($T: FromArgs,)*
-            R: ToPyResult,
-        {
-            const ARGS: &'static [SigArg] = &[$(SigArg::from_arg::<$T>("")),*];
-
-            fn call(
-                &self,
-                vm: &VirtualMachine,
-                receiver: Option<&PyObject>,
-                args: FuncArgs,
-                callee: Callee,
-            ) -> PyResult {
-                let receiver = native_receiver(receiver, callee, vm)?;
-                // Even when binding checked the Python class, the Rust payload
-                // still needs validation for safe manual registrations.
-                let zelf = receiver.try_downcast_ref::<S>(vm)?;
-                let ($($n,)*) = args.bind_for::<($($T,)*)>(vm, callee)?;
-                (self.0)(zelf, $($n,)* ).to_pyresult(vm)
-            }
-        }
-
-        impl<F, S, $($T,)* R> IntoPyNativeFn<ReceiverFunctionKind<(RefParam<S>, $(OwnedParam<$T>,)*), R, ()>> for ReceiverFunction<F>
-        where
-            F: Fn(&S, $($T,)* ) -> R + PyThreadingConstraint + 'static,
             S: PyPayload,
             $($T: FromArgs,)*
             R: ToPyResult,
@@ -485,14 +436,15 @@ mod tests {
             )
             .unwrap();
             let payload = core::ptr::from_ref(&**receiver) as usize;
-            ReceiverFunction(move |zelf: &PyList, _vm: &VirtualMachine| {
-                assert_eq!(core::ptr::from_ref(zelf) as usize, payload);
+            ReceiverFunction(move |zelf: &Py<PyList>, _vm: &VirtualMachine| {
+                assert_eq!(zelf.as_object().strong_count(), count);
+                assert_eq!(core::ptr::from_ref(&**zelf) as usize, payload);
             })
             .call(
                 vm,
                 Some(receiver.as_object()),
                 FuncArgs::default(),
-                Callee::named("payload"),
+                Callee::named("borrowed_with_vm"),
             )
             .unwrap();
             ReceiverFunction(move |zelf: PyRef<PyList>| {
@@ -544,7 +496,7 @@ mod tests {
             function::{ItemDoc, PyMethodFlags},
         };
         crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
-            let method = ReceiverFunction(|_zelf: &PyList| ());
+            let method = ReceiverFunction(|_zelf: &Py<PyList>| ());
             let error = method
                 .call(vm, None, FuncArgs::default(), Callee::named("example"))
                 .unwrap_err();

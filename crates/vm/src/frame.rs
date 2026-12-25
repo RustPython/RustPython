@@ -9,7 +9,7 @@ use crate::{
         PyAnyDict, PyBaseException, PyBaseExceptionRef, PyBaseObject, PyBytes, PyCode, PyCoroutine,
         PyDict, PyDictRef, PyFloat, PyFrozenSet, PyGenerator, PyInt, PyInterpolation, PyList,
         PyModule, PyProperty, PySet, PySlice, PyStr, PyStrInterned, PyTemplate, PyTraceback,
-        PyType, PyUtf8Str,
+        PyType,
         builtin_func::PyNativeFunction,
         descriptor::{PyMemberDescriptor, PyMethodDescriptor},
         frame::stack_analysis,
@@ -1033,6 +1033,45 @@ unsafe impl Send for InterpreterFrame {}
 unsafe impl Sync for InterpreterFrame {}
 
 impl InterpreterFrame {
+    /// Whether the code at `target` can run with the current stack after `pops`
+    /// entries are popped.
+    pub(crate) fn stack_allows_jump(
+        &self,
+        target: usize,
+        pops: usize,
+        vm: &VirtualMachine,
+    ) -> bool {
+        let code = self.code();
+        let Ok(instructions) = bytecode::CodeUnits::try_from(code.get_code(vm).as_bytes()) else {
+            return false;
+        };
+        let Some(expected) = code.code.expected_stack(&instructions, target) else {
+            return false;
+        };
+        let stack = self.localsplus.stack_as_slice();
+        let Some(depth) = stack.len().checked_sub(pops) else {
+            return false;
+        };
+        if !(expected.min_depth..=expected.slots.len()).contains(&depth) {
+            return false;
+        }
+        // Entries are matched from the top.
+        expected
+            .slots
+            .iter()
+            .rev()
+            .zip(stack[..depth].iter().rev())
+            .all(|(expected, entry)| {
+                let Some(obj) = entry.as_ref().map(PyStackRef::as_object) else {
+                    return !expected.non_null;
+                };
+                !(expected.list && !obj.downcastable::<PyList>()
+                    || expected.set && !obj.downcastable::<PySet>()
+                    || expected.dict && !obj.downcastable::<PyDict>()
+                    || expected.unshared_function)
+            })
+    }
+
     /// Construct a new InterpreterFrame with raw pointers set from the given references.
     ///
     /// For FrameObject-owned frames, `init_iframe_ptrs` patches the pointers
@@ -1065,8 +1104,8 @@ impl InterpreterFrame {
             if nfrees > 0 {
                 let freevar_start = nlocalsplus - nfrees;
                 let fastlocals = localsplus.fastlocals_mut();
-                for (i, cell) in closure.iter().enumerate() {
-                    fastlocals[freevar_start + i] = Some(cell.clone().into());
+                for (slot, cell) in fastlocals[freevar_start..].iter_mut().zip(closure) {
+                    *slot = Some(cell.clone().into());
                 }
             }
         }
@@ -2087,27 +2126,10 @@ impl FrameObject {
     /// True when this frame currently has bound PEP 709 hidden comprehension
     /// locals. Matches CPython `_PyFrame_HasHiddenLocals`.
     pub(crate) fn has_active_hidden_locals(&self) -> bool {
-        use rustpython_compiler_core::bytecode::{CO_FAST_CELL, CO_FAST_FREE, CO_FAST_HIDDEN};
-        let code = self.iframe().code();
         // SAFETY: callers first pass through `check_locals_access`, or this is
         // `locals()` on the thread running this frame.
         let fastlocals = unsafe { self.live_fastlocals() };
-        code.localspluskinds.iter().enumerate().any(|(i, &kind)| {
-            if kind & CO_FAST_HIDDEN == 0 {
-                return false;
-            }
-            match fastlocals[i].as_ref() {
-                None => false,
-                Some(obj) => {
-                    if kind & (CO_FAST_CELL | CO_FAST_FREE) != 0 {
-                        obj.downcast_ref::<PyCell>()
-                            .is_none_or(|cell| cell.get().is_some())
-                    } else {
-                        true
-                    }
-                }
-            }
-        })
+        has_bound_hidden_local(self.iframe().code(), fastlocals)
     }
 
     #[inline]
@@ -2193,15 +2215,28 @@ impl FrameObject {
 
     /// Copy Python-visible fast locals (and extra locals) from the live
     /// source iframe. The world must be stopped so the owner is parked.
+    /// `None` when the frame's locals are its namespace mapping: code that is
+    /// not optimized, outside of an inlined comprehension.
     #[cfg(feature = "threading")]
-    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<PyDictRef> {
-        let (items, extra) = with_stopped_world(vm, || {
+    fn snapshot_fastlocals_dict(&self, vm: &VirtualMachine) -> PyResult<Option<PyDictRef>> {
+        let is_optimized = self
+            .iframe()
+            .code()
+            .flags
+            .contains(bytecode::CodeFlags::OPTIMIZED);
+        if !is_optimized && !self.has_hidden_local_slots() {
+            return Ok(None);
+        }
+        let Some((items, extra)) = with_stopped_world(vm, || {
             let iframe = self.source_iframe_for_locals_snapshot();
             // SAFETY: the world is stopped, so the owner is parked. A
             // non-zero `source_iframe` is valid until `detach()`; otherwise
             // this object's own iframe holds the slots.
             let fastlocals = unsafe { (*iframe).localsplus.fastlocals() };
             let code = self.iframe().code();
+            if !is_optimized && !has_bound_hidden_local(code, fastlocals) {
+                return None;
+            }
             let mut items = Vec::new();
             for i in 0..code.localspluskinds.len() {
                 if let Some(value) = visible_fastlocal(code, fastlocals, i) {
@@ -2212,8 +2247,10 @@ impl FrameObject {
                 .iframe()
                 .cold_opt()
                 .and_then(|c| c.f_extra_locals.lock().clone());
-            (items, extra)
-        });
+            Some((items, extra))
+        }) else {
+            return Ok(None);
+        };
         let dict = vm.ctx.new_dict();
         let code = self.iframe().code();
         for (i, value) in items {
@@ -2223,24 +2260,16 @@ impl FrameObject {
         if let Some(extra) = extra {
             dict.merge_object_if_missing(extra.into(), vm)?;
         }
-        Ok(dict)
+        Ok(Some(dict))
     }
 
     /// Locals of a frame still running on another thread: a dict of fast
     /// locals copied with the world stopped, or the frame's namespace mapping.
     #[cfg(feature = "threading")]
     pub(crate) fn snapshot_other_thread_locals(&self, vm: &VirtualMachine) -> PyResult<ArgMapping> {
-        if self
-            .iframe()
-            .code()
-            .flags
-            .contains(bytecode::CodeFlags::OPTIMIZED)
-            || self.has_hidden_local_slots()
-        {
-            self.snapshot_fastlocals_dict(vm)
-                .map(ArgMapping::from_dict_exact)
-        } else {
-            Ok(self.iframe().locals.clone_mapping(vm))
+        match self.snapshot_fastlocals_dict(vm)? {
+            Some(dict) => Ok(ArgMapping::from_dict_exact(dict)),
+            None => Ok(self.iframe().locals.clone_mapping(vm)),
         }
     }
 
@@ -3118,9 +3147,43 @@ fn specialization_nonnegative_compact_index(i: &Py<PyInt>, vm: &VirtualMachine) 
     }
 }
 
+/// Exception for an operand of a type that the instruction cannot handle.
+/// Compiled code never has such an operand, but verified code may.
+#[cold]
+#[inline(never)]
+fn bad_operand(what: &'static str, vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_system_error(format!("invalid bytecode: {what}"))
+}
+
+/// Split the `nargs` arguments of a `CALL_KW` into positional and keyword ones.
+/// Returns the keyword names and the number of positional arguments.
+#[inline(always)]
+fn split_keyword_args<'a>(
+    names: &'a PyObject,
+    nargs: usize,
+    vm: &VirtualMachine,
+) -> PyResult<(&'a [PyObjectRef], usize)> {
+    let Some(names) = names.downcast_ref::<PyTuple>() else {
+        return Err(bad_operand("keyword names are not a tuple", vm));
+    };
+    let names = names.as_slice();
+    let Some(positional) = nargs.checked_sub(names.len()) else {
+        return Err(bad_operand("more keyword names than arguments", vm));
+    };
+    Ok((names, positional))
+}
+
 /// Get the variable name for a localsplus index of `code`.
 fn localsplus_name(code: &Py<PyCode>, idx: usize) -> &'static PyStrInterned {
     code.localsplus_name(idx)
+}
+
+/// Whether a PEP 709 hidden comprehension local is bound in `fastlocals`.
+fn has_bound_hidden_local(code: &Py<PyCode>, fastlocals: &[Option<PyObjectRef>]) -> bool {
+    use rustpython_compiler_core::bytecode::CO_FAST_HIDDEN;
+    code.localspluskinds.iter().enumerate().any(|(i, &kind)| {
+        kind & CO_FAST_HIDDEN != 0 && visible_fastlocal(code, fastlocals, i).is_some()
+    })
 }
 
 /// Visible value of fast-local slot `i`. `None` if the slot is empty or its
@@ -3223,10 +3286,7 @@ pub(crate) fn release_datastack_frame(frame: &Py<FrameObject>, vm: &VirtualMachi
     );
     // SAFETY: the frame is alive (held by `frame` and the escaped reference)
     // and untracked.
-    unsafe {
-        crate::gc_state::gc_state()
-            .track_object(NonNull::from(frame_obj), crate::gc_state::current_owner())
-    };
+    unsafe { crate::gc_state::track_object(NonNull::from(frame_obj)) };
 }
 
 type BinaryOpExtendGuard = fn(&PyObject, &PyObject, &VirtualMachine) -> bool;
@@ -3588,7 +3648,9 @@ impl ExecutingFrame<'_> {
         } else {
             monitoring::MonitoringEvent::PyResume
         };
+        let source = self.lasti();
         let trace_result = vm.trace_event_what(crate::protocol::TraceEvent::Call, what, None)?;
+        self.finish_event_jump(source, vm);
         if let Some(local_trace) = trace_result {
             let was_unset = self.iframe().cold().trace.lock().is_none();
             *self.iframe().cold().trace.lock() = Some(local_trace);
@@ -3676,23 +3738,38 @@ impl ExecutingFrame<'_> {
 
     /// Access the PyCellRef at the given localsplus index.
     #[inline(always)]
-    fn cell_ref(&self, localsplus_idx: usize) -> &PyCell {
+    fn cell_ref(&self, localsplus_idx: usize, vm: &VirtualMachine) -> PyResult<&Py<PyCell>> {
         let fastlocals = self.localsplus.fastlocals();
         let slot = &fastlocals[localsplus_idx];
         slot.as_ref()
-            .expect("cell slot empty")
-            .downcast_ref::<PyCell>()
-            .expect("cell slot is not a PyCell")
+            .and_then(|obj| obj.downcast_ref::<PyCell>())
+            .ok_or_else(|| bad_operand("local variable does not hold a cell", vm))
     }
 
-    /// Apply a pending `f_lineno` jump's stack pops, if any.
+    /// Finish a jump that assigning `f_lineno` requested, which checked that
+    /// the stack fits the target after the pending pops.
+    #[cold]
+    #[inline(never)]
     fn apply_pending_lineno_jump(&mut self, vm: &VirtualMachine) {
+        // The target may release the locals that entries borrow from.
+        self.localsplus.promote_stack();
         let pops = self.pending_stack_pops();
         if pops > 0 {
             let from_stack = self.pending_unwind_from_stack();
             self.unwind_stack_for_lineno(pops as usize, from_stack, vm);
             self.set_pending_stack_pops(0);
         }
+    }
+
+    /// Finish the jump if a callback assigned `f_lineno`, which moved `lasti`
+    /// away from `source`. Returns whether it did.
+    #[inline]
+    fn finish_event_jump(&mut self, source: u32, vm: &VirtualMachine) -> bool {
+        let jumped = self.lasti() != source;
+        if jumped {
+            self.apply_pending_lineno_jump(vm);
+        }
+        jumped
     }
 
     /// Resume at a target selected by a LINE callback, without tracing the
@@ -3717,8 +3794,7 @@ impl ExecutingFrame<'_> {
                 monitoring::MonitoringEvent::PyYield,
                 Some(value),
             )?;
-            if self.lasti() != lasti_before {
-                self.apply_pending_lineno_jump(vm);
+            if self.finish_event_jump(lasti_before, vm) {
                 return Ok(true);
             }
         }
@@ -3726,8 +3802,7 @@ impl ExecutingFrame<'_> {
             let value = self.top_value().to_owned();
             let offset = (self.lasti() - 1) * 2;
             monitoring::fire_py_yield(vm, self.code, offset, &value)?;
-            if self.lasti() != lasti_before {
-                self.apply_pending_lineno_jump(vm);
+            if self.finish_event_jump(lasti_before, vm) {
                 return Ok(true);
             }
         }
@@ -3744,18 +3819,15 @@ impl ExecutingFrame<'_> {
         let mut cur_stack = from_stack;
         for _ in 0..pop_count {
             let val = self.pop_value_opt();
+            // An exception table alone is enough to produce an Except-typed
+            // stack slot. Without one of the opcodes scanned by
+            // `PyCode::has_exc_handling`, the save/restore that brackets this
+            // frame's exc_info is elided and this write would corrupt the
+            // shared exc_info slot.
             if stack_analysis::top_of_stack(cur_stack) == stack_analysis::Kind::Except as i64
+                && self.code.has_exc_handling
                 && let Some(exc_obj) = val
             {
-                // An Except-typed stack slot is only produced by bytecode that
-                // also carries one of the opcodes scanned by
-                // `PyCode::has_exc_handling`; otherwise the save/restore that
-                // brackets this frame's exc_info is elided and this write would
-                // corrupt the shared exc_info slot.
-                debug_assert!(
-                    self.code.has_exc_handling,
-                    "unwinding an Except slot in a frame without exc-handling opcodes"
-                );
                 if vm.is_none(&exc_obj) {
                     vm.set_handled_exception(None);
                 } else {
@@ -4649,10 +4721,11 @@ impl ExecutingFrame<'_> {
             }
             */
             Instruction::BuildString { count: size } => {
-                let s: Wtf8Buf = self
+                let s = self
                     .pop_multiple(size.get(arg) as usize)
-                    .map(|pyobj| pyobj.downcast::<PyStr>().unwrap())
-                    .collect();
+                    .map(|pyobj| pyobj.downcast::<PyStr>().ok())
+                    .collect::<Option<Wtf8Buf>>()
+                    .ok_or_else(|| bad_operand("BUILD_STRING expects strings", vm))?;
                 self.push_value(vm.ctx.new_str(s).into());
                 Ok(None)
             }
@@ -4820,18 +4893,25 @@ impl ExecutingFrame<'_> {
                     let nlocalsplus = self.code.localspluskinds.len();
                     let freevar_start = nlocalsplus - n;
                     let fastlocals = self.localsplus.fastlocals_mut();
+                    let slots = &mut fastlocals[freevar_start..];
                     if let Some(closure) = closure {
-                        for i in 0..n {
-                            fastlocals[freevar_start + i] =
-                                Some(closure.as_slice()[i].clone().into());
+                        let Some(cells) = closure.as_slice().get(..n) else {
+                            return Err(bad_operand("closure is too short", vm));
+                        };
+                        for (slot, cell) in slots.iter_mut().zip(cells) {
+                            *slot = Some(cell.clone().into());
                         }
+                    } else if slots.iter().any(Option::is_none) {
+                        // Without a function, the cells must have been bound
+                        // when the frame was created.
+                        return Err(bad_operand("closure is missing", vm));
                     }
                 }
                 Ok(None)
             }
             Instruction::DeleteAttr { namei: idx } => self.delete_attr(vm, idx.get(arg)),
             Instruction::DeleteDeref { i } => {
-                self.cell_ref(i.get(arg).as_usize()).set(None);
+                self.cell_ref(i.get(arg).as_usize(), vm)?.set(None);
                 Ok(None)
             }
             Instruction::DeleteFast { var_num } => {
@@ -4842,7 +4922,7 @@ impl ExecutingFrame<'_> {
                 if fastlocals[idx].is_none() {
                     return Err(vm.new_unbound_local_error(format!(
                         "local variable '{}' referenced before assignment",
-                        self.code.varnames[idx]
+                        self.localsplus_name(idx.as_usize())
                     )));
                 }
                 fastlocals[idx] = None;
@@ -4887,7 +4967,9 @@ impl ExecutingFrame<'_> {
                     self.nth_value(idx - 1)
                 };
 
-                let dict = dict.downcast_ref::<PyDict>().expect("exact dict expected");
+                let Some(dict) = dict.downcast_ref::<PyDict>() else {
+                    return Err(bad_operand("DICT_UPDATE expects a dict", vm));
+                };
 
                 // For dictionary unpacking {**x}, x must be a mapping
                 // Check if the object has the mapping protocol (keys method)
@@ -4992,7 +5074,7 @@ impl ExecutingFrame<'_> {
 
                 let exc = exc
                     .downcast::<PyBaseException>()
-                    .expect("EndAsyncFor expects exception on stack");
+                    .map_err(|_| bad_operand("END_ASYNC_FOR expects an exception", vm))?;
 
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
                     // StopAsyncIteration - normal end of async for loop
@@ -5026,7 +5108,10 @@ impl ExecutingFrame<'_> {
             Instruction::FormatWithSpec => {
                 let spec = self.pop_value();
                 let value = self.pop_value();
-                let formatted = vm.format(&value, spec.downcast::<PyStr>().unwrap())?;
+                let spec = spec
+                    .downcast::<PyStr>()
+                    .map_err(|_| bad_operand("format spec is not a string", vm))?;
+                let formatted = vm.format(&value, spec)?;
                 self.push_value(formatted.into());
 
                 Ok(None)
@@ -5285,7 +5370,7 @@ impl ExecutingFrame<'_> {
                 self.push_value(match value {
                     Some(v) => crate::lazy_import::reify_value(v, name, &class_dict, vm)?,
                     None => self
-                        .cell_ref(idx)
+                        .cell_ref(idx, vm)?
                         .get()
                         .ok_or_else(|| self.unbound_cell_exception(idx, vm))?,
                 });
@@ -5348,7 +5433,7 @@ impl ExecutingFrame<'_> {
             Instruction::LoadDeref { i } => {
                 let idx = i.get(arg).as_usize();
                 let x = self
-                    .cell_ref(idx)
+                    .cell_ref(idx, vm)?
                     .get()
                     .ok_or_else(|| self.unbound_cell_exception(idx, vm))?;
                 self.push_value(x);
@@ -5367,7 +5452,7 @@ impl ExecutingFrame<'_> {
                 let idx = var_num.get(arg);
                 let x = self.localsplus.fastlocals()[idx]
                     .clone()
-                    .ok_or_else(|| reference_error(self.code.varnames[idx], vm))?;
+                    .ok_or_else(|| reference_error(self.localsplus_name(idx.as_usize()), vm))?;
                 self.push_value(x);
                 Ok(None)
             }
@@ -5387,7 +5472,7 @@ impl ExecutingFrame<'_> {
                 let x = self.localsplus.fastlocals()[idx].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
                         "local variable '{}' referenced before assignment",
-                        self.code.varnames[idx]
+                        self.localsplus_name(idx.as_usize())
                     ))
                 })?;
                 self.push_value(x);
@@ -5402,13 +5487,13 @@ impl ExecutingFrame<'_> {
                 let x1 = fastlocals[idx1].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
                         "local variable '{}' referenced before assignment",
-                        self.code.varnames[idx1]
+                        self.localsplus_name(idx1.as_usize())
                     ))
                 })?;
                 let x2 = fastlocals[idx2].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
                         "local variable '{}' referenced before assignment",
-                        self.code.varnames[idx2]
+                        self.localsplus_name(idx2.as_usize())
                     ))
                 })?;
                 self.push_value(x1);
@@ -5508,7 +5593,9 @@ impl ExecutingFrame<'_> {
                 // STACK[-1] is a tuple of keyword attribute names, STACK[-2] is the class being matched against, and STACK[-3] is the match subject.
                 // nargs is the number of positional sub-patterns.
                 let kwd_attrs = self.pop_value();
-                let kwd_attrs = kwd_attrs.downcast_ref::<PyTuple>().unwrap();
+                let Some(kwd_attrs) = kwd_attrs.downcast_ref::<PyTuple>() else {
+                    return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
+                };
                 let cls = self.pop_value();
                 let subject = self.pop_value();
                 let nargs_val = nargs.get(arg) as usize;
@@ -5625,7 +5712,9 @@ impl ExecutingFrame<'_> {
 
                     // Extract keyword attributes
                     for name in kwd_attrs {
-                        let name_str = name.downcast_ref::<PyStr>().unwrap();
+                        let Some(name_str) = name.downcast_ref::<PyStr>() else {
+                            return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
+                        };
                         if seen_attrs.contains(name_str.as_object(), vm)? {
                             let type_name = type_name();
                             let attr_repr = name.as_object().repr(vm)?;
@@ -5661,7 +5750,9 @@ impl ExecutingFrame<'_> {
                     .class()
                     .has_patma_collection_flag(PyTypeFlags::MAPPING)
                 {
-                    let keys = keys_tuple.downcast_ref::<PyTuple>().unwrap();
+                    let Some(keys) = keys_tuple.downcast_ref::<PyTuple>() else {
+                        return Err(bad_operand("MATCH_KEYS expects a tuple of keys", vm));
+                    };
                     let mut values = Vec::new();
                     let mut all_match = true;
                     let seen_keys = PySet::default().into_ref(&vm.ctx);
@@ -5971,7 +6062,7 @@ impl ExecutingFrame<'_> {
             }
             Instruction::StoreDeref { i } => {
                 let value = self.pop_value();
-                self.cell_ref(i.get(arg).as_usize()).set(Some(value));
+                self.cell_ref(i.get(arg).as_usize(), vm)?.set(Some(value));
                 Ok(None)
             }
             Instruction::StoreFast { var_num } => {
@@ -7464,14 +7555,11 @@ impl ExecutingFrame<'_> {
                     }
                     let nargs_usize = nargs as usize;
                     let kwarg_names_obj = self.pop_value();
-                    let kwarg_names_tuple = kwarg_names_obj
-                        .downcast_ref::<PyTuple>()
-                        .expect("kwarg names should be tuple");
-                    let kw_count = kwarg_names_tuple.as_slice().len();
+                    let (kwnames, pos_count) =
+                        split_keyword_args(&kwarg_names_obj, nargs_usize, vm)?;
                     let all_args: Vec<PyObjectRef> = self.pop_multiple(nargs_usize).collect();
                     let self_or_null = self.pop_value_opt();
                     let callable = self.pop_value();
-                    let pos_count = nargs_usize - kw_count;
                     let (args_vec, effective_nargs) = if let Some(self_val) = self_or_null {
                         let mut v = Vec::with_capacity(nargs_usize + 1);
                         v.push(self_val);
@@ -7480,7 +7568,6 @@ impl ExecutingFrame<'_> {
                     } else {
                         (all_args, pos_count)
                     };
-                    let kwnames = kwarg_names_tuple.as_slice();
                     let result = vectorcall_function(
                         &callable,
                         args_vec,
@@ -7522,18 +7609,14 @@ impl ExecutingFrame<'_> {
                         }
                         let nargs_usize = nargs as usize;
                         let kwarg_names_obj = self.pop_value();
-                        let kwarg_names_tuple = kwarg_names_obj
-                            .downcast_ref::<PyTuple>()
-                            .expect("kwarg names should be tuple");
-                        let kw_count = kwarg_names_tuple.as_slice().len();
+                        let (kwnames, pos_count) =
+                            split_keyword_args(&kwarg_names_obj, nargs_usize, vm)?;
                         let all_args: Vec<PyObjectRef> = self.pop_multiple(nargs_usize).collect();
                         self.pop_stackref_opt(); // null (self_or_null)
                         self.pop_stackref(); // callable (bound method)
-                        let pos_count = nargs_usize - kw_count;
                         let mut args_vec = Vec::with_capacity(nargs_usize + 1);
                         args_vec.push(bound_self);
                         args_vec.extend(all_args);
-                        let kwnames = kwarg_names_tuple.as_slice();
                         let result = vectorcall_function(
                             &bound_function,
                             args_vec,
@@ -7564,14 +7647,10 @@ impl ExecutingFrame<'_> {
                 }
                 let nargs_usize = nargs as usize;
                 let kwarg_names_obj = self.pop_value();
-                let kwarg_names_tuple = kwarg_names_obj
-                    .downcast_ref::<PyTuple>()
-                    .expect("kwarg names should be tuple");
-                let kw_count = kwarg_names_tuple.as_slice().len();
+                let (kwnames, pos_count) = split_keyword_args(&kwarg_names_obj, nargs_usize, vm)?;
                 let all_args: Vec<PyObjectRef> = self.pop_multiple(nargs_usize).collect();
                 let self_or_null = self.pop_value_opt();
                 let callable = self.pop_value();
-                let pos_count = nargs_usize - kw_count;
                 let mut args_vec =
                     Vec::with_capacity(nargs_usize + usize::from(self_or_null_is_some));
                 if let Some(self_val) = self_or_null {
@@ -7581,7 +7660,7 @@ impl ExecutingFrame<'_> {
                 let result = callable.vectorcall(
                     args_vec,
                     pos_count + usize::from(self_or_null_is_some),
-                    Some(kwarg_names_tuple.as_slice()),
+                    Some(kwnames),
                     vm,
                 )?;
                 self.push_value(result);
@@ -8190,7 +8269,11 @@ impl ExecutingFrame<'_> {
                         monitoring::fire_py_start(vm, self.code, offset)?;
                     }
                 } else if self.monitoring_mask & MonitoringEvent::PyResume.mask() != 0 {
+                    let source = self.lasti();
                     monitoring::fire_py_resume(vm, self.code, offset)?;
+                    if self.finish_event_jump(source, vm) {
+                        return Ok(None);
+                    }
                 }
                 self.trace_call_from_resume(vm, resume_type)?;
                 Ok(None)
@@ -8230,7 +8313,7 @@ impl ExecutingFrame<'_> {
                 self.execute_call_instrumented(args, vm)
             }
             Instruction::InstrumentedCallKw => {
-                let args = self.collect_keyword_args(u32::from(arg));
+                let args = self.collect_keyword_args(u32::from(arg), vm)?;
                 self.execute_call_instrumented(args, vm)
             }
             Instruction::InstrumentedCallFunctionEx => self.execute_call_ex::<true>(vm),
@@ -8285,6 +8368,7 @@ impl ExecutingFrame<'_> {
                 self.jump(target);
                 if self.monitoring_mask & MonitoringEvent::Jump.mask() != 0 {
                     monitoring::fire_jump(vm, self.code, src_offset, target.as_u32() * 2)?;
+                    self.finish_event_jump(target.as_u32(), vm);
                 }
                 Ok(None)
             }
@@ -8296,6 +8380,9 @@ impl ExecutingFrame<'_> {
                 self.jump(target);
                 if self.monitoring_mask & MonitoringEvent::Jump.mask() != 0 {
                     monitoring::fire_jump(vm, self.code, src_offset, target.as_u32() * 2)?;
+                    if self.finish_event_jump(target.as_u32(), vm) {
+                        return Ok(None);
+                    }
                 }
                 self.trace_backward_same_line(from_idx, vm)?;
                 Ok(None)
@@ -8304,6 +8391,7 @@ impl ExecutingFrame<'_> {
                 let src_offset = (self.lasti() - 1) * 2;
                 let target = bytecode::Label::from_u32(self.lasti() + 1 + u32::from(arg));
                 let continued = self.execute_for_iter(vm, target)?;
+                let source = self.lasti();
                 if continued {
                     if self.monitoring_mask & MonitoringEvent::BranchLeft.mask() != 0 {
                         let dest_offset = (self.lasti() + 1) * 2; // after caches
@@ -8321,6 +8409,7 @@ impl ExecutingFrame<'_> {
                     let dest_offset = (self.lasti() + 1) * 2;
                     monitoring::fire_branch_right(vm, self.code, src_offset, dest_offset)?;
                 }
+                self.finish_event_jump(source, vm);
                 Ok(None)
             }
             Instruction::InstrumentedEndFor => {
@@ -8366,6 +8455,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8379,6 +8469,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8391,6 +8482,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8403,6 +8495,7 @@ impl ExecutingFrame<'_> {
                     self.jump(bytecode::Label::from_u32(target_idx));
                     if self.monitoring_mask & MonitoringEvent::BranchRight.mask() != 0 {
                         monitoring::fire_branch_right(vm, self.code, src_offset, target_idx * 2)?;
+                        self.finish_event_jump(target_idx, vm);
                     }
                 }
                 Ok(None)
@@ -8427,7 +8520,9 @@ impl ExecutingFrame<'_> {
                         (branch_idx as u32) * 2
                     };
                     let dest_offset = self.lasti() * 2;
+                    let source = self.lasti();
                     monitoring::fire_branch_left(vm, self.code, site, src_offset, dest_offset)?;
+                    self.finish_event_jump(source, vm);
                 }
                 Ok(None)
             }
@@ -8444,13 +8539,17 @@ impl ExecutingFrame<'_> {
                     let src_offset = (self.lasti() - oparg_val) * 2;
                     // dest = this_instr + 1
                     let dest_offset = self.lasti() * 2;
+                    let source = self.lasti();
                     monitoring::fire_branch_right(vm, self.code, src_offset, dest_offset)?;
+                    if self.finish_event_jump(source, vm) {
+                        return Ok(None);
+                    }
                 }
                 let exc = self.pop_value();
                 let _awaitable = self.pop_value();
                 let exc = exc
                     .downcast::<PyBaseException>()
-                    .expect("EndAsyncFor expects exception on stack");
+                    .map_err(|_| bad_operand("END_ASYNC_FOR expects an exception", vm))?;
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
                     vm.set_handled_exception(None);
                     Ok(None)
@@ -8770,7 +8869,10 @@ impl ExecutingFrame<'_> {
         let Some(idx) = int.as_bigint().to_u32() else {
             return;
         };
-        self.lasti.store(idx.saturating_add(1), Relaxed);
+        if idx as usize >= self.code.instructions.len() {
+            return;
+        }
+        self.lasti.store(idx + 1, Relaxed);
     }
 
     fn execute_store_subscript(&mut self, vm: &VirtualMachine) -> FrameResult {
@@ -8828,21 +8930,11 @@ impl ExecutingFrame<'_> {
         }
     }
 
-    fn collect_keyword_args(&mut self, nargs: u32) -> FuncArgs {
-        let kwarg_names = self
-            .pop_value()
-            .downcast::<PyTuple>()
-            .expect("kwarg names should be tuple of strings");
-        let args = self.pop_multiple(nargs as usize);
-
-        let kwarg_names = kwarg_names.as_slice().iter().map(|pyobj| {
-            pyobj
-                .downcast_ref::<PyUtf8Str>()
-                .unwrap()
-                .as_str()
-                .to_owned()
-        });
-        FuncArgs::with_kwargs_names(args, kwarg_names)
+    fn collect_keyword_args(&mut self, nargs: u32, vm: &VirtualMachine) -> PyResult<FuncArgs> {
+        let kwarg_names = self.pop_value();
+        let (kwnames, pos_count) = split_keyword_args(&kwarg_names, nargs as usize, vm)?;
+        let args = self.pop_multiple(nargs as usize).collect();
+        FuncArgs::from_vectorcall_owned(args, pos_count, Some(kwnames), vm)
     }
 
     fn execute_call_ex<const INSTRUMENTED: bool>(&mut self, vm: &VirtualMachine) -> FrameResult {
@@ -8938,7 +9030,8 @@ impl ExecutingFrame<'_> {
                 if let Some(vectorcall) = native.vectorcall {
                     vectorcall(function, args, nargs + 1, Some(&kwnames), vm)
                 } else {
-                    let args = FuncArgs::from_vectorcall_owned(args, nargs + 1, Some(&kwnames));
+                    let args =
+                        FuncArgs::from_vectorcall_owned(args, nargs + 1, Some(&kwnames), vm)?;
                     (native.call)(function, args, vm)
                 }
             } else {
@@ -9148,11 +9241,7 @@ impl ExecutingFrame<'_> {
 
         // Pop kwarg_names tuple from top of stack
         let kwarg_names_obj = self.pop_value();
-        let kwarg_names_tuple = kwarg_names_obj
-            .downcast_ref::<PyTuple>()
-            .expect("kwarg names should be tuple");
-        let kw_count = kwarg_names_tuple.as_slice().len();
-        debug_assert!(kw_count <= nargs_usize, "CALL_KW kw_count exceeds nargs");
+        let (kwnames, pos_count) = split_keyword_args(&kwarg_names_obj, nargs_usize, vm)?;
 
         let stack_len = self.localsplus.stack_len();
         debug_assert!(
@@ -9171,13 +9260,10 @@ impl ExecutingFrame<'_> {
             .map(|sr| sr.to_pyobj());
         let has_self = self_or_null.is_some();
 
-        let pos_count = nargs_usize
-            .checked_sub(kw_count)
-            .expect("CALL_KW: kw_count exceeds nargs");
         let effective_nargs = if has_self { pos_count + 1 } else { pos_count };
 
         // Build the full args slice: positional (including self) + kwarg values
-        let total_args = effective_nargs + kw_count;
+        let total_args = effective_nargs + kwnames.len();
         let mut args_vec = Vec::with_capacity(total_args);
         if let Some(self_val) = self_or_null {
             args_vec.push(self_val);
@@ -9201,7 +9287,6 @@ impl ExecutingFrame<'_> {
         self.localsplus.stack_truncate(callable_idx);
 
         // invoke_vectorcall falls back to FuncArgs if no vectorcall slot
-        let kwnames = kwarg_names_tuple.as_slice();
         let result = callable_obj.vectorcall(args_vec, effective_nargs, Some(kwnames), vm)?;
         self.push_value(result);
         Ok(None)
@@ -9643,7 +9728,7 @@ impl ExecutingFrame<'_> {
         let code_obj: PyRef<PyCode> = self
             .pop_value()
             .downcast()
-            .expect("Stack value should be code object");
+            .map_err(|_| bad_operand("MAKE_FUNCTION expects a code object", vm))?;
 
         // Create function with minimal attributes
         let func_obj = PyFunction::new(code_obj, self.globals.to_owned(), vm)?.into_pyobject(vm);
@@ -9666,9 +9751,9 @@ impl ExecutingFrame<'_> {
 
         let func = self.top_value();
         // Get the function reference and call the new method
-        let func_ref = func
-            .downcast_ref_if_exact::<PyFunction>(vm)
-            .expect("SET_FUNCTION_ATTRIBUTE expects function on stack");
+        let Some(func_ref) = func.downcast_ref_if_exact::<PyFunction>(vm) else {
+            return Err(bad_operand("SET_FUNCTION_ATTRIBUTE expects a function", vm));
+        };
 
         let payload: &PyFunction = func_ref.payload();
         // SetFunctionAttribute always follows MakeFunction, so at this point
@@ -12425,7 +12510,7 @@ impl ExecutingFrame<'_> {
             // self`; the borrow of `localsplus` ends with this statement.
             let obj: *const PyObject = match self.localsplus.fastlocals()[idx].as_ref() {
                 Some(obj) => obj.as_object(),
-                None => return Err(unbound(self.code.varnames[idx], vm)),
+                None => return Err(unbound(self.localsplus_name(idx), vm)),
             };
             // SAFETY: the fastlocals slot owns a strong count on `obj` and,
             // per the borrow invariant on `PyStackRef`, cannot release it
@@ -12434,7 +12519,7 @@ impl ExecutingFrame<'_> {
         } else {
             let obj = match self.localsplus.fastlocals()[idx].clone() {
                 Some(obj) => obj,
-                None => return Err(unbound(self.code.varnames[idx], vm)),
+                None => return Err(unbound(self.localsplus_name(idx), vm)),
             };
             self.push_value(obj);
         }
@@ -12449,9 +12534,10 @@ impl ExecutingFrame<'_> {
     /// Pop a raw stackref from the stack, returning None if the stack slot is NULL.
     #[inline(always)]
     fn pop_stackref_opt(&mut self) -> Option<PyStackRef> {
-        if self.localsplus.stack_is_empty() {
-            self.fatal("tried to pop from empty stack");
-        }
+        debug_assert!(
+            !self.localsplus.stack_is_empty(),
+            "tried to pop from empty stack"
+        );
         self.localsplus.stack_pop()
     }
 

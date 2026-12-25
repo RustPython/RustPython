@@ -2,7 +2,7 @@
 
 mod const_cache;
 
-use super::descriptor::{MemberKind, MemberLayout};
+use super::descriptor::{MemberKind, MemberLayout, MemberWrapper};
 use super::{PyBytesRef, PyStrRef, PyTupleRef, PyType, set::PyFrozenSet};
 use crate::common::lock::{OnceCell, PyMutex};
 #[cfg(feature = "host_env")]
@@ -11,7 +11,9 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
     VirtualMachine,
     builtins::PyStrInterned,
-    bytecode::{self, BorrowedConstant, CodeFlags, Constant, ConstantBag, Instruction},
+    bytecode::{
+        self, BorrowedConstant, CodeFlags, Constant, ConstantBag, Instruction, UnverifiedCodeObject,
+    },
     class::{PyClassImpl, StaticType},
     convert::ToPyObject,
     frozen,
@@ -79,7 +81,7 @@ impl<'a> PyCodeAddressRange<'a> {
         let line_delta = self.get_line_delta(code);
 
         // Update computed line
-        self.computed_line += line_delta;
+        self.computed_line = self.computed_line.wrapping_add(line_delta);
 
         // Check for NO_LINE marker
         if Self::is_no_line_marker(first_byte) {
@@ -90,7 +92,7 @@ impl<'a> PyCodeAddressRange<'a> {
 
         // Update address range
         self.ar_start = self.ar_end;
-        self.ar_end += length * 2; // sizeof(_Py_CODEUNIT) = 2
+        self.ar_end = self.ar_end.wrapping_add(length * 2); // sizeof(_Py_CODEUNIT) = 2
 
         // Skip remaining bytes for this entry
         while !self.reader.at_end() {
@@ -325,6 +327,11 @@ impl FromIterator<Literal> for LiteralTuple {
 impl Constant for Literal {
     type Tuple = LiteralTuple;
     type Name = &'static PyStrInterned;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.get_id()
+    }
+
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         borrow_obj_constant(&self.0)
     }
@@ -497,11 +504,11 @@ struct CoCached {
 
 #[pyclass(module = false, name = "code", traverse = "manual", clear = false)]
 pub struct PyCode {
-    #[pymember(name = "co_argcount", path = "arg_count")]
-    #[pymember(name = "co_posonlyargcount", path = "posonlyarg_count")]
-    #[pymember(name = "co_kwonlyargcount", path = "kwonlyarg_count")]
-    #[pymember(name = "co_stacksize", path = "max_stackdepth")]
-    #[pymember(name = "co_flags", path = "flags")]
+    #[pymember(name = "co_argcount", path = "arg_count", transparent)]
+    #[pymember(name = "co_posonlyargcount", path = "posonlyarg_count", transparent)]
+    #[pymember(name = "co_kwonlyargcount", path = "kwonlyarg_count", transparent)]
+    #[pymember(name = "co_stacksize", path = "max_stackdepth", transparent)]
+    #[pymember(name = "co_flags", path = "flags", transparent)]
     pub code: CodeObject,
     /// Slot-indexed names, equivalent to CPython's `co_localsplusnames`.
     /// Derived once so frame-local proxy operations do not repeatedly scan
@@ -654,13 +661,18 @@ fn holds_names(tuple: &super::PyTuple, names: &[&'static PyStrInterned]) -> bool
     tuple.len() == names.len() && tuple.iter().zip(names).all(|(item, name)| item.is(*name))
 }
 
+// SAFETY: `bytecode::CodeObject` is `repr(transparent)` over its target.
+unsafe impl MemberWrapper for CodeObject {
+    type Inner = UnverifiedCodeObject<Literal>;
+}
+
 impl MemberLayout for CodeFlags {
     const KIND: MemberKind = MemberKind::Int;
 }
 
 impl PyCode {
     pub fn new(mut code: CodeObject, ctx: &Context) -> Self {
-        code.instructions.fixup_get_iter(code.flags);
+        code.fixup_get_iter();
         let sp = code.source_path as *const PyStrInterned as *mut PyStrInterned;
         let nlocals = i32::try_from(code.varnames.len()).unwrap_or(i32::MAX);
         let localsplus_names = {
@@ -732,7 +744,7 @@ impl PyCode {
     /// The code object `r_object` creates from a TYPE_CODE record. It keeps
     /// the objects read for the object-valued fields.
     pub(crate) fn from_marshal(
-        mut code: CodeObject,
+        mut code: UnverifiedCodeObject<Literal>,
         fields: rustpython_compiler_core::marshal::CodeFields<PyObjectRef>,
         ctx: &Context,
     ) -> Result<Self, rustpython_compiler_core::marshal::MarshalError> {
@@ -745,7 +757,7 @@ impl PyCode {
         // decoded value and apply code construction's exact-string interning.
         let qualname = downcast::<super::PyStr>(fields.qualname)?;
         code.qualname = ctx.intern_str(qualname.as_wtf8());
-        let mut code = Self::new(code, ctx);
+        let mut code = Self::new(code.verify()?, ctx);
         code.set_names(downcast(fields.names)?);
         code.set_localsplusnames(downcast(fields.localsplusnames)?);
         code.co_localspluskinds = downcast(fields.localspluskinds)?;
@@ -773,12 +785,8 @@ impl PyCode {
         if !vm.state.config.settings.code_debug_ranges
             && let Some(linetable) = remove_column_info(&self.code.linetable)
         {
-            self.code.linetable = linetable;
-            self.co_linetable = vm.ctx.new_bytes(self.code.linetable.to_vec());
-            for (start, end) in &mut self.code.locations {
-                start.character_offset = OneIndexed::MIN;
-                *end = *start;
-            }
+            self.co_linetable = vm.ctx.new_bytes(linetable.to_vec());
+            self.code.remove_columns(linetable);
         }
     }
 
@@ -1240,7 +1248,7 @@ impl CodeConstructor {
             return Err(vm.new_value_error("code: co_code is malformed"));
         }
         let instructions = CodeUnits::try_from(bytecode)
-            .map_err(|e| vm.new_value_error(format!("invalid bytecode: {e}")))?;
+            .map_err(|_| vm.new_value_error("invalid bytecode: unknown opcode"))?;
         let flags = CodeFlags::from_bits_retain(self.flags as u32);
         let nargs = self.argcount as u64
             + self.kwonlyargcount as u64
@@ -1281,18 +1289,24 @@ impl CodeConstructor {
         } else {
             None
         };
-        let locations = if let Some(previous) = previous {
-            // FIXME: invalid locations. Actually locations is a duplication of linetable.
-            // It can be removed once we move every other code to use linetable only.
-            previous.locations.clone()
-        } else {
-            let loc = rustpython_compiler_core::SourceLocation {
-                line: first_line_number.unwrap_or(OneIndexed::MIN),
-                character_offset: OneIndexed::from_zero_indexed(0),
-            };
-            vec![(loc, loc); instructions.len()].into_boxed_slice()
+        // `locations` duplicates `linetable`. It can be removed once every reader
+        // uses the linetable only.
+        let linetable = self.linetable.as_bytes();
+        let locations = match previous {
+            Some(previous)
+                if previous.locations.len() == instructions.len()
+                    && *previous.linetable == *linetable
+                    && previous.first_line_number == first_line_number =>
+            {
+                previous.locations.clone()
+            }
+            _ => rustpython_compiler_core::marshal::linetable_to_locations(
+                linetable,
+                first_line_number.map_or(0, |line| line.get() as i32),
+                instructions.len(),
+            ),
         };
-        let code = CodeObject {
+        let code = UnverifiedCodeObject {
             instructions,
             locations,
             flags,
@@ -1311,9 +1325,11 @@ impl CodeConstructor {
             cellvars,
             freevars,
             localspluskinds,
-            linetable: self.linetable.as_bytes().into(),
+            linetable: linetable.into(),
             exceptiontable: self.exceptiontable.as_bytes().into(),
-        };
+        }
+        .verify()
+        .map_err(|err| vm.new_value_error(format!("invalid bytecode: {err}")))?;
         let mut code = PyCode::new(code, &vm.ctx);
         code.co_name = self.name.clone();
         if !self.qualname.class().is(vm.ctx.types.str_type) {
@@ -1716,7 +1732,7 @@ impl Py<PyCode> {
                 };
 
                 // Update line number
-                line += line_delta;
+                line = line.wrapping_add(line_delta);
 
                 // Generate position tuples for each instruction covered by this entry
                 for _ in 0..length {
@@ -1730,7 +1746,7 @@ impl Py<PyCode> {
                     let final_endline = if kind == PyCodeLocationInfoKind::None {
                         None
                     } else {
-                        Some(line + end_line_delta)
+                        Some(line.wrapping_add(end_line_delta))
                     };
 
                     let line_obj = final_line.to_pyobject(vm);
@@ -2101,15 +2117,16 @@ impl<'a> LineTableReader<'a> {
         }
     }
 
+    /// Bits that do not fit are dropped.
     fn read_varint(&mut self) -> u32 {
         if let Some(first) = self.read_byte() {
             let mut val = (first & 0x3f) as u32;
-            let mut shift = 0;
+            let mut shift = 0u32;
             let mut byte = first;
             while (byte & 0x40) != 0 {
                 if let Some(next) = self.read_byte() {
-                    shift += 6;
-                    val |= ((next & 0x3f) as u32) << shift;
+                    shift = (shift + 6).min(u32::BITS);
+                    val |= u32::from(next & 0x3f).checked_shl(shift).unwrap_or(0);
                     byte = next;
                 } else {
                     break;

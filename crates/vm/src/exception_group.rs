@@ -26,7 +26,7 @@ fn create_exception_group(ctx: &Context) -> PyRef<PyType> {
         crate::identifier!(ctx, __module__),
         ctx.intern_str("builtins").to_object(),
     );
-    PyType::new_heap(
+    PyType::new_shared_heap(
         "ExceptionGroup",
         vec![
             excs.base_exception_group.to_owned(),
