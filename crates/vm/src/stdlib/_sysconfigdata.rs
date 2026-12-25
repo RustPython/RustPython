@@ -79,6 +79,8 @@ mod _sysconfigdata {
             "OPT" => "",
             "BASECFLAGS" => "",
             "BLDSHARED" => "cc -shared",
+            // The default of CPython's --with-tzpath
+            "TZPATH" => "/usr/share/zoneinfo:/usr/lib/zoneinfo:/usr/share/lib/zoneinfo:/etc/zoneinfo",
         }
         vars
     }
