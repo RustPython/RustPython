@@ -485,6 +485,32 @@ for source, indices, message in [
         ("body", 0, "cases", 0, "pattern", "patterns", 0),
         "wildcard makes remaining patterns unreachable",
     ),
+    (
+        "(*a, *b) = rhs",
+        ("body", 0, "targets", 0),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "[*a, *b] = rhs",
+        ("body", 0, "targets", 0),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "for (*a, *b) in rhs: pass",
+        ("body", 0, "target"),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "(" + "a," * 256 + "*rest) = rhs",
+        ("body", 0, "targets", 0),
+        "too many expressions in star-unpacking assignment",
+    ),
+    (
+        "*a = rhs",
+        ("body", 0, "targets", 0),
+        "starred assignment target must be in a list or tuple",
+    ),
+    ("x = *a", ("body", 0, "value"), "can't use starred expression here"),
     ("return 1", ("body", 0), "'return' outside function"),
     ("break", ("body", 0), "'break' outside loop"),
     ("continue", ("body", 0), "'continue' not properly in loop"),

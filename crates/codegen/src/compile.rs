@@ -8197,15 +8197,15 @@ impl<'warnings> Compiler<'warnings> {
                             let before = i;
                             let after = elts.len() - i - 1;
                             if before >= (1 << 8) || after >= ((i32::MAX as usize) >> 8) {
-                                return Err(self.error_ranged(
+                                return Err(self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 ));
                             }
                             let before = before.to_u8().ok_or_else(|| {
-                                self.error_ranged(
+                                self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 )
                             })?;
                             let after = after.to_u32();
@@ -8213,7 +8213,10 @@ impl<'warnings> Compiler<'warnings> {
                             emit!(self, Instruction::UnpackEx { counts })?;
                             seen_star = true;
                         } else if matches!(element, ast::Expr::Starred(_)) {
-                            return Err(self.error(CodegenErrorType::MultipleStarArgs));
+                            return Err(self.error_at_span(
+                                CodegenErrorType::MultipleStarArgs,
+                                self.current_source_span,
+                            ));
                         }
                     }
 
@@ -8234,14 +8237,15 @@ impl<'warnings> Compiler<'warnings> {
                         }
                     }
                 }
-                _ => {
-                    return Err(self.error(match target {
-                        ast::Expr::Starred(_) => CodegenErrorType::SyntaxError(
+                ast::Expr::Starred(_) => {
+                    return Err(self.error_at_span(
+                        CodegenErrorType::SyntaxError(
                             "starred assignment target must be in a list or tuple".to_owned(),
                         ),
-                        _ => CodegenErrorType::Assign(target.python_name()),
-                    }));
+                        self.current_source_span,
+                    ));
                 }
+                _ => return Err(self.error(CodegenErrorType::Assign(target.python_name()))),
             }
             Ok(())
         })();
@@ -9074,7 +9078,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_generator_expression(elt, generators, expression_span)?;
             }
             ast::Expr::Starred(_) => {
-                return Err(self.error(CodegenErrorType::InvalidStarExpr));
+                return Err(self.error_at_span(CodegenErrorType::InvalidStarExpr, expression_span));
             }
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
