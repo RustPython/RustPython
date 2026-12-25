@@ -55,6 +55,11 @@ mod decl {
     #[allow(dead_code)]
     pub(super) const NS_TO_US: i64 = host_time::NS_TO_US;
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    )))]
     fn duration_since_system_now(vm: &VirtualMachine) -> PyResult<Duration> {
         host_time::duration_since_system_now()
             .map_err(|e| vm.new_value_error(format!("Time error: {e:?}")))
@@ -119,7 +124,11 @@ mod decl {
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn get_monotonic_time(vm: &VirtualMachine) -> PyResult<Duration> {
         cfg_select! {
-            all(target_arch = "wasm32", target_os = "unknown", feature = "wasmbind") => {
+            all(
+                target_arch = "wasm32",
+                feature = "wasmbind",
+                not(any(target_os = "emscripten", target_os = "wasi")),
+            ) => {
                 use wasm_bindgen::prelude::*;
 
                 #[wasm_bindgen]
@@ -191,9 +200,26 @@ mod decl {
         Ok(())
     }
 
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    )))]
     #[pyfunction(signature_from_flags)]
     fn time_ns(vm: &VirtualMachine) -> PyResult<u64> {
         Ok(duration_since_system_now(vm)?.as_nanos() as u64)
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    ))]
+    #[pyfunction(signature_from_flags)]
+    fn time_ns() -> i128 {
+        // Date.now() supplies whole milliseconds. Scale the integer to
+        // nanoseconds without losing bits to float rounding.
+        i128::from(browser_wall_time_millis() as i64) * 1_000_000
     }
 
     #[pyfunction(signature_from_flags)]
@@ -214,7 +240,7 @@ mod decl {
         feature = "wasmbind",
         not(any(target_os = "emscripten", target_os = "wasi"))
     ))]
-    fn _time(_vm: &VirtualMachine) -> PyResult<f64> {
+    fn browser_wall_time_millis() -> f64 {
         use wasm_bindgen::prelude::*;
         #[wasm_bindgen]
         extern "C" {
@@ -222,8 +248,16 @@ mod decl {
             #[wasm_bindgen(static_method_of = Date)]
             fn now() -> f64;
         }
-        // Date.now returns unix time in milliseconds, we want it in seconds
-        Ok(Date::now() / 1000.0)
+        Date::now()
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "wasmbind",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    ))]
+    fn _time(_vm: &VirtualMachine) -> PyResult<f64> {
+        Ok(browser_wall_time_millis() / 1000.0)
     }
 
     #[cfg(all(
