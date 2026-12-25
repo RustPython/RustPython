@@ -333,7 +333,14 @@ mod _operator {
                 }
                 constant_time_eq(a.as_bytes(), b.as_bytes())
             }
-            (Either::B(a), Either::B(b)) => a.with_ref(|a| b.with_ref(|b| constant_time_eq(a, b))),
+            (Either::B(a), Either::B(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                // Both can be the same buffer, which must not be locked twice.
+                let a = a.borrow_buf_unlocked(vm)?;
+                b.with_ref(|b| constant_time_eq(&a, b))
+            }
             _ => {
                 return Err(
                     vm.new_type_error("unsupported operand types(s) or combination of types")
