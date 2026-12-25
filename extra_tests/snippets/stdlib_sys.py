@@ -582,6 +582,47 @@ if os.name == "posix" and sys.platform not in ("wasi", "emscripten"):
                 str(prefix),
             ]
 
+            # A moved installation reached through a public launcher supplies
+            # the base prefixes when the resolved executable has landmarks.
+            install = root / "relocated"
+            base_python = install / "bin" / "python"
+            base_python.parent.mkdir(parents=True)
+            os.link(copied, base_python)
+            version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            lib = install / sys.platlibdir / f"python{version}{sys.abiflags}"
+            (lib / "lib-dynload").mkdir(parents=True)
+            (lib / "os.py").touch()
+
+            public_python = root / "public" / "bin" / "python"
+            public_python.parent.mkdir(parents=True)
+            public_python.symlink_to(base_python)
+            venv_python = root / "relocated-venv" / "bin" / "python"
+            venv_python.parent.mkdir(parents=True)
+            venv_python.symlink_to(public_python)
+            (venv_python.parent.parent / "pyvenv.cfg").write_text(
+                f"home = {public_python.parent}\n"
+            )
+            result = subprocess.run(
+                [
+                    str(venv_python),
+                    "-B",
+                    "-S",
+                    "-c",
+                    "import sys; print(sys._base_executable); "
+                    "print(sys.base_prefix); print(sys.base_exec_prefix)",
+                ],
+                env=venv_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.splitlines() == [
+                str(base_python),
+                str(install),
+                str(install),
+            ]
+
 # sys.call_tracing explicitly re-enters tracing/profile callbacks, then restores
 # callback suppression on both normal returns and Python exceptions.
 

@@ -402,12 +402,32 @@ pub fn init_path_config(settings: &Settings) -> Paths {
     } else {
         configured_home
     };
+    let base_executable = paths
+        .base_executable
+        .is_empty()
+        .then(|| calculate_base_executable(executable.as_ref(), home_dir.as_ref()));
     let search_dir = home_dir.clone().or(exe_dir);
     #[cfg(unix)]
-    let search_dir = if venv_prefix.is_some()
+    let base_search_dir = if home_dir.is_some() {
+        base_executable
+            .as_deref()
+            .filter(|base| base.is_file())
+            .and_then(Path::parent)
+            .filter(|dir| {
+                dir.join(platform::BUILDDIR_TXT).is_file() || find_prefix_landmark(dir).is_some()
+            })
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let search_dir = if let Some(dir) = base_search_dir {
+        // CPython prefers the installed base executable's landmarks. A
+        // launcher without its own landmarks still falls back to 'home'.
+        Some(dir.to_path_buf())
+    } else if venv_prefix.is_some()
         && home_dir.is_none()
         && explicit_home.is_none()
-        && paths.base_executable.is_empty()
+        && base_executable.is_some()
     {
         // A no-home environment uses the target installation for landmarks,
         // while _base_executable retains the invoked executable spelling.
@@ -449,8 +469,8 @@ pub fn init_path_config(settings: &Settings) -> Paths {
         paths.prefix.clone_from(&paths.base_prefix);
         paths.exec_prefix.clone_from(&paths.base_exec_prefix);
     }
-    if paths.base_executable.is_empty() {
-        paths.base_executable = calculate_base_executable(executable.as_ref(), home_dir.as_ref());
+    if let Some(base_executable) = base_executable {
+        paths.base_executable = base_executable.to_string_lossy().into_owned();
     }
     paths.module_search_paths = if settings.under_pth == Some(UnderPth::Isolated) {
         settings.path_list.clone()
@@ -557,23 +577,21 @@ fn calculate_prefix(exe_dir: Option<&PathBuf>, build_prefix: Option<&PathBuf>) -
         return bp.to_string_lossy().into_owned();
     }
 
-    if let Some(dir) = exe_dir {
-        // 2. Search for ZIP landmark
-        let zip = platform::zip_landmark();
-        if let Some(prefix) = search_up_file(dir, &[&zip]) {
-            return prefix.to_string_lossy().into_owned();
-        }
+    exe_dir
+        .and_then(|dir| find_prefix_landmark(dir))
+        .map_or_else(
+            || default_prefix(exe_dir),
+            |prefix| prefix.to_string_lossy().into_owned(),
+        )
+}
 
-        // 3. Search for stdlib landmarks (os.py)
+fn find_prefix_landmark(dir: &Path) -> Option<PathBuf> {
+    let zip = platform::zip_landmark();
+    search_up_file(dir, &[&zip]).or_else(|| {
         let landmarks = platform::stdlib_landmarks();
-        let refs: Vec<&str> = landmarks.iter().map(|s| s.as_str()).collect();
-        if let Some(prefix) = search_up_file(dir, &refs) {
-            return prefix.to_string_lossy().into_owned();
-        }
-    }
-
-    // 4. Fallback to default
-    default_prefix(exe_dir)
+        let refs = landmarks.each_ref().map(String::as_str);
+        search_up_file(dir, &refs)
+    })
 }
 
 /// Calculate exec_prefix
@@ -652,7 +670,7 @@ fn resolve_executable_symlinks(executable: &Path) -> Option<PathBuf> {
 }
 
 /// Calculate base_executable
-fn calculate_base_executable(executable: Option<&PathBuf>, home_dir: Option<&PathBuf>) -> String {
+fn calculate_base_executable(executable: Option<&PathBuf>, home_dir: Option<&PathBuf>) -> PathBuf {
     if let (Some(exe), Some(home)) = (executable, home_dir)
         && let Some(exe_name) = exe.file_name()
     {
@@ -662,7 +680,7 @@ fn calculate_base_executable(executable: Option<&PathBuf>, home_dir: Option<&Pat
         if let Some(resolved) = resolve_executable_symlinks(exe)
             && resolved.as_os_str() != exe.as_os_str()
         {
-            return resolved.to_string_lossy().into_owned();
+            return resolved;
         }
 
         let base = home.join(exe_name);
@@ -674,15 +692,15 @@ fn calculate_base_executable(executable: Option<&PathBuf>, home_dir: Option<&Pat
             ] {
                 let candidate = home.join(name);
                 if candidate.is_file() {
-                    return candidate.to_string_lossy().into_owned();
+                    return candidate;
                 }
             }
         }
-        return base.to_string_lossy().into_owned();
+        return base;
     }
 
     // Otherwise, base_executable == executable
-    executable.map_or_default(|p| p.to_string_lossy().into_owned())
+    executable.cloned().unwrap_or_default()
 }
 
 /// Calculate stdlib_dir (sys._stdlib_dir)
