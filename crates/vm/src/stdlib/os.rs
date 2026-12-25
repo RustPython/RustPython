@@ -243,7 +243,7 @@ pub(super) mod _os {
             FsPath, FuncArgs, OptionalArg, Param,
         },
         host_env::crt_fd,
-        ospath::{OsPath, OsPathOrFd, OutputMode, PathConverter},
+        ospath::{OsPath, OsPathOrFd, OsPathOrFdIf, OutputMode, PathConverter},
         protocol::PyIterReturn,
         recursion::ReprGuard,
         stdlib::_io::Fildes,
@@ -261,7 +261,7 @@ pub(super) mod _os {
 
     #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
     use rustpython_host_env::posix as host_posix;
-    use std::{fs, io, path::PathBuf, time::SystemTime};
+    use std::{fs, io, path::PathBuf};
 
     pub(crate) const ACCESS_DIR_FD: bool = cfg!(all(
         any(unix, target_os = "wasi"),
@@ -1725,22 +1725,18 @@ pub(super) mod _os {
     #[derive(FromArgs)]
     struct ChdirArgs<'fd> {
         #[pyarg(any)]
-        path: OsPathOrFd<'fd>,
+        path: OsPathOrFdIf<'fd, CHDIR_FD>,
     }
 
     #[pyfunction]
     fn chdir(args: ChdirArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        let path = args.path;
+        let OsPathOrFdIf(path) = args.path;
         let result = match &path {
             OsPathOrFd::Path(path) => crate::host_env::os::set_current_dir(&path.path),
             #[cfg(all(unix, not(target_os = "redox")))]
             OsPathOrFd::Fd(fd) => crate::host_env::posix::fchdir(fd.as_raw()),
             #[cfg(not(all(unix, not(target_os = "redox"))))]
-            OsPathOrFd::Fd(_) => {
-                return Err(vm.new_type_error(
-                    "chdir: path should be string, bytes or os.PathLike, not int",
-                ));
-            }
+            OsPathOrFd::Fd(_) => unreachable!("descriptors are not converted here"),
         };
         result.map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
     }
@@ -2001,7 +1997,7 @@ pub(super) mod _os {
 
     #[derive(FromArgs)]
     struct UtimeArgs<'fd> {
-        path: OsPathOrFd<'fd>,
+        path: OsPathOrFdIf<'fd, UTIME_FD>,
         #[pyarg(any, default = None)]
         times: Option<PyObjectRef>,
         #[pyarg(named, optional)]
@@ -2112,7 +2108,18 @@ pub(super) mod _os {
                 };
                 (ns_to_time(a)?, ns_to_time(m)?)
             }
+            // Unlike explicit times, this needs only write access to the file.
+            #[cfg(all(unix, not(target_os = "redox")))]
             (None, OptionalArg::Missing) => {
+                let now = FileTime {
+                    seconds: 0,
+                    nanoseconds: libc::UTIME_NOW,
+                };
+                (now, now)
+            }
+            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            (None, OptionalArg::Missing) => {
+                use std::time::SystemTime;
                 let now = SystemTime::now();
                 let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
                 let now = FileTime {
@@ -2130,7 +2137,7 @@ pub(super) mod _os {
             }
         };
         utime_impl(
-            args.path,
+            args.path.0,
             acc,
             modif,
             args.dir_fd,
@@ -2150,11 +2157,7 @@ pub(super) mod _os {
         let path = match path {
             OsPathOrFd::Path(path) => path,
             #[cfg(not(all(unix, not(target_os = "redox"))))]
-            OsPathOrFd::Fd(_) => {
-                return Err(vm.new_type_error(
-                    "utime: path should be string, bytes or os.PathLike, not int",
-                ));
-            }
+            OsPathOrFd::Fd(_) => unreachable!("descriptors are not converted here"),
             #[cfg(all(unix, not(target_os = "redox")))]
             OsPathOrFd::Fd(fd) => {
                 if dir_fd.get_opt().is_some() {

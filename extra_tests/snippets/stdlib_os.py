@@ -1389,6 +1389,10 @@ if os.name == "posix":
         try:
             os.chdir(fd)
             assert os.path.samefile(os.getcwd(), directory)
+            for now in ((), (None,)):
+                os.utime(fd, (5, 6))
+                os.utime(fd, *now)
+                assert abs(os.stat(directory).st_mtime - time.time()) < 60
             with assert_raises(ValueError):
                 os.utime(fd, dir_fd=fd)
             with assert_raises(ValueError):

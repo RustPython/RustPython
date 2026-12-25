@@ -83,6 +83,21 @@ impl TryFromObject for OsPathOrFd<'_> {
     }
 }
 
+/// An argument that takes a descriptor only if `FD` is set. Otherwise it converts
+/// like a plain path, so `__index__` is not looked at.
+pub(crate) struct OsPathOrFdIf<'fd, const FD: bool>(pub(crate) OsPathOrFd<'fd>);
+
+impl<const FD: bool> TryFromObject for OsPathOrFdIf<'_, FD> {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        if FD {
+            obj.try_into_value(vm).map(Self)
+        } else {
+            obj.try_into_value(vm)
+                .map(|path| Self(OsPathOrFd::Path(path)))
+        }
+    }
+}
+
 impl From<OsPath> for OsPathOrFd<'_> {
     fn from(path: OsPath) -> Self {
         Self::Path(path)
