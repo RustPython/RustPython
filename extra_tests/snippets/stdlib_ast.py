@@ -743,3 +743,44 @@ def copy_int_ast():
 
 
 assert_raises(TypeError, copy_int_ast)
+
+
+def assert_ast_validation_error(tree, mode, expected):
+    try:
+        compile(tree, "<validation order>", mode)
+    except ValueError as error:
+        assert str(error) == expected, error
+    else:
+        raise AssertionError("expected an AST validation error")
+
+
+# The validator walks all Dict keys before it checks any value. The value
+# list is checked in its original order, including any missing AST nodes.
+for first_value in (ast.Name(id="False", ctx=ast.Load()), None):
+    tree = ast.parse("{a: x, b: y}", mode="eval")
+    tree.body.keys[1].ctx = ast.Store()
+    tree.body.values[0] = first_value
+    ast.fix_missing_locations(tree)
+    assert_ast_validation_error(
+        tree, "eval", "expression must have Load context but has Store instead"
+    )
+
+# A later null slot must not hide an earlier invalid statement, whether the
+# list is the module body, a nested body, or an optional continuation suite.
+for source, suite_name in (
+    ("x = 1", None),
+    ("def f(): x = 1", "body"),
+    ("for a in b: pass\nelse: x = 1", "orelse"),
+    ("while a: pass\nelse: x = 1", "orelse"),
+    ("if a: pass\nelse: x = 1", "orelse"),
+    ("try: pass\nfinally: x = 1", "finalbody"),
+):
+    tree = ast.parse(source)
+    suite = tree.body if suite_name is None else getattr(tree.body[0], suite_name)
+    suite[0].targets[0].ctx = ast.Load()
+    suite.append(None)
+    assert_ast_validation_error(
+        tree, "exec", "expression must have Store context but has Load instead"
+    )
+    suite.reverse()
+    assert_ast_validation_error(tree, "exec", "None disallowed in statement list")
