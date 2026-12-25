@@ -1319,6 +1319,9 @@ pub(crate) mod _hashlib {
                 Ok(constant_time_eq(a.as_bytes(), b.as_bytes()))
             }
             (ArgStrOrBytesLike::Buf(a), ArgStrOrBytesLike::Buf(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
                 // Both can be the same buffer, which must not be locked twice.
                 let a = a.borrow_buf_unlocked(vm)?;
                 Ok(b.with_ref(|b| constant_time_eq(&a, b)))
@@ -1399,10 +1402,10 @@ pub(crate) mod _hashlib {
         let rounds = usize::try_from(args.iterations)
             .map_err(|_| vm.new_overflow_error("iteration value is too great."))?;
 
+        let digest_size =
+            backend::digest_output_size(&name).ok_or_else(|| unsupported_hash(&name, vm))?;
         let dklen: usize = match args.dklen {
-            Some(obj) if vm.is_none(&obj) => {
-                backend::digest_output_size(&name).ok_or_else(|| unsupported_hash(&name, vm))?
-            }
+            Some(obj) if vm.is_none(&obj) => digest_size,
             Some(obj) => {
                 let len: i64 = obj.try_into_value(vm)?;
                 if len < 1 {
@@ -1411,9 +1414,7 @@ pub(crate) mod _hashlib {
                 i32::try_from(len).map_err(|_| vm.new_overflow_error("key length is too great."))?
                     as usize
             }
-            None => {
-                backend::digest_output_size(&name).ok_or_else(|| unsupported_hash(&name, vm))?
-            }
+            None => digest_size,
         };
 
         let salt_buf = args.salt.borrow_buf_unlocked(vm)?;
