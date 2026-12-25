@@ -6767,9 +6767,9 @@ impl<'warnings> Compiler<'warnings> {
                 // Ensure we don't store the same name twice.
                 // TODO: maybe pc.stores should be a set?
                 if pc.stores.contains(name.id()) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::DuplicateStore(name.as_str().to_string()),
-                        loc.range,
+                        loc,
                     ));
                 }
 
@@ -6808,9 +6808,9 @@ impl<'warnings> Compiler<'warnings> {
         for (i, elt) in elts.iter().enumerate() {
             if elt.is_match_star() && !seen_star {
                 if i >= (1 << 8) || (n - i - 1) >= ((i32::MAX as usize) >> 8) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::TooManyExpressionsInStarUnpackingSequencePattern,
-                        loc.range,
+                        loc,
                     ));
                 }
                 let counts = UnpackExArgs {
@@ -6821,9 +6821,9 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(self, Instruction::UnpackEx { counts })?;
                 seen_star = true;
             } else if elt.is_match_star() {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::MultipleStarredExpressionsInSequencePattern,
-                    loc.range,
+                    loc,
                 ));
             }
         }
@@ -6945,15 +6945,16 @@ impl<'warnings> Compiler<'warnings> {
         if p.pattern.is_none() {
             if !pc.allow_irrefutable {
                 if let Some(name) = p.name.as_ref() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::UnreachableNameCapturePattern(name.to_string()),
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // A wildcard makes remaining patterns unreachable.
-                return Err(
-                    self.error_ranged(CodegenErrorType::UnreachableWildcardPattern, p.range)
-                );
+                return Err(self.error_at_span(
+                    CodegenErrorType::UnreachableWildcardPattern,
+                    self.node_span(p),
+                ));
             }
             // If irrefutable matches are allowed, store the name (if any).
             return self.pattern_helper_store_name(self.node_span(p), p.name.as_ref(), pc);
@@ -6988,9 +6989,9 @@ impl<'warnings> Compiler<'warnings> {
             let attr = keyword.attr.as_str();
             for other in &keywords[i + 1..] {
                 if attr == other.attr.as_str() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::RepeatedAttributePattern(attr.to_owned()),
-                        other.pattern.range(),
+                        self.node_span(&other.pattern),
                     ));
                 }
             }
@@ -7014,12 +7015,12 @@ impl<'warnings> Compiler<'warnings> {
         if nargs > i32::MAX as usize
             || nargs.saturating_add(n_attrs).saturating_sub(1) > i32::MAX as usize
         {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "too many sub-patterns in class pattern {}",
                     UnparseExpr::new(&p.cls, &self.source_file)
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
@@ -7116,13 +7117,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // Validate pattern count matches key count
         if keys.len() != patterns.len() {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "keys ({}) / patterns ({}) length mismatch in mapping pattern",
                     keys.len(),
                     patterns.len()
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
@@ -7179,11 +7180,11 @@ impl<'warnings> Compiler<'warnings> {
 
         // Check for overflow (INT_MAX < size - 1)
         if size.saturating_sub(1) > i32::MAX as usize {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "too many sub-patterns in mapping pattern".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
         let size = size.to_u32();
@@ -7192,7 +7193,7 @@ impl<'warnings> Compiler<'warnings> {
         let mut seen = IndexSet::default();
         let mut non_reflexive_origins = IndexSet::default();
         for key in keys {
-            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p.range, key)?;
+            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p, key)?;
         }
         self.set_source_node(p.range, &p.node_index);
         // Stack: [subject, key1, key2, ..., key_n]
@@ -7306,7 +7307,7 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         seen: &mut IndexSet<ConstantData>,
         non_reflexive_origins: &mut IndexSet<u32>,
-        pattern_range: TextRange,
+        pattern: &ast::PatternMatchMapping,
         key: &ast::Expr,
     ) -> CompileResult<()> {
         let is_attribute = matches!(key, ast::Expr::Attribute(_));
@@ -7315,19 +7316,19 @@ impl<'warnings> Compiler<'warnings> {
             None if is_attribute => None,
             None => {
                 if Self::is_unexpected_match_literal_constant(key) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(
                             "unexpected constant inside of a literal pattern".to_string(),
                         ),
-                        pattern_range,
+                        self.node_span(pattern),
                     ));
                 }
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "mapping pattern keys may only match literals and attribute lookups"
                             .to_string(),
                     ),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
         };
@@ -7363,11 +7364,11 @@ impl<'warnings> Compiler<'warnings> {
                 }
             };
             if let Some(key_repr) = duplicate_repr {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(format!(
                         "mapping pattern checks duplicate key ({key_repr})"
                     )),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
         }
@@ -7452,9 +7453,10 @@ impl<'warnings> Compiler<'warnings> {
                 control = mem::take(&mut alternative.stores);
             } else {
                 if alternative.stores.len() != control.len() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::ConflictingNameBindPattern, p.range())
-                    );
+                    return Err(self.error_at_span(
+                        CodegenErrorType::ConflictingNameBindPattern,
+                        self.node_span(p),
+                    ));
                 }
                 // Captures are unique; later entries already match control.
                 for (expected, name) in control.iter().enumerate().rev() {
@@ -7462,9 +7464,9 @@ impl<'warnings> Compiler<'warnings> {
                         .iter()
                         .position(|candidate| candidate == name)
                         .ok_or_else(|| {
-                            self.error_ranged(
+                            self.error_at_span(
                                 CodegenErrorType::ConflictingNameBindPattern,
-                                p.range(),
+                                self.node_span(p),
                             )
                         })?;
                     if actual != expected {
@@ -7501,9 +7503,9 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(p.range(), p.node_index());
             self.pattern_helper_rotate(self.node_span(p), rotations)?;
             if pc.stores.contains(&name) {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::DuplicateStore(name.to_string()),
-                    p.range(),
+                    self.node_span(p),
                 ));
             }
             pc.stores.push(name);
@@ -7531,9 +7533,9 @@ impl<'warnings> Compiler<'warnings> {
         for (i, pattern) in patterns.iter().enumerate() {
             if pattern.is_match_star() {
                 if star.is_some() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::MultipleStarredNamesInSequencePattern,
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // star wildcard check
@@ -7616,18 +7618,18 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_expression(&p.value)?;
         } else {
             if Self::is_unexpected_match_literal_constant(&p.value) {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "unexpected constant inside of a literal pattern".to_string(),
                     ),
-                    p.range,
+                    self.node_span(p),
                 ));
             }
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "patterns may only match literals and attribute lookups".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
         self.set_source_node(p.range, &p.node_index);

@@ -460,6 +460,31 @@ for source, indices, message in [
         ("body", 0, "value", "keywords", 2),
         "keyword argument repeated: x",
     ),
+    (
+        "match subject:\n case C(x=1, x=2): pass",
+        ("body", 0, "cases", 0, "pattern", "kwd_patterns", 1),
+        "attribute name repeated in class pattern: x",
+    ),
+    (
+        "match subject:\n case {1: x, 1: y}: pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "mapping pattern checks duplicate key (1)",
+    ),
+    (
+        "match subject:\n case [*x, *y]: pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "multiple starred names in sequence pattern",
+    ),
+    (
+        "match subject:\n case (1 as x) | (2 as y): pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "alternative patterns bind different names",
+    ),
+    (
+        "match subject:\n case _ | 1: pass",
+        ("body", 0, "cases", 0, "pattern", "patterns", 0),
+        "wildcard makes remaining patterns unreachable",
+    ),
     ("return 1", ("body", 0), "'return' outside function"),
     ("break", ("body", 0), "'break' outside loop"),
     ("continue", ("body", 0), "'continue' not properly in loop"),
