@@ -39,7 +39,6 @@ pub(crate) const NO_LOCATION_OVERRIDE: i32 = -1;
 
 const MAX_INT_SIZE: u64 = 128;
 const MAX_COLLECTION_SIZE: usize = 256;
-const DEFAULT_CODE_SIZE: usize = 128;
 const DEFAULT_LNOTAB_SIZE: usize = 16;
 const DEFAULT_CNOTAB_SIZE: usize = 32;
 const DEFAULT_BLOCK_SIZE: usize = 16;
@@ -154,15 +153,12 @@ impl ConstantPool {
                     elements: canonical,
                 })
             }
-            ConstantData::Slice { elements } => {
-                let [start, stop, step] = *elements;
-                Ok(ConstantData::Slice {
-                    elements: Box::new([
-                        Self::canonicalize_constant_key(start)?,
-                        Self::canonicalize_constant_key(stop)?,
-                        Self::canonicalize_constant_key(step)?,
-                    ]),
-                })
+            ConstantData::Slice { mut elements } => {
+                for element in &mut *elements {
+                    let value = core::mem::replace(element, ConstantData::None);
+                    *element = Self::canonicalize_constant_key(value)?;
+                }
+                Ok(ConstantData::Slice { elements })
             }
             ConstantData::Frozenset { elements } => {
                 let mut canonical = Vec::new();
@@ -723,7 +719,6 @@ pub struct InstructionSequence {
     next_free_label: i32,
     label_map: Option<Vec<i32>>,
     label_map_allocation: usize,
-    annotations_code: Option<Box<Self>>,
     nested: Vec<Self>,
 }
 
@@ -845,7 +840,6 @@ fn instruction_sequence_new() -> InstructionSequence {
         next_free_label: 0,
         label_map: None,
         label_map_allocation: 0,
-        annotations_code: None,
         nested: Vec::new(),
     }
 }
@@ -956,15 +950,6 @@ fn instruction_sequence_next_inst(seq: &mut InstructionSequence) -> crate::Inter
 fn instruction_sequence_new_label(seq: &mut InstructionSequence) -> InstructionSequenceLabel {
     seq.next_free_label += 1;
     InstructionSequenceLabel(seq.next_free_label)
-}
-
-/// instruction_sequence.c _PyInstructionSequence_SetAnnotationsCode
-fn instruction_sequence_set_annotations_code(
-    seq: &mut InstructionSequence,
-    annotations_code: Option<Box<InstructionSequence>>,
-) {
-    debug_assert!(seq.annotations_code.is_none());
-    seq.annotations_code = annotations_code;
 }
 
 /// instruction_sequence.c _PyInstructionSequence_UseLabel
@@ -1150,7 +1135,7 @@ fn resolve_unconditional_jumps(instr_sequence: &mut InstructionSequence) {
 }
 
 /// assemble.c resolve_jump_offsets
-fn resolve_jump_offsets(instr_sequence: &mut InstructionSequence) {
+fn resolve_jump_offsets(instr_sequence: &mut InstructionSequence) -> crate::InternalResult<usize> {
     // The offset (in code units) of END_SEND from SEND in the yield-from sequence.
     const END_SEND_OFFSET: i32 = 6;
     for i in 0..instr_sequence.instr_used {
@@ -1168,7 +1153,9 @@ fn resolve_jump_offsets(instr_sequence: &mut InstructionSequence) {
             let instr = &mut instr_sequence.instrs[i];
             instr.i_offset = totsize;
             let instr_size = instr.info.instr_size();
-            totsize += instr_size as i32;
+            totsize = totsize
+                .checked_add(instr_size as i32)
+                .ok_or(InternalError::AllocationFailed)?;
         }
 
         extended_arg_recompile = false;
@@ -1210,13 +1197,13 @@ fn resolve_jump_offsets(instr_sequence: &mut InstructionSequence) {
         }
 
         if !extended_arg_recompile {
-            break;
+            return Ok(totsize as usize);
         }
     }
 }
 
 struct AssembledCode {
-    instructions: Vec<CodeUnit>,
+    instructions: Box<[CodeUnit]>,
     linetable: Box<[u8]>,
     exceptiontable: Box<[u8]>,
 }
@@ -1269,23 +1256,6 @@ fn write_instr(instructions: &mut Vec<CodeUnit>, info: &InstructionInfo, ilen: u
     }
 }
 
-/// assemble.c assemble_emit_instr
-fn assemble_emit_instr(
-    instructions: &mut Vec<CodeUnit>,
-    info: &mut InstructionInfo,
-) -> crate::InternalResult<()> {
-    let size = info.instr_size();
-    let required = instructions
-        .len()
-        .checked_add(size)
-        .ok_or(InternalError::AllocationFailed)?;
-    if required >= instructions.capacity() {
-        vec_try_resize_to_double_capacity(instructions)?;
-    }
-    write_instr(instructions, info, size);
-    Ok(())
-}
-
 /// assemble.c assemble_location_info
 fn assemble_location_info(
     instr_sequence: &mut InstructionSequence,
@@ -1329,25 +1299,24 @@ fn assemble_location_info(
         size += entry.info.instr_size();
     }
     assemble_emit_location(&mut linetable, loc, size, &mut prev_line, debug_ranges)?;
-    Ok(linetable.into_boxed_slice())
+    try_box_vec(linetable)
 }
 
 /// assemble.c assemble_emit
 fn assemble_emit(
     instr_sequence: &mut InstructionSequence,
+    instruction_units: usize,
     first_line: i32,
     debug_ranges: bool,
 ) -> crate::InternalResult<AssembledCode> {
     let mut instructions = Vec::new();
-    vec_try_reserve_exact(
-        &mut instructions,
-        DEFAULT_CODE_SIZE / core::mem::size_of::<CodeUnit>(),
-    )?;
-
-    for i in 0..instr_sequence.instr_used {
-        let instr = &mut instr_sequence.instrs[i].info;
-        assemble_emit_instr(&mut instructions, instr)?;
+    vec_try_reserve_exact(&mut instructions, instruction_units)?;
+    for entry in &instr_sequence.instrs[..instr_sequence.instr_used] {
+        let info = &entry.info;
+        write_instr(&mut instructions, info, info.instr_size());
     }
+    debug_assert_eq!(instructions.len(), instruction_units);
+    let instructions = try_box_vec(instructions)?;
 
     let linetable = assemble_location_info(instr_sequence, first_line, debug_ranges)?;
 
@@ -1450,8 +1419,8 @@ fn compute_localsplus_info(
     );
     debug_assert_eq!(cellvars.len(), ncells);
     Ok(LocalsPlusInfo {
-        cellvars: cellvars.into_boxed_slice(),
-        kinds: localspluskinds.into_boxed_slice(),
+        cellvars: try_box_vec(cellvars)?,
+        kinds: try_box_vec(localspluskinds)?,
     })
 }
 
@@ -4076,24 +4045,16 @@ impl CodeInfo {
         instruction_sequence_label_map_push_unlabeled_block(&mut self.instr_sequence_label_map)
     }
 
-    fn take_recorded_instr_sequence(&mut self) -> InstructionSequence {
-        let mut instr_sequence =
-            core::mem::replace(&mut self.instr_sequence, instruction_sequence_new());
-        if let Some(mut annotations_instr_sequence) = self.annotations_instr_sequence.take() {
-            instruction_sequence_apply_label_map(&mut annotations_instr_sequence);
-            instruction_sequence_set_annotations_code(
-                &mut instr_sequence,
-                Some(Box::new(annotations_instr_sequence)),
-            );
-        }
-
-        instr_sequence
-    }
-
-    fn prepare_cfg_from_codegen(&mut self) -> InstructionSequence {
-        // compile.c optimize_and_assemble_code_unit passes
-        // u_instr_sequence directly into flowgraph.c _PyCfg_FromInstructionSequence().
-        self.take_recorded_instr_sequence()
+    fn prepare_cfg_from_codegen(&mut self) -> (InstructionSequence, Option<InstructionSequence>) {
+        let instr_sequence = core::mem::take(&mut self.instr_sequence);
+        let annotations = self
+            .annotations_instr_sequence
+            .take()
+            .map(|mut annotations| {
+                instruction_sequence_apply_label_map(&mut annotations);
+                annotations
+            });
+        (instr_sequence, annotations)
     }
 }
 
@@ -4101,11 +4062,12 @@ fn optimize_code_unit(
     metadata: &mut CodeUnitMetadata,
     blocks: &mut Blocks,
     instr_sequence: InstructionSequence,
+    annotations: Option<InstructionSequence>,
     nlocals: usize,
     nparams: usize,
 ) -> crate::InternalResult<()> {
     // Phase 1: _PyCfg_OptimizeCodeUnit (flowgraph.c)
-    *blocks = cfg_from_instruction_sequence(instr_sequence)?;
+    *blocks = cfg_from_instruction_sequence(instr_sequence, annotations)?;
     translate_jump_labels_to_targets(blocks)?;
     blocks.mark_except_handlers();
     label_exception_targets(blocks)?;
@@ -4207,7 +4169,7 @@ pub fn optimize_cfg_for_tests(
         firstlineno: OneIndexed::MIN,
     };
     let mut blocks = Blocks::from([Block::default()]);
-    optimize_code_unit(&mut metadata, &mut blocks, seq, nlocals, 0)?;
+    optimize_code_unit(&mut metadata, &mut blocks, seq, None, nlocals, 0)?;
     let _ = blocks.calculate_stackdepth()?;
     blocks.optimize_load_fast()?;
     let mut out = instruction_sequence_new();
@@ -4222,7 +4184,7 @@ pub fn assemble_for_tests(
     metadata: CodeUnitMetadata,
     debug_ranges: bool,
 ) -> crate::InternalResult<CodeObject> {
-    let mut blocks = cfg_from_instruction_sequence(seq)?;
+    let mut blocks = cfg_from_instruction_sequence(seq, None)?;
     translate_jump_labels_to_targets(&mut blocks)?;
     blocks.mark_except_handlers();
     label_exception_targets(&mut blocks)?;
@@ -4269,9 +4231,10 @@ fn assemble_code_object(
         .checked_add(arg_count)
         .ok_or(InternalError::MalformedControlFlowGraph)?;
     resolve_unconditional_jumps(&mut instr_sequence);
-    resolve_jump_offsets(&mut instr_sequence);
+    let instruction_units = resolve_jump_offsets(&mut instr_sequence)?;
     let assembled = assemble_emit(
         &mut instr_sequence,
+        instruction_units,
         first_line_number.get() as i32,
         debug_ranges,
     )?;
@@ -4281,7 +4244,7 @@ fn assemble_code_object(
         assembled.instructions.len(),
     )
     .map_err(|_| InternalError::AllocationFailed)?;
-    let instructions = CodeUnits::try_from_vec(assembled.instructions)
+    let instructions = CodeUnits::try_from_boxed_slice(assembled.instructions)
         .map_err(|_| InternalError::AllocationFailed)?;
     let qualname = match qualname {
         Some(qualname) => qualname,
@@ -4309,9 +4272,9 @@ fn assemble_code_object(
             max_stackdepth: max_stackdepth.max(1),
             obj_name,
             qualname,
-            constants: rustpython_compiler_core::bytecode::Constants::new(
-                constants.into_vec().into_boxed_slice(),
-            ),
+            constants: rustpython_compiler_core::bytecode::Constants::new(try_box_vec(
+                constants.into_vec(),
+            )?),
             names: try_collect_boxed(name_cache.into_iter())?.into(),
             varnames: try_collect_boxed(varname_cache.into_iter())?,
             cellvars: localsplusinfo.cellvars,
@@ -4328,13 +4291,14 @@ impl CodeInfo {
         mut self,
         opts: &crate::compile::CompileOpts,
     ) -> crate::InternalResult<CodeObject> {
-        let instr_sequence = self.prepare_cfg_from_codegen();
+        let (instr_sequence, annotations) = self.prepare_cfg_from_codegen();
         let nlocals = self.metadata.varnames.len();
         let nparams = self.nparams;
         optimize_code_unit(
             &mut self.metadata,
             &mut self.blocks,
             instr_sequence,
+            annotations,
             nlocals,
             nparams,
         )?;
@@ -5898,8 +5862,8 @@ impl CodeInfo {
         let mut trace = Vec::new();
         trace.push(("initial".to_owned(), self.debug_block_dump()));
 
-        let instr_sequence = self.prepare_cfg_from_codegen();
-        self.blocks = cfg_from_instruction_sequence(instr_sequence)?;
+        let (instr_sequence, annotations) = self.prepare_cfg_from_codegen();
+        self.blocks = cfg_from_instruction_sequence(instr_sequence, annotations)?;
         trace.push((
             "after_cfg_from_instruction_sequence".to_owned(),
             self.debug_block_dump(),
@@ -6186,6 +6150,16 @@ fn get_stack_effects(
         instr.stack_effect(oparg)
     };
     Ok(StackEffects { net })
+}
+
+fn try_box_vec<T>(values: Vec<T>) -> crate::InternalResult<Box<[T]>> {
+    if values.len() == values.capacity() || core::mem::size_of::<T>() == 0 {
+        Ok(values.into_boxed_slice())
+    } else {
+        // into_boxed_slice shrinks excess capacity infallibly; move into an
+        // exact-sized allocation instead so a failed allocation is reported.
+        try_collect_boxed(values.into_iter())
+    }
 }
 
 fn try_collect_boxed<T>(iter: impl ExactSizeIterator<Item = T>) -> crate::InternalResult<Box<[T]>> {
@@ -6510,7 +6484,7 @@ fn assemble_exception_table(
         assemble_emit_exception_table_entry(&mut table, start, ioffset, handler_offset, handler)?;
     }
 
-    Ok(table.into_boxed_slice())
+    try_box_vec(table)
 }
 
 /// pycore_opcode_utils.h IS_CONDITIONAL_JUMP_OPCODE
@@ -6692,6 +6666,7 @@ fn translate_jump_labels_to_targets(blocks: &mut Blocks) -> crate::InternalResul
 /// flowgraph.c _PyCfg_FromInstructionSequence
 fn cfg_from_instruction_sequence(
     mut instr_sequence: InstructionSequence,
+    annotations_code: Option<InstructionSequence>,
 ) -> crate::InternalResult<Blocks> {
     instruction_sequence_apply_label_map(&mut instr_sequence);
     let mut builder = cfg_builder_new()?;
@@ -6711,7 +6686,6 @@ fn cfg_from_instruction_sequence(
         instr_used,
         label_map,
         label_map_allocation,
-        annotations_code,
         ..
     } = instr_sequence;
     debug_assert!(label_map.is_none());
@@ -7264,6 +7238,45 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn assembler_counts_jump_widening_extended_args_and_inline_caches() {
+        let mut seq = InstructionSequence::new();
+        // The target index fits in one byte, but the actual jump distance
+        // grows to two bytes once the load's extended args and caches count.
+        let mut jump = test_instr(Opcode::JumpForward.into(), 1);
+        jump.arg = OpArg::new(255);
+        instruction_sequence_addop(&mut seq, jump).unwrap();
+        for _ in 0..253 {
+            instruction_sequence_addop(&mut seq, test_instr(Instruction::Nop, 1)).unwrap();
+        }
+        let mut load = test_instr(Opcode::LoadGlobal.into(), 2);
+        load.arg = OpArg::new(0x1_0000);
+        let cache_units = load.instr.expect_real().cache_entries();
+        instruction_sequence_addop(&mut seq, load).unwrap();
+        instruction_sequence_addop(&mut seq, test_instr(Instruction::ReturnValue, 3)).unwrap();
+
+        let count = resolve_jump_offsets(&mut seq).unwrap();
+        assert_eq!(count, 2 + 253 + 3 + cache_units + 1);
+        assert_eq!(
+            u32::from(seq.instrs[0].info.arg),
+            (253 + 3 + cache_units) as u32
+        );
+
+        let emitted = assemble_emit(&mut seq, count, 1, true)
+            .unwrap()
+            .instructions;
+        assert_eq!(emitted.len(), count);
+        assert_eq!(emitted[0].op.as_opcode(), Opcode::ExtendedArg);
+        assert_eq!(emitted[255].op.as_opcode(), Opcode::ExtendedArg);
+        assert_eq!(emitted[256].op.as_opcode(), Opcode::ExtendedArg);
+        assert_eq!(emitted[257].op.as_opcode(), Opcode::LoadGlobal);
+        assert!(
+            emitted[258..258 + cache_units]
+                .iter()
+                .all(|unit| unit.op.as_opcode() == Opcode::Cache)
+        );
+    }
 
     #[test]
     fn instruction_array_capacity_overflow_is_an_allocation_failure() {

@@ -178,6 +178,8 @@ struct Compiler<'a> {
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
     /// If true, keep unoptimized nested instruction sequences on the parent.
     save_nested_seqs: bool,
+    #[cfg(test)]
+    fail_emission_at: Option<(usize, bytecode::Opcode)>,
 }
 
 /// A Python `__future__` feature flag imported via `from __future__ import <feature>`.
@@ -1184,7 +1186,7 @@ impl<'warnings> Compiler<'warnings> {
             // for module/REPL frames whose `scope.locals` is None - the
             // correct semantics for `exec(code, globals)` and module init.
             flags: bytecode::CodeFlags::empty(),
-            source_path: source_file.name().to_owned(),
+            source_path: copy_compiler_name(source_file.name())?,
             private: None,
             blocks: Blocks::try_with_entry().map_err(|_| memory_error())?,
             current_block: BlockIdx::new(0),
@@ -1193,8 +1195,8 @@ impl<'warnings> Compiler<'warnings> {
                 .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: code_name.to_string(),
-                qualname: Some(code_name.to_string()),
+                name: copy_compiler_name(code_name)?,
+                qualname: Some(copy_compiler_name(code_name)?),
                 consts: Default::default(),
                 names: IndexSet::default(),
                 varnames: IndexSet::default(),
@@ -1235,6 +1237,8 @@ impl<'warnings> Compiler<'warnings> {
             disable_warning: 0,
             syntax_warning_handler,
             save_nested_seqs: false,
+            #[cfg(test)]
+            fail_emission_at: None,
         })
     }
 
@@ -1952,7 +1956,7 @@ impl<'warnings> Compiler<'warnings> {
         // Allocate a new compiler unit
 
         // In Rust, we'll create the structure directly
-        let source_path = self.source_file.name().to_owned();
+        let source_path = copy_compiler_name(self.source_file.name())?;
 
         // Lookup symbol table entry using key (_PySymtable_Lookup)
         let ste = match self.symbol_table_stack.get(key) {
@@ -2118,7 +2122,7 @@ impl<'warnings> Compiler<'warnings> {
                 .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: name.to_owned(),
+                name: copy_compiler_name(name)?,
                 qualname: None, // Will be set below
                 consts: Default::default(),
                 names: IndexSet::default(),
@@ -2798,7 +2802,7 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn varname(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
-        // __debug__ checks are handled in the symbol table.
+        // NOTE: __debug__ checks are now handled in symboltable phase
         Ok(oparg::VarNum::from_u32(
             self._name_inner(name, |i| &mut i.metadata.varnames)?,
         ))
@@ -6225,9 +6229,9 @@ impl<'warnings> Compiler<'warnings> {
         is_async: bool,
     ) -> CompileResult<()> {
         self.enter_conditional_block();
-        let result = self.compile_with_inner(items, body, is_async);
+        self.compile_with_inner(items, body, is_async)?;
         self.leave_conditional_block();
-        result
+        Ok(())
     }
 
     fn compile_with_inner(
@@ -11022,6 +11026,12 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn push_emitted_instruction(&mut self, info: ir::InstructionInfo) -> CompileResult<()> {
+        #[cfg(test)]
+        if self.fail_emission_at.is_some_and(|(depth, opcode)| {
+            self.code_stack.len() == depth && info.instr.real_opcode() == Some(opcode)
+        }) {
+            return propagate_internal(self, Err(InternalError::AllocationFailed));
+        }
         let result = self.current_code_info().addop_to_instr_sequence(info);
         propagate_internal(self, result)?;
         let result = self.current_code_info().addop_to_current_block(info);
@@ -14621,6 +14631,39 @@ match x:
             ),
             "wildcard makes remaining patterns unreachable"
         );
+    }
+
+    #[test]
+    fn nested_emission_failure_in_with_propagates_without_leaving_the_wrong_scope() {
+        let source = "with manager:\n    def f():\n        return dependency\n";
+        for opcode in [Opcode::Resume, Opcode::LoadGlobal] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap();
+            let ast::Mod::Module(module) = parsed.into_syntax() else {
+                unreachable!()
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            )
+            .unwrap();
+            compiler.fail_emission_at = Some((2, opcode));
+            let error = compiler.compile_program(&module, symbols).unwrap_err();
+            assert!(
+                matches!(error.error, CodegenErrorType::MemoryError),
+                "{opcode:?}"
+            );
+            assert_eq!(compiler.code_stack.len(), 2);
+            assert_eq!(compiler.code_stack[0].in_conditional_block, 1);
+            assert_eq!(compiler.code_stack[1].in_conditional_block, 0);
+        }
     }
 
     fn scan_program_symbol_table(source: &str) -> SymbolTable {
