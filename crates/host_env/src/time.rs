@@ -1007,22 +1007,31 @@ mod tests {
                 gmtoff: Some(3600),
             })
             .unwrap();
-            calendar.clone()
+            let copy = calendar.clone();
+            assert_ne!(
+                calendar.zone.as_deref().unwrap().as_ptr(),
+                copy.zone.as_deref().unwrap().as_ptr(),
+            );
+            copy
         };
-        let mut buffer = StrftimeBuffer::default();
-        assert_eq!(
-            buffer.format_ascii("%Y %H %Z", &copy).unwrap(),
-            "2026 09 TST"
-        );
-
-        // Some libc implementations use the process timezone for %z. Verify
-        // the supplied offset survives independently of how libc prints it.
+        let zone = copy.zone.as_deref().unwrap();
+        assert_eq!(zone, c"TST");
         let raw = copy.as_format_tm();
+        // Check the supplied fields independently of libc's rendering rules.
         #[cfg(unix)]
-        assert_eq!(raw.tm_gmtoff, 3600);
+        {
+            assert!(core::ptr::eq(raw.tm_zone, zone.as_ptr()));
+            assert_eq!(raw.tm_gmtoff, 3600);
+        }
         #[cfg(target_os = "wasi")]
-        assert_eq!(raw.__tm_gmtoff, 3600);
+        {
+            assert_eq!(raw.__tm_zone, zone.as_ptr());
+            assert_eq!(raw.__tm_gmtoff, 3600);
+        }
         #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi"))]
-        assert_eq!(buffer.format_ascii("%z", &copy).unwrap(), "+0100");
+        assert_eq!(
+            strftime_ascii("%Y %H %Z %z", &copy).unwrap(),
+            "2026 09 TST +0100"
+        );
     }
 }
