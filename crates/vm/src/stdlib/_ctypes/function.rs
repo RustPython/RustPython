@@ -1118,6 +1118,12 @@ fn compute_ret_spec(
         return RetSpec::Code('i');
     };
 
+    // A class that is not a ctypes type is called with a C int, like any other
+    // callable, even if it has a `_type_`.
+    if restype_type.stg_info_opt().is_none() {
+        return RetSpec::Code('i');
+    }
+
     // Pointer return via TYPEFLAG_ISPOINTER (c_void_p, c_char_p, c_wchar_p, POINTER(T))
     if restype_type
         .stg_info_opt()
