@@ -6178,19 +6178,18 @@ fn get_stack_effects(
 
 fn vec_try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> crate::InternalResult<()> {
     vec.try_reserve_exact(additional)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)
+        .map_err(|_| InternalError::AllocationFailed)
 }
 
 fn vec_try_resize_to_double_capacity<T>(vec: &mut Vec<T>) -> crate::InternalResult<()> {
     let capacity = vec.capacity();
     debug_assert!(capacity > 0);
-    let len = capacity
-        .checked_mul(core::mem::size_of::<T>())
-        .ok_or(InternalError::MalformedControlFlowGraph)?;
-    if capacity == 0 || len > usize::MAX / 2 {
+    if capacity == 0 {
         return Err(InternalError::MalformedControlFlowGraph);
     }
-    let new_capacity = capacity * 2;
+    let new_capacity = capacity
+        .checked_mul(2)
+        .ok_or(InternalError::AllocationFailed)?;
     let additional = new_capacity
         .checked_sub(vec.len())
         .ok_or(InternalError::MalformedControlFlowGraph)?;
@@ -7238,6 +7237,16 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn oversized_assembler_reservation_reports_allocation_failure() {
+        let mut output = Vec::<u8>::new();
+        assert!(matches!(
+            vec_try_reserve_exact(&mut output, usize::MAX),
+            Err(InternalError::AllocationFailed)
+        ));
+        assert!(output.is_empty());
+    }
 
     fn int_const(value: i32) -> ConstantData {
         ConstantData::Integer {

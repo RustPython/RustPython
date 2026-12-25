@@ -503,6 +503,16 @@ impl VirtualMachine {
         if matches!(
             error,
             crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
+                error: crate::compiler::codegen::error::CodegenErrorType::MemoryError,
+                ..
+            })
+        ) {
+            return self.no_memory_error();
+        }
+
+        if matches!(
+            error,
+            crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
                 error: crate::compiler::codegen::error::CodegenErrorType::RecursionError,
                 ..
             })
