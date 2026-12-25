@@ -1542,7 +1542,7 @@ impl Block {
             if new_allocation > self.instructions.len() {
                 self.instructions
                     .try_reserve_exact(new_allocation - self.instructions.len())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                    .map_err(|_| InternalError::AllocationFailed)?;
                 self.instructions
                     .resize_with(new_allocation, InstructionInfo::empty);
             }
@@ -1769,7 +1769,7 @@ impl Block {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(depth)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.resize(depth, 0);
         let mut i = 0;
         while i < depth {
