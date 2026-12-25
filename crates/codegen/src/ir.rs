@@ -2800,7 +2800,7 @@ impl Blocks {
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(nblocks)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let stack = CfgTraversalStack {
             stack,
             capacity: nblocks,
@@ -2837,7 +2837,7 @@ impl Blocks {
         let mut index_map = Vec::new();
         index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         index_map.resize(nconsts, 0isize);
 
         index_map[1..nconsts].fill(-1);
@@ -2893,7 +2893,7 @@ impl Blocks {
         let mut reverse_index_map = Vec::new();
         reverse_index_map
             .try_reserve_exact(nconsts)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         reverse_index_map.resize(nconsts, 0isize);
 
         reverse_index_map[..nconsts].fill(-1);
@@ -3622,7 +3622,7 @@ impl Blocks {
 
     fn blocks_new_block(&mut self) -> crate::InternalResult<BlockIdx> {
         self.try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         let block_idx = BlockIdx::new(
             self.len()
                 .to_u32()
@@ -6838,7 +6838,7 @@ fn fast_scan_many_locals(blocks: &mut Blocks, nlocals: usize) -> crate::Internal
     let mut states = Vec::new();
     states
         .try_reserve_exact(nlocals - LOCAL_UNSAFE_MASK_BITS)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     states.resize(nlocals - LOCAL_UNSAFE_MASK_BITS, 0usize);
     let mut blocknum = 0usize;
     let mut cursor = Some(BlockIdx::MIN);
