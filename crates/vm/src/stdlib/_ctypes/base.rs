@@ -1946,10 +1946,6 @@ impl PyCData {
             .collect())
     }
 
-    #[expect(
-        clippy::iter_over_hash_type,
-        reason = "The address identifies a unique live byte buffer"
-    )]
     pub(super) fn retained_string_bytes(
         object: &PyObject,
         address: usize,

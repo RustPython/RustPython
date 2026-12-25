@@ -776,7 +776,8 @@ impl PyCFuncPtr {
         address: usize,
         vm: &VirtualMachine,
     ) -> PyResult<Option<PyRef<PyCThunk>>> {
-        if let Some(thunk) = self.thunk.read().clone() {
+        let thunk = self.thunk.read().clone();
+        if let Some(thunk) = thunk {
             return Ok((thunk.code_ptr().0 as usize == address).then_some(thunk));
         }
         for slot in self._base.retained_slot_values(vm)? {
