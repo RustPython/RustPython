@@ -12,6 +12,7 @@ from io import (
     StringIO,
     TextIOWrapper,
 )
+from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
 
@@ -1174,3 +1175,17 @@ for encoding, bom, encoded in (
     text.write("b")
     text.flush()
     assert raw.getvalue() == b"a" + encoded, (encoding, raw.getvalue())
+
+# A failed seek must not move the position of the next write.
+with TemporaryDirectory() as directory:
+    path = os.path.join(directory, "data")
+    with open(path, "wb") as file:
+        file.write(b"0123456789")
+    with open(path, "rb+") as file:
+        assert file.read(5) == b"01234"
+        with assert_raises(OSError):
+            file.seek(-99, os.SEEK_END)
+        assert file.tell() == 5
+        file.write(b"XX")
+    with open(path, "rb") as file:
+        assert file.read() == b"01234XX789"

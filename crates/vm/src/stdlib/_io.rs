@@ -1235,12 +1235,13 @@ mod _io {
             } else {
                 target
             };
-            let res = self.raw_seek(raw, target, whence, vm);
+            // A failed seek leaves the raw position and the read buffer as they are.
+            let offset = self.raw_seek(raw, target, whence, vm)?;
             self.raw_pos = -1;
-            if res.is_ok() && self.readable() {
+            if self.readable() {
                 self.reset_read();
             }
-            res
+            Ok(offset)
         }
 
         fn raw_tell(&mut self, raw: &RawCell, vm: &VirtualMachine) -> PyResult<Offset> {
