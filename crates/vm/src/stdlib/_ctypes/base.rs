@@ -502,7 +502,21 @@ pub struct PyCData {
 }
 
 // Prevent allocation changes across Python callbacks without holding a buffer lock.
+#[derive(Debug)]
 pub(super) struct CDataPin(PyRef<PyCData>);
+
+// SAFETY: the guard stores exactly one owned reference.
+unsafe impl Traverse for CDataPin {
+    fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+}
+
+impl CDataPin {
+    pub(super) fn covers(&self, address: usize, size: usize) -> bool {
+        self.0.contains_storage(address, size)
+    }
+}
 
 impl Drop for CDataPin {
     fn drop(&mut self) {
@@ -1912,27 +1926,60 @@ impl PyCData {
         }
     }
 
-    // A view's retained slot is indexed by its position in the parent, not
-    // by index zero in the view's own (possibly nested) storage.
-    pub(super) fn retained_base_slot(&self, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
+    // Follow the exact field key, also through dictionaries retained by a
+    // copied aggregate. The same path representation is used for writers.
+    pub(super) fn retained_slot_values(&self, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
         let Some(base) = self.base.read().clone() else {
-            return Ok(None);
+            return Ok(self.objects.read().iter().cloned().collect());
         };
         let Some(parent) = base.downcast_ref::<Self>() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let key = parent.unique_key(self.index.load());
         let root = Self::find_root_object(&base);
-        let objects = root
-            .downcast_ref::<Self>()
-            .and_then(|data| data.objects.read().clone());
-        let Some(dict) = objects
-            .as_ref()
-            .and_then(|obj| obj.downcast_ref::<PyDict>())
-        else {
+        let Some(root) = root.downcast_ref::<Self>() else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::view_writer_objects(root, &key, vm)?
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect())
+    }
+
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "The address identifies a unique live byte buffer"
+    )]
+    pub(super) fn retained_string_bytes(
+        object: &PyObject,
+        address: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
+        let matches_address = |value: &PyObject| {
+            value.downcast_ref::<PyBytes>().is_some_and(|bytes| {
+                let start = bytes.as_bytes().as_ptr() as usize;
+                address
+                    .checked_sub(start)
+                    .is_some_and(|offset| offset < bytes.len())
+            })
+        };
+        let root = Self::find_root_object(object);
+        if let Some(data) = root.downcast_ref::<Self>()
+            && let Some(refs) = data.kept_refs.read().as_ref()
+            && let Some((owner, _)) = refs
+                .owners
+                .values()
+                .find(|(value, _)| matches_address(value))
+        {
+            return Ok(Some(owner.clone()));
+        }
+        let Some(data) = object.downcast_ref::<Self>() else {
             return Ok(None);
         };
-        dict.inner_getitem_opt(&ObjectKey(&key), vm)
+        Ok(data
+            .retained_slot_values(vm)?
+            .into_iter()
+            .find(|value| matches_address(value)))
     }
 
     pub(super) fn callback_thunk_in_slot(
@@ -4065,7 +4112,7 @@ fn simple_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject>
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -4087,7 +4134,7 @@ fn array_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject> 
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -4111,7 +4158,7 @@ fn pointer_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -4132,7 +4179,7 @@ fn struct_union_paramfunc(obj: &PyObject, stg_info: &StgInfo, _vm: &VirtualMachi
         obj: obj.to_owned(),
         keep: None,
         size,
-        offset: 0,
+        byref_offset: None,
     }
 }
 

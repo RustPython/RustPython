@@ -135,10 +135,9 @@ pub(crate) mod _ctypes {
         #[allow(dead_code)]
         #[pytraverse(skip)]
         pub size: usize,
-        /// Offset for byref(), read by Windows CopyComPointer.
-        #[cfg_attr(not(windows), allow(dead_code))]
+        /// Offset from the source buffer, present only for byref().
         #[pytraverse(skip)]
-        pub offset: isize,
+        pub byref_offset: Option<isize>,
     }
 
     /// is_literal_char - check if character is printable literal (not \\ or ')
@@ -661,7 +660,7 @@ pub(crate) mod _ctypes {
             obj,
             keep: None,
             size: 0,
-            offset: offset_val,
+            byref_offset: Some(offset_val),
         }
         .to_pyobject(vm))
     }
@@ -1064,7 +1063,7 @@ pub(crate) mod _ctypes {
             } else {
                 return rustpython_host_env::ctypes::HRESULT_E_POINTER;
             };
-            (base as isize + carg.offset) as usize
+            (base as isize + carg.byref_offset.unwrap_or_default()) as usize
         } else {
             return rustpython_host_env::ctypes::HRESULT_E_POINTER;
         };
