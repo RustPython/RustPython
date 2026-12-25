@@ -33,3 +33,23 @@ def test_exec_stderr_option(wdriver):
         """
     )
     assert stderr == "err\n"
+
+
+def test_monotonic_clocks_use_browser_time_origin(wdriver):
+    result = wdriver.execute_script(
+        """
+        const first = performance.now();
+        const values = window.rp.pyEval(
+            "__import__('time').monotonic(), __import__('time').perf_counter(), "
+            + "__import__('time').monotonic_ns() / 1e9, "
+            + "__import__('time').perf_counter_ns() / 1e9"
+        );
+        const last = performance.now();
+        return [first / 1000, values, last / 1000];
+        """
+    )
+    first, values, last = result
+    assert len(values) == 4
+    # Allow for the conversion between milliseconds, seconds and nanoseconds.
+    assert all(first - 1e-9 <= value <= last + 1e-9 for value in values)
+    assert values == sorted(values)

@@ -118,12 +118,28 @@ mod decl {
 
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn get_monotonic_time(vm: &VirtualMachine) -> PyResult<Duration> {
-        duration_since_system_now(vm)
+        cfg_select! {
+            all(target_arch = "wasm32", target_os = "unknown", feature = "wasmbind") => {
+                use wasm_bindgen::prelude::*;
+
+                #[wasm_bindgen]
+                extern "C" {
+                    #[wasm_bindgen(catch, js_namespace = performance, js_name = now)]
+                    fn performance_now() -> Result<f64, JsValue>;
+                }
+
+                let milliseconds = performance_now()
+                    .map_err(|_| vm.new_runtime_error("performance.now() failed"))?;
+                Duration::try_from_secs_f64(milliseconds / 1000.0)
+                    .map_err(|_| vm.new_runtime_error("invalid performance.now() timestamp"))
+            }
+            _ => duration_since_system_now(vm),
+        }
     }
 
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn get_perf_time(vm: &VirtualMachine) -> PyResult<Duration> {
-        duration_since_system_now(vm)
+        get_monotonic_time(vm)
     }
 
     #[pyfunction(signature_from_flags)]
