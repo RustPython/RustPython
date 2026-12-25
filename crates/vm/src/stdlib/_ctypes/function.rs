@@ -5,7 +5,10 @@ use crate::object::{Traverse, TraverseFn};
 use super::{
     _ctypes::CArgObject,
     PyCArray, PyCData, PyCPointer, StgInfo,
-    base::{CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags},
+    base::{
+        CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags, ensure_z_null_terminated,
+        str_to_wchar_bytes,
+    },
     simple::PyCSimple,
 };
 use crate::{
@@ -397,39 +400,86 @@ fn carg_pointer(arg: &PyObject) -> Option<usize> {
     }
 }
 
-/// Extract pointer value from a ctypes argument (c_void_p conversion)
-fn extract_ptr_from_arg(arg: &PyObject, vm: &VirtualMachine) -> PyResult<usize> {
+/// The object that stands for the first argument of the internal functions,
+/// which is one that `c_void_p.from_param` accepts. `_as_parameter_` is followed
+/// to find it.
+fn void_p_argument(arg: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+    fn is_pointer(arg: &PyObject, vm: &VirtualMachine) -> bool {
+        arg.downcast_ref::<PyCArray>().is_some()
+            || arg.downcast_ref::<PyCPointer>().is_some()
+            || arg.downcast_ref::<PyCFuncPtr>().is_some()
+            || arg.downcast_ref::<PyCSimple>().is_some()
+                && matches!(arg.class().type_code(vm).as_deref(), Some("z" | "Z" | "P"))
+    }
+    fn resolve(arg: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        if vm.is_none(&arg)
+            || arg.downcast_ref::<PyInt>().is_some()
+            || arg.downcast_ref::<PyBytes>().is_some()
+            || arg.downcast_ref::<PyStr>().is_some()
+            || is_pointer(&arg, vm)
+            || carg_pointer(&arg).is_some()
+        {
+            return Ok(arg);
+        }
+        if let Some(as_parameter) = vm.get_attribute_opt(&arg, "_as_parameter_")? {
+            return vm.with_recursion(" while processing _as_parameter_", || {
+                resolve(as_parameter, vm)
+            });
+        }
+        Err(vm.new_type_error(format!(
+            "'{}' object cannot be interpreted as ctypes.c_void_p",
+            arg.class().name()
+        )))
+    }
+    resolve(arg, vm).map_err(|error| wrap_arg_error(error, 0, vm))
+}
+
+/// Extract the address from an argument that `void_p_argument` returned, and
+/// the owner of the buffer if one was made for it.
+fn extract_ptr_from_arg(
+    arg: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<(usize, Option<PyObjectRef>)> {
+    // None is the NULL pointer
+    if vm.is_none(arg) {
+        return Ok((0, None));
+    }
     // byref() has already stored the address, including its byte offset.
     if let Some(address) = carg_pointer(arg) {
-        return Ok(address);
+        return Ok((address, None));
     }
     // Try to get pointer value from various ctypes types
     if let Some(ptr) = arg.downcast_ref::<PyCPointer>() {
-        return Ok(ptr.get_ptr_value());
+        return Ok((ptr.get_ptr_value(), None));
+    }
+    if let Some(funcptr) = arg.downcast_ref::<PyCFuncPtr>() {
+        return Ok((funcptr.get_func_ptr(), None));
     }
     if let Some(simple) = arg.downcast_ref::<PyCSimple>() {
         let buffer = simple.0.buffer.read();
         if buffer.first_chunk::<{ size_of::<usize>() }>().is_some() {
-            return Ok(rustpython_host_env::ctypes::read_pointer_from_buffer(
-                &buffer,
+            return Ok((
+                rustpython_host_env::ctypes::read_pointer_from_buffer(&buffer),
+                None,
             ));
         }
     }
     if let Some(cdata) = arg.downcast_ref::<PyCData>() {
         // For arrays/structures, return address of buffer
-        return Ok(cdata.buffer.read().as_ptr() as usize);
+        return Ok((cdata.buffer.read().as_ptr() as usize, None));
     }
-    // PyStr: return internal buffer address
+    // PyStr: null-terminated wchar_t buffer
     if let Some(s) = arg.downcast_ref::<PyStr>() {
-        return Ok(s.as_bytes().as_ptr() as usize);
+        let (holder, address) = str_to_wchar_bytes(s.as_wtf8(), vm);
+        return Ok((address, Some(holder)));
     }
     // PyBytes: return internal buffer address
     if let Some(bytes) = arg.downcast_ref::<PyBytes>() {
-        return Ok(bytes.as_bytes().as_ptr() as usize);
+        return Ok((bytes.as_bytes().as_ptr() as usize, None));
     }
-    // Try as integer
-    if let Ok(int_val) = arg.try_int(vm) {
-        return Ok(int_val.as_bigint().to_usize().unwrap_or(0));
+    // Only an int is an address
+    if let Some(int_val) = arg.downcast_ref::<PyInt>() {
+        return Ok((int_val.as_u64_mask() as usize, None));
     }
     Err(vm.new_type_error(format!(
         "cannot convert '{}' to pointer",
@@ -456,10 +506,13 @@ fn wstring_at_impl(ptr: usize, size: isize, vm: &VirtualMachine) -> PyResult {
 }
 
 // A buffer wrapping raw memory at a given pointer, for zero-copy memoryview.
-#[pyclass(name = "_RawMemoryBuffer", module = "_ctypes")]
+#[pyclass(name = "_RawMemoryBuffer", module = "_ctypes", traverse)]
 #[derive(Debug, PyPayload)]
 pub(super) struct RawMemoryBuffer {
+    #[pytraverse(skip)]
     memory: RawMemoryView,
+    /// The argument that the address came from, or the buffer made for it.
+    _owner: Option<PyObjectRef>,
 }
 
 static RAW_MEMORY_BUFFER_METHODS: crate::protocol::BufferMethods = crate::protocol::BufferMethods {
@@ -491,14 +544,24 @@ impl AsBuffer for RawMemoryBuffer {
 }
 
 /// memoryview_at implementation - create a memoryview from memory at ptr
-fn memoryview_at_impl(ptr: usize, size: isize, readonly: bool, vm: &VirtualMachine) -> PyResult {
+fn memoryview_at_impl(
+    ptr: usize,
+    owner: Option<PyObjectRef>,
+    size: isize,
+    readonly: bool,
+    vm: &VirtualMachine,
+) -> PyResult {
     use crate::builtins::PyMemoryView;
 
     let memory = RawMemoryView::new(ptr, size, readonly).map_err(|err| match err {
         RawMemoryViewError::NullPointer => vm.new_value_error("NULL pointer access"),
         RawMemoryViewError::NegativeSize => vm.new_value_error("negative size"),
     })?;
-    let raw_buf = RawMemoryBuffer { memory }.into_pyobject(vm);
+    let raw_buf = RawMemoryBuffer {
+        memory,
+        _owner: owner,
+    }
+    .into_pyobject(vm);
     let mv = PyMemoryView::from_object(&raw_buf, vm)?;
     Ok(mv.into_pyobject(vm))
 }
@@ -536,6 +599,9 @@ pub(super) fn cast_impl(
     ctype: &PyObject,
     vm: &VirtualMachine,
 ) -> PyResult {
+    let obj = &*void_p_argument(obj.to_owned(), vm)?;
+    let is_in_objects = obj.is(&src) && obj.downcast_ref::<PyCData>().is_some();
+
     // 1. cast_check_pointertype
     if !cast_check_pointertype(ctype, vm) {
         return Err(vm.new_type_error(format!(
@@ -544,39 +610,18 @@ pub(super) fn cast_impl(
         )));
     }
 
-    // 2. Extract pointer value - matches c_void_p_from_param_impl order
-    let ptr_value: usize = if vm.is_none(obj) {
-        // None → NULL pointer
-        0
-    } else if let Some(address) = carg_pointer(obj) {
-        address
-    } else if let Ok(int_val) = obj.try_int(vm) {
-        // int/long → direct pointer value
-        int_val.as_bigint().to_usize().unwrap_or(0)
-    } else if let Some(bytes) = obj.downcast_ref::<PyBytes>() {
-        // bytes → buffer address (c_void_p_from_param: PyBytes_Check)
-        bytes.as_bytes().as_ptr() as usize
-    } else if let Some(s) = obj.downcast_ref::<PyStr>() {
-        // unicode/str → buffer address (c_void_p_from_param: PyUnicode_Check)
-        s.as_bytes().as_ptr() as usize
-    } else if let Some(ptr) = obj.downcast_ref::<PyCPointer>() {
-        // Pointer instance → contained pointer value
-        ptr.get_ptr_value()
-    } else if let Some(simple) = obj.downcast_ref::<PyCSimple>() {
-        // Simple type (c_void_p, c_char_p, etc.) → value from buffer
-        let buffer = simple.0.buffer.read();
-        rustpython_host_env::ctypes::read_pointer_from_buffer(&buffer)
-    } else if let Some(funcptr) = obj.downcast_ref::<PyCFuncPtr>() {
-        // A function pointer stores the executable address in its buffer.
-        funcptr.get_func_ptr()
-    } else if let Some(cdata) = obj.downcast_ref::<PyCData>() {
-        // Array, Structure, Union → buffer address (b_ptr)
-        cdata.buffer.read().as_ptr() as usize
+    // 2. Extract pointer value
+    let is_char_p = ctype
+        .downcast_ref::<PyType>()
+        .and_then(|ctype| ctype.type_code(vm))
+        .is_some_and(|code| code.as_str() == "z");
+    let (ptr_value, buffer_owner) = if is_char_p && let Some(bytes) = obj.downcast_ref::<PyBytes>()
+    {
+        // `value` reads up to a null, which PyBytes doesn't store.
+        let (owner, address) = ensure_z_null_terminated(bytes, vm);
+        (address, Some(owner))
     } else {
-        return Err(vm.new_type_error(format!(
-            "cast() argument 1 must be a ctypes instance, not {}",
-            obj.class().name()
-        )));
+        extract_ptr_from_arg(obj, vm)?
     };
 
     // 3. Create result instance
@@ -623,11 +668,10 @@ pub(super) fn cast_impl(
         }
     }
 
-    if obj.downcast_ref::<CArgObject>().is_some()
-        && let Some(cdata) = result.downcast_ref::<PyCData>()
-    {
-        // Preserve provenance privately: byref casts have no public _objects.
-        cdata.keep_cast_owner(obj.to_owned());
+    // Preserve provenance privately: byref, bytes, str and _as_parameter_ casts
+    // have no public _objects.
+    if !is_in_objects && let Some(cdata) = result.downcast_ref::<PyCData>() {
+        cdata.keep_cast_owner(buffer_owner.unwrap_or_else(|| obj.to_owned()));
     }
 
     // 5. Store pointer value
@@ -938,11 +982,22 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
     if addr == INTERNAL_STRING_AT_ADDR {
         let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
         return Some(result.and_then(|(ptr_arg, size_arg)| {
-            let ptr = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let ptr_arg = void_p_argument(ptr_arg, vm)?;
             let size = size_arg
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
                 .unwrap_or(-1);
+            let (ptr, _owner) = if let Some(bytes) = ptr_arg.downcast_ref::<PyBytes>()
+                && usize::try_from(size).map_or_else(
+                    |_| !bytes.as_bytes().contains(&0),
+                    |size| size > bytes.len(),
+                ) {
+                // The read goes up to a null, which PyBytes doesn't store.
+                let (owner, address) = ensure_z_null_terminated(bytes, vm);
+                (address, Some(owner))
+            } else {
+                extract_ptr_from_arg(&ptr_arg, vm)?
+            };
             string_at_impl(ptr, size, vm)
         }));
     }
@@ -950,7 +1005,8 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
     if addr == INTERNAL_WSTRING_AT_ADDR {
         let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
         return Some(result.and_then(|(ptr_arg, size_arg)| {
-            let ptr = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let ptr_arg = void_p_argument(ptr_arg, vm)?;
+            let (ptr, _owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
             let size = size_arg
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
@@ -963,7 +1019,9 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
         let result: PyResult<(PyObjectRef, PyObjectRef, Option<PyObjectRef>)> =
             args.clone().bind(vm);
         return Some(result.and_then(|(ptr_arg, size_arg, readonly_arg)| {
-            let ptr = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let ptr_arg = void_p_argument(ptr_arg, vm)?;
+            let (ptr, owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let owner = owner.unwrap_or(ptr_arg);
             let size_int = size_arg.try_int(vm)?;
             let size = size_int
                 .as_bigint()
@@ -974,7 +1032,7 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
                 .and_then(|i| i.as_bigint().to_i32())
                 .unwrap_or(0)
                 != 0;
-            memoryview_at_impl(ptr, size, readonly, vm)
+            memoryview_at_impl(ptr, Some(owner), size, readonly, vm)
         }));
     }
 
@@ -2619,6 +2677,7 @@ assert events == ["drop raw result", ("convert", 11)]
                 let mut storage = *b"before";
                 let view = memoryview_at_impl(
                     storage.as_mut_ptr() as usize,
+                    None,
                     storage.len() as isize,
                     readonly,
                     vm,
