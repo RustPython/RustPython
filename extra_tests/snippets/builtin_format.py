@@ -506,3 +506,15 @@ def test_integer_character_format_ordinals():
 
 
 test_integer_character_format_ordinals()
+
+
+def test_complex_without_type_uses_repr():
+    assert format(1e20 + 3.5j, "14") == "  (1e+20+3.5j)"
+    assert format(1e-7 + 2j, "<14") == "(1e-07+2j)    "
+    assert format(1e16 + 1e15j, "+") == "(+1e+16+1000000000000000j)"
+    assert format(1e20 + 2j, "#") == "(1.e+20+2.j)"
+    assert format(1.5e20 + 0.5j, "#") == "(1.5e+20+0.5j)"
+    assert format(1234567 + 1e20j, ",") == "(1,234,567+1e+20j)"
+
+
+test_complex_without_type_uses_repr()
