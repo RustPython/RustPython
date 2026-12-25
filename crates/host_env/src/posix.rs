@@ -1854,7 +1854,9 @@ pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
         };
     }
     let mut value = vec![0u8; len];
-    unsafe { libc::confstr(name, value.as_mut_ptr().cast(), len) };
+    if unsafe { libc::confstr(name, value.as_mut_ptr().cast(), len) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(CStr::from_bytes_until_nul(&value).ok().map(CStr::to_owned))
 }
 
