@@ -7258,6 +7258,11 @@ mod tests {
         instruction_sequence_addop(&mut seq, load).unwrap();
         instruction_sequence_addop(&mut seq, test_instr(Instruction::ReturnValue, 3)).unwrap();
 
+        // This fixture bypasses CFG conversion, which marks instructions without a handler.
+        for entry in &mut seq.instrs[..seq.instr_used] {
+            entry.except_handler.h_label = NO_EXCEPTION_HANDLER_LABEL;
+        }
+
         let count = resolve_jump_offsets(&mut seq).unwrap();
         assert_eq!(count, 2 + 253 + 3 + cache_units + 1);
         assert_eq!(
@@ -7265,9 +7270,9 @@ mod tests {
             (253 + 3 + cache_units) as u32
         );
 
-        let emitted = assemble_emit(&mut seq, count, 1, true)
-            .unwrap()
-            .instructions;
+        let assembled = assemble_emit(&mut seq, count, 1, true).unwrap();
+        assert!(assembled.exceptiontable.is_empty());
+        let emitted = assembled.instructions;
         assert_eq!(emitted.len(), count);
         assert_eq!(emitted[0].op.as_opcode(), Opcode::ExtendedArg);
         assert_eq!(emitted[255].op.as_opcode(), Opcode::ExtendedArg);
