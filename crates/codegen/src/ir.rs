@@ -222,7 +222,9 @@ impl ConstantPool {
         if let Some(idx) = self.find_existing(&constant) {
             return Ok((idx, false));
         }
-        vec_try_reserve_exact(&mut self.constants, 1)?;
+        self.constants
+            .try_reserve(1)
+            .map_err(|_| InternalError::AllocationFailed)?;
         let idx = self.constants.len();
         self.constants.push(constant);
         Ok((idx, true))
@@ -1882,6 +1884,13 @@ pub struct Blocks(Vec<Block>);
 
 // Vec like methods
 impl Blocks {
+    pub(crate) fn try_with_entry() -> crate::InternalResult<Self> {
+        let mut blocks = Vec::new();
+        vec_try_reserve_exact(&mut blocks, 1)?;
+        blocks.push(Block::default());
+        Ok(Self(blocks))
+    }
+
     pub fn try_reserve(
         &mut self,
         additional: usize,
@@ -3846,11 +3855,14 @@ fn instruction_sequence_label_map_push_unmapped_label(
 }
 
 impl InstructionSequenceLabelMap {
-    pub(crate) fn new() -> Self {
-        Self {
-            block_labels: vec![InstructionSequenceLabel::NO_LABEL],
+    pub(crate) fn try_new() -> crate::InternalResult<Self> {
+        let mut block_labels = Vec::new();
+        vec_try_reserve_exact(&mut block_labels, 1)?;
+        block_labels.push(InstructionSequenceLabel::NO_LABEL);
+        Ok(Self {
+            block_labels,
             cpython_block_by_label: Vec::new(),
-        }
+        })
     }
 }
 
@@ -7599,7 +7611,7 @@ mod tests {
             blocks: Blocks::from([block]),
             current_block: BlockIdx::new(0),
             instr_sequence: instruction_sequence_new(),
-            instr_sequence_label_map: InstructionSequenceLabelMap::new(),
+            instr_sequence_label_map: InstructionSequenceLabelMap::try_new().unwrap(),
             annotations_instr_sequence: None,
             metadata: CodeUnitMetadata {
                 name: "<module>".to_owned(),
@@ -7889,7 +7901,7 @@ mod tests {
     #[test]
     fn instruction_sequence_label_shadow_preserves_cpython_offset_aliases() {
         let mut seq = instruction_sequence_new();
-        let mut labels = InstructionSequenceLabelMap::new();
+        let mut labels = InstructionSequenceLabelMap::try_new().unwrap();
         instruction_sequence_label_map_push_unmapped_label(&mut labels, &mut seq).unwrap();
         instruction_sequence_label_map_push_unmapped_label(&mut labels, &mut seq).unwrap();
         assert_eq!(
