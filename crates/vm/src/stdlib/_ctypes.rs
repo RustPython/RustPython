@@ -971,6 +971,7 @@ pub(crate) mod _ctypes {
             return Err(vm.new_value_error("NULL function pointer"));
         }
 
+        super::function::audit_call(func_addr, || args.clone(), vm)?;
         let mut call_args = Vec::with_capacity(args.as_slice().len());
 
         for arg in args.as_slice() {

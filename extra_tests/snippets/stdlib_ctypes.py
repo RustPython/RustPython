@@ -2390,3 +2390,87 @@ if (
         _received.clear()
         _bits_func(_value, 7)
         assert _received == [(42, 7)], (_value, _received)
+
+
+def _check_foreign_audit():
+    from _ctypes import call_cdeclfunction, call_function
+
+    events = []
+    callback_inputs = []
+    veto = None
+
+    def callback(n):
+        callback_inputs.append(n)
+        return n + 1
+
+    typed = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(callback)
+    address = ctypes.cast(typed, ctypes.c_void_p).value
+    buf = ctypes.create_string_buffer(b"owned")
+    address_of_buf = ctypes.addressof(buf)
+    wide = ctypes.create_unicode_buffer("wide")
+    address_of_wide = ctypes.addressof(wide)
+
+    def hook(event, args):
+        if event in {
+            "ctypes.call_function",
+            "ctypes.string_at",
+            "ctypes.wstring_at",
+            "ctypes.memoryview_at",
+        }:
+            events.append((event, args))
+            if event == veto:
+                raise RuntimeError("ctypes call denied")
+
+    _sys.addaudithook(hook)
+
+    for invoke in (
+        typed,
+        lambda n: call_function(address, (n,)),
+        lambda n: call_cdeclfunction(address, (n,)),
+    ):
+        events.clear()
+        callback_inputs.clear()
+        assert invoke(5) == 6
+        assert callback_inputs == [5]
+        assert events == [("ctypes.call_function", (address, (5,)))]
+
+        events.clear()
+        callback_inputs.clear()
+        veto = "ctypes.call_function"
+        with assert_raises(RuntimeError):
+            invoke(7)
+        veto = None
+        assert events == [("ctypes.call_function", (address, (7,)))]
+        assert not callback_inputs
+
+    for public_call, event, args, result in (
+        (ctypes.string_at, "ctypes.string_at", (address_of_buf, 5), b"owned"),
+        (ctypes.wstring_at, "ctypes.wstring_at", (address_of_wide, 4), "wide"),
+    ):
+        events.clear()
+        assert public_call(*args) == result
+        assert [name for name, _ in events] == ["ctypes.call_function", event]
+        assert events[0][1][1] == args
+        assert events[1][1] == args
+
+    events.clear()
+    view = ctypes.memoryview_at(address_of_buf, 5, 7)
+    assert view.readonly and bytes(view) == b"owned"
+    assert [name for name, _ in events] == [
+        "ctypes.call_function",
+        "ctypes.memoryview_at",
+    ]
+    # The public wrapper converts readonly to bool before the native call.
+    assert events[0][1][1] == (address_of_buf, 5, True)
+    assert events[1][1] == (address_of_buf, 5, 1)
+
+    events.clear()
+    veto = "ctypes.string_at"
+    with assert_raises(RuntimeError):
+        ctypes.string_at(address_of_buf, 5)
+    assert [name for name, _ in events] == ["ctypes.call_function", "ctypes.string_at"]
+
+    veto = None
+
+
+_check_foreign_audit()

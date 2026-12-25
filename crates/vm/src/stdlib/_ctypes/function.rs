@@ -971,16 +971,33 @@ impl Constructor for PyCFuncPtr {
 
 // PyCFuncPtr call helpers (similar to callproc.c flow)
 
+// _ctypes_callproc audits the resolved address and the bound arguments
+// before any native argument conversion, including the internal helpers.
+pub(super) fn audit_call(
+    addr: usize,
+    args: impl FnOnce() -> PyRef<PyTuple>,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    vm.audit("ctypes.call_function", || (addr, args()))
+}
+
 /// Handle internal function addresses (PYFUNCTYPE special cases)
 /// Returns Some(result) if handled, None if should continue with normal call
 fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Option<PyResult> {
+    let audited_args = || -> PyResult<FuncArgs> {
+        audit_call(addr, || vm.ctx.new_tuple(args.args.to_vec()), vm)?;
+        Ok(args.clone())
+    };
+
     if addr == INTERNAL_CAST_ADDR {
-        let result: PyResult<(PyObjectRef, PyObjectRef, PyObjectRef)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, PyObjectRef, PyObjectRef)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(obj, src, ctype)| cast_impl(&obj, src, &ctype, vm)));
     }
 
     if addr == INTERNAL_STRING_AT_ADDR {
-        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
             let size = size_arg
@@ -998,12 +1015,14 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
             } else {
                 extract_ptr_from_arg(&ptr_arg, vm)?
             };
+            vm.audit("ctypes.string_at", || (ptr as isize, size))?;
             string_at_impl(ptr, size, vm)
         }));
     }
 
     if addr == INTERNAL_WSTRING_AT_ADDR {
-        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
             let (ptr, _owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
@@ -1011,13 +1030,14 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
                 .unwrap_or(-1);
+            vm.audit("ctypes.wstring_at", || (ptr as isize, size))?;
             wstring_at_impl(ptr, size, vm)
         }));
     }
 
     if addr == INTERNAL_MEMORYVIEW_AT_ADDR {
         let result: PyResult<(PyObjectRef, PyObjectRef, Option<PyObjectRef>)> =
-            args.clone().bind(vm);
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg, readonly_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
             let (ptr, owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
@@ -1030,9 +1050,9 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
             let readonly = readonly_arg
                 .and_then(|r| r.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_i32())
-                .unwrap_or(0)
-                != 0;
-            memoryview_at_impl(ptr, Some(owner), size, readonly, vm)
+                .unwrap_or(0);
+            vm.audit("ctypes.memoryview_at", || (ptr as isize, size, readonly))?;
+            memoryview_at_impl(ptr, Some(owner), size, readonly != 0, vm)
         }));
     }
 
@@ -1889,7 +1909,8 @@ impl Callable for PyCFuncPtr {
     type Args = FuncArgs;
     fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
         // 1. Check for internal PYFUNCTYPE addresses
-        if let Some(result) = handle_internal_func(zelf.get_func_ptr(), &args, vm) {
+        let direct_addr = zelf.get_func_ptr();
+        if let Some(result) = handle_internal_func(direct_addr, &args, vm) {
             return result;
         }
 
@@ -1914,6 +1935,14 @@ impl Callable for PyCFuncPtr {
             vm,
         )?;
 
+        // Resolve the same pointer that will be called and audit the
+        // post-paramflags argument tuple before running any converters.
+        let addr = match func_ptr {
+            Some(cp) => cp.0 as usize,
+            None => direct_addr,
+        };
+        audit_call(addr, || callargs.clone(), vm)?;
+
         // 5. Convert the arguments
         let flags = Py::<Self>::_flags_(zelf, vm);
         let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
@@ -1933,13 +1962,7 @@ impl Callable for PyCFuncPtr {
         let this = None;
         let arguments = convert_callargs(&callargs, converters, this, vm)?;
 
-        // 6. Function address (usize); the unified `call` rejects a NULL address.
-        let addr = match func_ptr {
-            Some(cp) => cp.0 as usize,
-            None => zelf.get_func_ptr(),
-        };
-
-        // 7. Errno / last-error swap options from flags
+        // 6. Errno / last-error swap options from flags
         let options = CallOptions {
             fixed_arg_count: converters
                 .map(<[PyObjectRef]>::len)
@@ -1980,7 +2003,7 @@ impl Callable for PyCFuncPtr {
             return Err(exception);
         }
 
-        // 9. Build result
+        // 7. Build result
         build_result(
             call_result,
             &call_info,
