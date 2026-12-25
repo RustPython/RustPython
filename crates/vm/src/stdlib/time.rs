@@ -28,13 +28,14 @@ mod decl {
     use crate::{
         PyRef,
         builtins::{PyNamespace, PyUtf8StrRef},
+        convert::IntoPyException,
     };
     use core::time::Duration;
     #[cfg(not(any(unix, windows)))]
     use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
     #[cfg(target_os = "wasi")]
     use rustpython_host_env::time::ClockId;
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     use rustpython_host_env::time::asctime_from_tm;
     use rustpython_host_env::time::{self as host_time};
 
@@ -393,7 +394,7 @@ mod decl {
             .map_err(|_| vm.new_overflow_error("timestamp out of range for platform time_t"))
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn naive_or_local(secs: Option<PyObjectRef>, vm: &VirtualMachine) -> PyResult<ZonedDateTime> {
         Ok(match secs {
             Some(secs) => pyobj_to_timestamp(secs, vm)?.to_zoned_datetime(TimeZone::system()),
@@ -500,6 +501,15 @@ mod decl {
                 };
                 localtime_from_timestamp(ts, vm)
             }
+            target_os = "wasi" => {
+                let ts = match secs {
+                    Some(value) => pyobj_to_time_t(value, vm)?,
+                    None => host_time::current_time_t(),
+                };
+                let tm = host_time::wasi_localtime_from_timestamp(ts)
+                    .map_err(|error| error.into_pyexception(vm))?;
+                Ok(struct_time_from_native_tm(vm, tm))
+            }
             _ => {
                 let instant = naive_or_local(secs, vm)?;
                 StructTimeData::new_local(vm, instant.into(), 0)
@@ -509,17 +519,20 @@ mod decl {
 
     #[pyfunction(signature_from_flags)]
     fn mktime(object: StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         {
-            unix_mktime(&object, vm)
+            let mut checked = tm_from_struct_time(&object, vm)?;
+            let tm = &mut checked.tm;
+            tm.tm_wday = -1;
+            let timestamp = host_time::mktime(tm);
+            // -1 is also a valid timestamp; only failure leaves the weekday unchanged.
+            if timestamp == -1 && tm.tm_wday == -1 {
+                return Err(vm.new_overflow_error("mktime argument out of range"));
+            }
+            Ok(timestamp as f64)
         }
 
-        #[cfg(windows)]
-        {
-            win_mktime(&object, vm)
-        }
-
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             let datetime = object.to_date_time(vm)?;
             // mktime interprets struct_time as local time
@@ -572,7 +585,18 @@ mod decl {
             Ok(asctime_from_tm(&tm))
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(target_os = "wasi")]
+        {
+            let ts = match secs {
+                Some(value) => pyobj_to_time_t(value, vm)?,
+                None => host_time::current_time_t(),
+            };
+            let tm = host_time::wasi_localtime_from_timestamp(ts)
+                .map_err(|error| error.into_pyexception(vm))?;
+            Ok(asctime_from_tm(&tm))
+        }
+
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             let instant = naive_or_local(secs, vm)?;
             Ok(instant.strftime(CFMT).to_string())
@@ -654,9 +678,8 @@ mod decl {
                     #[cfg(target_os = "wasi")]
                     {
                         let now = host_time::current_time_t();
-                        host_time::CheckedTm::from_local_timestamp(now).ok_or_else(|| {
-                            vm.new_overflow_error("timestamp out of range for platform time_t")
-                        })?
+                        host_time::CheckedTm::from_local_timestamp(now)
+                            .map_err(|error| error.into_pyexception(vm))?
                     }
                 }
             };
@@ -826,7 +849,7 @@ mod decl {
         }
 
         /// Create struct_time for local timezone (localtime)
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         fn new_local(vm: &VirtualMachine, tm: DateTime, isdst: i32) -> PyResult<Self> {
             tm.to_zoned_datetime(TimeZone::system())
                 .map(|tm| Self::new_inner(vm, tm, isdst))
@@ -1088,17 +1111,6 @@ mod platform {
         Ok(struct_time_from_native_tm(vm, tm))
     }
 
-    pub(super) fn unix_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
-        let tm = &mut checked.tm;
-        tm.tm_wday = -1;
-        let timestamp = host_time::mktime(tm);
-        if timestamp == -1 && tm.tm_wday == -1 {
-            return Err(vm.new_overflow_error("mktime argument out of range"));
-        }
-        Ok(timestamp as f64)
-    }
-
     fn get_clock_time(clk_id: ClockId, vm: &VirtualMachine) -> PyResult<Duration> {
         rustpython_host_env::time::clock_gettime(clk_id).map_err(|e| e.into_pyexception(vm))
     }
@@ -1351,17 +1363,6 @@ mod platform {
         };
 
         Ok(struct_time_from_tm(vm, tm, name, gmtoff))
-    }
-
-    pub(super) fn win_mktime(t: &StructTimeData, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut checked = super::decl::tm_from_struct_time(t, vm)?;
-        let tm = &mut checked.tm;
-        tm.tm_wday = -1;
-        let timestamp = host_time::mktime(tm);
-        if timestamp == -1 && tm.tm_wday == -1 {
-            return Err(vm.new_overflow_error("mktime argument out of range"));
-        }
-        Ok(timestamp as f64)
     }
 
     fn win_perf_counter_frequency(vm: &VirtualMachine) -> PyResult<i64> {
