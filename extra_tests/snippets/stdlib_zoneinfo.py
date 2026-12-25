@@ -22,10 +22,11 @@ for rule in (b"<>5", b"AAA4<>,M3.2.0/2,M11.1.0/3"):
 assert zone_from_rule(b"<+05>-5").tzname(None) == "+05"
 
 if os.name == "posix" and sys.implementation.name == "rustpython":
-    default_tzpath = sysconfig.get_config_var("TZPATH").split(":")
-    assert "/usr/share/zoneinfo" in default_tzpath
+    assert "/usr/share/zoneinfo" in sysconfig.get_config_var("TZPATH").split(":")
     if os.path.exists("/usr/share/zoneinfo/Europe/Berlin"):
-        # Do not depend on PYTHONTZPATH.
-        reset_tzpath(default_tzpath)
-        assert str(ZoneInfo("Europe/Berlin")) == "Europe/Berlin"
+        tzpath = os.environ.pop("PYTHONTZPATH", None)
         reset_tzpath()
+        assert str(ZoneInfo("Europe/Berlin")) == "Europe/Berlin"
+        if tzpath is not None:
+            os.environ["PYTHONTZPATH"] = tzpath
+            reset_tzpath()
