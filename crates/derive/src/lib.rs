@@ -207,6 +207,9 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 /// docstring and overrides the stored documentation. The stored documentation
 /// is used only when that item has no `///` comment. Use `//` for developer notes.
 /// ## Inner markers
+/// Write these by their plain names. `#[vm::pymethod]` is a compile error, because
+/// a macro cannot tell what `vm` refers to.
+///
 /// With `with(Callable)`, `instance_text_signature` opts in to a read-only
 /// `__text_signature__` on instances, generated from `Callable::Args` metadata.
 /// This is separate from the constructor signature on the class. The argument
@@ -384,6 +387,9 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 /// - `with`: declare the list of submodules that this module contains (see `sub` for example).
 /// ## Inner markers
+/// Write these by their plain names. `#[vm::pyfunction]` is a compile error, because
+/// a macro cannot tell what `vm` refers to.
+///
 /// ### pyattr
 /// `pyattr` is a multipurpose marker that can be used in a pymodule.
 /// The most common use is to mark a function or class as a part of the module.

@@ -3,7 +3,7 @@ use crate::item::ItemLike;
 use crate::metadata::{AttributeDoc, NestedMeta, PunctuatedNestedMeta, nested_meta};
 use crate::util::{
     ALL_ALLOWED_NAMES, ClassItemMeta, ContentItem, ContentItemInner, ErrorVec, ExceptionItemMeta,
-    ItemMeta, ItemMetaInner, ItemNursery, SimpleItemMeta, internal_doc_tokens,
+    ItemMeta, ItemMetaInner, ItemNursery, SimpleItemMeta, internal_doc_tokens, item_attr_name,
     pyclass_ident_and_attrs, pyexception_ident_and_attrs,
 };
 use core::str::FromStr;
@@ -3085,24 +3085,19 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        let attr_name = if let Some(ident) = attr.path().get_ident() {
-            ident.to_string()
-        } else {
-            continue;
-        };
-        if attr_name == "cfg" {
-            cfgs.push(attr.clone());
-        } else if ALL_ALLOWED_NAMES.contains(&attr_name.as_str()) {
-            break;
+        if let Some(attr_name) = item_attr_name(attr)? {
+            if attr_name == "cfg" {
+                cfgs.push(attr.clone());
+            } else if ALL_ALLOWED_NAMES.contains(&attr_name.as_str()) {
+                break;
+            }
         }
         iter.next();
     }
 
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.path().get_ident() {
-            ident.to_string()
-        } else {
+        let Some(attr_name) = item_attr_name(attr)? else {
             continue;
         };
         if attr_name == "cfg" {
@@ -3248,5 +3243,81 @@ mod string_slot_tests {
         .to_string();
         assert!(!tokens.contains("slots . str . store"));
         assert!(tokens.contains("PyMethodDef :: new_const"));
+    }
+}
+
+#[cfg(test)]
+mod item_attr_path_tests {
+    use super::*;
+
+    fn expand(item: Item) -> String {
+        impl_pyclass_impl(parse_quote!(), item).unwrap().to_string()
+    }
+
+    #[test]
+    fn qualified_item_attr_is_rejected() {
+        for item in [
+            parse_quote! {
+                impl Example {
+                    #[vm::pymethod]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+            parse_quote! {
+                impl Example {
+                    #[cfg(unix)]
+                    #[vm::pymethod(name = "other")]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+            // After an accepted item attribute.
+            parse_quote! {
+                impl Example {
+                    #[pymethod]
+                    #[vm::pymethod]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+            parse_quote! {
+                trait Example {
+                    #[vm::pymethod]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+        ] {
+            let tokens = expand(item);
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(
+                tokens.contains("use #[pymethod] instead of #[vm::pymethod]"),
+                "{tokens}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_attr_path_is_skipped() {
+        for item in [
+            parse_quote! {
+                impl Example {
+                    #[rustfmt::skip]
+                    #[cfg(unix)]
+                    #[pymethod]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+            parse_quote! {
+                impl Example {
+                    #[cfg(unix)]
+                    #[pymethod]
+                    #[rustfmt::skip]
+                    fn value(zelf: &Py<Self>) -> i64 { 0 }
+                }
+            },
+        ] {
+            let tokens = expand(item);
+            assert!(!tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains("PyMethodDef :: new_const"), "{tokens}");
+            assert!(tokens.contains("rustfmt :: skip"), "{tokens}");
+        }
     }
 }
