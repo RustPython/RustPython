@@ -825,6 +825,30 @@ impl<const N: usize> From<[CodeUnit; N]> for CodeUnits {
     }
 }
 
+impl CodeUnits {
+    /// Construct code units and their per-instruction caches fallibly.
+    pub fn try_from_vec(value: Vec<CodeUnit>) -> Result<Self, alloc::collections::TryReserveError> {
+        fn allocate_cache<T>(
+            len: usize,
+            zero: impl FnMut() -> T,
+        ) -> Result<Box<[T]>, alloc::collections::TryReserveError> {
+            let mut cache = Vec::new();
+            cache.try_reserve_exact(len)?;
+            cache.resize_with(len, zero);
+            Ok(cache.into_boxed_slice())
+        }
+
+        let len = value.len();
+        let adaptive_counters = allocate_cache(len, || AtomicU16::new(0))?;
+        let pointer_cache = allocate_cache(len, || AtomicUsize::new(0))?;
+        Ok(Self {
+            units: UnsafeCell::new(value.into_boxed_slice()),
+            adaptive_counters,
+            pointer_cache,
+        })
+    }
+}
+
 impl From<Vec<CodeUnit>> for CodeUnits {
     fn from(value: Vec<CodeUnit>) -> Self {
         let units = value.into_boxed_slice();

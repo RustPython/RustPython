@@ -214,7 +214,10 @@ impl ConstantPool {
         (idx, true)
     }
 
-    fn try_insert_full(&mut self, constant: ConstantData) -> crate::InternalResult<(usize, bool)> {
+    pub(crate) fn try_insert_full(
+        &mut self,
+        constant: ConstantData,
+    ) -> crate::InternalResult<(usize, bool)> {
         let constant = Self::canonicalize_constant_key(constant)?;
         if let Some(idx) = self.find_existing(&constant) {
             return Ok((idx, false));
@@ -607,7 +610,7 @@ fn c_array_ensure_capacity<T>(
     if allocated_entries == 0 {
         let new_alloc = if idx >= initial_num_entries {
             idx.checked_add(initial_num_entries)
-                .ok_or(InternalError::MalformedControlFlowGraph)?
+                .ok_or(InternalError::AllocationFailed)?
         } else {
             initial_num_entries
         };
@@ -615,22 +618,23 @@ fn c_array_ensure_capacity<T>(
     } else if idx >= allocated_entries {
         let oldsize = allocated_entries
             .checked_mul(core::mem::size_of::<T>())
-            .ok_or(InternalError::MalformedControlFlowGraph)?;
+            .ok_or(InternalError::AllocationFailed)?;
         let doubled = allocated_entries
             .checked_mul(2)
-            .ok_or(InternalError::MalformedControlFlowGraph)?;
+            .ok_or(InternalError::AllocationFailed)?;
         let new_alloc = if idx >= doubled {
             idx.checked_add(initial_num_entries)
-                .ok_or(InternalError::MalformedControlFlowGraph)?
+                .ok_or(InternalError::AllocationFailed)?
         } else {
             doubled
         };
         let newsize = new_alloc
             .checked_mul(core::mem::size_of::<T>())
-            .ok_or(InternalError::MalformedControlFlowGraph)?;
-        if oldsize > usize::MAX >> 1 || newsize == 0 {
-            return Err(InternalError::MalformedControlFlowGraph);
+            .ok_or(InternalError::AllocationFailed)?;
+        if oldsize > usize::MAX >> 1 {
+            return Err(InternalError::AllocationFailed);
         }
+        debug_assert!(newsize > oldsize);
         Ok(new_alloc)
     } else {
         Ok(allocated_entries)
@@ -916,7 +920,7 @@ fn instruction_sequence_next_inst(seq: &mut InstructionSequence) -> crate::Inter
     let idx = seq.instr_used;
     let new_allocation = c_array_ensure_capacity::<InstructionSequenceEntry>(
         seq.instr_allocation,
-        idx + 1,
+        idx.checked_add(1).ok_or(InternalError::AllocationFailed)?,
         INITIAL_INSTR_SEQUENCE_SIZE,
     )?;
     if new_allocation > seq.instr_allocation {
@@ -1272,7 +1276,7 @@ fn assemble_emit_instr(
     let required = instructions
         .len()
         .checked_add(size)
-        .ok_or(InternalError::MalformedControlFlowGraph)?;
+        .ok_or(InternalError::AllocationFailed)?;
     if required >= instructions.capacity() {
         vec_try_resize_to_double_capacity(instructions)?;
     }
@@ -3815,7 +3819,7 @@ fn instruction_sequence_label_map_push_unlabeled_block(
 ) -> crate::InternalResult<()> {
     map.block_labels
         .try_reserve(1)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     map.block_labels.push(InstructionSequenceLabel::NO_LABEL);
     Ok(())
 }
@@ -3836,7 +3840,7 @@ fn instruction_sequence_label_map_push_unmapped_label(
     map.cpython_block_by_label[label.idx()] = Some(block);
     map.block_labels
         .try_reserve(1)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     map.block_labels.push(label);
     Ok(())
 }
@@ -4259,15 +4263,29 @@ fn assemble_code_object(
         first_line_number.get() as i32,
         debug_ranges,
     )?;
-    let locations = rustpython_compiler_core::marshal::linetable_to_locations(
+    let locations = rustpython_compiler_core::marshal::try_linetable_to_locations(
         &assembled.linetable,
         first_line_number.get() as i32,
         assembled.instructions.len(),
-    );
+    )
+    .map_err(|_| InternalError::AllocationFailed)?;
+    let instructions = CodeUnits::try_from_vec(assembled.instructions)
+        .map_err(|_| InternalError::AllocationFailed)?;
+    let qualname = match qualname {
+        Some(qualname) => qualname,
+        None => {
+            let mut qualname = String::new();
+            qualname
+                .try_reserve_exact(obj_name.len())
+                .map_err(|_| InternalError::AllocationFailed)?;
+            qualname.push_str(&obj_name);
+            qualname
+        }
+    };
     Ok(unsafe {
         // SAFETY: the compiler emits valid bytecode.
         UnverifiedCodeObject {
-            instructions: CodeUnits::from(assembled.instructions),
+            instructions,
             locations,
             flags,
             posonlyarg_count,
@@ -4277,13 +4295,15 @@ fn assemble_code_object(
             first_line_number: Some(first_line_number),
             // Room for one value is always reserved, even where nothing is pushed.
             max_stackdepth: max_stackdepth.max(1),
-            obj_name: obj_name.clone(),
-            qualname: qualname.unwrap_or(obj_name),
-            constants: constants.into_iter().collect(),
-            names: name_cache.into_iter().collect(),
-            varnames: varname_cache.into_iter().collect(),
+            obj_name,
+            qualname,
+            constants: rustpython_compiler_core::bytecode::Constants::new(
+                constants.into_vec().into_boxed_slice(),
+            ),
+            names: try_collect_boxed(name_cache.into_iter())?.into(),
+            varnames: try_collect_boxed(varname_cache.into_iter())?,
             cellvars: localsplusinfo.cellvars,
-            freevars: freevar_cache.into_iter().collect(),
+            freevars: try_collect_boxed(freevar_cache.into_iter())?,
             localspluskinds: localsplusinfo.kinds,
             linetable: assembled.linetable,
             exceptiontable: assembled.exceptiontable,
@@ -6025,12 +6045,12 @@ struct RefStack {
 fn ref_stack_push(stack: &mut RefStack, r: Ref) -> crate::InternalResult<()> {
     debug_assert_eq!(stack.refs.len(), stack.capacity);
     if stack.size == stack.capacity {
-        let doubled = stack.capacity * 2;
+        let doubled = stack
+            .capacity
+            .checked_mul(2)
+            .ok_or(InternalError::AllocationFailed)?;
         let new_cap = 32.max(doubled);
-        stack
-            .refs
-            .try_reserve_exact(new_cap - stack.capacity)
-            .map_err(|_| InternalError::AllocationFailed)?;
+        vec_try_reserve_capacity(&mut stack.refs, new_cap)?;
         stack.refs.resize(new_cap, Ref { instr: 0, local: 0 });
         stack.capacity = new_cap;
     }
@@ -6154,6 +6174,13 @@ fn get_stack_effects(
         instr.stack_effect(oparg)
     };
     Ok(StackEffects { net })
+}
+
+fn try_collect_boxed<T>(iter: impl ExactSizeIterator<Item = T>) -> crate::InternalResult<Box<[T]>> {
+    let mut values = Vec::new();
+    vec_try_reserve_exact(&mut values, iter.len())?;
+    values.extend(iter);
+    Ok(values.into_boxed_slice())
 }
 
 fn vec_try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> crate::InternalResult<()> {
@@ -6300,7 +6327,7 @@ fn write_location_info_entry(
     if linetable
         .len()
         .checked_add(THEORETICAL_MAX_ENTRY_SIZE)
-        .ok_or(InternalError::MalformedControlFlowGraph)?
+        .ok_or(InternalError::AllocationFailed)?
         >= linetable.capacity()
     {
         debug_assert!(linetable.capacity() > THEORETICAL_MAX_ENTRY_SIZE);
@@ -6412,7 +6439,7 @@ fn assemble_emit_exception_table_entry(
     if table
         .len()
         .checked_add(MAX_SIZE_OF_ENTRY)
-        .ok_or(InternalError::MalformedControlFlowGraph)?
+        .ok_or(InternalError::AllocationFailed)?
         >= table.capacity()
     {
         vec_try_resize_to_double_capacity(table)?;
@@ -6605,7 +6632,7 @@ fn cfg_builder_check_size(g: &CfgBuilder) -> crate::InternalResult<()> {
     }
     debug_assert_eq!(nblocks, g.blocks.len());
     if nblocks > usize::MAX / core::mem::size_of::<usize>() {
-        return Err(InternalError::MalformedControlFlowGraph);
+        return Err(InternalError::AllocationFailed);
     }
     Ok(())
 }
@@ -6613,10 +6640,9 @@ fn cfg_builder_check_size(g: &CfgBuilder) -> crate::InternalResult<()> {
 /// flowgraph.c translate_jump_labels_to_targets
 fn translate_jump_labels_to_targets(blocks: &mut Blocks) -> crate::InternalResult<()> {
     let max_label = get_max_label(blocks);
-    let label_count = (max_label + 1) as usize;
-    if label_count > usize::MAX / core::mem::size_of::<usize>() {
-        return Err(InternalError::MalformedControlFlowGraph);
-    }
+    let label_count = max_label
+        .checked_add(1)
+        .ok_or(InternalError::AllocationFailed)? as usize;
     let mut label_to_block = Vec::new();
     vec_try_reserve_exact(&mut label_to_block, label_count)?;
     label_to_block.resize(label_count, None);
@@ -7226,6 +7252,23 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn instruction_array_capacity_overflow_is_an_allocation_failure() {
+        assert!(matches!(
+            c_array_ensure_capacity::<InstructionSequenceEntry>(
+                0,
+                usize::MAX,
+                INITIAL_INSTR_SEQUENCE_SIZE,
+            ),
+            Err(InternalError::AllocationFailed)
+        ));
+        let capacity = usize::MAX / 2 + 1;
+        assert!(matches!(
+            c_array_ensure_capacity::<u8>(capacity, capacity, INITIAL_INSTR_SEQUENCE_SIZE),
+            Err(InternalError::AllocationFailed)
+        ));
+    }
 
     #[test]
     fn oversized_assembler_reservation_reports_allocation_failure() {

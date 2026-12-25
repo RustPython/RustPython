@@ -1759,6 +1759,8 @@ pub fn split_localplus<S: Clone>(
     })
 }
 
+type InstructionLocations = Box<[(SourceLocation, SourceLocation)]>;
+
 /// Decode `linetable` into one location per instruction.
 ///
 /// The result always has `num_instructions` entries: a table that is too long
@@ -1769,7 +1771,37 @@ pub fn linetable_to_locations(
     linetable: &[u8],
     first_line: i32,
     num_instructions: usize,
-) -> Box<[(SourceLocation, SourceLocation)]> {
+) -> InstructionLocations {
+    decode_linetable(
+        linetable,
+        first_line,
+        num_instructions,
+        Vec::with_capacity(num_instructions),
+    )
+}
+
+/// Decode locations for callers that can propagate reservation failures.
+pub fn try_linetable_to_locations(
+    linetable: &[u8],
+    first_line: i32,
+    num_instructions: usize,
+) -> Result<InstructionLocations, alloc::collections::TryReserveError> {
+    let mut locations = Vec::new();
+    locations.try_reserve_exact(num_instructions)?;
+    Ok(decode_linetable(
+        linetable,
+        first_line,
+        num_instructions,
+        locations,
+    ))
+}
+
+fn decode_linetable(
+    linetable: &[u8],
+    first_line: i32,
+    num_instructions: usize,
+    mut locations: Vec<(SourceLocation, SourceLocation)>,
+) -> InstructionLocations {
     let default_loc = || {
         let line = if first_line > 0 {
             OneIndexed::new(first_line as usize).unwrap_or(OneIndexed::MIN)
@@ -1782,11 +1814,6 @@ pub fn linetable_to_locations(
         };
         (loc, loc)
     };
-    if linetable.is_empty() {
-        return alloc::vec![default_loc(); num_instructions].into_boxed_slice();
-    }
-
-    let mut locations = Vec::with_capacity(num_instructions);
     let mut pos = 0;
     let mut line = first_line;
 
@@ -1871,8 +1898,8 @@ pub fn linetable_to_locations(
             }
         }
     }
-    while locations.len() < num_instructions {
-        locations.push(default_loc());
+    if locations.len() < num_instructions {
+        locations.resize(num_instructions, default_loc());
     }
     locations.into_boxed_slice()
 }
@@ -2059,6 +2086,11 @@ mod tests {
     /// Header of an entry covering `length` code units.
     fn entry(kind: PyCodeLocationInfoKind, length: u8) -> u8 {
         0x80 | ((kind as u8) << 3) | (length - 1)
+    }
+
+    #[test]
+    fn fallible_linetable_decoder_rejects_capacity_overflow() {
+        assert!(try_linetable_to_locations(&[], 1, usize::MAX).is_err());
     }
 
     #[test]
