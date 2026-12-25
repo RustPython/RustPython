@@ -2380,7 +2380,7 @@ impl Blocks {
         let mut instr_flags = Vec::new();
         instr_flags
             .try_reserve_exact(max_instrs)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         instr_flags.resize(max_instrs, 0u8);
         let mut refs = RefStack {
             refs: Vec::new(),
@@ -5438,7 +5438,7 @@ fn fold_tuple_of_constants(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(tuple_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -5498,7 +5498,7 @@ fn fold_constant_sequence_into_load_const(
             let mut elements = Vec::new();
             elements
                 .try_reserve_exact(consts_found)
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                .map_err(|_| InternalError::AllocationFailed)?;
             let end = if intrinsic { i } else { i + 1 };
             for idx in (pos..end).rev() {
                 if matches!(block.instructions[idx].instr.real(), Some(Instruction::Nop)) {
@@ -5592,7 +5592,7 @@ fn optimize_lists_and_sets(
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(seq_size)
-        .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        .map_err(|_| InternalError::AllocationFailed)?;
     for &j in operand_indices.iter() {
         let Some(element) = get_const_value(metadata, &block.instructions[j]) else {
             return Ok(false);
@@ -6050,7 +6050,7 @@ fn ref_stack_push(stack: &mut RefStack, r: Ref) -> crate::InternalResult<()> {
         stack
             .refs
             .try_reserve_exact(new_cap - stack.capacity)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            .map_err(|_| InternalError::AllocationFailed)?;
         stack.refs.resize(new_cap, Ref { instr: 0, local: 0 });
         stack.capacity = new_cap;
     }
