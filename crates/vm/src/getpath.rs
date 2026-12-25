@@ -407,14 +407,20 @@ pub fn init_path_config(settings: &Settings) -> Paths {
         .is_empty()
         .then(|| calculate_base_executable(executable.as_ref(), home_dir.as_ref()));
     #[cfg(unix)]
+    let base_executable_dir = home_dir.as_ref().and_then(|_| {
+        base_executable
+            .as_deref()
+            .filter(|base| base.is_file())
+            .and_then(Path::parent)
+    });
+    #[cfg(not(unix))]
+    let base_executable_dir = None;
+    #[cfg(unix)]
     let search_dir = {
         let base_search_dir = if home_dir.is_some() {
-            // CPython prefers the installed base executable's landmarks. A
-            // launcher without its own landmarks still falls back to 'home'.
-            base_executable
-                .as_deref()
-                .filter(|base| base.is_file())
-                .and_then(Path::parent)
+            // Keep searching from home if the launcher target has no pure
+            // stdlib, but retain its directory for the platform search below.
+            base_executable_dir
                 .filter(|dir| {
                     dir.join(platform::BUILDDIR_TXT).is_file()
                         || find_prefix_landmark(dir).is_some()
@@ -453,7 +459,13 @@ pub fn init_path_config(settings: &Settings) -> Paths {
         .map(|(_, exec_prefix)| exec_prefix)
         .filter(|exec_prefix| !exec_prefix.is_empty())
         .map_or_else(
-            || calculate_exec_prefix(search_dir.as_ref(), &paths.base_prefix),
+            || {
+                calculate_exec_prefix(
+                    base_executable_dir,
+                    search_dir.as_deref(),
+                    &paths.base_prefix,
+                )
+            },
             str::to_owned,
         );
     // The venv overlays public prefixes, not the base library search paths.
@@ -590,11 +602,15 @@ fn find_prefix_landmark(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Calculate exec_prefix
-fn calculate_exec_prefix(exe_dir: Option<&PathBuf>, prefix: &str) -> String {
+fn calculate_exec_prefix(
+    base_executable_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    prefix: &str,
+) -> String {
     #[cfg(windows)]
     {
         // Windows: exec_prefix == prefix
-        let _ = exe_dir; // silence unused warning
+        let _ = (base_executable_dir, exe_dir);
         prefix.to_owned()
     }
 
@@ -605,10 +621,16 @@ fn calculate_exec_prefix(exe_dir: Option<&PathBuf>, prefix: &str) -> String {
         if Path::new(prefix).join(&landmark).is_dir() {
             return prefix.to_owned();
         }
-        if let Some(dir) = exe_dir
-            && let Some(exec_prefix) = search_up_dir(dir, &[&landmark])
+        for dir in [
+            base_executable_dir.filter(|&base| Some(base) != exe_dir),
+            exe_dir,
+        ]
+        .into_iter()
+        .flatten()
         {
-            return exec_prefix.to_string_lossy().into_owned();
+            if let Some(exec_prefix) = search_up_dir(dir, &[&landmark]) {
+                return exec_prefix.to_string_lossy().into_owned();
+            }
         }
         // Fallback: same as prefix
         prefix.to_owned()
@@ -999,7 +1021,7 @@ mod tests {
             paths.base_prefix
         );
         assert_eq!(
-            calculate_exec_prefix(Some(&nested), &paths.base_prefix),
+            calculate_exec_prefix(None, Some(&nested), &paths.base_prefix),
             paths.base_prefix
         );
         assert_eq!(

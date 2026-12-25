@@ -602,26 +602,52 @@ if os.name == "posix" and sys.platform not in ("wasi", "emscripten"):
             (venv_python.parent.parent / "pyvenv.cfg").write_text(
                 f"home = {public_python.parent}\n"
             )
-            result = subprocess.run(
-                [
-                    str(venv_python),
-                    "-B",
-                    "-S",
-                    "-c",
-                    "import sys; print(sys._base_executable); "
-                    "print(sys.base_prefix); print(sys.base_exec_prefix)",
-                ],
-                env=venv_env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            assert result.returncode == 0, result.stderr
-            assert result.stdout.splitlines() == [
+
+            def base_install_paths():
+                result = subprocess.run(
+                    [
+                        str(venv_python),
+                        "-B",
+                        "-S",
+                        "-c",
+                        "import sys; print(sys._base_executable); "
+                        "print(sys.base_prefix); print(sys.base_exec_prefix)",
+                    ],
+                    env=venv_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                assert result.returncode == 0, result.stderr
+                return result.stdout.splitlines()
+
+            assert base_install_paths() == [
                 str(base_python),
                 str(install),
                 str(install),
             ]
+
+            # CPython keeps the resolved executable as a platform library
+            # search origin even when the pure stdlib is found through home.
+            public_prefix = public_python.parent.parent
+            public_lib = public_prefix / lib.relative_to(install)
+            public_lib.mkdir(parents=True)
+            (lib / "os.py").rename(public_lib / "os.py")
+            assert base_install_paths() == [
+                str(base_python),
+                str(public_prefix),
+                str(install),
+            ]
+
+            # If both installations provide lib-dynload, prefer the one
+            # under the pure stdlib prefix.
+            (public_lib / "lib-dynload").mkdir()
+            assert base_install_paths() == [
+                str(base_python),
+                str(public_prefix),
+                str(public_prefix),
+            ]
+
 
 # sys.call_tracing explicitly re-enters tracing/profile callbacks, then restores
 # callback suppression on both normal returns and Python exceptions.
