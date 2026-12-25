@@ -2185,6 +2185,28 @@ impl CTypeLayout {
                 {
                     return Ok(merged);
                 }
+                // Other ABIs pass a structure of floats in floating-point
+                // registers, but not a union of them, so hide them from libffi.
+                if matches!(self, Self::Union { .. })
+                    && !cfg!(any(
+                        target_arch = "aarch64",
+                        target_arch = "arm",
+                        target_arch = "powerpc64",
+                        target_arch = "x86",
+                        target_arch = "x86_64"
+                    ))
+                {
+                    let elements = if *size > MAX_STRUCT_SIZE {
+                        vec![ffi_pointer_type()]
+                    } else {
+                        // For RISC-V and LoongArch, libffi looks for a float in
+                        // a structure of up to two fields, so do not add just
+                        // one field to an outer structure.
+                        let length = if *size == 1 { 2 } else { *size };
+                        vec![Type::u8(); length]
+                    };
+                    return Ok(ffi_aggregate_type(elements, *size, *align));
+                }
                 let mut ffi_fields = Vec::with_capacity(fields.len());
                 for field in fields {
                     ffi_fields.push(match field {
@@ -4216,6 +4238,34 @@ mod tests {
             }
             check_padded::<AlignedFloats>(union(vec![simple('d'), simple('f')], 16, 16), 8);
             check::<U<f64, f32>>(union(vec![simple('d'), simple('f')], 8, 8));
+            // Some ABIs pass a structure of one float in a floating-point register,
+            // but not a union of it.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            union Single<T: Copy> {
+                a: T,
+            }
+            check::<Single<f64>>(union(vec![simple('d')], 8, 8));
+            check::<Single<f32>>(union(vec![simple('f')], 4, 4));
+            check::<Single<[f64; 2]>>(union(vec![array(simple('d'), 2)], 16, 8));
+            check::<Single<S<f32, i32>>>(union(
+                vec![structure(vec![simple('f'), simple('i')], 8, 4)],
+                8,
+                4,
+            ));
+            // A structure with a union in it is not one of a float and an integer.
+            check_padded::<S<f64, U<u8, i8>>>(
+                structure(
+                    vec![simple('d'), union(vec![simple('B'), simple('b')], 1, 1)],
+                    16,
+                    8,
+                ),
+                9,
+            );
+            check_padded::<S<f64, Single<u8>>>(
+                structure(vec![simple('d'), union(vec![simple('B')], 1, 1)], 16, 8),
+                9,
+            );
             // Empty arrays take no space, however deep they are nested.
             let empty = (0..16).fold(array(simple('c'), 0), |element, _| array(element, 16));
             check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty.clone()], 8, 8));
