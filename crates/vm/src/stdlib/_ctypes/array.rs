@@ -517,7 +517,7 @@ impl PyCArray {
             // SAFETY: this element lies within the array's live buffer. The view
             // retains the array; ctypes users must still avoid reallocating or
             // concurrently accessing the same native memory through aliases.
-            let view = unsafe {
+            let mut view = unsafe {
                 PyCData::from_base_obj(
                     data.as_ptr().cast_mut(),
                     element_size,
@@ -525,7 +525,7 @@ impl PyCArray {
                     index,
                 )
             };
-            view.base_offset.store(offset);
+            view.base_offset = Some(offset);
             view.length.store(length);
             drop(buffer);
             return view.into_view(element_type.clone(), vm);

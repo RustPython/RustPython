@@ -489,14 +489,11 @@ fn extract_ptr_from_arg(
 
 // Direct array arguments refer to the array's storage, not to a pointer
 // stored in it. Keep owned storage stable for the audited operation.
-type AuditedAddress<'a> = (usize, Option<PyObjectRef>, Option<CDataPin<'a>>);
+type AuditedAddress = (usize, Option<PyObjectRef>, Option<CDataPin>);
 
-fn resolve_audited_address<'a>(
-    arg: &'a PyObject,
-    vm: &VirtualMachine,
-) -> PyResult<AuditedAddress<'a>> {
-    if let Some(array) = arg.downcast_ref::<PyCArray>()
-        && let Some((address, pin)) = array.0.pin_owned_buffer()
+fn resolve_audited_address(arg: &PyObject, vm: &VirtualMachine) -> PyResult<AuditedAddress> {
+    if arg.downcast_ref::<PyCArray>().is_some()
+        && let Some((address, pin)) = PyCData::pin_owned_view(arg, vm)?
     {
         return Ok((address, None, Some(pin)));
     }
@@ -729,6 +726,22 @@ impl PyCFuncPtr {
     pub(super) fn get_func_ptr(&self) -> usize {
         let buffer = self._base.buffer.read();
         rustpython_host_env::ctypes::read_pointer_from_buffer(&buffer)
+    }
+
+    fn callback_owner(
+        &self,
+        address: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyRef<PyCThunk>>> {
+        let owned = self.thunk.read().clone();
+        let thunk = match owned {
+            Some(thunk) => Some(thunk),
+            None => match self._base.retained_base_slot(vm)? {
+                Some(slot) => PyCData::callback_thunk_in_slot(&slot, vm)?,
+                None => None,
+            },
+        };
+        Ok(thunk.filter(|thunk| thunk.code_ptr().0 as usize == address))
     }
 
     /// Create buffer with function pointer address
@@ -1929,6 +1942,9 @@ impl Callable for PyCFuncPtr {
     fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
         // 1. Check for internal PYFUNCTYPE addresses
         let direct_addr = zelf.get_func_ptr();
+        // Retain a managed callback independently of its mutable container
+        // slot before calling Python or releasing the VM for the native call.
+        let _callback_owner = zelf.callback_owner(direct_addr, vm)?;
         if let Some(result) = handle_internal_func(direct_addr, &args, vm) {
             return result;
         }
@@ -2583,16 +2599,24 @@ mod tests {
 
     #[test]
     fn owned_ctypes_buffer_pin_is_scoped_and_nestable() {
-        let data = PyCData::from_bytes(vec![1, 2, 3], None);
-        assert!(!data.has_pinned_buffer());
-        let (address, first) = data.pin_owned_buffer().unwrap();
-        let (same_address, second) = data.pin_owned_buffer().unwrap();
-        assert_eq!(same_address, address);
-        assert!(data.has_pinned_buffer());
-        drop(first);
-        assert!(data.has_pinned_buffer());
-        drop(second);
-        assert!(!data.has_pinned_buffer());
+        let interpreter = crate::Interpreter::without_stdlib(Default::default());
+        interpreter.enter(|vm| {
+            crate::import::import_module(vm, &vm.ctx.new_str("_ctypes")).unwrap();
+            let data = PyCData::from_bytes(vec![1, 2, 3], None).into_ref(&vm.ctx);
+            assert!(!data.has_pinned_buffer());
+            let (address, first) = PyCData::pin_owned_view(data.as_object(), vm)
+                .unwrap()
+                .unwrap();
+            let (same_address, second) = PyCData::pin_owned_view(data.as_object(), vm)
+                .unwrap()
+                .unwrap();
+            assert_eq!(same_address, address);
+            assert!(data.has_pinned_buffer());
+            drop(first);
+            assert!(data.has_pinned_buffer());
+            drop(second);
+            assert!(!data.has_pinned_buffer());
+        });
     }
 
     #[cfg(all(feature = "compiler", not(target_family = "wasm")))]

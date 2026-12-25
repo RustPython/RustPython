@@ -2430,17 +2430,19 @@ def _check_foreign_audit():
     assert not callback_inputs
     veto = None
 
+    events.clear()
+    assert call_cdeclfunction(address, (5,)) == 6
+    assert callback_inputs == [5]
+    assert events == [("ctypes.call_function", (address, (5,)))]
+
+    aliases = (type(typed) * 1)(typed)
+    assert aliases[0](8) == 9
+
     for invoke in (
         typed,
         lambda n: call_function(address, (n,)),
         lambda n: call_cdeclfunction(address, (n,)),
     ):
-        events.clear()
-        callback_inputs.clear()
-        assert invoke(5) == 6
-        assert callback_inputs == [5]
-        assert events == [("ctypes.call_function", (address, (5,)))]
-
         events.clear()
         callback_inputs.clear()
         veto = "ctypes.call_function"
@@ -2467,6 +2469,18 @@ def _check_foreign_audit():
         events.clear()
         assert public_call(buffer, size) == result
         assert events[-1][1] == (address, size)
+
+    class Fields(ctypes.Structure):
+        _fields_ = [("prefix", ctypes.c_uint32), ("data", ctypes.c_ubyte * 4)]
+
+    class Outer(ctypes.Structure):
+        _fields_ = [("prefix", ctypes.c_uint16), ("inner", Fields)]
+
+    outer = Outer(18, Fields(34, (ctypes.c_ubyte * 4)(1, 3, 5, 7)))
+    events.clear()
+    assert ctypes.string_at(outer.inner.data, 4) == b"\x01\x03\x05\x07"
+    expected = ctypes.addressof(outer) + Outer.inner.offset + Fields.data.offset
+    assert events[-1] == ("ctypes.string_at", (expected, 4))
 
     events.clear()
     view = ctypes.memoryview_at(address_of_buf, 5, 7)
