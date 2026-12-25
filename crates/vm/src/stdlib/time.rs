@@ -387,7 +387,7 @@ mod decl {
             }
         };
         StructTimeData {
-            tm_year: vm.ctx.new_int(i64::from(tm.tm_year) + 1900).into(),
+            tm_year: vm.ctx.new_int(tm.tm_year.wrapping_add(1900)).into(),
             tm_mon: vm.ctx.new_int(tm.tm_mon + 1).into(),
             tm_mday: vm.ctx.new_int(tm.tm_mday).into(),
             tm_hour: vm.ctx.new_int(tm.tm_hour).into(),
