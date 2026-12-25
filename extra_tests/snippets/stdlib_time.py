@@ -113,6 +113,17 @@ if sys.platform == "win32":
         assert time.gmtime(timestamp) == (2040, 1, 1, 0, 0, 0, 6, 1, 0)
 
 
+if sys.platform == "wasi":
+    far_future = time.gmtime(253_402_300_800)
+    assert far_future == (10000, 1, 1, 0, 0, 0, 5, 1, 0)
+    assert far_future.tm_zone == "UTC"
+    assert far_future.tm_gmtoff == 0
+    assert time.gmtime(-0.25) == (1969, 12, 31, 23, 59, 59, 2, 365, 0)
+    with assert_raises(OverflowError):
+        time.gmtime(1 << 63)
+    with assert_raises(OSError):
+        time.gmtime(1 << 62)
+
 x = time.gmtime(1000)
 
 assert x.tm_year == 1970
