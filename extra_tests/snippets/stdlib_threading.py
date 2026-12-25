@@ -1,8 +1,11 @@
 import multiprocessing
 import os
+import signal
 import sys
 import threading
 import time
+
+from testutils import assert_raises
 
 
 def import_in_thread(module_name):
@@ -186,3 +189,25 @@ local_property_thread = threading.Thread(
 local_property_thread.start()
 local_property_thread.join()
 assert local_property_results == ["main"]
+
+
+if hasattr(signal, "setitimer"):
+    # A signal handler runs while join() waits, and its exception ends the wait.
+    def interrupt(signum, frame):
+        assert waiting_thread.is_alive()
+        raise KeyboardInterrupt
+
+    release_waiting_thread = threading.Event()
+    waiting_thread = threading.Thread(target=release_waiting_thread.wait, args=(30,))
+    waiting_thread.start()
+    previous_handler = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        for join_timeout in (None, 30):
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            with assert_raises(KeyboardInterrupt):
+                waiting_thread.join(join_timeout)
+            assert waiting_thread.is_alive()
+    finally:
+        signal.signal(signal.SIGALRM, previous_handler)
+        release_waiting_thread.set()
+        waiting_thread.join()

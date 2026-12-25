@@ -1845,18 +1845,21 @@ pub(crate) mod _thread {
                 }
             }
 
+            let timeout = timeout_duration.unwrap_or(Duration::MAX);
             while !*done {
-                if let Some(timeout) = timeout_duration {
-                    let wait = Self::join_wait_slice(timeout, started.elapsed());
-                    if wait.is_zero() {
-                        return Ok(());
-                    }
-                    // Keep each Windows wait below INFINITE and retain the
-                    // original timeout budget after a slice or spurious wakeup.
-                    vm.allow_threads(|| cvar.wait_for(&mut done, wait));
-                } else {
-                    // Infinite wait
-                    vm.allow_threads(|| cvar.wait(&mut done));
+                let wait = Self::join_wait_slice(timeout, started.elapsed());
+                if wait.is_zero() {
+                    return Ok(());
+                }
+                // Condvar waits are not interrupted by OS signals. Poll like lock
+                // acquisition does, retaining the original timeout budget.
+                let wait = wait.min(Duration::from_millis(50));
+                vm.allow_threads(|| cvar.wait_for(&mut done, wait));
+                if !*done {
+                    // A signal handler may use this handle itself.
+                    drop(done);
+                    vm.check_signals()?;
+                    done = lock_done(lock, vm);
                 }
             }
             drop(done);
