@@ -406,39 +406,34 @@ pub fn init_path_config(settings: &Settings) -> Paths {
         .base_executable
         .is_empty()
         .then(|| calculate_base_executable(executable.as_ref(), home_dir.as_ref()));
-    let search_dir = home_dir.clone().or(exe_dir);
     #[cfg(unix)]
-    let base_search_dir = if home_dir.is_some() {
-        base_executable
-            .as_deref()
-            .filter(|base| base.is_file())
-            .and_then(Path::parent)
-            .filter(|dir| {
-                dir.join(platform::BUILDDIR_TXT).is_file() || find_prefix_landmark(dir).is_some()
-            })
-    } else {
-        None
+    let search_dir = {
+        let base_search_dir = if home_dir.is_some() {
+            // CPython prefers the installed base executable's landmarks. A
+            // launcher without its own landmarks still falls back to 'home'.
+            base_executable
+                .as_deref()
+                .filter(|base| base.is_file())
+                .and_then(Path::parent)
+                .filter(|dir| {
+                    dir.join(platform::BUILDDIR_TXT).is_file()
+                        || find_prefix_landmark(dir).is_some()
+                })
+                .map(PathBuf::from)
+        } else if venv_prefix.is_some() && explicit_home.is_none() && base_executable.is_some() {
+            // A no-home environment uses the target installation for landmarks,
+            // while _base_executable retains the invoked executable spelling.
+            executable
+                .as_deref()
+                .and_then(resolve_executable_symlinks)
+                .and_then(|resolved| resolved.parent().map(PathBuf::from))
+        } else {
+            None
+        };
+        base_search_dir.or(home_dir).or(exe_dir)
     };
-    #[cfg(unix)]
-    let search_dir = if let Some(dir) = base_search_dir {
-        // CPython prefers the installed base executable's landmarks. A
-        // launcher without its own landmarks still falls back to 'home'.
-        Some(dir.to_path_buf())
-    } else if venv_prefix.is_some()
-        && home_dir.is_none()
-        && explicit_home.is_none()
-        && base_executable.is_some()
-    {
-        // A no-home environment uses the target installation for landmarks,
-        // while _base_executable retains the invoked executable spelling.
-        executable
-            .as_deref()
-            .and_then(resolve_executable_symlinks)
-            .and_then(|resolved| resolved.parent().map(PathBuf::from))
-            .or(search_dir)
-    } else {
-        search_dir
-    };
+    #[cfg(not(unix))]
+    let search_dir = home_dir.or(exe_dir);
     let build_prefix = explicit_home
         .is_none()
         .then(|| detect_build_directory(search_dir.as_ref()))
