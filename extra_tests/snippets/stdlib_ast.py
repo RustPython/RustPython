@@ -447,6 +447,54 @@ for source, name, location in [
         else:
             raise AssertionError("duplicate parameter accepted")
 
+# Code generation diagnostics use the compiler's explicit AST coordinates,
+# even if one node has moved independently of the rest of the source tree.
+for source, indices, message in [
+    (
+        "f(x=1, x=2)",
+        ("body", 0, "value", "keywords", 1),
+        "keyword argument repeated: x",
+    ),
+    (
+        "f(x=1, **kw, x=2)",
+        ("body", 0, "value", "keywords", 2),
+        "keyword argument repeated: x",
+    ),
+    ("return 1", ("body", 0), "'return' outside function"),
+    ("break", ("body", 0), "'break' outside loop"),
+    ("continue", ("body", 0), "'continue' not properly in loop"),
+    (
+        "async def f():\n yield 1\n return 2",
+        ("body", 0, "body", 1),
+        "'return' with value in async generator",
+    ),
+    (
+        "def f():\n try: pass\n except* ValueError: return 2",
+        ("body", 0, "body", 0, "handlers", 0, "body", 0),
+        "'break', 'continue' and 'return' cannot appear in an except* block",
+    ),
+]:
+    for coords in ((41, 6, 42, 14), (0, 6, 0, 14), (-1, -1, -1, -1), (41, -1, 42, -1)):
+        tree = node = ast.parse(source)
+        for key in indices:
+            node = node[key] if isinstance(key, int) else getattr(node, key)
+        node.lineno, node.col_offset, node.end_lineno, node.end_col_offset = coords
+        line, col, end_line, end_col = coords
+        try:
+            compile(tree, "<modified AST>", "exec")
+        except SyntaxError as error:
+            assert error.msg == message, error
+            assert error.args[1] == (
+                "<modified AST>",
+                line,
+                col + 1,
+                None,
+                end_line,
+                end_col + 1,
+            ), error
+        else:
+            raise AssertionError(f"accepted invalid AST from {source!r}")
+
 # Validate normalized identifiers before AST optimization, in source order,
 # including function-type fragments and dotted import components.
 for source, mode, constant in [

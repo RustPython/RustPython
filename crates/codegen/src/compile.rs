@@ -1552,13 +1552,46 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn error_optional_range(
+    // _PyCompile_Error receives LOC(node), not a location reconstructed
+    // from the text. For a Python-supplied AST these are independent of
+    // the navigation range in Ruff's AST.
+    fn error_at_span(&mut self, error: CodegenErrorType, span: CompilerSourceSpan) -> CodegenError {
+        let as_location = |line: i32, column: i32| {
+            Some(SourceLocation {
+                line: OneIndexed::new(usize::try_from(line).ok()?)?,
+                character_offset: OneIndexed::new(usize::try_from(column).ok()? + 1)?,
+            })
+        };
+        if let Some(location) = span.location {
+            if let (Some(start), Some(end)) = (
+                as_location(location.line, location.col),
+                as_location(location.end_line, location.end_col),
+            ) {
+                return CodegenError {
+                    error,
+                    location: Some(start),
+                    end_location: Some(end),
+                    source_path: self.source_file.name().to_owned(),
+                };
+            }
+            return self.error_ranged(
+                CodegenErrorType::AstSyntaxDiagnostic {
+                    error: Box::new(error),
+                    location,
+                },
+                span.range,
+            );
+        }
+        self.error_ranged(error, span.range)
+    }
+
+    fn error_optional_span(
         &mut self,
         error: CodegenErrorType,
-        range: Option<TextRange>,
+        span: Option<CompilerSourceSpan>,
     ) -> CodegenError {
-        match range {
-            Some(range) => self.error_ranged(error, range),
+        match span {
+            Some(span) => self.error_at_span(error, span),
             None => CodegenError {
                 error,
                 location: None,
@@ -2770,9 +2803,9 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(None);
         };
         if matches!(top.fb_type, FBlockType::ExceptionGroupHandler) {
-            return Err(self.error_optional_range(
+            return Err(self.error_optional_span(
                 CodegenErrorType::BreakContinueReturnInExceptStar,
-                unwind_loc.map(|span| span.range),
+                *unwind_loc,
             ));
         }
         if stop_at_loop
@@ -3840,9 +3873,10 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Stmt::Return(ast::StmtReturn { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::InvalidReturn, statement.range())
-                    );
+                    return Err(self.error_at_span(
+                        CodegenErrorType::InvalidReturn,
+                        self.node_span(statement),
+                    ));
                 }
 
                 let prev_source_range = self.current_source_span;
@@ -3851,9 +3885,9 @@ impl<'warnings> Compiler<'warnings> {
                         if self.ctx.func == FunctionContext::AsyncFunction
                             && self.current_symbol_table().is_generator
                         {
-                            return Err(self.error_ranged(
+                            return Err(self.error_at_span(
                                 CodegenErrorType::AsyncReturnValue,
-                                statement.range(),
+                                self.node_span(statement),
                             ));
                         }
                         let folded_constant = if self.is_constant_expr(v) {
@@ -9521,9 +9555,9 @@ impl<'warnings> Compiler<'warnings> {
                     .as_ref()
                     .is_some_and(|other| other.as_str() == arg.as_str())
                 {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(format!("keyword argument repeated: {arg}")),
-                        other.range,
+                        self.node_span(other),
                     ));
                 }
             }
@@ -11890,7 +11924,6 @@ impl<'warnings> Compiler<'warnings> {
         span: CompilerSourceSpan,
         is_break: bool,
     ) -> CompileResult<()> {
-        let range = span.range;
         let prev_source_range = self.current_source_span;
         self.restore_source_span(span);
         emit!(self, Instruction::Nop)?;
@@ -11899,9 +11932,9 @@ impl<'warnings> Compiler<'warnings> {
         let Some(loop_fblock) = loop_fblock else {
             self.restore_source_span(prev_source_range);
             if is_break {
-                return Err(self.error_ranged(CodegenErrorType::InvalidBreak, range));
+                return Err(self.error_at_span(CodegenErrorType::InvalidBreak, span));
             }
-            return Err(self.error_ranged(CodegenErrorType::InvalidContinue, range));
+            return Err(self.error_at_span(CodegenErrorType::InvalidContinue, span));
         };
 
         // CPython `codegen_break()` unwinds the loop fblock itself after
@@ -13368,6 +13401,79 @@ mod tests {
         conditional.body = starred;
         let error = compile_top(parsed, file, Mode::Exec, CompileOpts::default()).unwrap_err();
         assert!(matches!(error.error, CodegenErrorType::InvalidStarExpr));
+    }
+
+    #[test]
+    fn codegen_diagnostics_use_explicit_ast_coordinates() {
+        for (text, expected) in [
+            ("return 1", "'return' outside function"),
+            ("break", "'break' outside loop"),
+            ("continue", "'continue' not properly in loop"),
+            ("f(x=1, **kw, x=2)", "keyword argument repeated: x"),
+        ] {
+            for coordinates in [
+                (41, 6, 42, 14),
+                (0, 6, 0, 14),
+                (-1, -1, -1, -1),
+                (41, -1, 42, -1),
+            ] {
+                let ast = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let node_index = if let ast::Stmt::Expr(stmt) = &module.body[0] {
+                    let ast::Expr::Call(call) = stmt.value.as_ref() else {
+                        unreachable!();
+                    };
+                    call.arguments.keywords.last().unwrap().node_index()
+                } else {
+                    module.body[0].node_index()
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line: coordinates.0,
+                        end_line: coordinates.2,
+                        col: coordinates.1,
+                        end_col: coordinates.3,
+                    }))
+                    .unwrap();
+                node_index.set(ast::NodeIndex::from(id));
+
+                let error = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert!(error.uses_location_argument());
+                if coordinates.0 > 0 && coordinates.1 >= 0 {
+                    let start = error.location.unwrap();
+                    let end = error.end_location.unwrap();
+                    assert_eq!((start.line.get(), start.character_offset.get()), (41, 7));
+                    assert_eq!((end.line.get(), end.character_offset.get()), (42, 15));
+                } else {
+                    let location = error.ast_syntax_location().unwrap();
+                    assert_eq!(
+                        (
+                            location.line,
+                            location.col,
+                            location.end_line,
+                            location.end_col
+                        ),
+                        coordinates
+                    );
+                }
+            }
+        }
     }
 
     #[test]
