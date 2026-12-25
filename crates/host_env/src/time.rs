@@ -166,9 +166,19 @@ pub fn current_time_t() -> TimeT {
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
+fn tm_output_buffer() -> core::mem::MaybeUninit<libc::tm> {
+    // WASI libc's calendar conversions need not write the non-POSIX __tm_nsec.
+    #[cfg(target_os = "wasi")]
+    let out = core::mem::MaybeUninit::zeroed();
+    #[cfg(not(target_os = "wasi"))]
+    let out = core::mem::MaybeUninit::uninit();
+    out
+}
+
+#[cfg(any(unix, target_os = "wasi"))]
 #[cfg_attr(target_env = "musl", allow(deprecated))]
 pub fn gmtime_from_timestamp(when: TimeT) -> Option<libc::tm> {
-    let mut out = core::mem::MaybeUninit::<libc::tm>::uninit();
+    let mut out = tm_output_buffer();
     let ret = unsafe { libc::gmtime_r(&when, out.as_mut_ptr()) };
     (!ret.is_null()).then(|| unsafe { out.assume_init() })
 }
@@ -185,7 +195,7 @@ pub fn wasi_gmtime_from_timestamp(when: TimeT) -> std::io::Result<libc::tm> {
 #[cfg(any(unix, target_os = "wasi"))]
 #[cfg_attr(target_env = "musl", allow(deprecated))]
 pub fn localtime_from_timestamp(when: TimeT) -> Option<libc::tm> {
-    let mut out = core::mem::MaybeUninit::<libc::tm>::uninit();
+    let mut out = tm_output_buffer();
     let ret = unsafe { libc::localtime_r(&when, out.as_mut_ptr()) };
     (!ret.is_null()).then(|| unsafe { out.assume_init() })
 }
