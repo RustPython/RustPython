@@ -217,7 +217,6 @@ class FaultHandlerTests(unittest.TestCase):
             function='__del__',
             garbage_collecting=True)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: 0 == 0
     def test_fatal_error_c_thread(self):
         self.check_fatal_error("""
             import faulthandler
