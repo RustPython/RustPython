@@ -14,7 +14,7 @@ pub(crate) use decl::perf_counter_ns as profiler_time;
 mod decl {
     #![allow(unreachable_pub)]
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     use crate::convert::{ToPyException, ToPyObject};
     use crate::{
         AsObject, Py, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
@@ -351,7 +351,7 @@ mod decl {
         })
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     fn checked_tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
@@ -488,21 +488,16 @@ mod decl {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     fn strftime_crt(
         format: &Py<PyStr>,
         checked_tm: host_time::CheckedTm,
         vm: &VirtualMachine,
     ) -> PyResult {
-        #[cfg(unix)]
-        let _keep_zone_alive = &checked_tm.zone;
-        let mut tm = checked_tm.tm;
-        tm.tm_isdst = tm.tm_isdst.clamp(-1, 1);
-
         // MSVC strftime requires year in [1; 9999]
         #[cfg(windows)]
         {
-            let year = tm.tm_year + 1900;
+            let year = checked_tm.year();
             if !(1..=9999).contains(&year) {
                 return Err(vm.new_value_error("strftime() requires year in [1; 9999]"));
             }
@@ -510,57 +505,74 @@ mod decl {
 
         let mut out = Wtf8Buf::new();
         let mut ascii = String::new();
+        let mut buffer = host_time::StrftimeBuffer::default();
+        let mut literal = false;
 
         for codepoint in format.as_wtf8().code_points() {
-            if codepoint.to_u32() == 0 {
-                if !ascii.is_empty() {
-                    let part =
-                        host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
-                    out.extend(part.chars());
-                    ascii.clear();
-                }
+            // After NUL or non-ASCII text, CPython copies everything up to
+            // the next directive, including any ordinary ASCII literals.
+            if literal && codepoint.to_u32() != u32::from('%') {
                 out.push(codepoint);
                 continue;
             }
             if let Some(ch) = codepoint.to_char()
                 && ch.is_ascii()
+                && ch != '\0'
             {
+                literal = false;
                 ascii.push(ch);
                 continue;
             }
 
             if !ascii.is_empty() {
-                let part =
-                    host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+                let part = buffer
+                    .format_ascii(&ascii, &checked_tm)
+                    .map_err(|e| e.to_pyexception(vm))?;
                 out.extend(part.chars());
                 ascii.clear();
             }
+            literal = true;
             out.push(codepoint);
         }
         if !ascii.is_empty() {
-            let part = host_time::strftime_ascii(&ascii, &tm).map_err(|e| e.to_pyexception(vm))?;
+            let part = buffer
+                .format_ascii(&ascii, &checked_tm)
+                .map_err(|e| e.to_pyexception(vm))?;
             out.extend(part.chars());
         }
         Ok(out.to_pyobject(vm))
     }
 
     #[pyfunction]
-    #[cfg_attr(not(any(unix, windows)), expect(clippy::unnecessary_wraps,))]
+    #[cfg_attr(
+        not(any(unix, windows, target_os = "wasi")),
+        expect(clippy::unnecessary_wraps,)
+    )]
     fn strftime(format: PyStrRef, t: OptionalArg<StructTimeData>, vm: &VirtualMachine) -> PyResult {
-        #[cfg(any(unix, windows))]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         {
             let checked_tm = match t {
                 OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm)?,
                 OptionalArg::Missing => {
-                    let now = current_time_t();
-                    let local = localtime_from_timestamp(now, vm)?;
-                    checked_tm_from_struct_time(&local, vm)?
+                    #[cfg(any(unix, windows))]
+                    {
+                        let now = current_time_t();
+                        let local = localtime_from_timestamp(now, vm)?;
+                        checked_tm_from_struct_time(&local, vm)?
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        let now = host_time::current_time_t();
+                        host_time::CheckedTm::from_local_timestamp(now).ok_or_else(|| {
+                            vm.new_overflow_error("timestamp out of range for platform time_t")
+                        })?
+                    }
                 }
             };
             strftime_crt(&format, checked_tm, vm)
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             use core::fmt::Write;
 
@@ -809,7 +821,7 @@ mod decl {
     // Match CPython: convert all nine fields in tuple order, then check the
     // adjusted year, then read the optional timezone fields. Do not replace
     // exceptions raised by user-defined __index__ implementations.
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     pub(super) fn tm_from_struct_time(
         t: &StructTimeData,
         vm: &VirtualMachine,
@@ -826,14 +838,14 @@ mod decl {
         if year < i32::MIN + 1900 {
             return Err(vm.new_overflow_error("year out of range"));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         let zone = if vm.is_none(&t.tm_zone) {
             None
         } else {
             let zone: crate::builtins::PyUtf8StrRef = t.tm_zone.clone().try_into_value(vm)?;
             Some(zone.as_str().to_owned())
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         #[allow(clippy::unnecessary_cast)] // c_long is 32-bit on some Unix targets.
         let gmtoff = if vm.is_none(&t.tm_gmtoff) {
             None
@@ -850,9 +862,9 @@ mod decl {
             tm_wday: tm_wday.wrapping_add(1) % 7,
             tm_yday: tm_yday.wrapping_sub(1),
             tm_isdst,
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             zone,
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             gmtoff,
         })
         .map_err(|err| err.to_pyexception(vm))

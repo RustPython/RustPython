@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 use alloc::ffi::CString;
 use core::time::Duration;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
@@ -746,15 +746,57 @@ pub fn asctime_from_tm(tm: &libc::tm) -> String {
     )
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Debug)]
 pub struct CheckedTm {
     pub tm: libc::tm,
-    #[cfg(unix)]
-    pub zone: Option<CString>,
+    #[cfg(any(unix, target_os = "wasi"))]
+    zone: Option<CString>,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
+impl CheckedTm {
+    #[cfg(windows)]
+    pub fn year(&self) -> i32 {
+        self.tm.tm_year + 1900
+    }
+
+    #[cfg(target_os = "wasi")]
+    pub fn from_local_timestamp(when: TimeT) -> Option<Self> {
+        let mut tm = localtime_from_timestamp(when)?;
+        let zone = if tm.__tm_zone.is_null() {
+            None
+        } else {
+            // SAFETY: localtime_r returns a libc timezone string, which
+            // is also used by wasi_timezone_info. Keep our own copy.
+            Some(unsafe { core::ffi::CStr::from_ptr(tm.__tm_zone) }.to_owned())
+        };
+        tm.__tm_zone = core::ptr::null();
+        Some(Self { tm, zone })
+    }
+
+    fn as_format_tm(&self) -> libc::tm {
+        let mut tm = self.tm;
+        tm.tm_isdst = tm.tm_isdst.clamp(-1, 1);
+        // Attach the string only to this temporary copy. Neither the
+        // stored calendar nor its clone contains a pointer to its owner.
+        #[cfg(unix)]
+        {
+            tm.tm_zone = self
+                .zone
+                .as_deref()
+                .map_or(core::ptr::null_mut(), |zone| zone.as_ptr().cast_mut());
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            // wasi-libc expects a string even when the timezone is absent.
+            tm.__tm_zone = self.zone.as_deref().unwrap_or(c"").as_ptr();
+        }
+        tm
+    }
+}
+
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Debug)]
 pub struct CheckedTmParts {
     pub year: i64,
@@ -766,9 +808,9 @@ pub struct CheckedTmParts {
     pub tm_wday: i32,
     pub tm_yday: i32,
     pub tm_isdst: i32,
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     pub zone: Option<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     pub gmtoff: Option<i64>,
 }
 
@@ -785,7 +827,7 @@ pub struct MktimeTmParts {
     pub tm_isdst: i32,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckedTmError {
     YearOutOfRange,
@@ -799,7 +841,7 @@ pub enum CheckedTmError {
     EmbeddedNul,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError> {
     if parts.year < i64::from(i32::MIN) + 1900 || parts.year > i64::from(i32::MAX) {
         return Err(CheckedTmError::YearOutOfRange);
@@ -816,7 +858,7 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
     tm.tm_yday = parts.tm_yday;
     tm.tm_isdst = parts.tm_isdst;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     {
         // tm_zone is a C string: CPython accepts an embedded NUL in the
         // Python string and the calendar functions see only its prefix.
@@ -828,11 +870,15 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
                 .unwrap_or(bytes.len());
             CString::new(&bytes[..end]).expect("timezone prefix has no NUL")
         });
-        if let Some(zone) = &zone {
-            tm.tm_zone = zone.as_ptr().cast_mut();
-        }
         if let Some(gmtoff) = parts.gmtoff {
-            tm.tm_gmtoff = gmtoff as _;
+            #[cfg(unix)]
+            {
+                tm.tm_gmtoff = gmtoff as _;
+            }
+            #[cfg(target_os = "wasi")]
+            {
+                tm.__tm_gmtoff = gmtoff as _;
+            }
         }
         Ok(CheckedTm { tm, zone })
     }
@@ -842,7 +888,7 @@ pub fn tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError>
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn check_tm(tm: &mut libc::tm) -> Result<(), CheckedTmError> {
     if tm.tm_mon == -1 {
         tm.tm_mon = 0;
@@ -875,7 +921,7 @@ pub fn check_tm(tm: &mut libc::tm) -> Result<(), CheckedTmError> {
     Ok(())
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn checked_tm_from_parts(parts: CheckedTmParts) -> Result<CheckedTm, CheckedTmError> {
     let mut checked = tm_from_parts(parts)?;
     check_tm(&mut checked.tm)?;
@@ -902,61 +948,98 @@ pub fn mktime_tm_from_parts(parts: MktimeTmParts) -> Result<libc::tm, CheckedTmE
     .map(|checked| checked.tm)
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    let fmt_c = CString::new(fmt).map_err(|_| CheckedTmError::EmbeddedNul)?;
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0u8; size];
-        let written = unsafe {
-            libc::strftime(
-                out.as_mut_ptr().cast(),
-                out.len(),
-                fmt_c.as_ptr(),
-                tm as *const libc::tm,
-            )
-        };
-        if written > 0 || size >= max_scale {
-            return Ok(String::from_utf8_lossy(&out[..written]).into_owned());
+#[cfg(any(
+    target_os = "wasi",
+    all(unix, not(any(target_os = "linux", target_os = "macos")))
+))]
+type StrftimeChar = u8;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type StrftimeChar = libc::wchar_t;
+
+#[cfg(windows)]
+type StrftimeChar = u16;
+
+/// Scratch output retained across the chunks of one strftime call.
+#[cfg(any(unix, windows, target_os = "wasi"))]
+#[derive(Default)]
+pub struct StrftimeBuffer {
+    out: Vec<StrftimeChar>,
+}
+
+#[cfg(any(unix, windows, target_os = "wasi"))]
+impl StrftimeBuffer {
+    pub fn format_ascii(&mut self, fmt: &str, tm: &CheckedTm) -> Result<String, CheckedTmError> {
+        self.format_ascii_raw(fmt, &tm.as_format_tm())
+    }
+
+    fn format_chunk(
+        &mut self,
+        fmt_len: usize,
+        mut format: impl FnMut(&mut [StrftimeChar]) -> usize,
+    ) -> &[StrftimeChar] {
+        if self.out.is_empty() {
+            self.out.resize(1024, 0);
         }
-        size = size.saturating_mul(2);
+        let max_scale = 256usize.saturating_mul(fmt_len);
+        loop {
+            let written = format(&mut self.out);
+            if written != 0 || self.out.len() >= max_scale {
+                return &self.out[..written];
+            }
+            self.out.resize(self.out.len().saturating_mul(2), 0);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "wasi",
+        all(unix, not(any(target_os = "linux", target_os = "macos")))
+    ))]
+    fn format_ascii_raw(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        let fmt_c = CString::new(fmt).map_err(|_| CheckedTmError::EmbeddedNul)?;
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            libc::strftime(out.as_mut_ptr().cast(), out.len(), fmt_c.as_ptr(), tm)
+        });
+        Ok(String::from_utf8_lossy(out).into_owned())
+    }
+
+    // These Unix platforms provide wcsftime, which returns locale text as
+    // Unicode. Keep the narrow fallback on other targets, including OpenBSD
+    // (%V is broken in its wcsftime implementation; CPython also uses strftime).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn format_ascii_raw(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        if fmt.contains('\0') {
+            return Err(CheckedTmError::EmbeddedNul);
+        }
+        let fmt_wide: Vec<libc::wchar_t> = fmt
+            .chars()
+            .map(|ch| ch as libc::wchar_t)
+            .chain([0])
+            .collect();
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            wcsftime(out.as_mut_ptr(), out.len(), fmt_wide.as_ptr(), tm)
+        });
+        Ok(out
+            .iter()
+            .map(|ch| char::from_u32(*ch as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect())
+    }
+
+    #[cfg(windows)]
+    fn format_ascii_raw(&mut self, fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
+        let fmt_wide = widestring::WideCString::from_str(fmt)
+            .map_err(|_| CheckedTmError::EmbeddedNul)?
+            .into_vec_with_nul();
+        let out = self.format_chunk(fmt.len(), |out| unsafe {
+            crate::suppress_iph!(wcsftime(out.as_mut_ptr(), out.len(), fmt_wide.as_ptr(), tm))
+        });
+        Ok(String::from_utf16_lossy(out))
     }
 }
 
-// These Unix platforms provide wcsftime, which returns locale text as Unicode.
-// Keep the narrow fallback on other targets, including OpenBSD (%V is broken
-// in its wcsftime implementation; CPython also uses strftime there).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    if fmt.contains('\0') {
-        return Err(CheckedTmError::EmbeddedNul);
-    }
-    let fmt_wide: Vec<libc::wchar_t> = fmt
-        .chars()
-        .map(|ch| ch as libc::wchar_t)
-        .chain([0])
-        .collect();
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0 as libc::wchar_t; size];
-        let written = unsafe {
-            wcsftime(
-                out.as_mut_ptr(),
-                out.len(),
-                fmt_wide.as_ptr(),
-                tm as *const libc::tm,
-            )
-        };
-        if written > 0 || size >= max_scale {
-            return Ok(out[..written]
-                .iter()
-                .map(|ch| char::from_u32(*ch as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect());
-        }
-        size = size.saturating_mul(2);
-    }
+#[cfg(any(unix, windows, target_os = "wasi"))]
+pub fn strftime_ascii(fmt: &str, tm: &CheckedTm) -> Result<String, CheckedTmError> {
+    StrftimeBuffer::default().format_ascii(fmt, tm)
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -969,26 +1052,53 @@ unsafe extern "C" {
     ) -> libc::size_t;
 }
 
-#[cfg(windows)]
-pub fn strftime_ascii(fmt: &str, tm: &libc::tm) -> Result<String, CheckedTmError> {
-    let fmt_wide = widestring::WideCString::from_str(fmt)
-        .map_err(|_| CheckedTmError::EmbeddedNul)?
-        .into_vec_with_nul();
-    let mut size = 1024usize;
-    let max_scale = 256usize.saturating_mul(fmt.len().max(1));
-    loop {
-        let mut out = vec![0u16; size];
-        let written = unsafe {
-            crate::suppress_iph!(wcsftime(
-                out.as_mut_ptr(),
-                out.len(),
-                fmt_wide.as_ptr(),
-                tm as *const libc::tm,
-            ))
+#[cfg(test)]
+#[cfg(any(unix, target_os = "wasi"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strftime_preserves_owned_zone() {
+        let copy = {
+            let calendar = checked_tm_from_parts(CheckedTmParts {
+                year: 2026,
+                tm_mon: 11,
+                tm_mday: 25,
+                tm_hour: 9,
+                tm_min: 30,
+                tm_sec: 0,
+                tm_wday: 5,
+                tm_yday: 358,
+                tm_isdst: 0,
+                zone: Some("TST".to_owned()),
+                gmtoff: Some(3600),
+            })
+            .unwrap();
+            let copy = calendar.clone();
+            assert_ne!(
+                calendar.zone.as_deref().unwrap().as_ptr(),
+                copy.zone.as_deref().unwrap().as_ptr(),
+            );
+            copy
         };
-        if written > 0 || size >= max_scale {
-            return Ok(String::from_utf16_lossy(&out[..written]));
+        let zone = copy.zone.as_deref().unwrap();
+        assert_eq!(zone, c"TST");
+        let raw = copy.as_format_tm();
+        // Check the supplied fields independently of libc's rendering rules.
+        #[cfg(unix)]
+        {
+            assert!(core::ptr::eq(raw.tm_zone, zone.as_ptr()));
+            assert_eq!(raw.tm_gmtoff, 3600);
         }
-        size = size.saturating_mul(2);
+        #[cfg(target_os = "wasi")]
+        {
+            assert_eq!(raw.__tm_zone, zone.as_ptr());
+            assert_eq!(raw.__tm_gmtoff, 3600);
+        }
+        #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi"))]
+        assert_eq!(
+            strftime_ascii("%Y %H %Z %z", &copy).unwrap(),
+            "2026 09 TST +0100"
+        );
     }
 }
