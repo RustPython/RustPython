@@ -1400,6 +1400,22 @@ if os.name == "posix":
         finally:
             os.chdir(previous_directory)
             os.close(fd)
+
+        # The argument may own the descriptor, so it has to outlive the call.
+        class Owner:
+            def __init__(self):
+                self.fd = os.open(directory, os.O_RDONLY)
+
+            def __index__(self):
+                return self.fd
+
+            def __del__(self):
+                os.close(self.fd)
+
+        os.utime(Owner())
+        os.chdir(Owner())
+        os.chdir(previous_directory)
+
         for function in (os.chdir, os.utime):
             try:
                 function(fd)

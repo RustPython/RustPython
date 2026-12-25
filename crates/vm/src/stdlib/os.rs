@@ -1730,7 +1730,7 @@ pub(super) mod _os {
 
     #[pyfunction]
     fn chdir(args: ChdirArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        let OsPathOrFdIf(path) = args.path;
+        let path = args.path.path;
         let result = match &path {
             OsPathOrFd::Path(path) => crate::host_env::os::set_current_dir(&path.path),
             #[cfg(all(unix, not(target_os = "redox")))]
@@ -2137,7 +2137,7 @@ pub(super) mod _os {
             }
         };
         utime_impl(
-            args.path.0,
+            args.path.path,
             acc,
             modif,
             args.dir_fd,

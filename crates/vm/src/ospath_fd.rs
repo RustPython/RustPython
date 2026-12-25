@@ -85,16 +85,20 @@ impl TryFromObject for OsPathOrFd<'_> {
 
 /// An argument that takes a descriptor only if `FD` is set. Otherwise it converts
 /// like a plain path, so `__index__` is not looked at.
-pub(crate) struct OsPathOrFdIf<'fd, const FD: bool>(pub(crate) OsPathOrFd<'fd>);
+pub(crate) struct OsPathOrFdIf<'fd, const FD: bool> {
+    pub(crate) path: OsPathOrFd<'fd>,
+    /// Keeps an object that owns the descriptor open for the call.
+    _owner: PyObjectRef,
+}
 
 impl<const FD: bool> TryFromObject for OsPathOrFdIf<'_, FD> {
     fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-        if FD {
-            obj.try_into_value(vm).map(Self)
+        let path = if FD {
+            obj.clone().try_into_value(vm)?
         } else {
-            obj.try_into_value(vm)
-                .map(|path| Self(OsPathOrFd::Path(path)))
-        }
+            OsPathOrFd::Path(obj.clone().try_into_value(vm)?)
+        };
+        Ok(Self { path, _owner: obj })
     }
 }
 
