@@ -157,6 +157,15 @@ impl RefCount {
         }
     }
 
+    /// The count of an object that is immortal from the start, because it is
+    /// itself a `static`. See [`IMMORTAL`] for the invariant.
+    #[must_use]
+    pub const fn new_immortal() -> Self {
+        Self {
+            state: <PyAtomic<usize>>::new(IMMORTAL | (IMMORTAL_COUNT * COUNT)),
+        }
+    }
+
     /// Get current strong count
     #[inline]
     pub fn get(&self) -> usize {

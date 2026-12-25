@@ -6958,10 +6958,10 @@ impl ExecutingFrame<'_> {
                     && let Ok(ch) = a_str.getitem_by_index(vm, i as isize)
                     && ch.is_ascii()
                 {
-                    let ascii_idx = ch.to_u32() as usize;
+                    let ascii_ch = ch.to_u32() as u8;
                     self.pop_stackref();
                     self.pop_stackref();
-                    self.push_value(vm.ctx.ascii_char_cache[ascii_idx].clone().into());
+                    self.push_value(vm.ctx.latin1_char(ascii_ch).into());
                     return Ok(None);
                 }
                 self.execute_bin_op(vm, bytecode::BinaryOperator::Subscr)

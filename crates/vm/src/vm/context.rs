@@ -21,10 +21,13 @@ use crate::{
         PyMethodFlags, plain_doc,
     },
     intern::{InternableString, MaybeInternedString, StringPool},
-    object::{Py, PyObjectPayload, PyObjectRef, PyPayload, PyRef},
+    object::{Py, PyObjectPayload, PyObjectRef, PyPayload, PyRef, PyRefExact, StaticObject},
     types::{PyTypeFlags, PyTypeSlots, TypeZoo},
 };
-use core::ffi::{CStr, c_void};
+use core::{
+    ffi::{CStr, c_void},
+    mem::MaybeUninit,
+};
 use num_complex::Complex64;
 use num_traits::ToPrimitive;
 use rustpython_bigint::BigInt;
@@ -47,13 +50,92 @@ pub struct Context {
     pub types: TypeZoo,
     pub exceptions: exceptions::ExceptionZoo,
     pub int_cache_pool: Vec<PyIntRef>,
-    pub(crate) latin1_char_cache: Vec<PyRef<PyStr>>,
-    pub(crate) ascii_char_cache: Vec<PyRef<PyStr>>,
+    latin1_chars: &'static [PyStrInterned; 256],
     // there should only be exact objects of str in here, no non-str objects and no subclasses
     pub(crate) string_pool: StringPool,
     pub(crate) slot_new_wrapper: PyMethodDef,
     pub names: ConstName,
     // GC module state (callbacks and garbage lists)
+}
+
+/// The strings that every [`Context`] has, as CPython's `_Py_global_strings`
+/// has them: whole `str` objects in static memory.
+struct StaticStrings {
+    empty: StaticObject<PyStr>,
+    latin1: [StaticObject<PyStr>; 256],
+    names: StaticNames,
+}
+
+impl StaticStrings {
+    const fn new() -> Self {
+        Self {
+            empty: static_str(""),
+            latin1: {
+                let mut chars = [const { MaybeUninit::uninit() }; 256];
+                let mut i = 0;
+                while i < chars.len() {
+                    chars[i] = MaybeUninit::new(static_str(latin1_text(i as u8)));
+                    i += 1;
+                }
+                // SAFETY: the loop has written every element.
+                unsafe { core::mem::transmute::<[MaybeUninit<_>; 256], [_; 256]>(chars) }
+            },
+            names: StaticNames::new(),
+        }
+    }
+
+    /// The strings for the `Context` that is being created.
+    fn get() -> &'static Self {
+        cfg_select! {
+            feature = "threading" => {
+                static STRINGS: StaticStrings = StaticStrings::new();
+                &STRINGS
+            }
+            // Each thread has a `Context` and objects of its own, and
+            // `static_cell` leaks them on the heap.
+            _ => Box::leak(Box::new(const { Self::new() })),
+        }
+    }
+}
+
+const fn static_str(s: &'static str) -> StaticObject<PyStr> {
+    // SAFETY: a `StaticObject` never drops its payload.
+    StaticObject::new(unsafe { PyStr::new_static(s) })
+}
+
+/// The text of the latin-1 character `ch`.
+const fn latin1_text(ch: u8) -> &'static str {
+    static UTF8: [[u8; 2]; 256] = {
+        let mut utf8 = [[0; 2]; 256];
+        let mut i = 0;
+        while i < utf8.len() {
+            char::from_u32(i as u32).unwrap().encode_utf8(&mut utf8[i]);
+            i += 1;
+        }
+        utf8
+    };
+    let (text, _) = UTF8[ch as usize].split_at(if ch.is_ascii() { 1 } else { 2 });
+    // SAFETY: this is the part that `encode_utf8` wrote.
+    unsafe { core::str::from_utf8_unchecked(text) }
+}
+
+/// Complete a static string and make it the interned copy of its text.
+///
+/// # Safety
+///
+/// `typ` must be `str`, and each string is passed once, before any other string
+/// of the same text is interned.
+unsafe fn intern_static(
+    s: &'static StaticObject<PyStr>,
+    pool: &StringPool,
+    typ: &Py<PyType>,
+) -> &'static PyStrInterned {
+    unsafe {
+        let s = s.init(typ.to_owned());
+        let interned = pool.intern(PyRefExact::new_unchecked(s.to_owned()), typ.to_owned());
+        debug_assert!(core::ptr::eq::<Py<PyStr>>(&**interned, s));
+        interned
+    }
 }
 
 macro_rules! declare_const_name {
@@ -64,10 +146,31 @@ macro_rules! declare_const_name {
             $(pub $name: &'static PyStrInterned,)*
         }
 
-        impl ConstName {
-            unsafe fn new(pool: &StringPool, typ: &Py<PyType>) -> Self {
+        /// The objects behind [`ConstName`].
+        #[allow(non_snake_case)]
+        struct StaticNames {
+            $($name: StaticObject<PyStr>,)*
+        }
+
+        impl StaticNames {
+            const fn new() -> Self {
                 Self {
-                    $($name: unsafe { pool.intern(declare_const_name!(@string $name $($s)?), typ.to_owned()) },)*
+                    $($name: static_str(declare_const_name!(@string $name $($s)?)),)*
+                }
+            }
+        }
+
+        impl ConstName {
+            /// # Safety
+            ///
+            /// As for [`intern_static`].
+            unsafe fn new(
+                names: &'static StaticNames,
+                pool: &StringPool,
+                typ: &Py<PyType>,
+            ) -> Self {
+                Self {
+                    $($name: unsafe { intern_static(&names.$name, pool, typ) },)*
                 }
             }
         }
@@ -342,18 +445,18 @@ impl Context {
 
         let string_pool = StringPool::default();
 
+        // SAFETY: the pool is still empty, and these texts are all different.
+        let strings = StaticStrings::get();
+        let empty_str = unsafe { intern_static(&strings.empty, &string_pool, types.str_type) };
         // The one-character latin-1 strings are interned, so that every route
         // to one of them lands on the same object.
-        let latin1_char_cache = (u8::MIN..=u8::MAX)
-            .map(|b| {
-                let s = unsafe {
-                    string_pool.intern(char::from(b).to_string(), types.str_type.to_owned())
-                };
-                s.to_owned()
-            })
-            .collect::<Vec<PyRef<PyStr>>>();
-
-        let ascii_char_cache = latin1_char_cache[..128].to_vec();
+        for s in &strings.latin1 {
+            unsafe { intern_static(s, &string_pool, types.str_type) };
+        }
+        // SAFETY: both are transparent over `Py<PyStr>`, and the loop has
+        // completed and interned every element.
+        let latin1_chars = unsafe { &*(&raw const strings.latin1).cast::<[PyStrInterned; 256]>() };
+        let names = unsafe { ConstName::new(&strings.names, &string_pool, types.str_type) };
 
         let true_value = create_object(PyBool(PyInt::from(1)), types.bool_type);
         let false_value = create_object(PyBool(PyInt::from(0)), types.bool_type);
@@ -364,8 +467,6 @@ impl Context {
             None,
         );
 
-        let names = unsafe { ConstName::new(&string_pool, types.str_type) };
-
         let slot_new_wrapper = PyMethodDef::new_method_const(
             names.__new__.as_str(),
             PyType::__new__,
@@ -374,7 +475,6 @@ impl Context {
                 "__new__($type, *args, **kwargs)\n--\n\nCreate and return a new object.  See help(type) for accurate signature.",
             ),
         );
-        let empty_str = unsafe { string_pool.intern("", types.str_type.to_owned()) };
         let empty_bytes = create_object(PyBytes::from(Vec::new()), types.bytes_type);
 
         // Everything above is created once and kept by this `Context` for the
@@ -394,18 +494,11 @@ impl Context {
             empty_tuple.as_object(),
             empty_frozenset.as_object(),
             empty_bytes.as_object(),
-            empty_str.as_object(),
         ] {
             obj.make_immortal();
         }
         for int in &int_cache_pool {
             int.as_object().make_immortal();
-        }
-        // The interned one-character strings. `StringPool::intern` already
-        // immortalized these; stating it here keeps the singletons from
-        // depending on that.
-        for s in &latin1_char_cache {
-            s.as_object().make_immortal();
         }
 
         // GC callbacks and garbage lists
@@ -426,8 +519,7 @@ impl Context {
             types,
             exceptions,
             int_cache_pool,
-            latin1_char_cache,
-            ascii_char_cache,
+            latin1_chars,
             string_pool,
             slot_new_wrapper,
             names,
@@ -514,7 +606,7 @@ impl Context {
 
     #[inline]
     pub fn latin1_char(&self, ch: u8) -> PyRef<PyStr> {
-        self.latin1_char_cache[ch as usize].clone()
+        self.latin1_chars[ch as usize].to_owned()
     }
 
     #[inline]
@@ -835,5 +927,43 @@ impl Context {
 impl AsRef<Self> for Context {
     fn as_ref(&self) -> &Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn miri_test_static_strings() {
+        let ctx = Context::genesis();
+        let names = &ctx.names;
+        let mut strings = vec![
+            (ctx.empty_str, String::new()),
+            (names.__init__, "__init__".to_owned()),
+            (names.utf_8, "utf-8".to_owned()),
+        ];
+        strings.extend(
+            (0..=u8::MAX).map(|ch| (&ctx.latin1_chars[ch as usize], char::from(ch).to_string())),
+        );
+
+        for (s, text) in strings {
+            assert_eq!(s.as_str(), text);
+            assert_eq!(s.char_len(), text.chars().count());
+            assert!(s.class().is(ctx.types.str_type));
+            assert!(s.as_object().is_interned() && s.as_object().is_immortal());
+            // Interning the same text leads back to the static object, and
+            // releasing a reference to it frees nothing.
+            assert_eq!(ctx.intern_str(text.clone()), s);
+            drop(s.to_owned());
+            assert_eq!(s.as_str(), text);
+
+            #[cfg(feature = "threading")]
+            {
+                let all = core::ptr::from_ref(StaticStrings::get());
+                let range = all.addr()..all.addr() + size_of::<StaticStrings>();
+                assert!(range.contains(&core::ptr::from_ref(s).addr()));
+            }
+        }
     }
 }
