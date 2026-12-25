@@ -926,11 +926,7 @@ fn instruction_sequence_next_inst(seq: &mut InstructionSequence) -> crate::Inter
         INITIAL_INSTR_SEQUENCE_SIZE,
     )?;
     if new_allocation > seq.instr_allocation {
-        if new_allocation > seq.instrs.capacity() {
-            seq.instrs
-                .try_reserve_exact(new_allocation - seq.instrs.capacity())
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        }
+        vec_try_reserve_capacity(&mut seq.instrs, new_allocation)?;
         if new_allocation > seq.instrs.len() {
             seq.instrs.resize(
                 new_allocation,
@@ -984,16 +980,10 @@ fn instruction_sequence_use_label(
     )?;
     if new_allocation > seq.label_map_allocation {
         if let Some(label_map) = &mut seq.label_map {
-            if new_allocation > label_map.capacity() {
-                label_map
-                    .try_reserve_exact(new_allocation - label_map.capacity())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-            }
+            vec_try_reserve_capacity(label_map, new_allocation)?;
         } else {
             let mut label_map = Vec::new();
-            label_map
-                .try_reserve_exact(new_allocation)
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+            vec_try_reserve_capacity(&mut label_map, new_allocation)?;
             seq.label_map = Some(label_map);
         }
         seq.label_map_allocation = new_allocation;
@@ -3737,11 +3727,7 @@ fn instruction_sequence_label_map_register_label(
         INITIAL_INSTR_SEQUENCE_LABELS_MAP_SIZE,
     )?;
     if new_allocation > old_size {
-        if new_allocation > map.cpython_block_by_label.capacity() {
-            map.cpython_block_by_label
-                .try_reserve_exact(new_allocation - map.cpython_block_by_label.capacity())
-                .map_err(|_| InternalError::MalformedControlFlowGraph)?;
-        }
+        vec_try_reserve_capacity(&mut map.cpython_block_by_label, new_allocation)?;
         map.cpython_block_by_label.resize(new_allocation, None);
         for i in old_size..map.cpython_block_by_label.len() {
             map.cpython_block_by_label[i] = None;
@@ -6181,6 +6167,15 @@ fn vec_try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> crate::Inter
         .map_err(|_| InternalError::AllocationFailed)
 }
 
+// C array growth takes an absolute element count. Rust's reserve argument is
+// additional to the initialized length, not to the previous allocation.
+fn vec_try_reserve_capacity<T>(vec: &mut Vec<T>, capacity: usize) -> crate::InternalResult<()> {
+    if capacity > vec.capacity() {
+        vec_try_reserve_exact(vec, capacity - vec.len())?;
+    }
+    Ok(())
+}
+
 fn vec_try_resize_to_double_capacity<T>(vec: &mut Vec<T>) -> crate::InternalResult<()> {
     let capacity = vec.capacity();
     debug_assert!(capacity > 0);
@@ -7246,6 +7241,18 @@ mod tests {
             Err(InternalError::AllocationFailed)
         ));
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn sequence_reservation_accounts_for_unused_capacity() {
+        let mut entries = Vec::with_capacity(4);
+        entries.extend([1_u8, 2]);
+        let needed = entries.capacity() + 1;
+
+        vec_try_reserve_capacity(&mut entries, needed).unwrap();
+
+        assert!(entries.capacity() >= needed);
+        assert_eq!(entries, [1, 2]);
     }
 
     fn int_const(value: i32) -> ConstantData {
