@@ -227,7 +227,7 @@ impl Py<PyModule> {
         Err(PyBaseExceptionRef::lazy(
             vm.ctx.exceptions.attribute_error,
             move |vm| match zelf.new_missing_attribute_error(&name, vm) {
-                Ok(exc) | Err(exc) => exc.into_exact(),
+                Ok(exc) | Err(exc) => exc.into_built(vm),
             },
         ))
     }

@@ -4112,8 +4112,9 @@ impl VirtualMachine {
         let (obj, name) = (obj.to_owned(), name.to_owned());
         if exc.is_unbuilt() {
             PyBaseExceptionRef::lazy(attribute_error, move |vm| {
+                let exc = exc.into_built(vm);
                 vm.set_attribute_error_context(&exc, obj, name);
-                exc.into_exact()
+                exc
             })
         } else {
             self.set_attribute_error_context(&exc, obj, name);
