@@ -1683,7 +1683,18 @@ impl VirtualMachine {
         // CPython normalizes configured stdio encodings to CodecInfo.name.
         #[cfg(all(any(feature = "host_env", native_host_io), feature = "stdio"))]
         let stdio_encoding: PyRef<PyUtf8Str> = {
-            let encoding = match self.state.config.settings.stdio_encoding.as_deref() {
+            let configured_encoding = self.state.config.settings.stdio_encoding.as_deref();
+            #[cfg(all(feature = "host_env", windows))]
+            let console_encoding = if configured_encoding.is_none()
+                && self.state.config.settings.legacy_windows_stdio
+            {
+                rustpython_host_env::os::console_output_encoding()
+            } else {
+                None
+            };
+            #[cfg(all(feature = "host_env", windows))]
+            let configured_encoding = configured_encoding.or(console_encoding.as_deref());
+            let encoding = match configured_encoding {
                 Some(encoding) => self.ctx.new_utf8_str(encoding),
                 None => {
                     #[cfg(native_host_io)]
@@ -1748,6 +1759,12 @@ impl VirtualMachine {
 
                 let newline = if cfg!(windows) { None } else { Some("\n") };
                 let encoding = stdio_encoding.clone();
+                #[cfg(all(feature = "host_env", windows))]
+                let encoding = if crate::stdlib::_io::raw_windows_console_fd(&raw).is_some() {
+                    self.ctx.new_utf8_str("utf-8")
+                } else {
+                    encoding
+                };
                 // stderr always uses backslashreplace (ignores stdio_errors)
                 let errors = if fd == 2 {
                     Some("backslashreplace")

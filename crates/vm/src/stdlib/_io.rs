@@ -6407,7 +6407,8 @@ mod _io {
         // This is subsequently consumed by a Buffered Class.
         let is_console = cfg_select! {
             all(feature = "host_env", windows) => {
-                super::winconsoleio::pyio_get_console_type(&file, vm) != '\0'
+                !vm.state.config.settings.legacy_windows_stdio
+                    && super::winconsoleio::pyio_get_console_type(&file, vm) != '\0'
             }
             _ => false,
         };
@@ -6490,7 +6491,7 @@ mod _io {
 
         match mode.encode {
             EncodeMode::Text => {
-                let encoding = if is_console && opts.encoding.is_none() {
+                let encoding = if is_console {
                     // Console IO always uses utf-8
                     Some(PyUtf8Str::from("utf-8").into_ref(&vm.ctx))
                 } else {
