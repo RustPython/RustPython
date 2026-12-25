@@ -146,9 +146,7 @@ impl ConstantPool {
         match constant {
             ConstantData::Tuple { elements } => {
                 let mut canonical = Vec::new();
-                canonical
-                    .try_reserve_exact(elements.len())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                vec_try_reserve_exact(&mut canonical, elements.len())?;
                 for element in elements {
                     canonical.push(Self::canonicalize_constant_key(element)?);
                 }
@@ -168,9 +166,7 @@ impl ConstantPool {
             }
             ConstantData::Frozenset { elements } => {
                 let mut canonical = Vec::new();
-                canonical
-                    .try_reserve_exact(elements.len())
-                    .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+                vec_try_reserve_exact(&mut canonical, elements.len())?;
                 for element in elements {
                     let element = Self::canonicalize_constant_key(element)?;
                     // PyFrozenSet_New keeps the first equal element. Only
@@ -223,9 +219,7 @@ impl ConstantPool {
         if let Some(idx) = self.find_existing(&constant) {
             return Ok((idx, false));
         }
-        self.constants
-            .try_reserve_exact(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph)?;
+        vec_try_reserve_exact(&mut self.constants, 1)?;
         let idx = self.constants.len();
         self.constants.push(constant);
         Ok((idx, true))
