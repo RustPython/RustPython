@@ -208,6 +208,7 @@ if hasattr(signal, "setitimer"):
                 waiting_thread.join(join_timeout)
             assert waiting_thread.is_alive()
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
         release_waiting_thread.set()
         waiting_thread.join()
