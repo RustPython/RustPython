@@ -4186,7 +4186,9 @@ mod _io {
             let saved_state = vm.call_method(current_decoder()?.as_object(), "getstate", ())?;
             let b2cratio = zelf.lock(vm)?.b2cratio;
             let mut num_to_skip = decoded_chars_used;
-            let mut skip_bytes = (b2cratio * num_to_skip.chars as f64) as isize;
+            // The ratio can come from a longer chunk than the current input.
+            let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
+                .min(next_input.as_bytes().len() as isize);
             let mut skip_back = 1;
             while skip_bytes > 0 {
                 cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
