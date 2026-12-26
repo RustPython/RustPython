@@ -1,7 +1,6 @@
 import io
 import os
 import struct
-import sys
 import sysconfig
 from zoneinfo import ZoneInfo, reset_tzpath
 
@@ -21,7 +20,7 @@ for rule in (b"<>5", b"AAA4<>,M3.2.0/2,M11.1.0/3"):
 # Quoting still permits nonempty numeric abbreviations.
 assert zone_from_rule(b"<+05>-5").tzname(None) == "+05"
 
-if os.name == "posix" and sys.implementation.name == "rustpython":
+if os.name == "posix":
     assert "/usr/share/zoneinfo" in sysconfig.get_config_var("TZPATH").split(":")
     if os.path.exists("/usr/share/zoneinfo/Europe/Berlin"):
         tzpath = os.environ.pop("PYTHONTZPATH", None)
