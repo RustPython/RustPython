@@ -13,6 +13,7 @@ cycle is then classified as reachable and `node` is never freed.
 
 import gc
 import itertools
+import sys
 import weakref
 from collections import defaultdict, deque
 
@@ -42,6 +43,20 @@ assert collects(deque)
 assert collects(lambda c: c.__repr__)
 assert collects(lambda c: defaultdict(int, {"k": c}))
 assert collects(lambda c: classmethod(lambda cls: c))
+
+
+def named_type(container):
+    class Name(str):
+        pass
+
+    name = Name("field")
+    name.items = container
+    return type(name, (), {"__slots__": (name,)})
+
+
+# CPython 3.15 does not traverse the class and slot names.
+if sys.implementation.name == "rustpython":
+    assert collects(named_type)
 
 # iterators: the wrapper holds an iterator, and that iterator holds the
 # container
