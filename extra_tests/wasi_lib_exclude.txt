@@ -1,6 +1,5 @@
 # wasm32-wasip1 exclusions for Lib/test (default resources: -u none).
 # Use an exact regrtest module name and a reason. Module-level skips need no entry.
-test__locale # _locale is not available.
 test_bdb # Debugger event sequence differs (call event).
 test_code_module # Wasmer traps on guest stack exhaustion.
 test_compileall # Creating optimized bytecode hardlinks fails with FileExistsError.
@@ -25,7 +24,6 @@ test_io.test_general # os.set_inheritable is not available.
 test_io.test_largefile # Socket construction is not available in the CI WASI build.
 test_io.test_textio # os.set_inheritable is not available.
 test_io.test_univnewlines # os.set_inheritable is not available.
-test_locale # _locale is missing and locale error handling differs.
 test_logging # Socket construction is not available in the CI WASI build.
 test_mailbox # Socket construction is not available in the CI WASI build.
 test_marshal # Wasmer traps on guest stack exhaustion.
@@ -55,7 +53,6 @@ test_socket # Socket construction is not available in the CI WASI build.
 test_socketserver # Socket construction is not available in the CI WASI build.
 test_ssl # Socket construction is not available in the CI WASI build.
 test_stat # Socket construction is not available in the CI WASI build.
-test_strptime # time.tzname is not available.
 test_support # Socket construction is not available in the CI WASI build.
 test_sys # Socket construction is not available in the CI WASI build.
 test_sysconfig # Required build configuration variables are empty.
