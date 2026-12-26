@@ -10,8 +10,6 @@ pub(crate) use module::module_def;
     super::posix_unix_like::_posix_unix_like,
 ))]
 pub(crate) mod module {
-    #[cfg(not(target_os = "wasi"))]
-    use crate::builtins::PyStrRef;
     #[cfg(target_os = "wasi")]
     use crate::{
         AsObject, TryFromObject,
@@ -21,9 +19,10 @@ pub(crate) mod module {
     };
     use crate::{
         Py, PyObjectRef, PyResult, VirtualMachine,
-        ospath::OsPath,
-        stdlib::os::{_os, DirFd, SupportFunc, SymlinkArgs},
+        stdlib::os::{SupportFunc, SymlinkArgs},
     };
+    #[cfg(not(target_os = "wasi"))]
+    use crate::{builtins::PyStrRef, ospath::OsPath, stdlib::os::DirFd};
 
     #[cfg(target_os = "wasi")]
     #[derive(FromArgs)]

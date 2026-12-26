@@ -111,6 +111,7 @@ pub type WChar = libc::wchar_t;
 pub type WChar = u32;
 
 #[cfg(any(unix, windows, target_os = "wasi"))]
+#[cfg_attr(target_env = "musl", allow(deprecated))]
 type TimeT = libc::time_t;
 #[cfg(not(any(unix, windows, target_os = "wasi")))]
 type TimeT = i64;

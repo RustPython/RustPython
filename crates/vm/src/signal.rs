@@ -246,6 +246,7 @@ pub(crate) fn set_triggered() {
 }
 
 /// Any eval-breaker bit pending? One relaxed load; checked per instruction.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(crate) fn eval_breaker_pending() -> bool {
     !EVAL_BREAKER.is_empty()
