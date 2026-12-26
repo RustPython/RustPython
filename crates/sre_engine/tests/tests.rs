@@ -242,6 +242,11 @@ mod tests {
         let (req, mut state) = p.state("x ");
         assert!(state.py_match(&req));
         assert_eq!(state.cursor.position, 1);
+        // Blocks 1 and 2 have their indices in the second and third bytes of a
+        // code word.
+        let (req, mut state) = p.state("x\u{131}\u{17f}\u{250}");
+        assert!(state.py_match(&req));
+        assert_eq!(state.cursor.position, 3);
     }
 
     #[test]
