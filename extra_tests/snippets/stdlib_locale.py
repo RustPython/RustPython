@@ -12,3 +12,27 @@ if sys.platform == "win32":
         with assert_raises(locale.Error) as caught:
             locale.setlocale(category, name)
         assert caught.exception.args == ("unsupported locale setting",)
+
+
+if sys.platform == "wasi":
+    import _locale
+    import codecs
+
+    before = _locale.setlocale(_locale.LC_ALL)
+    try:
+        assert _locale.setlocale(_locale.LC_ALL, "C") == "C"
+        conv = _locale.localeconv()
+        assert conv["decimal_point"] == _locale.nl_langinfo(_locale.RADIXCHAR) == "."
+        assert conv["thousands_sep"] == _locale.nl_langinfo(_locale.THOUSEP) == ""
+        assert _locale.nl_langinfo(_locale.DAY_1) == "Sunday"
+        assert codecs.lookup(_locale.getencoding()) == codecs.lookup(
+            _locale.nl_langinfo(_locale.CODESET)
+        )
+        assert _locale.strcoll("a", "b") < 0
+        assert _locale.strxfrm("café") == "café"
+        assert _locale.strxfrm("\ud800") == "\ud800"
+        with assert_raises(ValueError) as caught:
+            _locale.nl_langinfo(-1)
+        assert str(caught.exception) == "unsupported langinfo constant"
+    finally:
+        _locale.setlocale(_locale.LC_ALL, before)

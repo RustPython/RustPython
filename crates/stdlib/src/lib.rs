@@ -40,7 +40,10 @@ mod json;
 
 #[cfg(all(
     feature = "host_env",
-    not(any(target_os = "ios", target_arch = "wasm32"))
+    any(
+        target_os = "wasi",
+        not(any(target_os = "ios", target_arch = "wasm32"))
+    )
 ))]
 mod locale;
 
@@ -223,7 +226,10 @@ pub fn stdlib_module_defs(ctx: &Context) -> Vec<&'static builtins::PyModuleDef> 
         json::module_def(ctx),
         #[cfg(all(
             feature = "host_env",
-            not(any(target_os = "ios", target_arch = "wasm32"))
+            any(
+                target_os = "wasi",
+                not(any(target_os = "ios", target_arch = "wasm32"))
+            )
         ))]
         locale::module_def(ctx),
         lzma::module_def(ctx),
