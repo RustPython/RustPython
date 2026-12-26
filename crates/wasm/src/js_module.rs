@@ -2,11 +2,7 @@ pub(crate) use _js::{PyJsValue, PyPromise};
 
 #[pymodule]
 mod _js {
-    use crate::{
-        convert,
-        vm_class::{WASMVirtualMachine, stored_vm_from_wasm},
-        weak_vm,
-    };
+    use crate::{convert, vm_class::HeldObject, weak_vm};
     use core::{cell, fmt, future};
     use js_sys::{Array, Object, Promise, Reflect};
     use rustpython_vm::{
@@ -325,20 +321,9 @@ mod _js {
     #[pyclass]
     impl JsClosure {
         fn new(obj: PyObjectRef, once: bool, vm: &VirtualMachine) -> PyResult<Self> {
-            let wasm_vm = WASMVirtualMachine {
-                id: vm.wasm_id.clone().unwrap(),
-            };
-            let weak_py_obj = wasm_vm.push_held_rc(obj).unwrap()?;
+            let held = HeldObject::new(vm, obj)?;
             let f = move |this: JsValue, args: Box<[JsValue]>| {
-                let py_obj = match wasm_vm.assert_valid() {
-                    Ok(_) => weak_py_obj
-                        .upgrade()
-                        .expect("weak_py_obj to be valid if VM is valid"),
-                    Err(err) => {
-                        return Err(err);
-                    }
-                };
-                stored_vm_from_wasm(&wasm_vm).interp.enter(move |vm| {
+                held.enter(move |py_obj, vm| {
                     let mut pyargs = vec![PyJsValue::new(this).into_pyobject(vm)];
                     pyargs.extend(
                         Vec::from(args)
@@ -520,17 +505,14 @@ mod _js {
             }
             match &zelf.value {
                 PromiseKind::Js(prom) => {
-                    let weak_vm = weak_vm(vm);
+                    let weak_vm = weak_vm(vm)?;
                     let prom = JsFuture::from(prom.clone());
 
                     let ret_future = async move {
-                        let stored_vm = &weak_vm
-                            .upgrade()
-                            .expect("that the vm is valid when the promise resolves");
                         let res = prom.await;
                         match res {
                             Ok(val) => match on_fulfill {
-                                Some(on_fulfill) => stored_vm.interp.enter(move |vm| {
+                                Some(on_fulfill) => weak_vm.upgrade()?.interp.enter(move |vm| {
                                     let val = convert::js_to_py(vm, val);
                                     let res = on_fulfill.invoke((val,), vm);
                                     convert::pyresult_to_js_result(vm, res)
@@ -538,7 +520,7 @@ mod _js {
                                 None => Ok(val),
                             },
                             Err(err) => match on_reject {
-                                Some(on_reject) => stored_vm.interp.enter(move |vm| {
+                                Some(on_reject) => weak_vm.upgrade()?.interp.enter(move |vm| {
                                     let err = new_js_error(vm, err);
                                     let res = on_reject.invoke((err,), vm);
                                     convert::pyresult_to_js_result(vm, res)
