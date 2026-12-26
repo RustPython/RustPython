@@ -1584,12 +1584,14 @@ impl Py<PyStr> {
     pub fn translate(&self, table: PyObjectRef, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let dict = table.downcast_ref_if_exact::<PyDict>(vm);
         let mut translated = Wtf8Buf::with_capacity(self.as_wtf8().len());
-        // What an exact dict answered for each ASCII character: looking the
-        // same key up again would answer the same.
+        // What an exact dict answered for each ASCII character. Like CPython's
+        // unicode_fast_translate(), reuse the answers only while both text and
+        // replacements are single ASCII characters: a lookup may run a key's
+        // `__eq__`, which can change the table.
+        let mut reuse = dict.is_some() && self.kind() == StrKind::Ascii;
         let mut ascii: [Option<Translated>; 128] = [const { None }; 128];
         for cp in self.as_wtf8().code_points() {
-            let slot = dict.and_then(|_| ascii.get_mut(cp.to_u32() as usize));
-            if let Some(Some(known)) = &slot {
+            if reuse && let Some(known) = &ascii[cp.to_u32() as usize] {
                 known.push_to(&mut translated);
                 continue;
             }
@@ -1609,8 +1611,9 @@ impl Py<PyStr> {
                 Translated::Char(cp)
             };
             result.push_to(&mut translated);
-            if let Some(slot) = slot {
-                *slot = Some(result);
+            reuse = reuse && result.is_single_ascii_or_deleted();
+            if reuse {
+                ascii[cp.to_u32() as usize] = Some(result);
             }
         }
         Ok(translated)
@@ -1742,6 +1745,14 @@ impl Translated {
             Ok(Self::Deleted)
         } else {
             Err(vm.new_type_error("character mapping must return integer, None or str"))
+        }
+    }
+
+    fn is_single_ascii_or_deleted(&self) -> bool {
+        match self {
+            Self::Char(ch) => ch.to_u32() < 128,
+            Self::Text(text) => text.byte_len() == 1,
+            Self::Deleted => true,
         }
     }
 
