@@ -7,6 +7,7 @@ use crate::util::{
     pyclass_ident_and_attrs, pyexception_ident_and_attrs,
 };
 use core::str::FromStr;
+use indexmap::IndexMap;
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use std::collections::{HashMap, HashSet};
@@ -1885,7 +1886,8 @@ struct GetSetEntry {
 
 #[derive(Default)]
 struct GetSetNursery {
-    map: HashMap<(String, Vec<Attribute>), GetSetEntry>,
+    // Keeps source order, which becomes the order of the class namespace.
+    map: IndexMap<(String, Vec<Attribute>), GetSetEntry>,
     validated: bool,
     class_ty: Option<syn::Type>,
 }
@@ -1932,10 +1934,6 @@ impl GetSetNursery {
     fn validate(&mut self) -> Result<()> {
         let mut errors = Vec::new();
 
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "Iteration order doesn't matter here"
-        )]
         for ((name, _cfgs), entry) in &self.map {
             if entry.getter.is_none() {
                 errors.push(err_span!(
