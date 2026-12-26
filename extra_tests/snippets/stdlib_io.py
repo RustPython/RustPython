@@ -43,6 +43,20 @@ for initial, replacement in (
     assert stream.read() == initial[len(replacement) :]
     assert stream.tell() == 7 + len(initial)
 
+# tell() must not look past the input that seek() restored.
+text = TextIOWrapper(BytesIO("\ra\u20aca\n\U0001f600a".encode("utf-16")), "utf-16")
+text._CHUNK_SIZE = 3
+assert text.read(1) == "\n"
+text.seek(text.tell())
+assert text.read(1) == "a"
+line_start = text.tell()
+assert text.readline() == "\u20aca\n"
+line_end = text.tell()
+text.seek(line_start)
+assert text.readline() == "\u20aca\n"
+text.seek(line_end)
+assert text.read() == "\U0001f600a"
+
 # Truncation keeps the character position, then pads in characters on writing.
 stream = StringIO("é😀abc")
 stream.seek(4)
