@@ -1,45 +1,22 @@
 import { indentWithTab } from '@codemirror/commands';
 import { indentUnit } from '@codemirror/language';
-import {
-    Annotation,
-    Compartment,
-    EditorState,
-    Transaction,
-} from '@codemirror/state';
+import { Annotation, EditorState, Text, Transaction } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { EditorView, basicSetup } from 'codemirror';
 
 import { languages } from './language';
 
-// The theme belongs to the editor and not to the buffer that it shows.
-const theme = new Compartment();
-
 // Marks a change that was made in another editor of the same buffer.
 const otherEditor = Annotation.define();
 
-// A document. It keeps its text, selection and history while no editor shows it.
+// A document. Every editor that has shown it keeps a state of its own for it,
+// with a selection and a history, and gets the changes of the other editors.
 class Buffer {
     constructor(text, language) {
-        this.extensions = [
-            basicSetup,
-            keymap.of([indentWithTab]),
-            indentUnit.of('    '),
-            EditorView.lineWrapping,
-            theme.of([]),
-            languages[language],
-        ];
-        this.state = this.createState(text);
+        this.doc = Text.of(text.split('\n'));
+        this.language = languages[language];
         this.editors = new Set();
         this.onChange = () => {};
-    }
-
-    createState(doc) {
-        return EditorState.create({ doc, extensions: this.extensions });
-    }
-
-    get doc() {
-        const [editor] = this.editors;
-        return (editor ? editor.view.state : this.state).doc;
     }
 
     getValue() {
@@ -48,12 +25,28 @@ class Buffer {
 }
 
 class Editor {
-    constructor(parent, editorTheme = []) {
-        this.theme = editorTheme;
+    constructor(parent, theme = []) {
+        this.theme = theme;
         this.buffer = null;
+        // the states of the buffers that are not shown now
+        this.states = new Map();
         this.view = new EditorView({
             parent,
             dispatchTransactions: (transactions) => this.update(transactions),
+        });
+    }
+
+    createState(buffer) {
+        return EditorState.create({
+            doc: buffer.doc,
+            extensions: [
+                basicSetup,
+                keymap.of([indentWithTab]),
+                indentUnit.of('    '),
+                EditorView.lineWrapping,
+                this.theme,
+                buffer.language,
+            ],
         });
     }
 
@@ -61,35 +54,39 @@ class Editor {
         this.view.update(transactions);
         for (const tr of transactions) {
             if (!tr.docChanged || tr.annotation(otherEditor)) continue;
+            this.buffer.doc = tr.newDoc;
             for (const editor of this.buffer.editors) {
-                if (editor === this) continue;
-                editor.view.dispatch({
-                    changes: tr.changes,
-                    annotations: [
-                        otherEditor.of(true),
-                        Transaction.addToHistory.of(false),
-                    ],
-                });
+                if (editor !== this) editor.receive(this.buffer, tr.changes);
             }
             this.buffer.onChange();
         }
     }
 
+    receive(buffer, changes) {
+        const spec = {
+            changes,
+            annotations: [
+                otherEditor.of(true),
+                Transaction.addToHistory.of(false),
+            ],
+        };
+        if (buffer === this.buffer) {
+            this.view.dispatch(spec);
+        } else {
+            const state = this.states.get(buffer);
+            this.states.set(buffer, state.update(spec).state);
+        }
+    }
+
     show(buffer) {
         if (buffer !== this.buffer) {
-            if (this.buffer) {
-                this.buffer.state = this.view.state;
-                this.buffer.editors.delete(this);
-            }
-            // Two editors of a buffer have their own selection and history.
-            const state = buffer.editors.size
-                ? buffer.createState(buffer.doc)
-                : buffer.state;
+            if (this.buffer) this.states.set(this.buffer, this.view.state);
             this.view.setState(
-                state.update({ effects: theme.reconfigure(this.theme) }).state,
+                this.states.get(buffer) || this.createState(buffer),
             );
-            buffer.editors.add(this);
+            this.states.delete(buffer);
             this.buffer = buffer;
+            buffer.editors.add(this);
         }
         this.view.focus();
     }

@@ -135,6 +135,7 @@ ul.list-inline li {
 .split-view > div {
     flex-basis: 50%;
     min-width: 0;
+    min-height: 0;
 }
 
 .full-height {

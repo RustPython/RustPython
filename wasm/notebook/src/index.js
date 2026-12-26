@@ -262,6 +262,8 @@ document.getElementById('import-code').addEventListener('click', function () {
 
 // click on an item in the list
 buffersList.addEventListener('click', function (e) {
+    // a click between the tabs is on the list itself
+    if (e.target === buffersList) return;
     selectBuffer(primaryEditor, buffers, e.target.dataset.language);
 });
 
