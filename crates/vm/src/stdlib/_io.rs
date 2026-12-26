@@ -4650,7 +4650,7 @@ mod _io {
                         end_pos = start + Utf8size::len_str(&line_from_start[..p]);
                         if let Some(limit) = limit {
                             // original CPython logic: end_pos = start + limit - chunked
-                            if chunked.chars + end_pos.chars >= limit {
+                            if chunked.chars + (end_pos - start).chars >= limit {
                                 end_pos = start
                                     + Utf8size {
                                         chars: limit - chunked.chars,
