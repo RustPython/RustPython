@@ -1099,11 +1099,10 @@ impl VirtualMachine {
 
         // After the last collection, so that any finalizer can issue warnings.
         state.warnings().clear();
-        // Module state goes as late, for the exceptions that finalizers raise.
-        state.cells.clear();
         // The filters can have held the last reference to a warning class, and
-        // a class is only freed by a collection.
-        state.gc.collect_force(2);
+        // a class is only freed by a collection. This one also collects module
+        // state, which goes as late for the exceptions that finalizers raise.
+        state.gc.collect_last(&state.cells);
         state.gc.clear_garbage_and_callbacks();
         // Clearing everything above can run Python code that requires these.
         vm.sys_module.dict().clear();
@@ -1118,6 +1117,8 @@ impl VirtualMachine {
         let none = vm.ctx.none();
         let _ = crate::stdlib::sys::sys::_settraceallthreads(none.clone(), vm);
         let _ = crate::stdlib::sys::sys::_setprofileallthreads(none, vm);
+        // What the last collection left, since finalizers could run until now.
+        state.cells.clear();
 
         // `_PyStaticType_FiniBuiltin` / `_PyTypes_FiniTypes`: after objects
         // that can run `__del__` are gone, since a `__del__` may still look up
