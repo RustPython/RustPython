@@ -1306,3 +1306,32 @@ with TemporaryDirectory() as directory:
         file.write(b"XX")
     with open(path, "rb") as file:
         assert file.read() == b"01234XX789"
+
+
+def check_buffered_detach_before_flush():
+    for base in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
+        calls = []
+
+        class Recorder(base):
+            def flush(self):
+                calls.append("flush")
+
+        uninitialized = Recorder.__new__(Recorder)
+        with assert_raises(ValueError) as error:
+            uninitialized.detach()
+        assert str(error.exception) == "I/O operation on uninitialized object"
+        assert not calls, calls
+
+        raw = BytesIO()
+        buffer = Recorder(raw)
+        assert buffer.detach() is raw
+        assert calls == ["flush"], calls
+
+        calls.clear()
+        with assert_raises(ValueError) as error:
+            buffer.detach()
+        assert str(error.exception) == "raw stream has been detached"
+        assert not calls, calls
+
+
+check_buffered_detach_before_flush()
