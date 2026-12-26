@@ -398,7 +398,7 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// If applied to a function not marked with `pyfunction`,
 /// it will also be added to the module as an attribute but the value is the result of the function.
 /// If `#[pyattr(once)]` is used in this case, the function will be called once
-/// and the result will be stored using a `static_cell`.
+/// in each interpreter and the result will be stored using an `InterpreterCell`.
 /// #### Examples
 /// ```rust, ignore
 /// #[pymodule]
@@ -410,8 +410,8 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///       Ok(42)
 ///    }
 ///   #[pyattr(once)]
-///   fn once() -> PyResult<i32> {
-///     // This will only be called once and the result will be stored.
+///   fn once(_vm: &VirtualMachine) -> PyResult<i32> {
+///     // This will only be called once in each interpreter and the result will be stored.
 ///     Ok(2 ** 24)
 ///  }
 ///

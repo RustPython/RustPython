@@ -989,7 +989,7 @@ impl ModuleItem for AttributeItem {
             Item::Fn(syn::ItemFn { sig, block, .. }) => {
                 let ident = &sig.ident;
                 // If `once` keyword is in #[pyattr],
-                // wrapping it with static_cell for preventing it from using it as function
+                // keep its result in a cell of the interpreter instead of calling it again
                 let attr_meta = AttrItemMeta::from_attr(ident.clone(), &attr)?;
                 if attr_meta.inner()._bool("once")? {
                     let stmts = &block.stmts;
@@ -999,16 +999,22 @@ impl ModuleItem for AttributeItem {
                         }
                         syn::ReturnType::Type(_, ty) => ty,
                     };
+                    let vm = match sig.inputs.first() {
+                        Some(syn::FnArg::Typed(syn::PatType { pat, .. })) => pat,
+                        _ => {
+                            return Err(self.new_syn_error(
+                                sig.ident.span(),
+                                "#[pyattr(once)] function must take the vm",
+                            ));
+                        }
+                    };
                     let stmt: syn::Stmt = parse_quote! {
                         {
-                            rustpython_common::static_cell! {
-                                static ERROR: #return_type;
-                            }
-                            ERROR
-                                .get_or_init(|| {
-                                    #(#stmts)*
-                                })
-                                .clone()
+                            static CELL: ::rustpython_vm::vm::InterpreterCell<#return_type> =
+                                ::rustpython_vm::vm::InterpreterCell::new();
+                            CELL.get_or_init(#vm, || {
+                                #(#stmts)*
+                            })
                         }
                     };
                     block.stmts = vec![stmt];
