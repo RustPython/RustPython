@@ -727,12 +727,7 @@ impl Context {
         member_descriptor.into_ref(self)
     }
 
-    pub fn new_readonly_getset<F, T>(
-        &self,
-        name: &str,
-        class: &'static Py<PyType>,
-        f: F,
-    ) -> PyRef<PyGetSet>
+    pub fn new_readonly_getset<F, T>(&self, name: &str, class: &Py<PyType>, f: F) -> PyRef<PyGetSet>
     where
         F: IntoPyGetterFunc<T>,
     {

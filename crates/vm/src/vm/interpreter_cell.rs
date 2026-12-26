@@ -1,6 +1,10 @@
 //! Values that each interpreter creates for itself.
 
-use crate::{VirtualMachine, common::lock::PyMutex, object::PyThreadingConstraint};
+use crate::{
+    PyObject, VirtualMachine,
+    common::lock::PyMutex,
+    object::{PyThreadingConstraint, Traverse, TraverseFn},
+};
 use alloc::boxed::Box;
 use core::{
     any::Any,
@@ -92,18 +96,14 @@ impl<T: Default> SegmentedTable<T> {
     }
 }
 
-cfg_select! {
-    feature = "threading" => {
-        type CellValue = Box<dyn Any + Send + Sync>;
-    }
-    _ => {
-        type CellValue = Box<dyn Any>;
-    }
-}
+/// A value of any [`InterpreterCell`].
+pub(crate) trait CellValue: Any + Traverse + PyThreadingConstraint {}
+
+impl<T: Any + Traverse + PyThreadingConstraint> CellValue for T {}
 
 /// What one interpreter keeps in every [`InterpreterCell`].
 #[derive(Default)]
-pub(crate) struct InterpreterCells(SegmentedTable<PyMutex<Option<CellValue>>>);
+pub(crate) struct InterpreterCells(SegmentedTable<PyMutex<Option<Box<dyn CellValue>>>>);
 
 impl InterpreterCells {
     /// Empty every cell. One that is used again gets a new value.
@@ -113,6 +113,30 @@ impl InterpreterCells {
             let value = cell.lock().take();
             drop(value);
         }
+    }
+
+    /// Visit the objects that the values refer to.
+    pub(crate) fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+        for (_, cell) in self.0.iter() {
+            if let Some(value) = &*cell.lock() {
+                value.traverse(tracer_fn);
+            }
+        }
+    }
+
+    /// Empty the cells whose value refers to an object that `is_dead`. The
+    /// caller drops the values, which can run Python.
+    pub(crate) fn take_dead(&self, is_dead: impl Fn(&PyObject) -> bool) -> Vec<Box<dyn CellValue>> {
+        self.0
+            .iter()
+            .filter_map(|(_, cell)| {
+                cell.lock().take_if(|value| {
+                    let mut dead = false;
+                    value.traverse(&mut |obj| dead |= is_dead(obj));
+                    dead
+                })
+            })
+            .collect()
     }
 }
 
@@ -159,27 +183,27 @@ impl<T> Default for InterpreterCell<T> {
     }
 }
 
-impl<T: Clone + PyThreadingConstraint + 'static> InterpreterCell<T> {
+impl<T: Clone + Traverse + PyThreadingConstraint + 'static> InterpreterCell<T> {
     /// The value of the interpreter running now, created by `init` if there is
     /// none. `init` runs unlocked, since it can run Python code; if threads race
     /// here, all of them get the value stored first.
     pub fn get_or_init(&self, vm: &VirtualMachine, init: impl FnOnce() -> T) -> T {
         let cell = vm.state.cells.0.get(self.index());
-        let get = |value: &CellValue| {
-            value
+        let get = |value: &dyn CellValue| {
+            (value as &dyn Any)
                 .downcast_ref::<T>()
                 .expect("an index belongs to one cell")
                 .clone()
         };
         if let Some(value) = &*cell.lock() {
-            return get(value);
+            return get(&**value);
         }
         // Dropped after the lock if another thread was first.
-        let mut new: Option<CellValue> = Some(Box::new(init()));
+        let mut new: Option<Box<dyn CellValue>> = Some(Box::new(init()));
         let mut cell = cell.lock();
         if cell.is_none() {
             *cell = new.take();
         }
-        get(cell.as_ref().expect("the cell was just filled"))
+        get(&**cell.as_ref().expect("the cell was just filled"))
     }
 }
