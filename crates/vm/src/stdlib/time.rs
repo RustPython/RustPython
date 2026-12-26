@@ -31,7 +31,7 @@ mod decl {
         convert::IntoPyException,
     };
     use core::time::Duration;
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     use jiff::{Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
     #[cfg(target_os = "wasi")]
     use rustpython_host_env::time::ClockId;
@@ -387,7 +387,7 @@ mod decl {
         tz_name.into_pytuple(vm)
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     fn pyobj_to_timestamp(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<Timestamp> {
         let secs = super::pytime::object_to_time_t(&value, super::pytime::Round::Floor, vm)?;
         Timestamp::from_second(secs)
@@ -412,7 +412,7 @@ mod decl {
         Ok(tm)
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     impl OptionalArg<StructTimeData> {
         fn naive_or_local(self, vm: &VirtualMachine) -> PyResult<DateTime> {
             Ok(match self {
@@ -544,25 +544,35 @@ mod decl {
         }
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     const CFMT: &str = "%a %b %e %H:%M:%S %Y";
 
     #[pyfunction]
     fn asctime(t: OptionalArg<StructTimeData>, vm: &VirtualMachine) -> PyResult {
-        #[cfg(any(unix, windows))]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         {
             let tm = match t {
                 OptionalArg::Present(value) => checked_tm_from_struct_time(&value, vm)?.tm,
                 OptionalArg::Missing => {
-                    let now = current_time_t();
-                    let local = localtime_from_timestamp(now, vm)?;
-                    checked_tm_from_struct_time(&local, vm)?.tm
+                    #[cfg(any(unix, windows))]
+                    {
+                        let now = current_time_t();
+                        let local = localtime_from_timestamp(now, vm)?;
+                        checked_tm_from_struct_time(&local, vm)?.tm
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        // Like CPython, format the native local tm directly
+                        // when no tuple was provided.
+                        host_time::wasi_localtime_from_timestamp(host_time::current_time_t())
+                            .map_err(|error| error.into_pyexception(vm))?
+                    }
                 }
             };
             Ok(vm.ctx.new_str(asctime_from_tm(&tm)).into())
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             let instant = t.naive_or_local(vm)?;
             let formatted_time = instant.strftime(CFMT).to_string();
@@ -825,7 +835,7 @@ mod decl {
     }
 
     impl StructTimeData {
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         fn new_inner(vm: &VirtualMachine, tm: ZonedDateTime, isdst: i32) -> Self {
             Self {
                 tm_year: vm.ctx.new_int(tm.year()).into(),
@@ -858,7 +868,7 @@ mod decl {
                 })
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         fn to_date_time(&self, vm: &VirtualMachine) -> PyResult<DateTime> {
             macro_rules! field {
                 ($field:ident) => {
