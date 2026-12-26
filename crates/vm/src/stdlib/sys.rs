@@ -1489,13 +1489,7 @@ pub mod sys {
 
     #[pyfunction]
     fn setprofile(function: PyObjectRef, vm: &VirtualMachine) {
-        #[cfg(feature = "threading")]
-        let old_slot = crate::vm::thread::current_thread_slot()
-            .map(|slot| core::mem::replace(&mut *slot.profile_func.lock(), function.clone()));
-        let _old_vm = vm.profile_func.replace(function);
-        vm.update_use_tracing();
-        #[cfg(feature = "threading")]
-        drop(old_slot);
+        vm.set_profile_hook(function);
     }
 
     #[pyfunction]

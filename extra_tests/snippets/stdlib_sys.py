@@ -1017,6 +1017,77 @@ def check_profile_callables():
 check_profile_callables()
 
 
+def check_profile_callback_failures():
+    class ProfileFailure(Exception):
+        pass
+
+    for target_event in (
+        "control",
+        "call",
+        "return",
+        "unwind",
+        "c_call",
+        "c_return",
+        "c_exception",
+    ):
+        seen = []
+
+        def leaf():
+            seen.append("body")
+            if target_event == "unwind":
+                raise ValueError("leaf")
+            return 42
+
+        def run():
+            if target_event in ("c_call", "c_return"):
+                return len([0])
+            if target_event == "c_exception":
+                return len(None)
+            return leaf()
+
+        def profiler(frame, event, arg):
+            if frame.f_code is leaf.__code__:
+                if target_event == "control" and event == "call":
+                    seen.append("profile:call")
+                elif target_event == "unwind" and event == "return" and arg is None:
+                    seen.append(("observer", event))
+                    raise ProfileFailure("unwind")
+                elif target_event in ("call", "return") and event == target_event:
+                    seen.append(("observer", event))
+                    raise ProfileFailure(event)
+            elif frame.f_code is run.__code__ and event == target_event:
+                seen.append(("observer", event))
+                raise ProfileFailure(event)
+
+        sys.setprofile(profiler)
+        try:
+            try:
+                result = ("return", run())
+            except (ProfileFailure, ValueError, TypeError) as exc:
+                result = (type(exc).__name__, str(exc), type(exc.__context__).__name__)
+            removed = sys.getprofile() is None
+        finally:
+            sys.setprofile(None)
+        if target_event == "control":
+            assert (seen, result, removed) == (
+                ["profile:call", "body"],
+                ("return", 42),
+                False,
+            ), (seen, result, removed)
+        else:
+            event = "return" if target_event == "unwind" else target_event
+            expected = ["body"] if target_event in ("return", "unwind") else []
+            expected.append(("observer", event))
+            assert (seen, result, removed) == (
+                expected,
+                ("ProfileFailure", target_event, "NoneType"),
+                True,
+            ), (target_event, seen, result, removed)
+
+
+check_profile_callback_failures()
+
+
 def check_bound_ex_monitoring():
     class NativeMethod:
         select = classmethod(max)
