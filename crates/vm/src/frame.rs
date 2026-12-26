@@ -2810,6 +2810,19 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
         .expect("datastack iframe total size overflow")
 }
 
+#[cold]
+fn contextualize_observer_error(
+    exception: PyBaseExceptionRef,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    // A callback can fail while binding its arguments, before
+    // any Python frame has established the exception chain.
+    if exception.traceback().is_none() && exception.__context__().is_none() {
+        vm.contextualize_exception(&exception);
+    }
+    exception
+}
+
 /// Handle an exception propagating into a suspended caller frame in the
 /// trampoline. Adds a traceback entry at the caller's call site, then
 /// tries the caller's exception table via `unwind_blocks`.
@@ -2842,18 +2855,22 @@ pub(crate) fn trampoline_handle_exception(
         exception.set_traceback(Some(new_traceback.into_ref(&vm.ctx)));
     }
 
-    exec.fire_exception_trace(exception, vm)?;
-    let exception = {
-        let mon_events = vm.state.monitoring_events.load();
-        if mon_events & MonitoringEvent::Raise.mask() != 0 {
-            let exc_obj: PyObjectRef = exception.to_owned().into();
-            match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
-                Ok(()) => exception.to_owned(),
-                Err(monitor_exc) => monitor_exc,
+    let exception = match exec.fire_exception_trace(exception, vm) {
+        Ok(()) => {
+            let mon_events = vm.state.monitoring_events.load();
+            if mon_events & MonitoringEvent::Raise.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.to_owned().into();
+                match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
+                    Ok(()) => exception.to_owned(),
+                    Err(monitor_exc) => monitor_exc,
+                }
+            } else {
+                exception.to_owned()
             }
-        } else {
-            exception.to_owned()
         }
+        // Like ordinary dispatch, unwind through the caller with the observer's
+        // error so its exception handlers and finally blocks still execute.
+        Err(trace_exc) => contextualize_observer_error(trace_exc, vm),
     };
 
     let result = exec.unwind_blocks(
@@ -4212,19 +4229,6 @@ impl ExecutingFrame<'_> {
                         if is_new_raise || !had_prior_traceback {
                             vm.contextualize_exception(exception);
                         }
-                    }
-
-                    #[cold]
-                    fn contextualize_observer_error(
-                        exception: PyBaseExceptionRef,
-                        vm: &VirtualMachine,
-                    ) -> PyBaseExceptionRef {
-                        // A callback can fail while binding its arguments, before
-                        // any Python frame has established the exception chain.
-                        if exception.traceback().is_none() && exception.__context__().is_none() {
-                            vm.contextualize_exception(&exception);
-                        }
-                        exception
                     }
 
                     // Check if this is a RERAISE instruction

@@ -177,3 +177,47 @@ def check_prepared_call_monitoring_unwind():
 
 
 check_prepared_call_monitoring_unwind()
+
+
+def check_trampoline_tracer_cleanup():
+    import sys
+
+    events = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code is caller.__code__ and event == "exception":
+            events.append(("trace", type(arg[1]).__name__))
+            raise LookupError("tracer failure")
+        return tracer
+
+    def leaf(fail):
+        if fail:
+            sys.settrace(tracer)
+            sys._getframe(1).f_trace = tracer
+            raise ValueError("callee failure")
+        return 1
+
+    def caller(fail):
+        try:
+            return leaf(fail)
+        except LookupError as exc:
+            events.append(("caught", str(exc)))
+            return 2
+        finally:
+            if fail:
+                events.append(("finally", None))
+
+    for _ in range(1000):
+        assert next(map(caller, (False,))) == 1
+    try:
+        assert next(map(caller, (True,))) == 2
+    finally:
+        sys.settrace(None)
+    assert events == [
+        ("trace", "ValueError"),
+        ("caught", "tracer failure"),
+        ("finally", None),
+    ], events
+
+
+check_trampoline_tracer_cleanup()
