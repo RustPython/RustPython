@@ -120,7 +120,7 @@ impl PyObject {
         if result.is_ok() {
             self.profile_event(TraceEvent::CReturn, first_arg.as_ref(), vm)?;
         } else {
-            let _ = self.profile_event(TraceEvent::CException, first_arg.as_ref(), vm);
+            self.profile_event(TraceEvent::CException, first_arg.as_ref(), vm)?;
         }
         result
     }
@@ -222,9 +222,8 @@ impl<'a> PyCallable<'a> {
             self.obj
                 .profile_event(TraceEvent::CReturn, first_arg.as_ref(), vm)?;
         } else {
-            let _ = self
-                .obj
-                .profile_event(TraceEvent::CException, first_arg.as_ref(), vm);
+            self.obj
+                .profile_event(TraceEvent::CException, first_arg.as_ref(), vm)?;
         }
         result
     }
@@ -336,6 +335,16 @@ impl core::fmt::Display for TraceEvent {
 }
 
 impl VirtualMachine {
+    pub(crate) fn set_profile_hook(&self, function: PyObjectRef) {
+        #[cfg(feature = "threading")]
+        let old_slot = crate::vm::thread::current_thread_slot()
+            .map(|slot| core::mem::replace(&mut *slot.profile_func.lock(), function.clone()));
+        let _old_vm = self.profile_func.replace(function);
+        self.update_use_tracing();
+        #[cfg(feature = "threading")]
+        drop(old_slot);
+    }
+
     /// Call registered trace function.
     ///
     /// Returns the trace function's return value:
@@ -453,8 +462,11 @@ impl VirtualMachine {
             self.enter_tracing();
             let res = profile_func.call(args, self);
             self.leave_tracing();
-            if res.is_err() {
-                *self.profile_func.borrow_mut() = self.ctx.none();
+            if let Err(exception) = res {
+                // Like CPython's profile_trampoline, clear the hook before
+                // returning the callback's error to the executing frame.
+                self.set_profile_hook(self.ctx.none());
+                return Err(exception);
             }
             self.update_use_tracing();
         }
