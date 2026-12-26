@@ -1380,3 +1380,46 @@ test_scandir_warning_preserves_source()
 if sys.maxsize >= 2**62:
     with assert_raises(MemoryError):
         os.urandom(2**62)
+
+if os.name == "posix":
+    assert {os.chdir, os.utime} <= os.supports_fd
+    previous_directory = os.getcwd()
+    with tempfile.TemporaryDirectory() as directory:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.chdir(fd)
+            assert os.path.samefile(os.getcwd(), directory)
+            for now in ((), (None,)):
+                os.utime(fd, (5, 6))
+                os.utime(fd, *now)
+                assert abs(os.stat(directory).st_mtime - time.time()) < 60
+            with assert_raises(ValueError):
+                os.utime(fd, dir_fd=fd)
+            with assert_raises(ValueError):
+                os.utime(fd, follow_symlinks=False)
+        finally:
+            os.chdir(previous_directory)
+            os.close(fd)
+
+        # The argument may own the descriptor, so it has to outlive the call.
+        class Owner:
+            def __init__(self):
+                self.fd = os.open(directory, os.O_RDONLY)
+
+            def __index__(self):
+                return self.fd
+
+            def __del__(self):
+                os.close(self.fd)
+
+        os.utime(Owner())
+        os.chdir(Owner())
+        os.chdir(previous_directory)
+
+        for function in (os.chdir, os.utime):
+            try:
+                function(fd)
+            except OSError as exc:
+                assert (exc.errno, exc.filename) == (errno.EBADF, fd)
+            else:
+                raise AssertionError((function, "accepted a closed descriptor"))
