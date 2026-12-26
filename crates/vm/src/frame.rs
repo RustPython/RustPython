@@ -8961,14 +8961,22 @@ impl ExecutingFrame<'_> {
                 .is_none();
         let mut kwnames = Vec::new();
         let mut keyword_values = Vec::new();
+        let mut invalid_keyword = false;
         if let Some(kw_obj) = &kwargs_or_null {
             // Stack: [callable, self_or_null, args_tuple]
             let callable = self.nth_value(2);
             Self::iterate_mapping_keys(vm, kw_obj, callable, |key, value| {
                 // `PyStr`, not `PyUtf8Str`: CPython only checks that the key is a
                 // `str`, not that it is valid UTF-8, so surrogate keys are accepted.
-                key.downcast_ref::<PyStr>()
-                    .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
+                if key.downcast_ref::<PyStr>().is_none() {
+                    if INSTRUMENTED {
+                        // DICT_MERGE already succeeded. CPython fires CALL
+                        // before PyObject_Call rejects a non-string key.
+                        invalid_keyword = true;
+                        return Ok(());
+                    }
+                    return Err(vm.new_type_error("keywords must be strings"));
+                }
                 // Preserve string-subclass identity until the callee binds or merges keywords.
                 kwnames.push(key);
                 keyword_values.push(value);
@@ -9027,6 +9035,9 @@ impl ExecutingFrame<'_> {
             None
         };
         let invoke = || {
+            if INSTRUMENTED && invalid_keyword {
+                return Err(vm.new_type_error("keywords must be strings"));
+            }
             // CPython CALL_FUNCTION_EX profiles the original callable, not the
             // native function wrapped by a method. Bypass only that dispatch's
             // profile events; Python callbacks and their native calls still trace.
