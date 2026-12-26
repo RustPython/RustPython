@@ -1442,3 +1442,40 @@ for initialized in (False, True):
     pair.__init__(BytesIO(b"ok"), BytesIO())
     assert pair.read() == b"ok"
     pair.close()
+
+
+def check_fileio_name_initialization_failure():
+    class RejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name" and self.reject_name:
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        with open(path, "wb") as file:
+            file.write(b"x")
+
+        for initialized in (False, True):
+            for use_descriptor in (False, True):
+                raw = RejectName.__new__(RejectName)
+                try:
+                    raw.reject_name = False
+                    if initialized:
+                        raw.__init__(path)
+                    raw.reject_name = True
+                    with open(path, "rb", buffering=0) as supplied:
+                        source = supplied.fileno() if use_descriptor else path
+                        with assert_raises(RuntimeError) as error:
+                            raw.__init__(source)
+                        assert str(error.exception) == "reject name"
+                        assert raw.closed
+                        assert supplied.read() == b"x"
+                    raw.reject_name = False
+                    raw.__init__(path)
+                    assert raw.read() == b"x"
+                finally:
+                    raw.close()
+
+
+check_fileio_name_initialization_failure()

@@ -7001,12 +7001,19 @@ mod fileio {
 
             #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
-            if let Err(e) = zelf.as_object().set_attr("name", name, vm) {
-                // If fd was passed by user, don't close it on error
-                if !fd_is_own {
+            if let Err(name_error) = zelf.as_object().set_attr("name", name, vm) {
+                // Like fileio_init's error path, release only a descriptor
+                // acquired by this initialization, never one passed by hand.
+                if fd_is_own {
+                    if let Err(err) = zelf.internal_close() {
+                        let close_error = err.to_pyexception(vm);
+                        close_error.set_context(Some(name_error));
+                        return Err(close_error);
+                    }
+                } else {
                     zelf.forget_fd();
                 }
-                return Err(e);
+                return Err(name_error);
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
