@@ -615,6 +615,9 @@ impl PyDict {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let dict = &self.entries;
+        if dict.clone_into_empty(&dict_other.entries) {
+            return Ok(());
+        }
         let source_len = dict_other.__len__();
         let mut position = 0;
         while let Some((next, key, value, hash)) = dict_other.entries.next_entry_with_hash(position)
