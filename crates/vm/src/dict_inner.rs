@@ -2827,15 +2827,14 @@ mod tests {
             };
             let source = fill(0..100);
             let target = fill(200..201);
-            let version = target.assign_keys_version();
-            assert_ne!(version, 0);
             assert!(!target.clone_into_empty(&source));
 
             target
                 .delete(vm, &200usize, hash_key(vm, &200usize))
                 .unwrap();
+            assert_ne!(target.assign_keys_version(), 0);
             assert!(target.clone_into_empty(&source));
-            assert_ne!(target.keys_version(), version);
+            assert_eq!(target.keys_version(), 0);
             for key in 0..101usize {
                 let hash = hash_key(vm, &key);
                 assert_eq!(
