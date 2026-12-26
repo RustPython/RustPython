@@ -1,4 +1,5 @@
 import codecs
+import errno
 import io
 import os
 import sys
@@ -1479,3 +1480,37 @@ def check_fileio_name_initialization_failure():
 
 
 check_fileio_name_initialization_failure()
+
+
+def check_fileio_directory_initialization_failure():
+    with TemporaryDirectory() as directory:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            for source in (directory, fd):
+                raw = FileIO.__new__(FileIO)
+                try:
+                    with assert_raises(IsADirectoryError) as error:
+                        raw.__init__(source)
+                    assert error.exception.filename == source
+                    assert raw.closed
+                finally:
+                    raw.close()
+            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+        finally:
+            os.close(fd)
+
+        opened = os.open(directory, os.O_RDONLY)
+        raw = FileIO.__new__(FileIO)
+        try:
+            with assert_raises(IsADirectoryError):
+                raw.__init__(directory, opener=lambda path, flags: opened)
+            assert raw.closed
+            with assert_raises(OSError) as error:
+                os.fstat(opened)
+            assert error.exception.errno == errno.EBADF
+        finally:
+            raw.close()
+
+
+if sys.platform in ("linux", "darwin"):
+    check_fileio_directory_initialization_failure()

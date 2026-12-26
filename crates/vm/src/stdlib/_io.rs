@@ -6783,12 +6783,12 @@ mod fileio {
     #[cfg(not(native_host_io))]
     use crate::host_env::crt_fd;
     use crate::host_env::{
-        errno::errors::{EBADF, EINTR},
+        errno::errors::{EBADF, EINTR, EISDIR},
         os::ErrorExt,
     };
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyUtf8Str, PyUtf8StrRef},
+        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
         function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
@@ -6988,32 +6988,25 @@ mod fileio {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
                         zelf.forget_fd();
                     }
-                    if err.posix_errno() == EBADF {
+                    let errno = err.posix_errno();
+                    if errno == EBADF {
                         return Err(err.to_pyexception(vm));
                     }
-                    // Keep the original name alive through error construction and local cleanup.
-                    return Err(err
+                    let error = err
                         .to_os_error_builder(vm)
                         .filename(name.as_object().to_owned())
-                        .into_pyexception(vm));
+                        .into_pyexception(vm);
+                    if errno == EISDIR && fd_is_own {
+                        return Err(zelf.cleanup_init_error(error, fd_is_own, vm));
+                    }
+                    return Err(error);
                 }
             }
 
             #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
             if let Err(name_error) = zelf.as_object().set_attr("name", name, vm) {
-                // Like fileio_init's error path, release only a descriptor
-                // acquired by this initialization, never one passed by hand.
-                if fd_is_own {
-                    if let Err(err) = zelf.internal_close() {
-                        let close_error = err.to_pyexception(vm);
-                        close_error.set_context(Some(name_error));
-                        return Err(close_error);
-                    }
-                } else {
-                    zelf.forget_fd();
-                }
-                return Err(name_error);
+                return Err(zelf.cleanup_init_error(name_error, fd_is_own, vm));
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
@@ -7049,6 +7042,24 @@ mod fileio {
     }
 
     impl FileIO {
+        fn cleanup_init_error(
+            &self,
+            error: PyBaseExceptionRef,
+            fd_is_own: bool,
+            vm: &VirtualMachine,
+        ) -> PyBaseExceptionRef {
+            if fd_is_own {
+                if let Err(err) = self.internal_close() {
+                    let close_error = err.to_pyexception(vm);
+                    close_error.set_context(Some(error));
+                    return close_error;
+                }
+            } else {
+                self.forget_fd();
+            }
+            error
+        }
+
         fn closefd_value(&self) -> bool {
             #[cfg(native_host_io)]
             {
