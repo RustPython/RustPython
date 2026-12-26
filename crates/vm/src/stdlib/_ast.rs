@@ -659,7 +659,7 @@ fn range_from_object(
     object: &PyObject,
     name: &str,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, name, false)
+    range_from_object_impl::<true>(vm, source_file, object, name, false)
 }
 
 fn type_param_range_from_object(
@@ -667,7 +667,7 @@ fn type_param_range_from_object(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, "type_param", true)
+    range_from_object_impl::<true>(vm, source_file, object, "type_param", true)
 }
 
 fn expr_range_from_object(
@@ -675,7 +675,7 @@ fn expr_range_from_object(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, "expr", false)
+    range_from_object_impl::<true>(vm, source_file, object, "expr", false)
 }
 
 fn stmt_range_from_object(
@@ -683,7 +683,7 @@ fn stmt_range_from_object(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, "stmt", false)
+    range_from_object_impl::<true>(vm, source_file, object, "stmt", false)
 }
 
 fn pattern_range_from_object(
@@ -691,7 +691,7 @@ fn pattern_range_from_object(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, "pattern", true)
+    range_from_object_impl::<true>(vm, source_file, object, "pattern", true)
 }
 
 fn excepthandler_range_from_object(
@@ -699,7 +699,7 @@ fn excepthandler_range_from_object(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    range_from_object_impl(vm, source_file, object, "excepthandler", false)
+    range_from_object_impl::<true>(vm, source_file, object, "excepthandler", false)
 }
 
 fn excepthandler_range_from_object_unvalidated(
@@ -707,43 +707,21 @@ fn excepthandler_range_from_object_unvalidated(
     source_file: &AstSourceContext,
     object: &PyObject,
 ) -> PyResult<AstNodeRange> {
-    let start_row = get_int_field(vm, object, "lineno", "excepthandler")?;
-    let start_column = get_int_field(vm, object, "col_offset", "excepthandler")?;
-    let end_row = get_opt_int_field(vm, object, "end_lineno")?.unwrap_or(start_row);
-    let end_column = get_opt_int_field(vm, object, "end_col_offset")?.unwrap_or(start_column);
-
-    let location = PySourceRange {
-        start: SourceLocation {
-            line: if start_row > 0 {
-                OneIndexed::new(start_row as usize).unwrap_or(OneIndexed::MIN)
-            } else {
-                OneIndexed::MIN
-            },
-            character_offset: OneIndexed::from_zero_indexed(start_column.max(0) as usize),
-        },
-        end: SourceLocation {
-            line: if end_row > 0 {
-                OneIndexed::new(end_row as usize).unwrap_or(OneIndexed::MIN)
-            } else {
-                OneIndexed::MIN
-            },
-            character_offset: OneIndexed::from_zero_indexed(end_column.max(0) as usize),
-        },
-    };
-
-    source_file.register(
-        vm,
-        source_range_to_text_range(source_file, location),
-        Some(rustpython_compiler_core::SourceLocationRange {
-            line: start_row,
-            end_line: end_row,
-            col: start_column,
-            end_col: end_column,
-        }),
-    )
+    range_from_object_unvalidated(vm, source_file, object, "excepthandler")
 }
 
-fn range_from_object_impl(
+// CPython's object conversion reads coordinates for every located node,
+// but its AST validator checks them only at explicit VALIDATE_POSITIONS sites.
+fn range_from_object_unvalidated(
+    vm: &VirtualMachine,
+    source_file: &AstSourceContext,
+    object: &PyObject,
+    name: &str,
+) -> PyResult<AstNodeRange> {
+    range_from_object_impl::<false>(vm, source_file, object, name, false)
+}
+
+fn range_from_object_impl<const VALIDATE: bool>(
     vm: &VirtualMachine,
     source_file: &AstSourceContext,
     object: &PyObject,
@@ -770,22 +748,24 @@ fn range_from_object_impl(
     let start_col_val = start_column;
     let end_col_val = end_column;
 
-    if start_row_val > end_row_val {
-        return Err(vm.new_value_error(format!(
-            "AST node line range ({start_row_val}, {end_row_val}) is not valid"
-        )));
-    }
-    if (start_row_val < 0 && end_row_val != start_row_val)
-        || (start_col_val < 0 && end_col_val != start_col_val)
-    {
-        return Err(vm.new_value_error(format!(
-            "AST node column range ({start_col_val}, {end_col_val}) for line range ({start_row_val}, {end_row_val}) is not valid"
-        )));
-    }
-    if start_row_val == end_row_val && start_col_val > end_col_val {
-        return Err(vm.new_value_error(format!(
-            "line {start_row_val}, column {start_col_val}-{end_col_val} is not a valid range"
-        )));
+    if VALIDATE {
+        if start_row_val > end_row_val {
+            return Err(vm.new_value_error(format!(
+                "AST node line range ({start_row_val}, {end_row_val}) is not valid"
+            )));
+        }
+        if (start_row_val < 0 && end_row_val != start_row_val)
+            || (start_col_val < 0 && end_col_val != start_col_val)
+        {
+            return Err(vm.new_value_error(format!(
+                "AST node column range ({start_col_val}, {end_col_val}) for line range ({start_row_val}, {end_row_val}) is not valid"
+            )));
+        }
+        if start_row_val == end_row_val && start_col_val > end_col_val {
+            return Err(vm.new_value_error(format!(
+                "line {start_row_val}, column {start_col_val}-{end_col_val} is not a valid range"
+            )));
+        }
     }
 
     let location = PySourceRange {
