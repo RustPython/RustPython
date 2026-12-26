@@ -4,7 +4,6 @@ test__locale # _locale is not available.
 test_bdb # Debugger event sequence differs (call event).
 test_code_module # Wasmer traps on guest stack exhaustion.
 test_compileall # Creating optimized bytecode hardlinks fails with FileExistsError.
-test_datetime # time.tzname is not available.
 test_external_inspection # Socket construction is not available in the CI WASI build.
 test_fcntl # os.O_NONBLOCK and fcntl.flock are not available.
 test_filecmp # The copied-file modification timestamps do not match.
@@ -62,7 +61,6 @@ test_sys # Socket construction is not available in the CI WASI build.
 test_sysconfig # Required build configuration variables are empty.
 test_tarfile # Archive extraction assertions fail on this WASI build.
 test_threadsignals # sys.thread_info is not available.
-test_time # Timezone attributes are missing and mktime rejects some years.
 test_timeout # Socket construction is not available in the CI WASI build.
 test_trace # Trace cannot locate the built-in _thread module.
 test_urllib # Socket construction is not available in the CI WASI build.
