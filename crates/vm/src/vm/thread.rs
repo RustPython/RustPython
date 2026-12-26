@@ -199,11 +199,11 @@ thread_local! {
 }
 
 #[cfg(feature = "threading")]
-struct GilStateVm(RefCell<Option<Box<ThreadedVirtualMachine>>>);
+struct GilStateVm(RefCell<Option<ThreadedVirtualMachine>>);
 
 #[cfg(feature = "threading")]
 impl core::ops::Deref for GilStateVm {
-    type Target = RefCell<Option<Box<ThreadedVirtualMachine>>>;
+    type Target = RefCell<Option<ThreadedVirtualMachine>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -356,48 +356,6 @@ pub fn enter_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     set_current_vm(vm, f)
 }
 
-/// RAII counterpart to `enter_vm`, for code that runs Python bytecode across
-/// several statements interspersed with `&mut VirtualMachine` calls
-/// (`VirtualMachine::initialize`), where a single closure-based `enter_vm`
-/// scope cannot be expressed because the borrow checker won't let a closure
-/// hold `&mut VirtualMachine` at the same time `enter_vm` reborrows it as
-/// `&VirtualMachine`. Construction only needs a transient `&VirtualMachine`
-/// borrow, so it can be dropped before subsequent `&mut` use.
-///
-/// Without this, code that runs Python bytecode before any `enter_vm` scope
-/// exists would leave the thread not ATTACHED, making lock-free type cache
-/// reads unsound.
-#[must_use]
-pub(crate) struct VmBootstrapGuard {
-    #[cfg(feature = "threading")]
-    section: InterpreterSection,
-}
-
-impl VmBootstrapGuard {
-    pub(crate) fn new(vm: &VirtualMachine) -> Self {
-        #[cfg(feature = "threading")]
-        let section = begin_interpreter_section(vm);
-
-        VM_STACK.with(|vms| vms.borrow_mut().push(vm.into()));
-
-        Self {
-            #[cfg(feature = "threading")]
-            section,
-        }
-    }
-}
-
-impl Drop for VmBootstrapGuard {
-    fn drop(&mut self) {
-        VM_STACK.with(|vms| {
-            vms.borrow_mut().pop();
-        });
-
-        #[cfg(feature = "threading")]
-        end_interpreter_section(self.section);
-    }
-}
-
 #[cfg(feature = "threading")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CurrentVmAttachState {
@@ -409,7 +367,7 @@ pub enum CurrentVmAttachState {
 #[cfg(feature = "threading")]
 pub struct SavedThreadState {
     vm_stack: Vec<NonNull<VirtualMachine>>,
-    gilstate_vm: Option<Box<ThreadedVirtualMachine>>,
+    gilstate_vm: Option<ThreadedVirtualMachine>,
     was_attached: bool,
 }
 
@@ -486,8 +444,8 @@ pub fn attach_current_thread(
 
     GILSTATE_VM.with(|gilstate_vm| {
         let mut gilstate_vm = gilstate_vm.borrow_mut();
-        let threaded_vm = gilstate_vm.get_or_insert_with(|| Box::new(make_vm()));
-        let vm = &threaded_vm.vm;
+        let threaded_vm = gilstate_vm.get_or_insert_with(make_vm);
+        let vm = threaded_vm.vm.as_ref();
 
         vm.c_stack_soft_limit
             .set(VirtualMachine::calculate_c_stack_soft_limit());
@@ -533,7 +491,7 @@ pub fn release_current_thread(state: CurrentVmAttachState) {
 /// Ensure this OS thread has a [`ThreadSlot`] registered with `vm`'s interpreter
 /// and make it the current slot.
 ///
-/// Called automatically by `enter_vm()` / `VmBootstrapGuard` whenever a VM
+/// Called automatically by `enter_vm()` whenever a VM
 /// becomes current. Switching between interpreters on the same OS thread swaps
 /// `CURRENT_THREAD_SLOT` to that interpreter's slot (creating one if needed).
 #[cfg(feature = "threading")]
@@ -1532,7 +1490,7 @@ where
         let vms = vms.borrow();
         // Fast path: at most one interpreter is ever ATTACHED per OS thread,
         // and it is always the one on top of `VM_STACK` — every push onto
-        // VM_STACK (set_current_vm, VmBootstrapGuard) is paired with an attach
+        // VM_STACK (set_current_vm) is paired with an attach
         // *before* the push, and every pop is paired with a detach (or a
         // re-attach of the newly-exposed top) in `end_interpreter_section`.
         // So if `obj`'s owning interpreter is the current top, this thread is
@@ -1580,7 +1538,7 @@ where
 #[must_use = "ThreadedVirtualMachine does nothing unless you move it to another thread and call .run()"]
 #[cfg(feature = "threading")]
 pub struct ThreadedVirtualMachine {
-    pub(super) vm: VirtualMachine,
+    vm: Box<VirtualMachine>,
 }
 
 #[cfg(feature = "threading")]
@@ -1717,7 +1675,7 @@ impl VirtualMachine {
     }
 
     #[cfg(feature = "threading")]
-    pub(super) fn new_thread_vm(&self) -> Self {
+    pub(super) fn new_thread_vm(&self) -> Box<Self> {
         InterpreterThreadRoots::new(self).into_vm(
             self.state.clone(),
             self.recursion_limit.get(),
@@ -1771,14 +1729,14 @@ impl InterpreterThreadRoots {
         state: crate::common::rc::PyRc<PyGlobalState>,
         recursion_limit: usize,
         factory: Option<Arc<InterpreterThreadFactory>>,
-    ) -> VirtualMachine {
+    ) -> Box<VirtualMachine> {
         let global_trace = state.global_trace_func.lock().clone();
         let global_profile = state.global_profile_func.lock().clone();
         let use_tracing = global_trace.is_some() || global_profile.is_some();
         let profile_func = RefCell::new(global_profile.unwrap_or_else(|| self.ctx.none()));
         let trace_func = RefCell::new(global_trace.unwrap_or_else(|| self.ctx.none()));
 
-        VirtualMachine {
+        Box::new(VirtualMachine {
             thread_factory: factory,
             builtins: self.builtins,
             sys_module: self.sys_module,
@@ -1818,7 +1776,7 @@ impl InterpreterThreadRoots {
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
             async_exception: super::async_exception::PendingAsyncException::default(),
-        }
+        })
     }
 }
 

@@ -241,7 +241,7 @@ pub(crate) fn check_pyc_magic_number_bytes(buf: &[u8]) -> bool {
     buf.starts_with(&crate::version::PYC_MAGIC_NUMBER_BYTES)
 }
 
-pub(crate) fn init_importlib_base(vm: &mut VirtualMachine) -> PyResult<PyObjectRef> {
+pub(crate) fn init_importlib_base(vm: &VirtualMachine) -> PyResult<(PyObjectRef, PyObjectRef)> {
     flame_guard!("init importlib");
 
     // importlib_bootstrap needs these and it inlines checks to sys.modules before calling into
@@ -263,9 +263,8 @@ pub(crate) fn init_importlib_base(vm: &mut VirtualMachine) -> PyResult<PyObjectR
             .set_attr("get_resource_reader", reader, vm)?;
         Ok(bootstrap)
     })?;
-    vm.import_func = vm.builtins.get_attr(identifier!(vm, __import__), vm)?;
-    vm.importlib = importlib.clone();
-    Ok(importlib)
+    let import_func = vm.builtins.get_attr(identifier!(vm, __import__), vm)?;
+    Ok((importlib, import_func))
 }
 
 #[cfg(feature = "host_env")]

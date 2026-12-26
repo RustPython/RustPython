@@ -1,4 +1,6 @@
 use rustpython_vm::InterpreterBuilder;
+#[cfg(feature = "stdlib")]
+use rustpython_vm::vm::{Paths, Settings};
 
 /// Extension trait for InterpreterBuilder to add rustpython-specific functionality.
 pub trait InterpreterBuilderExt {
@@ -16,7 +18,7 @@ impl InterpreterBuilderExt for InterpreterBuilder {
         let defs = rustpython_stdlib::stdlib_module_defs(&self.ctx);
         let builder = self.add_native_modules(&defs);
         #[cfg(all(feature = "ssl-rustls-aws-lc", not(target_arch = "wasm32")))]
-        let builder = builder.init_hook(install_default_tls_provider);
+        let builder = builder.configure_settings(|_| install_default_tls_provider());
 
         cfg_select! {
             feature = "freeze-stdlib" => builder
@@ -25,14 +27,14 @@ impl InterpreterBuilderExt for InterpreterBuilder {
                     rustpython_pylib::FROZEN_STDLIB_RESOURCES,
                 )
                 .expect("validated embedded standard-library resources")
-                .init_hook(set_frozen_stdlib_dir),
-            _ => builder.init_hook(setup_dynamic_stdlib),
+                .configure_paths(set_frozen_stdlib_dir),
+            _ => builder.configure_paths(setup_dynamic_stdlib),
         }
     }
 }
 
 #[cfg(all(feature = "ssl-rustls-aws-lc", not(target_arch = "wasm32")))]
-fn install_default_tls_provider(_vm: &mut crate::VirtualMachine) {
+fn install_default_tls_provider() {
     use rustls::crypto::aws_lc_rs;
     use rustpython_stdlib::ssl::providers::CryptoExt;
 
@@ -56,54 +58,43 @@ fn install_default_tls_provider(_vm: &mut crate::VirtualMachine) {
 
 /// Set stdlib_dir for frozen standard library
 #[cfg(all(feature = "stdlib", feature = "freeze-stdlib"))]
-fn set_frozen_stdlib_dir(vm: &mut crate::VirtualMachine) {
-    use rustpython_vm::common::rc::PyRc;
-
-    if !vm.state.config.settings.use_frozen_modules {
-        setup_dynamic_stdlib(vm);
+fn set_frozen_stdlib_dir(settings: &Settings, paths: &mut Paths) {
+    if !settings.use_frozen_modules {
+        setup_dynamic_stdlib(settings, paths);
         return;
     }
 
-    if use_build_stdlib(vm) {
-        let state = PyRc::get_mut(&mut vm.state).unwrap();
-        state.config.paths.stdlib_dir =
-            Some(canonical_stdlib_path(rustpython_pylib::LIB_PATH.to_owned()));
+    if use_build_stdlib(settings, paths) {
+        paths.stdlib_dir = Some(canonical_stdlib_path(rustpython_pylib::LIB_PATH.to_owned()));
     }
 }
 
 /// Setup dynamic standard library loading from filesystem
 #[cfg(feature = "stdlib")]
-fn setup_dynamic_stdlib(vm: &mut crate::VirtualMachine) {
-    use rustpython_vm::common::rc::PyRc;
-
-    if !use_build_stdlib(vm) {
+fn setup_dynamic_stdlib(settings: &Settings, paths: &mut Paths) {
+    if !use_build_stdlib(settings, paths) {
         return;
     }
-    let state = PyRc::get_mut(&mut vm.state).unwrap();
-    let paths: Vec<String> = collect_stdlib_paths()
+    let build_paths: Vec<String> = collect_stdlib_paths()
         .into_iter()
         .map(canonical_stdlib_path)
         .collect();
 
     // Set stdlib_dir to the first stdlib path if available
-    if let Some(first_path) = paths.first() {
-        state.config.paths.stdlib_dir = Some(first_path.clone());
+    if let Some(first_path) = build_paths.first() {
+        paths.stdlib_dir = Some(first_path.clone());
     }
 
-    rustpython_vm::getpath::add_build_time_paths(
-        &state.config.settings,
-        &mut state.config.paths,
-        paths,
-    );
+    rustpython_vm::getpath::add_build_time_paths(settings, paths, build_paths);
 }
 
 // Preserve a discovered library. Only an explicit nonempty prefix half of
 // PYTHONHOME forbids falling back to the build-tree pure-Python library.
 #[cfg(feature = "stdlib")]
-fn use_build_stdlib(vm: &crate::VirtualMachine) -> bool {
-    vm.state.config.settings.under_pth.is_none()
-        && vm.state.config.paths.stdlib_dir.is_none()
-        && vm.state.config.settings.home.as_deref().is_none_or(|home| {
+fn use_build_stdlib(settings: &Settings, paths: &Paths) -> bool {
+    settings.under_pth.is_none()
+        && paths.stdlib_dir.is_none()
+        && settings.home.as_deref().is_none_or(|home| {
             let (prefix, _) = home
                 .split_once(if cfg!(windows) { ';' } else { ':' })
                 .unwrap_or((home, home));
