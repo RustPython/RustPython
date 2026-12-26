@@ -55,6 +55,49 @@ client.do_handshake()
 server.do_handshake()
 
 
+def test_certificate_files_accept_path_objects():
+    # Every loader takes a path object and refuses other buffers.
+    certdata = CERT.parent
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(CERT)
+    context.load_cert_chain(certdata / "ssl_cert.pem", certdata / "ssl_key.pem")
+    context.load_verify_locations(certdata / "pycacert.pem", certdata / "capath")
+    assert context.cert_store_stats()["x509_ca"] == 1
+    context.load_dh_params(certdata / "ffdh3072.pem")
+
+    missing = certdata / "does-not-exist.pem"
+    for load in (
+        lambda: context.load_cert_chain(missing),
+        lambda: context.load_cert_chain(CERT, missing),
+        lambda: context.load_verify_locations(missing),
+        lambda: context.load_dh_params(missing),
+    ):
+        try:
+            load()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("loaded a missing file")
+
+    not_a_path = bytearray(str(CERT), "utf-8")
+    for load in (
+        lambda: context.load_cert_chain(not_a_path),
+        lambda: context.load_cert_chain(CERT, not_a_path),
+        lambda: context.load_verify_locations(not_a_path),
+        lambda: context.load_verify_locations(capath=not_a_path),
+        lambda: context.load_dh_params(not_a_path),
+    ):
+        try:
+            load()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("a bytearray was accepted as a path")
+
+
+test_certificate_files_accept_path_objects()
+
+
 def test_failed_server_handshake_sends_one_alert():
     # Once initialization sends its fatal alert, the caller must not enqueue
     # another alert or replace the original TLS failure with a send failure.
