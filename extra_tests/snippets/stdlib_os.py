@@ -852,13 +852,13 @@ if os.name in ("posix", "nt"):
 
 def test_process_wait_allows_gc(operation):
     import gc
+    import select
     import shlex
     import subprocess
     import threading
 
     with tempfile.TemporaryDirectory() as directory:
         started = os.path.join(directory, "started")
-        collected = os.path.join(directory, "collected")
         fifo = os.path.join(directory, "fifo")
         os.mkfifo(fifo)
         statuses = []
@@ -892,23 +892,29 @@ def test_process_wait_allows_gc(operation):
             statuses.append(status)
 
         # A separate process opens the FIFO even if GC stalls, and reports
-        # whether collection finished before it unblocked the operation.
+        # whether it received the collection signal before releasing the child.
         release_fifo = """
-            attempts=0
-            until [ -e "$1" ] || [ "$attempts" -eq 100 ]; do
-                sleep 0.1
-                attempts=$((attempts + 1))
-            done
-            [ -e "$1" ]
-            result=$?
-            : > "$2"
-            exit "$result"
-        """
+import os
+import select
+import sys
+
+os.write(1, b"R")
+ready, _, _ = select.select([0], [], [], 10)
+collected = bool(ready) and os.read(0, 1) == b"C"
+os.close(os.open(sys.argv[1], os.O_WRONLY))
+sys.exit(0 if collected else 1)
+"""
         with subprocess.Popen(
-            ["/bin/sh", "-c", release_fifo, "sh", collected, fifo]
+            [sys.executable, "-S", "-c", release_fifo, fifo],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
         ) as release:
             worker = threading.Thread(target=run, daemon=True)
             try:
+                ready, _, _ = select.select([release.stdout], [], [], 15)
+                assert ready and release.stdout.read(1) == b"R", (
+                    "FIFO watchdog failed to start"
+                )
                 worker.start()
                 deadline = time.monotonic() + 10
                 while not os.path.exists(started):
@@ -918,9 +924,7 @@ def test_process_wait_allows_gc(operation):
                 collections = gc.get_stats()[2]["collections"]
                 gc.collect()
                 assert gc.get_stats()[2]["collections"] > collections
-                with open(collected, "w"):
-                    pass
-                release_status = release.wait(timeout=15)
+                release.communicate(b"C", timeout=15)
             finally:
                 release.kill()
                 if worker.ident is not None:
@@ -933,7 +937,7 @@ def test_process_wait_allows_gc(operation):
 
         assert not worker.is_alive(), operation.__name__
         assert statuses == [7 << 8], (operation.__name__, statuses)
-        assert release_status == 0, f"{operation.__name__} blocked GC"
+        assert release.returncode == 0, f"{operation.__name__} blocked GC"
 
 
 # Linux waits for the POSIX spawn file actions before returning.
