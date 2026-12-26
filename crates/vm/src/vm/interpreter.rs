@@ -225,6 +225,7 @@ where
         ))]
         ctypes_buffer_views: Default::default(),
         functools_placeholder: Default::default(),
+        cells: Default::default(),
         pycodecs: Default::default(),
         finalizing: AtomicBool::new(false),
         #[cfg(feature = "threading")]
@@ -1083,7 +1084,7 @@ impl VirtualMachine {
         clear(&state.after_forkers_child);
         clear(&state.atexit_funcs);
         #[cfg(feature = "threading")]
-        state.gc.release_buffers();
+        state.gc.finish_releases();
         state.gc.clear_garbage_and_callbacks();
 
         // Last garbage collection on this interpreter. It calls no
@@ -1098,6 +1099,8 @@ impl VirtualMachine {
 
         // After the last collection, so that any finalizer can issue warnings.
         state.warnings().clear();
+        // Module state goes as late, for the exceptions that finalizers raise.
+        state.cells.clear();
         // The filters can have held the last reference to a warning class, and
         // a class is only freed by a collection.
         state.gc.collect_force(2);
@@ -1952,14 +1955,6 @@ mod tests {
             });
         }
 
-        // Heap types every interpreter shares count as static types.
-        for typ in [
-            crate::exception_group::exception_group(),
-            main.enter(crate::buffer::struct_error_type),
-        ] {
-            assert_ne!(typ.static_type_index.load(Ordering::Relaxed), 0);
-        }
-
         let mut unowned = BTreeMap::<String, usize>::new();
         for interpreter in [&sub, &main] {
             interpreter.global_state.gc.for_each_tracked(|obj, owned| {
@@ -2376,51 +2371,72 @@ _ast.Tuple.late = late('type')
         }
     }
 
-    /// What one interpreter stores on a type that lives in a process-wide cell
-    /// stays out of the others: they do not stop for its collections.
+    /// Each interpreter has its own exception types, collects them, and finds
+    /// none of what another one stores on its own.
     #[test]
-    fn shared_heap_types_keep_state_per_interpreter() {
-        use crate::builtins::PyType;
+    fn interpreter_cells_hold_a_type_per_interpreter() {
+        let types = |vm: &VirtualMachine| {
+            [
+                crate::buffer::struct_error_type(vm),
+                crate::exception_group::exception_group(vm),
+            ]
+        };
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let main_types = main.enter(types);
+        let refs = sub.enter(|vm| {
+            types(vm)
+                .into_iter()
+                .zip(types(vm))
+                .zip(&main_types)
+                .map(|((typ, again), main_type)| {
+                    assert!(typ.is(&again));
+                    assert!(!typ.is(main_type));
+                    // This changes the `bool` slot of the type.
+                    let value: PyObjectRef = vm.ctx.new_int(0).into();
+                    typ.as_object().set_attr("__bool__", value, vm).unwrap();
+                    typ.as_object().downgrade(None, vm).unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        main.enter(|vm| {
+            for typ in &main_types {
+                assert!(typ.as_object().get_attr("__bool__", vm).is_err());
+                assert!(typ.slots().as_number.boolean.load().is_none());
+            }
+        });
+        assert!(refs.iter().all(|typ| !typ.is_dead()));
+        sub.finalize(None);
+        assert!(refs.iter().all(|typ| typ.is_dead()));
+    }
+
+    /// An assignment to a static type takes its version away in every
+    /// interpreter, but reaches only the subclasses in the assigning one.
+    #[test]
+    fn assignment_to_static_type_invalidates_own_subclasses() {
+        use crate::builtins::{PyType, PyTypeRef};
 
         let main = Interpreter::without_stdlib(Default::default());
         let sub = main.create_subinterpreter();
-        let error = main.enter(crate::buffer::struct_error_type);
-        let (probe, sub_type) = sub.enter(|vm| {
-            let probe = vm.ctx.intern_str("probe");
-            assert!(error.is(crate::buffer::struct_error_type(vm)));
-            let value: PyObjectRef = vm.ctx.new_list(Vec::new()).into();
-            error.as_object().set_attr(probe, value, vm).unwrap();
-            let sub_type = PyType::new_simple_heap("Sub", error, &vm.ctx).unwrap();
-            assert!(sub_type.as_object().get_attr(probe, vm).is_ok());
-            error.as_object().downgrade(None, vm).unwrap();
-            // A new base would be reachable from every interpreter's MRO.
-            let bases = vm.ctx.new_tuple(vec![sub_type.clone().into()]);
-            assert!(error.as_object().set_attr("__bases__", bases, vm).is_err());
-            (probe, sub_type)
-        });
-        let subclasses = |interpreter: &Interpreter| {
-            interpreter.enter(|vm| PyType::collect_subclass_types(error.subclass_list(vm)))
+        let node = |vm: &VirtualMachine| -> PyTypeRef {
+            let module = vm.import("_ast", 0).unwrap();
+            module.get_attr("AST", vm).unwrap().downcast().unwrap()
         };
-        assert!(subclasses(&sub).iter().any(|typ| typ.is(&sub_type)));
-        assert!(!subclasses(&main).iter().any(|typ| typ.is(&sub_type)));
-        main.enter(|vm| {
-            assert!(error.as_object().get_attr(probe, vm).is_err());
-            let module = error.as_object().get_attr("__module__", vm).unwrap();
-            assert_eq!(module.downcast_ref::<PyStr>().unwrap().as_wtf8(), "struct");
-        });
+        let main_node = main.enter(node);
+        let sub_node = sub.enter(node);
+        assert!(main_node.is(&sub_node));
 
-        // Another interpreter's assignment takes the version of the shared type
-        // away, but reaches only its own subclasses.
         let assign = |interpreter: &Interpreter, value: i32| {
             interpreter.enter(|vm| {
                 let value: PyObjectRef = vm.ctx.new_int(value).into();
-                error.as_object().set_attr(probe, value, vm).unwrap();
+                main_node.as_object().set_attr("probe", value, vm).unwrap();
             });
         };
-        let main_type = main.enter(|vm| PyType::new_simple_heap("Main", error, &vm.ctx).unwrap());
+        let main_type =
+            main.enter(|vm| PyType::new_simple_heap("Main", &main_node, &vm.ctx).unwrap());
         let inherited = || {
             main.enter(|vm| {
-                let value = main_type.as_object().get_attr(probe, vm).unwrap();
+                let value = main_type.as_object().get_attr("probe", vm).unwrap();
                 value.try_to_value::<i32>(vm).unwrap()
             })
         };

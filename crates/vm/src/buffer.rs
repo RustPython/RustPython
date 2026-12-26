@@ -1,10 +1,11 @@
 use crate::{
-    Py, PyObject, PyObjectRef, PyResult, VirtualMachine,
-    builtins::{PyBaseExceptionRef, PyByteArray, PyBytes, PyTuple, PyTupleRef, PyType, PyTypeRef},
-    common::{lock::PyRwLock, rc::PyRc, static_cell, str::wchar_t},
+    PyObject, PyObjectRef, PyResult, VirtualMachine,
+    builtins::{PyBaseExceptionRef, PyByteArray, PyBytes, PyTuple, PyTupleRef, PyTypeRef},
+    common::{lock::PyRwLock, rc::PyRc, str::wchar_t},
     convert::ToPyObject,
     exceptions,
     function::{ArgIntoBool, ArgIntoComplex, ArgIntoFloat, ArgMemoryBuffer},
+    vm::InterpreterCell,
 };
 
 use rustpython_common::wtf8::Wtf8Buf;
@@ -979,17 +980,15 @@ fn unpack_pascal(vm: &VirtualMachine, data: &[u8]) -> PyObjectRef {
 }
 
 // XXX: are those functions expected to be placed here?
-pub fn struct_error_type(vm: &VirtualMachine) -> &'static Py<PyType> {
-    static_cell! {
-        static INSTANCE: PyTypeRef;
-    }
-    INSTANCE.get_or_init(|| vm.ctx.new_exception_type("struct", "error", None))
+pub fn struct_error_type(vm: &VirtualMachine) -> PyTypeRef {
+    static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+    CELL.get_or_init(vm, || vm.ctx.new_exception_type("struct", "error", None))
 }
 
 pub fn new_struct_error<T: Into<Wtf8Buf>>(vm: &VirtualMachine, msg: T) -> PyBaseExceptionRef {
     // can't just STRUCT_ERROR.get().unwrap() cause this could be called before from buffer
     // machinery, independent of whether _struct was ever imported
-    vm.new_exception_msg(struct_error_type(vm).to_owned(), msg.into())
+    vm.new_exception_msg(struct_error_type(vm), msg.into())
 }
 
 #[cfg(test)]

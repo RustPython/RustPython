@@ -6,7 +6,6 @@ use core::ffi::{VaList, c_char, c_int};
 use core::slice;
 use rustpython_vm::builtins::{PyBaseException, PyBaseExceptionRef, PyTraceback, PyTuple, PyType};
 use rustpython_vm::exceptions::ExceptionZoo;
-use rustpython_vm::function::ItemDoc;
 use rustpython_vm::{AsObject, PyResult};
 
 macro_rules! define_exception_statics {
@@ -234,8 +233,7 @@ pub unsafe extern "C" fn PyErr_NewException(
             "PyErr_NewException with non-null dict is not supported yet"
         );
 
-        vm.ctx
-            .new_heap_exception_type(module, name, bases, ItemDoc::NONE)
+        vm.ctx.new_exception_type(module, name, bases)
     })
 }
 

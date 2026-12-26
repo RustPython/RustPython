@@ -12,8 +12,21 @@ from io import (
     StringIO,
     TextIOWrapper,
 )
+from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
+
+# The limit counts from the current position, not from the start of the chunk.
+text = TextIOWrapper(BytesIO(b"aaa\nb\nccccc\n"))
+assert [text.readline(3) for _ in range(7)] == [
+    "aaa",
+    "\n",
+    "b\n",
+    "ccc",
+    "cc\n",
+    "",
+    "",
+]
 
 # Overwriting replaces characters, even when their encoded widths differ.
 for initial, replacement in (
@@ -29,6 +42,20 @@ for initial, replacement in (
     assert stream.tell() == 7 + len(replacement)
     assert stream.read() == initial[len(replacement) :]
     assert stream.tell() == 7 + len(initial)
+
+# tell() must not look past the input that seek() restored.
+text = TextIOWrapper(BytesIO("\ra\u20aca\n\U0001f600a".encode("utf-16")), "utf-16")
+text._CHUNK_SIZE = 3
+assert text.read(1) == "\n"
+text.seek(text.tell())
+assert text.read(1) == "a"
+line_start = text.tell()
+assert text.readline() == "\u20aca\n"
+line_end = text.tell()
+text.seek(line_start)
+assert text.readline() == "\u20aca\n"
+text.seek(line_end)
+assert text.read() == "\U0001f600a"
 
 # Truncation keeps the character position, then pads in characters on writing.
 stream = StringIO("é😀abc")
@@ -1174,3 +1201,17 @@ for encoding, bom, encoded in (
     text.write("b")
     text.flush()
     assert raw.getvalue() == b"a" + encoded, (encoding, raw.getvalue())
+
+# A failed seek must not move the position of the next write.
+with TemporaryDirectory() as directory:
+    path = os.path.join(directory, "data")
+    with open(path, "wb") as file:
+        file.write(b"0123456789")
+    with open(path, "rb+") as file:
+        assert file.read(5) == b"01234"
+        with assert_raises(OSError):
+            file.seek(-99, os.SEEK_END)
+        assert file.tell() == 5
+        file.write(b"XX")
+    with open(path, "rb") as file:
+        assert file.read() == b"01234XX789"

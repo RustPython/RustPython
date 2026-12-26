@@ -158,6 +158,7 @@ impl std::os::fd::AsRawFd for Fildes {
 #[pymodule]
 mod _io {
     use super::*;
+    use crate::vm::InterpreterCell;
     use crate::{
         AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
@@ -258,7 +259,7 @@ mod _io {
         msg: T,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
-        vm.new_os_subtype_error(unsupported_operation().to_owned(), None, msg.into())
+        vm.new_os_subtype_error(unsupported_operation(vm), None, msg.into())
             .upcast()
     }
 
@@ -1235,12 +1236,13 @@ mod _io {
             } else {
                 target
             };
-            let res = self.raw_seek(raw, target, whence, vm);
+            // A failed seek leaves the raw position and the read buffer as they are.
+            let offset = self.raw_seek(raw, target, whence, vm)?;
             self.raw_pos = -1;
-            if res.is_ok() && self.readable() {
+            if self.readable() {
                 self.reset_read();
             }
-            res
+            Ok(offset)
         }
 
         fn raw_tell(&mut self, raw: &RawCell, vm: &VirtualMachine) -> PyResult<Offset> {
@@ -4186,7 +4188,9 @@ mod _io {
             let saved_state = vm.call_method(current_decoder()?.as_object(), "getstate", ())?;
             let b2cratio = zelf.lock(vm)?.b2cratio;
             let mut num_to_skip = decoded_chars_used;
-            let mut skip_bytes = (b2cratio * num_to_skip.chars as f64) as isize;
+            // The ratio can come from a longer chunk than the current input.
+            let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
+                .min(next_input.as_bytes().len() as isize);
             let mut skip_back = 1;
             while skip_bytes > 0 {
                 cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
@@ -4648,7 +4652,7 @@ mod _io {
                         end_pos = start + Utf8size::len_str(&line_from_start[..p]);
                         if let Some(limit) = limit {
                             // original CPython logic: end_pos = start + limit - chunked
-                            if chunked.chars + end_pos.chars >= limit {
+                            if chunked.chars + (end_pos - start).chars >= limit {
                                 end_pos = start
                                     + Utf8size {
                                         chars: limit - chunked.chars,
@@ -6534,7 +6538,7 @@ mod _io {
         let mut attrs = PyAttributes::default();
         attrs.insert(identifier!(ctx, __module__), ctx.new_str("io").into());
 
-        PyType::new_shared_heap(
+        PyType::new_heap(
             "UnsupportedOperation",
             vec![
                 ctx.exceptions.os_error.to_owned(),
@@ -6548,11 +6552,9 @@ mod _io {
         .unwrap()
     }
 
-    pub(super) fn unsupported_operation() -> &'static Py<PyType> {
-        rustpython_common::static_cell! {
-            static CELL: PyTypeRef;
-        }
-        CELL.get_or_init(|| create_unsupported_operation(Context::genesis()))
+    pub(super) fn unsupported_operation(vm: &VirtualMachine) -> PyTypeRef {
+        static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+        CELL.get_or_init(vm, || create_unsupported_operation(&vm.ctx))
     }
 
     #[cfg(all(feature = "host_env", feature = "stdio"))]
@@ -6676,7 +6678,7 @@ mod _io {
         #[cfg(all(feature = "host_env", windows))]
         super::winconsoleio::module_exec(vm, module)?;
 
-        let unsupported_operation = unsupported_operation().to_owned();
+        let unsupported_operation = unsupported_operation(vm);
         extend_module!(vm, module, {
             "UnsupportedOperation" => unsupported_operation,
             "BlockingIOError" => vm.ctx.exceptions.blocking_io_error.to_owned(),
