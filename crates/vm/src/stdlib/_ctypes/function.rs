@@ -6,8 +6,8 @@ use super::{
     _ctypes::CArgObject,
     PyCArray, PyCData, PyCPointer, StgInfo,
     base::{
-        CArgValue, CDATA_BUFFER_METHODS, ParamFunc, StgInfoFlags, ensure_z_null_terminated,
-        str_to_wchar_bytes,
+        CArgValue, CDATA_BUFFER_METHODS, CDataPin, ParamFunc, StgInfoFlags,
+        ensure_z_null_terminated, str_to_wchar_bytes,
     },
     simple::PyCSimple,
 };
@@ -50,6 +50,7 @@ pub(super) const INTERNAL_MEMORYVIEW_AT_ADDR: usize = 4;
 fn argument_from_carg(carg: CArgObject, vm: &VirtualMachine) -> Argument {
     let value = carg.value.clone();
     Argument {
+        byref_pin: None,
         keep: Some(carg.into_ref(&vm.ctx).into()),
         value,
     }
@@ -61,6 +62,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
     // 1. CArgObject (from byref() or paramfunc) -> use stored value
     if let Some(carg) = value.downcast_ref::<CArgObject>() {
         return Ok(Argument {
+            byref_pin: pin_byref_address(value, vm)?.map(|(_, pin)| pin),
             // Keep the wrapper, which owns both the source and any auxiliary
             // pointer storage. `_as_parameter_` may have created it on demand.
             keep: Some(value.to_owned()),
@@ -71,6 +73,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
     // 2. None -> NULL pointer
     if value.is(&vm.ctx.none) {
         return Ok(Argument {
+            byref_pin: None,
             keep: None,
             value: CArgValue::pointer(0),
         });
@@ -86,6 +89,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
     if let Some(s) = value.downcast_ref::<PyStr>() {
         let (keep, addr) = super::base::str_to_wchar_bytes(s.as_wtf8(), vm);
         return Ok(Argument {
+            byref_pin: None,
             keep: Some(keep),
             value: CArgValue::pointer(addr),
         });
@@ -98,6 +102,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
         let keep = vm.ctx.new_bytes(buffer);
         let addr = keep.as_bytes().as_ptr() as usize;
         return Ok(Argument {
+            byref_pin: None,
             keep: Some(keep.into()),
             value: CArgValue::pointer(addr),
         });
@@ -129,6 +134,7 @@ fn conv_param(value: &PyObject, index: usize, vm: &VirtualMachine) -> PyResult<A
         }
         .ok_or_else(|| vm.new_overflow_error("int too long to convert"))?;
         return Ok(Argument {
+            byref_pin: None,
             keep: None,
             value: CArgValue::Int(val),
         });
@@ -487,6 +493,49 @@ fn extract_ptr_from_arg(
     )))
 }
 
+// Direct array arguments refer to the array's storage, not to a pointer
+// stored in it. Keep owned storage stable for the audited operation.
+type AuditedAddress = (usize, Option<PyObjectRef>, Option<CDataPin>);
+
+// A byref carrier owns its source object, not an old allocation of the
+// source. Validate its cached address while acquiring the owner's resize pin.
+fn pin_byref_address(arg: &PyObject, vm: &VirtualMachine) -> PyResult<Option<(usize, CDataPin)>> {
+    let Some(carg) = arg.downcast_ref::<CArgObject>() else {
+        return Ok(None);
+    };
+    let Some(offset) = carg.byref_offset else {
+        return Ok(None);
+    };
+    let Some((base, pin)) = PyCData::pin_owned_view(&carg.obj, vm)? else {
+        return Ok(None);
+    };
+    let address = base.wrapping_add_signed(offset);
+    if carg_pointer(arg) != Some(address) {
+        return Err(vm.new_buffer_error("ctypes reference no longer refers to its backing buffer"));
+    }
+    Ok(Some((address, pin)))
+}
+
+fn resolve_audited_address(arg: &PyObject, vm: &VirtualMachine) -> PyResult<AuditedAddress> {
+    if let Some((address, pin)) = pin_byref_address(arg, vm)? {
+        return Ok((address, None, Some(pin)));
+    }
+    if arg.downcast_ref::<PyCArray>().is_some()
+        && let Some((address, pin)) = PyCData::pin_owned_view(arg, vm)?
+    {
+        return Ok((address, None, Some(pin)));
+    }
+    // Explicit addresses and pointers into unrelated storage carry no
+    // allocation provenance. Their validity remains the caller's responsibility.
+    let (address, owner) = extract_ptr_from_arg(arg, vm)?;
+    let owner = if owner.is_none() && address != 0 && arg.downcast_ref::<PyCSimple>().is_some() {
+        PyCData::retained_string_bytes(arg, address, vm)?
+    } else {
+        owner
+    };
+    Ok((address, owner, None))
+}
+
 /// string_at implementation - read bytes from memory at ptr
 fn string_at_impl(ptr: usize, size: isize, vm: &VirtualMachine) -> PyResult {
     match rustpython_host_env::ctypes::string_at(ptr, size) {
@@ -513,6 +562,8 @@ pub(super) struct RawMemoryBuffer {
     memory: RawMemoryView,
     /// The argument that the address came from, or the buffer made for it.
     _owner: Option<PyObjectRef>,
+    /// Keep known ctypes storage from moving for the lifetime of this view.
+    _pin: Option<CDataPin>,
 }
 
 static RAW_MEMORY_BUFFER_METHODS: crate::protocol::BufferMethods = crate::protocol::BufferMethods {
@@ -547,6 +598,7 @@ impl AsBuffer for RawMemoryBuffer {
 fn memoryview_at_impl(
     ptr: usize,
     owner: Option<PyObjectRef>,
+    pin: Option<CDataPin>,
     size: isize,
     readonly: bool,
     vm: &VirtualMachine,
@@ -557,9 +609,16 @@ fn memoryview_at_impl(
         RawMemoryViewError::NullPointer => vm.new_value_error("NULL pointer access"),
         RawMemoryViewError::NegativeSize => vm.new_value_error("negative size"),
     })?;
+    if pin
+        .as_ref()
+        .is_some_and(|pin| !pin.covers(ptr, memory.size()))
+    {
+        return Err(vm.new_buffer_error("memoryview extends beyond its ctypes buffer"));
+    }
     let raw_buf = RawMemoryBuffer {
         memory,
         _owner: owner,
+        _pin: pin,
     }
     .into_pyobject(vm);
     let mv = PyMemoryView::from_object(&raw_buf, vm)?;
@@ -710,6 +769,25 @@ impl PyCFuncPtr {
     pub(super) fn get_func_ptr(&self) -> usize {
         let buffer = self._base.buffer.read();
         rustpython_host_env::ctypes::read_pointer_from_buffer(&buffer)
+    }
+
+    fn callback_owner(
+        &self,
+        address: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyRef<PyCThunk>>> {
+        let thunk = self.thunk.read().clone();
+        if let Some(thunk) = thunk {
+            return Ok((thunk.code_ptr().0 as usize == address).then_some(thunk));
+        }
+        for slot in self._base.retained_slot_values(vm)? {
+            if let Some(thunk) = PyCData::callback_thunk_in_slot(&slot, vm)?
+                && thunk.code_ptr().0 as usize == address
+            {
+                return Ok(Some(thunk));
+            }
+        }
+        Ok(None)
     }
 
     /// Create buffer with function pointer address
@@ -971,57 +1049,77 @@ impl Constructor for PyCFuncPtr {
 
 // PyCFuncPtr call helpers (similar to callproc.c flow)
 
+// _ctypes_callproc audits the resolved address and the bound arguments
+// before any native argument conversion, including the internal helpers.
+pub(super) fn audit_call(
+    addr: usize,
+    args: impl FnOnce() -> PyRef<PyTuple>,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    vm.audit("ctypes.call_function", || (addr, args()))
+}
+
 /// Handle internal function addresses (PYFUNCTYPE special cases)
 /// Returns Some(result) if handled, None if should continue with normal call
 fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Option<PyResult> {
+    let audited_args = || -> PyResult<FuncArgs> {
+        audit_call(addr, || vm.ctx.new_tuple(args.args.to_vec()), vm)?;
+        Ok(args.clone())
+    };
+
     if addr == INTERNAL_CAST_ADDR {
-        let result: PyResult<(PyObjectRef, PyObjectRef, PyObjectRef)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, PyObjectRef, PyObjectRef)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(obj, src, ctype)| cast_impl(&obj, src, &ctype, vm)));
     }
 
     if addr == INTERNAL_STRING_AT_ADDR {
-        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
             let size = size_arg
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
                 .unwrap_or(-1);
-            let (ptr, _owner) = if let Some(bytes) = ptr_arg.downcast_ref::<PyBytes>()
+            let (ptr, _owner, _pin) = if let Some(bytes) = ptr_arg.downcast_ref::<PyBytes>()
                 && usize::try_from(size).map_or_else(
                     |_| !bytes.as_bytes().contains(&0),
                     |size| size > bytes.len(),
                 ) {
                 // The read goes up to a null, which PyBytes doesn't store.
                 let (owner, address) = ensure_z_null_terminated(bytes, vm);
-                (address, Some(owner))
+                (address, Some(owner), None)
             } else {
-                extract_ptr_from_arg(&ptr_arg, vm)?
+                resolve_audited_address(&ptr_arg, vm)?
             };
+            vm.audit("ctypes.string_at", || (ptr as isize, size))?;
             string_at_impl(ptr, size, vm)
         }));
     }
 
     if addr == INTERNAL_WSTRING_AT_ADDR {
-        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> = args.clone().bind(vm);
+        let result: PyResult<(PyObjectRef, Option<PyObjectRef>)> =
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
-            let (ptr, _owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
+            let (ptr, _owner, _pin) = resolve_audited_address(&ptr_arg, vm)?;
             let size = size_arg
                 .and_then(|s| s.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_isize())
                 .unwrap_or(-1);
+            vm.audit("ctypes.wstring_at", || (ptr as isize, size))?;
             wstring_at_impl(ptr, size, vm)
         }));
     }
 
     if addr == INTERNAL_MEMORYVIEW_AT_ADDR {
         let result: PyResult<(PyObjectRef, PyObjectRef, Option<PyObjectRef>)> =
-            args.clone().bind(vm);
+            audited_args().and_then(|args| args.bind(vm));
         return Some(result.and_then(|(ptr_arg, size_arg, readonly_arg)| {
             let ptr_arg = void_p_argument(ptr_arg, vm)?;
-            let (ptr, owner) = extract_ptr_from_arg(&ptr_arg, vm)?;
-            let owner = owner.unwrap_or(ptr_arg);
+            let (ptr, owner, pin) = resolve_audited_address(&ptr_arg, vm)?;
+            let owner = owner.unwrap_or_else(|| ptr_arg.clone());
             let size_int = size_arg.try_int(vm)?;
             let size = size_int
                 .as_bigint()
@@ -1030,9 +1128,9 @@ fn handle_internal_func(addr: usize, args: &FuncArgs, vm: &VirtualMachine) -> Op
             let readonly = readonly_arg
                 .and_then(|r| r.try_int(vm).ok())
                 .and_then(|i| i.as_bigint().to_i32())
-                .unwrap_or(0)
-                != 0;
-            memoryview_at_impl(ptr, Some(owner), size, readonly, vm)
+                .unwrap_or(0);
+            vm.audit("ctypes.memoryview_at", || (ptr as isize, size, readonly))?;
+            memoryview_at_impl(ptr, Some(owner), pin, size, readonly != 0, vm)
         }));
     }
 
@@ -1392,6 +1490,8 @@ fn resolve_com_method(
 /// Single argument for FFI call
 // struct argument
 struct Argument {
+    // Kept separate from the Python owners, which converters may wrap in a tuple.
+    byref_pin: Option<CDataPin>,
     value: CArgValue,
     #[allow(dead_code)]
     keep: Option<PyObjectRef>, // Object to keep alive during call
@@ -1892,7 +1992,11 @@ impl Callable for PyCFuncPtr {
     type Args = FuncArgs;
     fn call(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult {
         // 1. Check for internal PYFUNCTYPE addresses
-        if let Some(result) = handle_internal_func(zelf.get_func_ptr(), &args, vm) {
+        let direct_addr = zelf.get_func_ptr();
+        // Retain a managed callback independently of its mutable container
+        // slot before calling Python or releasing the VM for the native call.
+        let _callback_owner = zelf.callback_owner(direct_addr, vm)?;
+        if let Some(result) = handle_internal_func(direct_addr, &args, vm) {
             return result;
         }
 
@@ -1917,7 +2021,7 @@ impl Callable for PyCFuncPtr {
             vm,
         )?;
 
-        // 5. Convert the arguments
+        // 5. Validate arity before auditing, as PyCFuncPtr_call does.
         let flags = Py::<Self>::_flags_(zelf, vm);
         let allow_variadic = flags & StgInfoFlags::FUNCFLAG_CDECL.bits() != 0;
         let converters = call_info
@@ -1927,21 +2031,25 @@ impl Callable for PyCFuncPtr {
         if let Some(converters) = converters {
             check_argument_count(converters.len(), callargs.len(), allow_variadic, vm)?;
         }
+
+        // Resolve the same pointer that will be called and audit the
+        // post-paramflags argument tuple before running any converters.
+        let addr = match func_ptr {
+            Some(cp) => cp.0 as usize,
+            None => direct_addr,
+        };
+        audit_call(addr, || callargs.clone(), vm)?;
+
+        // 6. Convert the arguments
         #[cfg(windows)]
         let this = com_ptr.map(|address| Argument {
+            byref_pin: None,
             value: CArgValue::pointer(address),
             keep: args.args.first().cloned(),
         });
         #[cfg(not(windows))]
         let this = None;
-        let arguments = convert_callargs(&callargs, converters, this, vm)?;
-
-        // 6. Function address (usize); the unified `call` rejects a NULL address.
-        let addr = match func_ptr {
-            Some(cp) => cp.0 as usize,
-            None => zelf.get_func_ptr(),
-        };
-
+        let mut arguments = convert_callargs(&callargs, converters, this, vm)?;
         // 7. Errno / last-error swap options from flags
         let options = CallOptions {
             fixed_arg_count: converters
@@ -1974,6 +2082,10 @@ impl Callable for PyCFuncPtr {
             )),
         })?;
 
+        for arg in &mut arguments {
+            arg.byref_pin = None;
+        }
+
         // PythonAPI functions report errors through the native raised-error
         // slot. Check it before a NULL PyObject* can be decoded, and consume
         // the exception exactly once without touching handled exceptions.
@@ -1983,7 +2095,7 @@ impl Callable for PyCFuncPtr {
             return Err(exception);
         }
 
-        // 9. Build result
+        // 8. Build result
         build_result(
             call_result,
             &call_info,
@@ -2540,6 +2652,139 @@ mod tests {
     use super::*;
     use crate::{TryFromObject, class::PyClassImpl, function::ArgBytesLike};
 
+    #[test]
+    fn owned_ctypes_buffer_pin_is_scoped_and_nestable() {
+        let interpreter = crate::Interpreter::without_stdlib(Default::default());
+        interpreter.enter(|vm| {
+            crate::import::import_module(vm, &vm.ctx.new_str("_ctypes")).unwrap();
+            let data = PyCData::from_bytes(vec![1, 2, 3], None).into_ref(&vm.ctx);
+            assert!(!data.has_pinned_buffer());
+            let (address, first) = PyCData::pin_owned_view(data.as_object(), vm)
+                .unwrap()
+                .unwrap();
+            let (same_address, second) = PyCData::pin_owned_view(data.as_object(), vm)
+                .unwrap()
+                .unwrap();
+            assert_eq!(same_address, address);
+            assert!(data.has_pinned_buffer());
+            drop(first);
+            assert!(data.has_pinned_buffer());
+            drop(second);
+            assert!(!data.has_pinned_buffer());
+        });
+    }
+
+    #[test]
+    fn byref_conversion_pins_source_at_the_offset() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            crate::import::import_module(vm, &vm.ctx.new_str("_ctypes")).unwrap();
+            let data = PyCData::from_bytes(vec![1, 2, 3], None).into_ref(&vm.ctx);
+            let address = data.buffer.read().as_ptr() as usize;
+            let arg = super::super::_ctypes::byref(
+                super::super::_ctypes::ByRefArgs {
+                    obj: data.clone().into(),
+                    offset: 1,
+                },
+                vm,
+            )
+            .unwrap();
+            assert_eq!(carg_pointer(&arg), Some(address + 1));
+            assert!(!data.has_pinned_buffer());
+            {
+                let converted = conv_param(&arg, 0, vm).unwrap();
+                assert!(matches!(converted.value, CArgValue::Pointer(ptr) if ptr == address + 1));
+                assert!(data.has_pinned_buffer());
+            }
+            assert!(!data.has_pinned_buffer());
+        });
+    }
+
+    #[test]
+    fn audited_ctypes_byte_storage_has_a_separate_owner() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            crate::import::import_module(vm, &vm.ctx.new_str("_ctypes")).unwrap();
+            let data = PyCData::from_bytes(vec![0; pointer_size()], None).into_ref(&vm.ctx);
+            let holder = vm.ctx.new_bytes(b"owned\0".to_vec());
+            let address = holder.as_bytes().as_ptr() as usize;
+            data.keep_value(
+                vm.ctx.new_str("value").into(),
+                Some(holder.clone().into()),
+                vm,
+            )
+            .unwrap();
+
+            let retained = PyCData::retained_string_bytes(data.as_object(), address, vm)
+                .unwrap()
+                .unwrap();
+            assert!(retained.is(&holder));
+        });
+    }
+
+    #[test]
+    fn raw_memoryview_retains_known_ctypes_buffer_pin() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            crate::import::import_module(vm, &vm.ctx.new_str("_ctypes")).unwrap();
+            let data = PyCData::from_bytes(vec![1, 2, 3], None).into_ref(&vm.ctx);
+            let (address, pin) = PyCData::pin_owned_view(data.as_object(), vm)
+                .unwrap()
+                .unwrap();
+            let view = memoryview_at_impl(address, None, Some(pin), 3, true, vm).unwrap();
+
+            assert!(data.has_pinned_buffer());
+            let buffer = ArgBytesLike::try_from_object(vm, view).unwrap();
+            assert_eq!(&*buffer.borrow_buf(), &[1, 2, 3]);
+            drop(buffer);
+            assert!(!data.has_pinned_buffer());
+        });
+    }
+
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+    #[test]
+    fn copied_aggregate_callback_resolves_the_matching_owner() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let scope = vm.new_scope_with_builtins();
+            vm.run_string(
+                scope.clone(),
+                r#"
+import _ctypes
+
+class CInt(_ctypes._SimpleCData):
+    _type_ = "i"
+
+class Callback(_ctypes.CFuncPtr):
+    _flags_ = 1
+    _argtypes_ = ()
+    _restype_ = CInt
+
+class Inner(_ctypes.Structure):
+    _fields_ = [("callback", Callback)]
+
+class Outer(_ctypes.Structure):
+    _fields_ = [("inner", Inner)]
+
+source = Inner(Callback(lambda: 42))
+copy = Outer(source)
+callback = copy.inner.callback
+"#,
+                "<ctypes callback owner fixture>",
+            )
+            .unwrap();
+            let callback = scope
+                .globals
+                .get_item("callback", vm)
+                .unwrap()
+                .downcast::<PyCFuncPtr>()
+                .unwrap();
+            assert!(callback.thunk.read().is_none());
+            assert!(
+                callback
+                    .callback_owner(callback.get_func_ptr(), vm)
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
+
     #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
     fn native_out_returns_preserve_python_protocol() {
@@ -2680,6 +2925,7 @@ assert events == ["drop raw result", ("convert", 11)]
                 let mut storage = *b"before";
                 let view = memoryview_at_impl(
                     storage.as_mut_ptr() as usize,
+                    None,
                     None,
                     storage.len() as isize,
                     readonly,

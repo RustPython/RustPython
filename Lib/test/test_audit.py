@@ -80,7 +80,6 @@ class AuditTest(unittest.TestCase):
     def test_mmap(self):
         self.do_test("test_mmap")
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
     def test_ctypes_call_function(self):
         import_helper.import_module("ctypes")
         self.do_test("test_ctypes_call_function")
