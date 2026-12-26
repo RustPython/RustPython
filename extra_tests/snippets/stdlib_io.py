@@ -930,6 +930,45 @@ def test_buffered_constructor_capabilities():
 test_buffered_constructor_capabilities()
 
 
+def test_buffered_seek_checks_allow_queries():
+    from io import BufferedReader
+
+    calls = []
+
+    class Raw(BytesIO):
+        stream = None
+
+        @property
+        def closed(self):
+            if self.stream is not None:
+                calls.append(("closed", self.stream.tell()))
+            return super().closed
+
+        def seekable(self):
+            if self.stream is not None:
+                calls.append(("seekable", self.stream.tell()))
+            return super().seekable()
+
+    class Offset:
+        def __index__(self):
+            calls.append(("offset", stream.tell()))
+            return 1
+
+    raw = Raw(b"abcdef")
+    with BufferedReader(raw, 4) as stream:
+        assert stream.read(2) == b"ab"
+        raw.stream = stream
+        try:
+            assert stream.seek(Offset()) == 1
+        finally:
+            raw.stream = None
+        assert calls == [("closed", 2), ("seekable", 2), ("offset", 2)]
+        assert stream.read(1) == b"b"
+
+
+test_buffered_seek_checks_allow_queries()
+
+
 def test_buffered_pair_isatty_forwarding():
     from _io import BufferedRWPair
 
