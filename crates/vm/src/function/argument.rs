@@ -1628,10 +1628,11 @@ where
     const PARAMS: Option<&'static [Param]> = Some(&[Param::var_positional(Name::NAME)]);
 
     fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-        let mut varargs = Vec::new();
-        while let Some(value) = args.take_positional() {
-            varargs.push(value.try_into_value(vm)?);
-        }
+        // Taking them one at a time would shift the rest down on every step.
+        let varargs = core::mem::take(&mut args.args)
+            .into_iter()
+            .map(|value| value.try_into_value(vm))
+            .collect::<PyResult<_>>()?;
         Ok(Self(varargs, core::marker::PhantomData))
     }
 }
