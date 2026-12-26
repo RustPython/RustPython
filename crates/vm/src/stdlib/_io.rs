@@ -2051,8 +2051,7 @@ mod _io {
 
         #[pymethod]
         fn seekable(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
-            let data = zelf.lock(vm)?;
-            vm.call_method(data.check_init(zelf.raw_cell(), vm)?, "seekable", ())
+            zelf.call_raw_noargs("seekable", vm)
         }
 
         /// These forwarding operations do not enter CPython's buffered I/O
@@ -2091,8 +2090,7 @@ mod _io {
 
         #[pymethod]
         fn fileno(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
-            let data = zelf.lock(vm)?;
-            vm.call_method(data.check_init(zelf.raw_cell(), vm)?, "fileno", ())
+            zelf.call_raw_noargs("fileno", vm)
         }
 
         // Hold an owned snapshot of the raw stream, not the BufferedData lock,

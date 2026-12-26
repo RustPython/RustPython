@@ -823,6 +823,68 @@ def test_iobase_line_callbacks():
 test_iobase_line_callbacks()
 
 
+def test_buffered_seekable_and_fileno_from_raw_callback():
+    from _io import BufferedRandom, BufferedReader, BufferedWriter
+
+    seekable_result, fileno_result = object(), object()
+
+    class Raw(BytesIO):
+        wrapper = None
+
+        def seekable(self):
+            return True if self.wrapper is None else seekable_result
+
+        def fileno(self):
+            return fileno_result
+
+        def check_wrapper(self):
+            assert self.wrapper.seekable() is seekable_result
+            assert self.wrapper.fileno() is fileno_result
+
+        def readinto(self, buffer):
+            self.check_wrapper()
+            return super().readinto(buffer)
+
+        def write(self, data):
+            self.check_wrapper()
+            return super().write(data)
+
+    for cls in (BufferedReader, BufferedRandom):
+        raw = Raw(b"abc")
+        with cls(raw, 4) as stream:
+            raw.wrapper = stream
+            assert stream.read(1) == b"a"
+
+    raw = Raw()
+    with BufferedWriter(raw, 4) as stream:
+        raw.wrapper = stream
+        assert stream.write(b"abc") == 3
+        stream.flush()
+        assert raw.getvalue() == b"abc"
+
+    error = LookupError("raw callback failed")
+
+    class FailingRaw(BytesIO):
+        def fileno(self):
+            raise error
+
+    with BufferedReader(FailingRaw()) as stream:
+        with assert_raises(LookupError) as raised:
+            stream.fileno()
+        assert raised.exception is error
+
+    with Raw() as raw:
+        stream = BufferedReader(raw)
+        assert stream.detach() is raw
+        for operation in (stream.seekable, stream.fileno):
+            with assert_raises(ValueError) as raised:
+                operation()
+            assert str(raised.exception) == "raw stream has been detached"
+
+
+test_buffered_seekable_and_fileno_from_raw_callback()
+
+
 def test_buffered_stream_capabilities():
     from _io import BufferedRandom, BufferedReader, BufferedRWPair, BufferedWriter
 
