@@ -862,8 +862,10 @@ mod _ssl {
         ) -> PyResult<()> {
             let crypto_ext = CryptoExt::get_ext();
 
+            // Parse certfile argument to path
             let certfile = Self::parse_path_arg(args.certfile, "certfile", vm)?;
-            // The key is read from certfile if keyfile is not provided.
+
+            // Parse keyfile argument (default to certfile if not provided)
             let keyfile = args
                 .keyfile
                 .map(|keyfile| Self::parse_path_arg(keyfile, "keyfile", vm))
