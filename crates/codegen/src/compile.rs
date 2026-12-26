@@ -1552,13 +1552,46 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn error_optional_range(
+    // _PyCompile_Error receives LOC(node), not a location reconstructed
+    // from the text. For a Python-supplied AST these are independent of
+    // the navigation range in Ruff's AST.
+    fn error_at_span(&mut self, error: CodegenErrorType, span: CompilerSourceSpan) -> CodegenError {
+        let as_location = |line: i32, column: i32| {
+            Some(SourceLocation {
+                line: OneIndexed::new(usize::try_from(line).ok()?)?,
+                character_offset: OneIndexed::new(usize::try_from(column).ok()? + 1)?,
+            })
+        };
+        if let Some(location) = span.location {
+            if let (Some(start), Some(end)) = (
+                as_location(location.line, location.col),
+                as_location(location.end_line, location.end_col),
+            ) {
+                return CodegenError {
+                    error,
+                    location: Some(start),
+                    end_location: Some(end),
+                    source_path: self.source_file.name().to_owned(),
+                };
+            }
+            return self.error_ranged(
+                CodegenErrorType::AstSyntaxDiagnostic {
+                    error: Box::new(error),
+                    location,
+                },
+                span.range,
+            );
+        }
+        self.error_ranged(error, span.range)
+    }
+
+    fn error_optional_span(
         &mut self,
         error: CodegenErrorType,
-        range: Option<TextRange>,
+        span: Option<CompilerSourceSpan>,
     ) -> CodegenError {
-        match range {
-            Some(range) => self.error_ranged(error, range),
+        match span {
+            Some(span) => self.error_at_span(error, span),
             None => CodegenError {
                 error,
                 location: None,
@@ -2770,9 +2803,9 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(None);
         };
         if matches!(top.fb_type, FBlockType::ExceptionGroupHandler) {
-            return Err(self.error_optional_range(
+            return Err(self.error_optional_span(
                 CodegenErrorType::BreakContinueReturnInExceptStar,
-                unwind_loc.map(|span| span.range),
+                *unwind_loc,
             ));
         }
         if stop_at_loop
@@ -3840,9 +3873,10 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Stmt::Return(ast::StmtReturn { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::InvalidReturn, statement.range())
-                    );
+                    return Err(self.error_at_span(
+                        CodegenErrorType::InvalidReturn,
+                        self.node_span(statement),
+                    ));
                 }
 
                 let prev_source_range = self.current_source_span;
@@ -3851,9 +3885,9 @@ impl<'warnings> Compiler<'warnings> {
                         if self.ctx.func == FunctionContext::AsyncFunction
                             && self.current_symbol_table().is_generator
                         {
-                            return Err(self.error_ranged(
+                            return Err(self.error_at_span(
                                 CodegenErrorType::AsyncReturnValue,
-                                statement.range(),
+                                self.node_span(statement),
                             ));
                         }
                         let folded_constant = if self.is_constant_expr(v) {
@@ -6733,9 +6767,9 @@ impl<'warnings> Compiler<'warnings> {
                 // Ensure we don't store the same name twice.
                 // TODO: maybe pc.stores should be a set?
                 if pc.stores.contains(name.id()) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::DuplicateStore(name.as_str().to_string()),
-                        loc.range,
+                        loc,
                     ));
                 }
 
@@ -6774,9 +6808,9 @@ impl<'warnings> Compiler<'warnings> {
         for (i, elt) in elts.iter().enumerate() {
             if elt.is_match_star() && !seen_star {
                 if i >= (1 << 8) || (n - i - 1) >= ((i32::MAX as usize) >> 8) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::TooManyExpressionsInStarUnpackingSequencePattern,
-                        loc.range,
+                        loc,
                     ));
                 }
                 let counts = UnpackExArgs {
@@ -6787,9 +6821,9 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(self, Instruction::UnpackEx { counts })?;
                 seen_star = true;
             } else if elt.is_match_star() {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::MultipleStarredExpressionsInSequencePattern,
-                    loc.range,
+                    loc,
                 ));
             }
         }
@@ -6911,15 +6945,16 @@ impl<'warnings> Compiler<'warnings> {
         if p.pattern.is_none() {
             if !pc.allow_irrefutable {
                 if let Some(name) = p.name.as_ref() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::UnreachableNameCapturePattern(name.to_string()),
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // A wildcard makes remaining patterns unreachable.
-                return Err(
-                    self.error_ranged(CodegenErrorType::UnreachableWildcardPattern, p.range)
-                );
+                return Err(self.error_at_span(
+                    CodegenErrorType::UnreachableWildcardPattern,
+                    self.node_span(p),
+                ));
             }
             // If irrefutable matches are allowed, store the name (if any).
             return self.pattern_helper_store_name(self.node_span(p), p.name.as_ref(), pc);
@@ -6954,9 +6989,9 @@ impl<'warnings> Compiler<'warnings> {
             let attr = keyword.attr.as_str();
             for other in &keywords[i + 1..] {
                 if attr == other.attr.as_str() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::RepeatedAttributePattern(attr.to_owned()),
-                        other.pattern.range(),
+                        self.node_span(&other.pattern),
                     ));
                 }
             }
@@ -6980,12 +7015,12 @@ impl<'warnings> Compiler<'warnings> {
         if nargs > i32::MAX as usize
             || nargs.saturating_add(n_attrs).saturating_sub(1) > i32::MAX as usize
         {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "too many sub-patterns in class pattern {}",
                     UnparseExpr::new(&p.cls, &self.source_file)
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
@@ -7082,13 +7117,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // Validate pattern count matches key count
         if keys.len() != patterns.len() {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "keys ({}) / patterns ({}) length mismatch in mapping pattern",
                     keys.len(),
                     patterns.len()
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
@@ -7145,11 +7180,11 @@ impl<'warnings> Compiler<'warnings> {
 
         // Check for overflow (INT_MAX < size - 1)
         if size.saturating_sub(1) > i32::MAX as usize {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "too many sub-patterns in mapping pattern".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
         let size = size.to_u32();
@@ -7158,7 +7193,7 @@ impl<'warnings> Compiler<'warnings> {
         let mut seen = IndexSet::default();
         let mut non_reflexive_origins = IndexSet::default();
         for key in keys {
-            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p.range, key)?;
+            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p, key)?;
         }
         self.set_source_node(p.range, &p.node_index);
         // Stack: [subject, key1, key2, ..., key_n]
@@ -7272,7 +7307,7 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         seen: &mut IndexSet<ConstantData>,
         non_reflexive_origins: &mut IndexSet<u32>,
-        pattern_range: TextRange,
+        pattern: &ast::PatternMatchMapping,
         key: &ast::Expr,
     ) -> CompileResult<()> {
         let is_attribute = matches!(key, ast::Expr::Attribute(_));
@@ -7281,19 +7316,19 @@ impl<'warnings> Compiler<'warnings> {
             None if is_attribute => None,
             None => {
                 if Self::is_unexpected_match_literal_constant(key) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(
                             "unexpected constant inside of a literal pattern".to_string(),
                         ),
-                        pattern_range,
+                        self.node_span(pattern),
                     ));
                 }
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "mapping pattern keys may only match literals and attribute lookups"
                             .to_string(),
                     ),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
         };
@@ -7329,11 +7364,11 @@ impl<'warnings> Compiler<'warnings> {
                 }
             };
             if let Some(key_repr) = duplicate_repr {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(format!(
                         "mapping pattern checks duplicate key ({key_repr})"
                     )),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
         }
@@ -7418,9 +7453,10 @@ impl<'warnings> Compiler<'warnings> {
                 control = mem::take(&mut alternative.stores);
             } else {
                 if alternative.stores.len() != control.len() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::ConflictingNameBindPattern, p.range())
-                    );
+                    return Err(self.error_at_span(
+                        CodegenErrorType::ConflictingNameBindPattern,
+                        self.node_span(p),
+                    ));
                 }
                 // Captures are unique; later entries already match control.
                 for (expected, name) in control.iter().enumerate().rev() {
@@ -7428,9 +7464,9 @@ impl<'warnings> Compiler<'warnings> {
                         .iter()
                         .position(|candidate| candidate == name)
                         .ok_or_else(|| {
-                            self.error_ranged(
+                            self.error_at_span(
                                 CodegenErrorType::ConflictingNameBindPattern,
-                                p.range(),
+                                self.node_span(p),
                             )
                         })?;
                     if actual != expected {
@@ -7467,9 +7503,9 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(p.range(), p.node_index());
             self.pattern_helper_rotate(self.node_span(p), rotations)?;
             if pc.stores.contains(&name) {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::DuplicateStore(name.to_string()),
-                    p.range(),
+                    self.node_span(p),
                 ));
             }
             pc.stores.push(name);
@@ -7497,9 +7533,9 @@ impl<'warnings> Compiler<'warnings> {
         for (i, pattern) in patterns.iter().enumerate() {
             if pattern.is_match_star() {
                 if star.is_some() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::MultipleStarredNamesInSequencePattern,
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // star wildcard check
@@ -7582,18 +7618,18 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_expression(&p.value)?;
         } else {
             if Self::is_unexpected_match_literal_constant(&p.value) {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "unexpected constant inside of a literal pattern".to_string(),
                     ),
-                    p.range,
+                    self.node_span(p),
                 ));
             }
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "patterns may only match literals and attribute lookups".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
         self.set_source_node(p.range, &p.node_index);
@@ -8161,15 +8197,15 @@ impl<'warnings> Compiler<'warnings> {
                             let before = i;
                             let after = elts.len() - i - 1;
                             if before >= (1 << 8) || after >= ((i32::MAX as usize) >> 8) {
-                                return Err(self.error_ranged(
+                                return Err(self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 ));
                             }
                             let before = before.to_u8().ok_or_else(|| {
-                                self.error_ranged(
+                                self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 )
                             })?;
                             let after = after.to_u32();
@@ -8177,7 +8213,10 @@ impl<'warnings> Compiler<'warnings> {
                             emit!(self, Instruction::UnpackEx { counts })?;
                             seen_star = true;
                         } else if matches!(element, ast::Expr::Starred(_)) {
-                            return Err(self.error(CodegenErrorType::MultipleStarArgs));
+                            return Err(self.error_at_span(
+                                CodegenErrorType::MultipleStarArgs,
+                                self.current_source_span,
+                            ));
                         }
                     }
 
@@ -8198,14 +8237,15 @@ impl<'warnings> Compiler<'warnings> {
                         }
                     }
                 }
-                _ => {
-                    return Err(self.error(match target {
-                        ast::Expr::Starred(_) => CodegenErrorType::SyntaxError(
+                ast::Expr::Starred(_) => {
+                    return Err(self.error_at_span(
+                        CodegenErrorType::SyntaxError(
                             "starred assignment target must be in a list or tuple".to_owned(),
                         ),
-                        _ => CodegenErrorType::Assign(target.python_name()),
-                    }));
+                        self.current_source_span,
+                    ));
                 }
+                _ => return Err(self.error(CodegenErrorType::Assign(target.python_name()))),
             }
             Ok(())
         })();
@@ -8825,7 +8865,7 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Expr::Yield(ast::ExprYield { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(self.error(CodegenErrorType::InvalidYield));
+                    return Err(self.error_at_span(CodegenErrorType::InvalidYield, expression_span));
                 }
                 self.mark_generator();
                 match value {
@@ -8866,10 +8906,14 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::YieldFrom(ast::ExprYieldFrom { value, .. }) => {
                 match self.ctx.func {
                     FunctionContext::NoFunction => {
-                        return Err(self.error(CodegenErrorType::InvalidYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::InvalidYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::AsyncFunction => {
-                        return Err(self.error(CodegenErrorType::AsyncYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::AsyncYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::Function => {}
                 }
@@ -9038,7 +9082,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_generator_expression(elt, generators, expression_span)?;
             }
             ast::Expr::Starred(_) => {
-                return Err(self.error(CodegenErrorType::InvalidStarExpr));
+                return Err(self.error_at_span(CodegenErrorType::InvalidStarExpr, expression_span));
             }
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
@@ -9521,9 +9565,9 @@ impl<'warnings> Compiler<'warnings> {
                     .as_ref()
                     .is_some_and(|other| other.as_str() == arg.as_str())
                 {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(format!("keyword argument repeated: {arg}")),
-                        other.range,
+                        self.node_span(other),
                     ));
                 }
             }
@@ -11890,7 +11934,6 @@ impl<'warnings> Compiler<'warnings> {
         span: CompilerSourceSpan,
         is_break: bool,
     ) -> CompileResult<()> {
-        let range = span.range;
         let prev_source_range = self.current_source_span;
         self.restore_source_span(span);
         emit!(self, Instruction::Nop)?;
@@ -11899,9 +11942,9 @@ impl<'warnings> Compiler<'warnings> {
         let Some(loop_fblock) = loop_fblock else {
             self.restore_source_span(prev_source_range);
             if is_break {
-                return Err(self.error_ranged(CodegenErrorType::InvalidBreak, range));
+                return Err(self.error_at_span(CodegenErrorType::InvalidBreak, span));
             }
-            return Err(self.error_ranged(CodegenErrorType::InvalidContinue, range));
+            return Err(self.error_at_span(CodegenErrorType::InvalidContinue, span));
         };
 
         // CPython `codegen_break()` unwinds the loop fblock itself after
@@ -13368,6 +13411,79 @@ mod tests {
         conditional.body = starred;
         let error = compile_top(parsed, file, Mode::Exec, CompileOpts::default()).unwrap_err();
         assert!(matches!(error.error, CodegenErrorType::InvalidStarExpr));
+    }
+
+    #[test]
+    fn codegen_diagnostics_use_explicit_ast_coordinates() {
+        for (text, expected) in [
+            ("return 1", "'return' outside function"),
+            ("break", "'break' outside loop"),
+            ("continue", "'continue' not properly in loop"),
+            ("f(x=1, **kw, x=2)", "keyword argument repeated: x"),
+        ] {
+            for coordinates in [
+                (41, 6, 42, 14),
+                (0, 6, 0, 14),
+                (-1, -1, -1, -1),
+                (41, -1, 42, -1),
+            ] {
+                let ast = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let node_index = if let ast::Stmt::Expr(stmt) = &module.body[0] {
+                    let ast::Expr::Call(call) = stmt.value.as_ref() else {
+                        unreachable!();
+                    };
+                    call.arguments.keywords.last().unwrap().node_index()
+                } else {
+                    module.body[0].node_index()
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line: coordinates.0,
+                        end_line: coordinates.2,
+                        col: coordinates.1,
+                        end_col: coordinates.3,
+                    }))
+                    .unwrap();
+                node_index.set(ast::NodeIndex::from(id));
+
+                let error = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert!(error.uses_location_argument());
+                if coordinates.0 > 0 && coordinates.1 >= 0 {
+                    let start = error.location.unwrap();
+                    let end = error.end_location.unwrap();
+                    assert_eq!((start.line.get(), start.character_offset.get()), (41, 7));
+                    assert_eq!((end.line.get(), end.character_offset.get()), (42, 15));
+                } else {
+                    let location = error.ast_syntax_location().unwrap();
+                    assert_eq!(
+                        (
+                            location.line,
+                            location.col,
+                            location.end_line,
+                            location.end_col
+                        ),
+                        coordinates
+                    );
+                }
+            }
+        }
     }
 
     #[test]
