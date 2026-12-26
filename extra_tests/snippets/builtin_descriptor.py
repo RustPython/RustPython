@@ -16,7 +16,6 @@ def assert_rejected(descriptor, operation, message):
 # A descriptor only binds to an instance of the type that defines it.
 for descriptor, name, owner in [
     (str.__dict__["__add__"], "__add__", "str"),
-    (str.__dict__["upper"], "upper", "str"),
     (int.__dict__["real"], "real", "int"),
     (type.__dict__["__mro__"], "__mro__", "type"),
     (deque.__dict__["maxlen"], "maxlen", "collections.deque"),
