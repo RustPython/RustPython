@@ -227,6 +227,17 @@ def is_python_build():
 
 _PYTHON_BUILD = is_python_build()
 
+# XXX: RustPython Cargo builds use the checkout's Lib without CPython's
+# Makefile/header layout. Leave is_python_build() and install schemes alone.
+_RUSTPYTHON_SOURCE_STDLIB = (
+    getattr(sys, '_stdlib_dir', None)
+    if (sys.implementation.name == 'rustpython'
+        and getattr(sys, '_is_python_build', False)
+        and not _PYTHON_BUILD
+        and '_PYTHON_PROJECT_BASE' not in os.environ)
+    else None
+)
+
 if _PYTHON_BUILD:
     for scheme in ('posix_prefix', 'posix_home'):
         # On POSIX-y platforms, Python will:
@@ -330,7 +341,8 @@ def get_makefile_filename():
     if hasattr(sys.implementation, '_multiarch'):
         config_dir_name += f'-{sys.implementation._multiarch}'
 
-    return os.path.join(get_path('stdlib'), config_dir_name, 'Makefile')
+    return os.path.join(_expand_vars(get_default_scheme(), None)['stdlib'],
+                        config_dir_name, 'Makefile')
 
 
 def _import_from_directory(path, name):
@@ -386,7 +398,7 @@ def _init_non_posix(vars):
     # set basic install directories
     import _winapi
     import _sysconfig
-    vars['LIBDEST'] = get_path('stdlib')
+    vars['LIBDEST'] = _expand_vars(get_default_scheme(), None)['stdlib']
     vars['BINLIBDEST'] = get_path('platstdlib')
     vars['INCLUDEPY'] = get_path('include')
 
@@ -491,10 +503,13 @@ def get_paths(scheme=get_default_scheme(), vars=None, expand=True):
     ``scheme`` is the install scheme name. If not provided, it will
     return the default scheme for the current platform.
     """
-    if expand:
-        return _expand_vars(scheme, vars)
-    else:
+    if not expand:
         return _INSTALL_SCHEMES[scheme]
+    paths = _expand_vars(scheme, vars)
+    if (_RUSTPYTHON_SOURCE_STDLIB and vars is None
+            and scheme == get_default_scheme()):
+        paths['stdlib'] = _RUSTPYTHON_SOURCE_STDLIB
+    return paths
 
 
 def get_path(name, scheme=get_default_scheme(), vars=None, expand=True):
