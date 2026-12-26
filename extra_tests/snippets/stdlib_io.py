@@ -586,6 +586,35 @@ for _bad in (
         _textio.tell()
 
 
+def test_delegated_io_results():
+    flush_result = object()
+    close_result = object()
+
+    class ResultBuffer(BytesIO):
+        def flush(self):
+            super().flush()
+            return flush_result
+
+        def close(self):
+            super().close()
+            return close_result
+
+    reader = BufferedReader(ResultBuffer())
+    assert reader.flush() is flush_result
+    reader.close()
+
+    text = TextIOWrapper(ResultBuffer(), encoding="utf-8")
+    assert text.close() is close_result
+    assert text.close() is None
+
+    # IOBase.__exit__ forwards close's result, including its truth value.
+    with BufferedReader(ResultBuffer()):
+        raise RuntimeError("close returns a truthy value")
+
+
+test_delegated_io_results()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)
