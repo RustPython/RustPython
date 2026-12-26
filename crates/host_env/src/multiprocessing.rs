@@ -482,10 +482,10 @@ pub fn deadline_from_timeout(timeout: f64) -> Result<Deadline, SemError> {
     }
     let tv = gettimeofday()?;
     let sec_f64 = timeout.floor();
-    if sec_f64 > libc::time_t::MAX as f64 {
+    if sec_f64 > crate::time::TimeT::MAX as f64 {
         return Err(SemError::InvalidInput);
     }
-    let sec = sec_f64 as libc::time_t;
+    let sec = sec_f64 as crate::time::TimeT;
     let nsec = (1e9 * (timeout - sec as f64) + 0.5) as libc::c_long;
     let tv_nsec = (tv.tv_usec as libc::c_long)
         .checked_mul(1000)
@@ -497,7 +497,7 @@ pub fn deadline_from_timeout(timeout: f64) -> Result<Deadline, SemError> {
     };
     deadline.tv_sec = deadline
         .tv_sec
-        .checked_add((deadline.tv_nsec / 1_000_000_000) as libc::time_t)
+        .checked_add((deadline.tv_nsec / 1_000_000_000) as crate::time::TimeT)
         .ok_or(SemError::InvalidInput)?;
     deadline.tv_nsec %= 1_000_000_000;
     Ok(Deadline { spec: deadline })

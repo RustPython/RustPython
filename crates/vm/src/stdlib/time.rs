@@ -783,7 +783,7 @@ mod decl {
 
     #[cfg(not(any(
         windows,
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "android",
         target_os = "dragonfly",
         target_os = "freebsd",
@@ -1166,9 +1166,12 @@ mod platform {
 
     #[cfg(not(target_os = "redox"))]
     #[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
-    #[cfg_attr(target_env = "musl", allow(deprecated))]
     #[pyfunction]
-    fn clock_settime_ns(clk_id: ClockId, time: libc::time_t, vm: &VirtualMachine) -> PyResult<()> {
+    fn clock_settime_ns(
+        clk_id: ClockId,
+        time: host_time::TimeT,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         rustpython_host_env::time::clock_settime(clk_id, Duration::from_nanos(time as _))
             .map_err(|e| e.into_pyexception(vm))
     }

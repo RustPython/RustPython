@@ -458,6 +458,10 @@ jobs:
         - os: macos-latest
           target: aarch64-apple-ios x86_64-apple-darwin
       fail-fast: false
+    env:
+      # Clippy denies warnings too, but does not run for these targets.
+      # Unlike RUSTFLAGS, this keeps the cached dependencies usable.
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

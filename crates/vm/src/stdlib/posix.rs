@@ -22,7 +22,7 @@ mod xattr;
 pub mod module {
     use crate::{
         AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyBytesRef, PyDictRef, PyListRef, PyModule, PyStr, PyTuple, PyTupleRef},
+        builtins::{PyBytesRef, PyDictRef, PyListRef, PyModule, PyStr, PyTupleRef},
         convert::{IntoPyException, ToPyObject, TryFromObject},
         exceptions::{OSErrorBuilder, ToOSErrorBuilder},
         function::{ArgBytesLike, ArgCInt, ArgIntoBool, ArgMapping, Either, OptionalArg, PySsize},
@@ -2017,7 +2017,7 @@ pub mod module {
     }
 
     #[cfg(all(
-        any(target_os = "linux", target_os = "freebsd", target_os = "android"),
+        any(target_os = "linux", target_os = "freebsd"),
         not(target_env = "musl")
     ))]
     fn parse_posix_spawn_scheduler(
@@ -2030,7 +2030,7 @@ pub mod module {
         if obj.is(&vm.ctx.none()) {
             return Ok(None);
         }
-        let Some(tuple) = obj.downcast_ref::<PyTuple>() else {
+        let Some(tuple) = obj.downcast_ref::<crate::builtins::PyTuple>() else {
             return Err(vm.new_type_error("scheduler must be a tuple or None"));
         };
         if tuple.as_slice().len() != 2 {
@@ -2059,7 +2059,7 @@ pub mod module {
         if obj.is(&vm.ctx.none()) {
             return Ok(());
         }
-        let Some(tuple) = obj.downcast_ref::<PyTuple>() else {
+        let Some(tuple) = obj.downcast_ref::<crate::builtins::PyTuple>() else {
             return Err(vm.new_type_error("scheduler must be a tuple or None"));
         };
         if tuple.as_slice().len() != 2 {
@@ -3239,7 +3239,7 @@ pub mod module {
 #[pymodule(sub, name = "posix")]
 mod posix_sched {
     use crate::{
-        AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine,
+        AsObject, PyObjectRef, PyResult, VirtualMachine,
         builtins::PyTupleRef,
         convert::{IntoPyException, ToPyObject},
         types::{Constructor, PyStructSequence},
@@ -3287,7 +3287,7 @@ mod posix_sched {
 
     #[cfg(not(target_env = "musl"))]
     pub(super) fn convert_sched_param(
-        obj: &PyObject,
+        obj: &crate::PyObject,
         vm: &VirtualMachine,
     ) -> PyResult<libc::sched_param> {
         use crate::{

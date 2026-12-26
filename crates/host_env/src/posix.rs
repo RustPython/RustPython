@@ -1299,7 +1299,10 @@ pub fn setpgid_if_needed(pgid_to_set: libc::pid_t) -> nix::Result<()> {
     Ok(())
 }
 
-pub fn setgroups_if_needed(groups: Option<&[u32]>) -> nix::Result<()> {
+pub fn setgroups_if_needed(
+    #[cfg_attr(any(target_os = "ios", target_os = "redox"), expect(unused_variables))]
+    groups: Option<&[u32]>,
+) -> nix::Result<()> {
     #[cfg(not(any(target_os = "ios", target_os = "redox")))]
     if let Some(groups) = groups {
         // The caller prepares this array before fork.  Call libc directly so
