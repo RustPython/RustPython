@@ -4,13 +4,17 @@ use crate::{
     js_module, wasm_builtins,
 };
 use alloc::rc::{Rc, Weak};
-use core::cell::RefCell;
+use core::{
+    cell::{Cell, RefCell},
+    ops::Deref,
+};
 use js_sys::{Object, TypeError};
 use ruff_text_size::Ranged;
 use rustpython_vm::{
     Interpreter, PyObjectRef, PyRef, PyResult, Settings, VirtualMachine,
     builtins::PyWeak,
     bytecode::CodeFlags,
+    common::rc::PyRc,
     compiler::{self, Mode},
     function::ArgMapping,
     scope::Scope,
@@ -26,6 +30,8 @@ pub(crate) struct StoredVirtualMachine {
     /// as long as the StoredVM is alive
     held_objects: RefCell<Vec<PyObjectRef>>,
     future_features: RefCell<CodeFlags>,
+    /// Whether `VMStore::destroy` took it out of the store.
+    destroyed: Cell<bool>,
 }
 
 fn compile_err_to_js(vm: &VirtualMachine, err: VmCompileError) -> JsValue {
@@ -123,8 +129,98 @@ impl StoredVirtualMachine {
             scope,
             held_objects: RefCell::new(Vec::new()),
             future_features: RefCell::new(CodeFlags::empty()),
+            destroyed: Cell::new(false),
         }
     }
+
+    fn finalize(self) {
+        let Self {
+            interp,
+            scope,
+            held_objects,
+            ..
+        } = self;
+        interp.enter(|_| {
+            drop(held_objects);
+            drop(scope);
+        });
+        interp.finalize(None);
+    }
+}
+
+/// A use of a stored VM. The VM can be destroyed in the meantime, for example by
+/// a function that Python code calls. The last use then finalizes it.
+pub(crate) struct StoredVmRef(Option<Rc<StoredVirtualMachine>>);
+
+impl Deref for StoredVmRef {
+    type Target = StoredVirtualMachine;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("only taken on drop")
+    }
+}
+
+impl Drop for StoredVmRef {
+    fn drop(&mut self) {
+        // The store has a reference too, until the VM is destroyed.
+        if let Some(stored_vm) = self.0.take().and_then(Rc::into_inner) {
+            stored_vm.finalize();
+        }
+    }
+}
+
+/// How something that JS calls later refers to a VM.
+#[derive(Clone)]
+pub(crate) struct WeakVm(Weak<StoredVirtualMachine>);
+
+impl WeakVm {
+    /// Fails once the VM is destroyed.
+    pub(crate) fn upgrade(&self) -> Result<StoredVmRef, JsValue> {
+        self.0
+            .upgrade()
+            .map(|stored_vm| StoredVmRef(Some(stored_vm)))
+            .filter(|stored_vm| !stored_vm.destroyed.get())
+            .ok_or_else(destroyed_vm_error)
+    }
+}
+
+/// A Python object that a JS function uses. The VM keeps it alive.
+pub(crate) struct HeldObject {
+    vm: WeakVm,
+    obj: PyRef<PyWeak>,
+}
+
+impl HeldObject {
+    pub(crate) fn new(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        let weak_vm = weak_vm(vm)?;
+        let weak = obj.downgrade(None, vm)?;
+        if let Ok(stored_vm) = weak_vm.upgrade() {
+            stored_vm.held_objects.borrow_mut().push(obj);
+        }
+        Ok(Self {
+            vm: weak_vm,
+            obj: weak,
+        })
+    }
+
+    /// Call `f` in the VM. Fails once the VM is destroyed.
+    pub(crate) fn enter<R>(
+        &self,
+        f: impl FnOnce(PyObjectRef, &VirtualMachine) -> Result<R, JsValue>,
+    ) -> Result<R, JsValue> {
+        let stored_vm = self.vm.upgrade()?;
+        stored_vm.interp.enter(|vm| {
+            let obj = self.obj.upgrade().expect("the VM holds it");
+            f(obj, vm)
+        })
+    }
+}
+
+pub(crate) fn destroyed_vm_error() -> JsValue {
+    TypeError::new(
+        "Invalid VirtualMachine, this VM was destroyed while this reference was still held",
+    )
+    .into()
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
@@ -159,16 +255,19 @@ pub fn get_vm_id(vm: &VirtualMachine) -> &str {
         .as_ref()
         .expect("VirtualMachine inside of WASM crate should have wasm_id set")
 }
-pub(crate) fn stored_vm_from_wasm(wasm_vm: &WASMVirtualMachine) -> Rc<StoredVirtualMachine> {
-    STORED_VMS.with_borrow(|vms| {
-        vms.get(&wasm_vm.id)
-            .expect("VirtualMachine is not valid")
-            .clone()
-    })
-}
-pub(crate) fn weak_vm(vm: &VirtualMachine) -> Weak<StoredVirtualMachine> {
+
+/// Fails once the VM is destroyed. It can still run Python code then, until its
+/// last use ends and while it is finalized.
+pub(crate) fn weak_vm(vm: &VirtualMachine) -> PyResult<WeakVm> {
     let id = get_vm_id(vm);
-    STORED_VMS.with_borrow(|vms| Rc::downgrade(vms.get(id).expect("VirtualMachine is not valid")))
+    STORED_VMS
+        .with_borrow(|vms| {
+            // A new VM can have the id of a destroyed one.
+            vms.get(id)
+                .filter(|stored_vm| PyRc::ptr_eq(&stored_vm.interp.global_state, &vm.state))
+                .map(|stored_vm| WeakVm(Rc::downgrade(stored_vm)))
+        })
+        .ok_or_else(|| vm.new_runtime_error("this VirtualMachine was destroyed"))
 }
 
 #[derive(Clone, Copy)]
@@ -202,10 +301,12 @@ impl VMStore {
     }
 
     pub fn destroy(id: String) {
-        STORED_VMS.with_borrow_mut(|vms| {
-            // Deallocate the VM after removing it from the registry.
-            let _stored_vm = vms.remove(&id);
-        });
+        // Finalizing runs Python code, which can use the store.
+        let stored_vm = STORED_VMS.with_borrow_mut(|vms| vms.remove(&id));
+        if let Some(stored_vm) = stored_vm {
+            stored_vm.destroyed.set(true);
+            drop(StoredVmRef(Some(stored_vm)));
+        }
     }
 
     #[must_use]
@@ -226,8 +327,8 @@ impl WASMVirtualMachine {
     where
         F: FnOnce(&StoredVirtualMachine) -> R,
     {
-        let stored_vm = STORED_VMS.with_borrow_mut(|vms| vms.get_mut(&self.id).unwrap().clone());
-        f(&stored_vm)
+        let stored_vm = STORED_VMS.with_borrow(|vms| vms.get(&self.id).unwrap().clone());
+        f(&StoredVmRef(Some(stored_vm)))
     }
 
     pub(crate) fn with<F, R>(&self, f: F) -> Result<R, JsValue>
@@ -250,25 +351,11 @@ impl WASMVirtualMachine {
         STORED_VMS.with_borrow(|vms| vms.contains_key(&self.id))
     }
 
-    pub(crate) fn push_held_rc(
-        &self,
-        obj: PyObjectRef,
-    ) -> Result<PyResult<PyRef<PyWeak>>, JsValue> {
-        self.with_vm(|vm, stored_vm| {
-            let weak = obj.downgrade(None, vm)?;
-            stored_vm.held_objects.borrow_mut().push(obj);
-            Ok(weak)
-        })
-    }
-
     pub fn assert_valid(&self) -> Result<(), JsValue> {
         if self.valid() {
             Ok(())
         } else {
-            Err(TypeError::new(
-                "Invalid VirtualMachine, this VM was destroyed while this reference was still held",
-            )
-            .into())
+            Err(destroyed_vm_error())
         }
     }
 

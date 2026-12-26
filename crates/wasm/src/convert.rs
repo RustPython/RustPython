@@ -1,7 +1,7 @@
 #![allow(clippy::empty_docs)] // TODO: remove it later. false positive by wasm-bindgen generated code
 
 use crate::js_module;
-use crate::vm_class::{WASMVirtualMachine, stored_vm_from_wasm};
+use crate::vm_class::{HeldObject, destroyed_vm_error};
 use js_sys::{
     Array, ArrayBuffer, JsString, Map, Object, Promise, Reflect, SyntaxError, Uint8Array,
 };
@@ -112,26 +112,15 @@ pub fn js_err_to_py_err(vm: &VirtualMachine, js_err: &JsValue) -> PyBaseExceptio
 }
 
 pub fn py_to_js(vm: &VirtualMachine, py_obj: PyObjectRef) -> JsValue {
-    if let Some(ref wasm_id) = vm.wasm_id
-        && py_obj.fast_isinstance(vm.ctx.types.function_type)
-    {
-        let wasm_vm = WASMVirtualMachine {
-            id: wasm_id.clone(),
-        };
-        let weak_py_obj = wasm_vm.push_held_rc(py_obj).unwrap().unwrap();
+    if vm.wasm_id.is_some() && py_obj.fast_isinstance(vm.ctx.types.function_type) {
+        // Without a stored VM, the function only throws an error.
+        let held = HeldObject::new(vm, py_obj).ok();
 
         let closure = move |args: Option<Box<[JsValue]>>,
                             kwargs: Option<Object>|
               -> Result<JsValue, JsValue> {
-            let py_obj = match wasm_vm.assert_valid() {
-                Ok(_) => weak_py_obj
-                    .upgrade()
-                    .expect("weak_py_obj to be valid if VM is valid"),
-                Err(err) => {
-                    return Err(err);
-                }
-            };
-            stored_vm_from_wasm(&wasm_vm).interp.enter(move |vm| {
+            let held = held.as_ref().ok_or_else(destroyed_vm_error)?;
+            held.enter(move |py_obj, vm| {
                 let args = match args {
                     Some(args) => Vec::from(args)
                         .into_iter()

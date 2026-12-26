@@ -122,12 +122,13 @@ mod _browser {
         let f = Rc::new(RefCell::new(None));
         let g = f.clone();
 
-        let weak_vm = weak_vm(vm);
+        let weak_vm = weak_vm(vm)?;
 
         *g.borrow_mut() = Some(Closure::wrap(Box::new(move |time: f64| {
-            let stored_vm = weak_vm
-                .upgrade()
-                .expect("that the vm is valid from inside of request_animation_frame");
+            let Ok(stored_vm) = weak_vm.upgrade() else {
+                let _closure = f.borrow_mut().take();
+                return;
+            };
             stored_vm.interp.enter(|vm| {
                 let func = func.clone();
                 let args = vec![vm.ctx.new_float(time).into()];
@@ -222,7 +223,7 @@ mod _browser {
 
     #[pyfunction]
     fn load_module(module: PyStrRef, path: PyStrRef, vm: &VirtualMachine) -> PyResult {
-        let weak_vm = weak_vm(vm);
+        let weak_vm = weak_vm(vm)?;
 
         let opts = web_sys::RequestInit::new();
         opts.set_method("GET");
@@ -239,9 +240,7 @@ mod _browser {
                 .dyn_into::<web_sys::Response>()
                 .expect("val to be of type Response");
             let text = JsFuture::from(response.text()?).await?;
-            let stored_vm = &weak_vm
-                .upgrade()
-                .expect("that the vm is valid when the promise resolves");
+            let stored_vm = weak_vm.upgrade()?;
             stored_vm.interp.enter(move |vm| {
                 let resp_text = text.as_string().unwrap();
                 let res = import_source(vm, module.expect_str(), &resp_text);
