@@ -120,3 +120,14 @@ fn an_unbuilt_error_can_be_dropped_on_another_thread() {
         assert_eq!(Arc::strong_count(&built), 1);
     });
 }
+
+#[test]
+fn a_text_message_builds_at_once() {
+    Interpreter::without_stdlib(Default::default()).enter(|vm| {
+        assert!(!vm.new_type_error("text").is_unbuilt());
+        assert!(!vm.new_attribute_error("text").is_unbuilt());
+        assert!(!vm.new_key_error(vm.ctx.none()).is_unbuilt());
+        assert!(!vm.new_stop_iteration(None).is_unbuilt());
+        assert!(vm.new_attribute_error(|| "text").is_unbuilt());
+    });
+}

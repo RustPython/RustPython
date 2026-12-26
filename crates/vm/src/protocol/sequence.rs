@@ -134,7 +134,7 @@ impl PyObject {
             Ok(seq)
         } else {
             let cls = self.class().to_owned();
-            Err(vm.new_type_error(move || format!("{} is not a sequence", cls.slot_name())))
+            Err(vm.new_type_error(move || [&*cls.slot_name(), " is not a sequence"].concat()))
         }
     }
 }

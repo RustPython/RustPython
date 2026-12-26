@@ -28,7 +28,7 @@ use crate::{
     function::{
         FuncArgs, IntoPyNativeFn, PyMethodFlags, arity_message, unexpected_keyword_message,
     },
-    lazy_exception::{ExceptionMessage, LazyMessage},
+    lazy_exception::ExceptionMessage,
     scope::Scope,
     set_attrs,
     types::{Constructor, Initializer},
@@ -46,9 +46,8 @@ macro_rules! define_exception_fn {
                 )]
         pub fn $fn_name(&self, msg: impl ExceptionMessage) -> $crate::builtins::PyBaseExceptionRef {
             let typ = self.ctx.exceptions.$attr;
-            let msg = msg.into_message();
-            PyBaseExceptionRef::lazy(typ, move |vm| {
-                vm.build_simple_exception(typ.to_owned(), vec![vm.ctx.new_str(msg.build()).into()])
+            msg.into_exception(typ, self, move |msg, vm| {
+                vm.build_simple_exception(typ.to_owned(), vec![vm.ctx.new_str(msg).into()])
             })
         }
     };
@@ -502,9 +501,13 @@ impl VirtualMachine {
 
     // TODO: don't take ownership should make the success path faster
     pub fn new_key_error(&self, obj: PyObjectRef) -> PyBaseExceptionRef {
-        let key_error = self.ctx.exceptions.key_error;
-        PyBaseExceptionRef::lazy(key_error, move |vm| {
-            vm.build_simple_exception(key_error.to_owned(), vec![obj])
+        self.new_simple_exception(self.ctx.exceptions.key_error.to_owned(), vec![obj])
+    }
+
+    /// A `KeyError` for a lookup whose native callers mostly catch and drop it.
+    pub(crate) fn new_lazy_key_error(&self, obj: PyObjectRef) -> PyBaseExceptionRef {
+        PyBaseExceptionRef::lazy(self.ctx.exceptions.key_error, move |vm| {
+            vm.build_simple_exception(vm.ctx.exceptions.key_error.to_owned(), vec![obj])
         })
     }
 
@@ -989,18 +992,16 @@ impl VirtualMachine {
     pub fn new_stop_iteration(&self, value: Option<PyObjectRef>) -> PyBaseExceptionRef {
         // None (or omitted) is PyErr_SetNone: args stay empty so
         // format_exception_only prints "StopIteration" not "StopIteration: None".
-        PyBaseExceptionRef::lazy(self.ctx.exceptions.stop_iteration, move |vm| {
-            let args: FuncArgs = match value {
-                Some(v) if !vm.is_none(&v) => vec![v].into(),
-                _ => Vec::<PyObjectRef>::new().into(),
-            };
-            vm.new_payload_exception::<PyStopIteration>(
-                vm.ctx.exceptions.stop_iteration.to_owned(),
-                args,
-            )
-            .expect("StopIteration construction from internal args is infallible")
-            .upcast()
-        })
+        let args: FuncArgs = match value {
+            Some(v) if !self.is_none(&v) => vec![v].into(),
+            _ => Vec::<PyObjectRef>::new().into(),
+        };
+        self.new_payload_exception::<PyStopIteration>(
+            self.ctx.exceptions.stop_iteration.to_owned(),
+            args,
+        )
+        .expect("StopIteration construction from internal args is infallible")
+        .upcast()
     }
 
     fn new_downcast_error(
@@ -1015,7 +1016,16 @@ impl VirtualMachine {
         PyBaseExceptionRef::lazy(error_type, move |vm| {
             let actual_type = &*actual_class.name();
             let expected_type = &*class.name();
-            let msg = format!("Expected {msg} '{expected_type}' but '{actual_type}' found.");
+            let msg = [
+                "Expected ",
+                msg,
+                " '",
+                expected_type,
+                "' but '",
+                actual_type,
+                "' found.",
+            ]
+            .concat();
             #[cfg(debug_assertions)]
             let msg = if class.get_id() == actual_class.get_id() {
                 let mut msg = msg;
@@ -1073,9 +1083,8 @@ impl VirtualMachine {
     define_exception_fn!(fn new_lookup_error, lookup_error, LookupError);
     define_exception_fn!(fn new_eof_error, eof_error, EOFError);
     pub fn new_attribute_error(&self, msg: impl ExceptionMessage) -> PyBaseExceptionRef {
-        let msg = msg.into_message();
-        PyBaseExceptionRef::lazy(self.ctx.exceptions.attribute_error, move |vm| {
-            vm.build_attribute_error(msg.build())
+        msg.into_exception(self.ctx.exceptions.attribute_error, self, |msg, vm| {
+            vm.build_attribute_error(msg)
         })
     }
 

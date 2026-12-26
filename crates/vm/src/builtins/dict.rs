@@ -674,7 +674,7 @@ impl PyDict {
         if self.entries.delete_if_exists(vm, key, hash)? {
             Ok(())
         } else {
-            Err(vm.new_key_error(key.to_pyobject(vm)))
+            Err(vm.new_lazy_key_error(key.to_pyobject(vm)))
         }
     }
 
@@ -1167,7 +1167,7 @@ impl Py<PyDict> {
         } else if let Some(value) = self.missing_opt(key, vm)? {
             Ok(value)
         } else {
-            Err(vm.new_key_error(key.to_pyobject(vm)))
+            Err(vm.new_lazy_key_error(key.to_pyobject(vm)))
         }
     }
 

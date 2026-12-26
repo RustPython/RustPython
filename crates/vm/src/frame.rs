@@ -6912,7 +6912,7 @@ impl ExecutingFrame<'_> {
                         return Ok(None);
                     }
                     drop(vec);
-                    return Err(Self::index_error("list index out of range", vm));
+                    return Err(vm.new_index_error("list index out of range"));
                 }
                 self.execute_bin_op(vm, bytecode::BinaryOperator::Subscr)
             }
@@ -6932,7 +6932,7 @@ impl ExecutingFrame<'_> {
                         self.push_value(value);
                         return Ok(None);
                     }
-                    return Err(Self::index_error("tuple index out of range", vm));
+                    return Err(vm.new_index_error("tuple index out of range"));
                 }
                 self.execute_bin_op(vm, bytecode::BinaryOperator::Subscr)
             }
@@ -6950,9 +6950,7 @@ impl ExecutingFrame<'_> {
                         Ok(None) => {
                             let key = self.pop_value();
                             self.pop_stackref();
-                            // This frame looks at the error next, so build it now.
-                            let key_error = vm.ctx.exceptions.key_error.to_owned();
-                            return Err(vm.new_simple_exception(key_error, vec![key]));
+                            return Err(vm.new_key_error(key));
                         }
                         Err(e) => {
                             return Err(e);
@@ -8798,14 +8796,6 @@ impl ExecutingFrame<'_> {
             }
         }
         Ok(())
-    }
-
-    /// An `IndexError` for this frame to raise. The frame looks at it next, so
-    /// it is built at once.
-    #[cold]
-    fn index_error(msg: &'static str, vm: &VirtualMachine) -> PyBaseExceptionRef {
-        let index_error = vm.ctx.exceptions.index_error.to_owned();
-        vm.new_simple_exception(index_error, vec![vm.ctx.new_str(msg).into()])
     }
 
     /// Unwind blocks.

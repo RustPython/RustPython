@@ -344,50 +344,70 @@ impl fmt::Debug for PyBaseExceptionRef {
     }
 }
 
-/// What an exception can take as its message: text, or a closure that makes the
-/// text if the exception turns out to be needed.
+/// What an exception can take as its message.
+///
+/// Text builds the exception at once. A closure makes the text only if the
+/// exception turns out to be needed. That costs a raise a little, so use it
+/// where native code drops nearly all of the errors, such as a check whether an
+/// object supports a protocol.
 ///
 /// ```ignore
 /// vm.new_type_error("expected a number")
 /// vm.new_type_error(format!("expected {n} arguments"))
-/// vm.new_type_error(move || format!("'{}' is not a sequence", cls.slot_name()))
+/// vm.new_type_error(move || format!("{} is not a sequence", cls.slot_name()))
 /// ```
 pub trait ExceptionMessage {
-    type Message: LazyMessage;
-    fn into_message(self) -> Self::Message;
+    /// An exception of type `typ` that `build` makes from the message.
+    #[doc(hidden)]
+    fn into_exception<B>(
+        self,
+        typ: &'static Py<PyType>,
+        vm: &VirtualMachine,
+        build: B,
+    ) -> PyBaseExceptionRef
+    where
+        B: FnOnce(Wtf8Buf, &VirtualMachine) -> PyRef<PyBaseException>
+            + PyThreadingConstraint
+            + 'static;
 }
 
-pub trait LazyMessage: PyThreadingConstraint + 'static {
-    fn build(self) -> Wtf8Buf;
-}
-
-impl LazyMessage for Wtf8Buf {
-    fn build(self) -> Wtf8Buf {
-        self
-    }
-}
-
-impl<F: FnOnce() -> R + PyThreadingConstraint + 'static, R: Into<Wtf8Buf>> LazyMessage for F {
-    fn build(self) -> Wtf8Buf {
-        self().into()
-    }
-}
-
-impl<F: FnOnce() -> R + PyThreadingConstraint + 'static, R: Into<Wtf8Buf>> ExceptionMessage for F {
-    type Message = F;
+impl<F, R> ExceptionMessage for F
+where
+    F: FnOnce() -> R + PyThreadingConstraint + 'static,
+    R: Into<Wtf8Buf>,
+{
     #[inline]
-    fn into_message(self) -> F {
-        self
+    fn into_exception<B>(
+        self,
+        typ: &'static Py<PyType>,
+        _vm: &VirtualMachine,
+        build: B,
+    ) -> PyBaseExceptionRef
+    where
+        B: FnOnce(Wtf8Buf, &VirtualMachine) -> PyRef<PyBaseException>
+            + PyThreadingConstraint
+            + 'static,
+    {
+        PyBaseExceptionRef::lazy(typ, move |vm| build(self().into(), vm))
     }
 }
 
 macro_rules! text_message {
     ($($t:ty),*) => {$(
         impl ExceptionMessage for $t {
-            type Message = Wtf8Buf;
             #[inline]
-            fn into_message(self) -> Wtf8Buf {
-                self.into()
+            fn into_exception<B>(
+                self,
+                _typ: &'static Py<PyType>,
+                vm: &VirtualMachine,
+                build: B,
+            ) -> PyBaseExceptionRef
+            where
+                B: FnOnce(Wtf8Buf, &VirtualMachine) -> PyRef<PyBaseException>
+                    + PyThreadingConstraint
+                    + 'static,
+            {
+                PyBaseExceptionRef::new(build(self.into(), vm))
             }
         }
     )*};

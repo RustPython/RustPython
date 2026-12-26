@@ -74,7 +74,7 @@ impl PyObject {
             vm.new_type_error(move || {
                 let name = cls.slot_name();
                 let name = &name[..name.floor_char_boundary(name.len().min(200))];
-                format!("'{name}' object cannot be interpreted as an integer")
+                ["'", name, "' object cannot be interpreted as an integer"].concat()
             })
         })
     }
