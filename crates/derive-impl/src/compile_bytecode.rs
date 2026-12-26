@@ -4,7 +4,7 @@
 //!     // either:
 //!     source = "python_source_code",
 //!     // or
-//!     file = "file/path/relative/to/$CARGO_MANIFEST_DIR",
+//!     file = "file/path/relative/to/this/file",
 //!
 //!     // the mode to compile the code in
 //!     mode = "exec", // or "eval" or "single"
@@ -12,15 +12,15 @@
 //!     module_name = "frozen",
 //! )
 //! ```
+//! With a directory source, an explicit module name prefixes the frozen entries.
 
 use crate::Diagnostic;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use rustpython_compiler_core::{Mode, bytecode::CodeObject, frozen};
-use std::sync::LazyLock;
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 use syn::{
@@ -29,18 +29,16 @@ use syn::{
     spanned::Spanned,
 };
 
-static CARGO_MANIFEST_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not present"))
-});
-
 enum CompilationSourceKind {
     /// Source is a File (Path)
-    File(PathBuf),
+    File { base: PathBuf, rel_path: PathBuf },
     /// Direct Raw source code
     SourceCode(String),
     /// Source is a directory
-    Dir(PathBuf),
+    Dir { base: PathBuf, rel_path: PathBuf },
 }
+
+const DEFAULT_MODULE_NAME: &str = "frozen";
 
 struct CompiledModule {
     code: CodeObject,
@@ -52,21 +50,31 @@ struct CompilationSource {
     span: (Span, Span),
 }
 
+/// Read a source file as text. A byte order mark belongs to the file's
+/// encoding rather than to the text, so it never reaches the compiler.
+fn read_source_file(path: &Path) -> std::io::Result<String> {
+    let mut source = fs::read_to_string(path)?;
+    if source.starts_with('\u{feff}') {
+        source.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(source)
+}
+
 pub trait Compiler {
     fn compile(
         &self,
         source: &str,
         mode: Mode,
-        module_name: String,
-    ) -> Result<CodeObject, Box<dyn std::error::Error>>;
+        module_name: &str,
+    ) -> Result<CodeObject, Box<dyn core::error::Error>>;
 }
 
 impl CompilationSource {
-    fn compile_string<D: std::fmt::Display, F: FnOnce() -> D>(
+    fn compile_string<D: core::fmt::Display, F: FnOnce() -> D>(
         &self,
         source: &str,
         mode: Mode,
-        module_name: String,
+        module_name: &str,
         compiler: &dyn Compiler,
         origin: F,
     ) -> Result<CodeObject, Diagnostic> {
@@ -81,35 +89,39 @@ impl CompilationSource {
     fn compile(
         &self,
         mode: Mode,
-        module_name: String,
+        module_name: Option<&str>,
         compiler: &dyn Compiler,
     ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
         match &self.kind {
-            CompilationSourceKind::Dir(rel_path) => self.compile_dir(
-                &CARGO_MANIFEST_DIR.join(rel_path),
-                String::new(),
-                mode,
-                compiler,
-            ),
-            _ => Ok(hashmap! {
-                module_name.clone() => CompiledModule {
-                    code: self.compile_single(mode, module_name, compiler)?,
-                    package: false,
-                },
-            }),
+            CompilationSourceKind::Dir { base, rel_path } => {
+                // An explicit name treats this directory as a package root.
+                let prefix = module_name.unwrap_or_default();
+                self.compile_dir(base, &base.join(rel_path), prefix, mode, compiler)
+            }
+            _ => {
+                let module_name = module_name.unwrap_or(DEFAULT_MODULE_NAME);
+                Ok(core::iter::once((
+                    module_name.to_owned(),
+                    CompiledModule {
+                        code: self.compile_single(mode, module_name, compiler)?,
+                        package: false,
+                    },
+                ))
+                .collect())
+            }
         }
     }
 
     fn compile_single(
         &self,
         mode: Mode,
-        module_name: String,
+        module_name: &str,
         compiler: &dyn Compiler,
     ) -> Result<CodeObject, Diagnostic> {
         match &self.kind {
-            CompilationSourceKind::File(rel_path) => {
-                let path = CARGO_MANIFEST_DIR.join(rel_path);
-                let source = fs::read_to_string(&path).map_err(|err| {
+            CompilationSourceKind::File { base, rel_path } => {
+                let path = base.join(rel_path);
+                let source = read_source_file(&path).map_err(|err| {
                     Diagnostic::spans_error(
                         self.span,
                         format!("Error reading file {path:?}: {err}"),
@@ -124,7 +136,7 @@ impl CompilationSource {
                 compiler,
                 || "string literal",
             ),
-            CompilationSourceKind::Dir(_) => {
+            CompilationSourceKind::Dir { .. } => {
                 unreachable!("Can't use compile_single with directory source")
             }
         }
@@ -132,18 +144,25 @@ impl CompilationSource {
 
     fn compile_dir(
         &self,
+        base: &Path,
         path: &Path,
-        parent: String,
+        parent: &str,
         mode: Mode,
         compiler: &dyn Compiler,
     ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
         let mut code_map = HashMap::new();
         let paths = fs::read_dir(path)
             .or_else(|e| {
+                // Without symlink support git checks a symlink out as a text file
+                // holding its target, which is relative to the file's own directory.
                 if cfg!(windows)
-                    && let Ok(real_path) = fs::read_to_string(path.canonicalize().unwrap())
+                    && let Ok(target) = fs::read_to_string(path)
                 {
-                    return fs::read_dir(real_path.trim());
+                    let target_dir = path
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(target.trim());
+                    return fs::read_dir(target_dir);
                 }
                 Err(e)
             })
@@ -159,39 +178,36 @@ impl CompilationSource {
                 Diagnostic::spans_error(self.span, format!("Invalid UTF-8 in file name {path:?}"))
             })?;
             if path.is_dir() {
-                code_map.extend(self.compile_dir(
-                    &path,
-                    if parent.is_empty() {
-                        file_name.to_string()
-                    } else {
-                        format!("{parent}.{file_name}")
-                    },
-                    mode,
-                    compiler,
-                )?);
+                let nparent = if parent.is_empty() {
+                    file_name.to_string()
+                } else {
+                    format!("{parent}.{file_name}")
+                };
+                code_map.extend(self.compile_dir(base, &path, &nparent, mode, compiler)?);
             } else if file_name.ends_with(".py") {
+                // These fixtures must be parsed at import time to exercise syntax errors.
+                if parent == "test.test_lazy_import.data.badsyntax" {
+                    continue;
+                }
                 let stem = path.file_stem().unwrap().to_str().unwrap();
                 let is_init = stem == "__init__";
                 let module_name = if is_init {
-                    parent.clone()
+                    parent
                 } else if parent.is_empty() {
-                    stem.to_owned()
+                    stem
                 } else {
-                    format!("{parent}.{stem}")
+                    &format!("{parent}.{stem}")
                 };
 
                 let compile_path = |src_path: &Path| {
-                    let source = fs::read_to_string(src_path).map_err(|err| {
+                    let source = read_source_file(src_path).map_err(|err| {
                         Diagnostic::spans_error(
                             self.span,
                             format!("Error reading file {path:?}: {err}"),
                         )
                     })?;
-                    self.compile_string(&source, mode, module_name.clone(), compiler, || {
-                        path.strip_prefix(&*CARGO_MANIFEST_DIR)
-                            .ok()
-                            .unwrap_or(&path)
-                            .display()
+                    self.compile_string(&source, mode, module_name, compiler, || {
+                        path.strip_prefix(base).ok().unwrap_or(&path).display()
                     })
                 };
                 let code = compile_path(&path).or_else(|e| {
@@ -201,9 +217,8 @@ impl CompilationSource {
                         let joined = path.parent().unwrap().join(real_path.trim());
                         if joined.exists() {
                             return compile_path(&joined);
-                        } else {
-                            return Err(e);
                         }
+                        return Err(e);
                     }
                     Err(e)
                 });
@@ -221,7 +236,7 @@ impl CompilationSource {
                 };
 
                 code_map.insert(
-                    module_name,
+                    module_name.to_string(),
                     CompiledModule {
                         code,
                         package: is_init,
@@ -240,7 +255,7 @@ impl PyCompileArgs {
         let mut source: Option<CompilationSource> = None;
         let mut crate_name = None;
 
-        fn assert_source_empty(source: &Option<CompilationSource>) -> Result<(), syn::Error> {
+        fn assert_source_empty(source: Option<&CompilationSource>) -> Result<(), syn::Error> {
             if let Some(source) = source {
                 Err(syn::Error::new(
                     source.span.0,
@@ -257,6 +272,16 @@ impl PyCompileArgs {
                 .get_ident()
                 .ok_or_else(|| meta.error("unknown arg"))?;
             let check_str = || meta.value()?.call(parse_str);
+            let str_path = || {
+                let s = check_str()?;
+                let mut base_path = s
+                    .span()
+                    .unwrap()
+                    .local_file()
+                    .ok_or_else(|| err_span!(s, "filepath literal has no span information"))?;
+                base_path.pop();
+                Ok::<_, syn::Error>((base_path, PathBuf::from(s.value())))
+            };
             if ident == "mode" {
                 let s = check_str()?;
                 match s.value().parse() {
@@ -266,17 +291,17 @@ impl PyCompileArgs {
             } else if ident == "module_name" {
                 module_name = Some(check_str()?.value())
             } else if ident == "source" {
-                assert_source_empty(&source)?;
+                assert_source_empty(source.as_ref())?;
                 let code = check_str()?.value();
                 source = Some(CompilationSource {
                     kind: CompilationSourceKind::SourceCode(code),
                     span: (ident.span(), meta.input.cursor().span()),
                 });
             } else if ident == "file" {
-                assert_source_empty(&source)?;
-                let path = check_str()?.value().into();
+                assert_source_empty(source.as_ref())?;
+                let (base, rel_path) = str_path()?;
                 source = Some(CompilationSource {
-                    kind: CompilationSourceKind::File(path),
+                    kind: CompilationSourceKind::File { base, rel_path },
                     span: (ident.span(), meta.input.cursor().span()),
                 });
             } else if ident == "dir" {
@@ -284,10 +309,10 @@ impl PyCompileArgs {
                     bail_span!(ident, "py_compile doesn't accept dir")
                 }
 
-                assert_source_empty(&source)?;
-                let path = check_str()?.value().into();
+                assert_source_empty(source.as_ref())?;
+                let (base, rel_path) = str_path()?;
                 source = Some(CompilationSource {
-                    kind: CompilationSourceKind::Dir(path),
+                    kind: CompilationSourceKind::Dir { base, rel_path },
                     span: (ident.span(), meta.input.cursor().span()),
                 });
             } else if ident == "crate_name" {
@@ -310,7 +335,7 @@ impl PyCompileArgs {
         Ok(Self {
             source,
             mode: mode.unwrap_or(Mode::Exec),
-            module_name: module_name.unwrap_or_else(|| "frozen".to_owned()),
+            module_name,
             crate_name: crate_name.unwrap_or_else(|| syn::parse_quote!(::rustpython_vm)),
         })
     }
@@ -330,20 +355,22 @@ fn parse_str(input: ParseStream<'_>) -> ParseResult<LitStr> {
 struct PyCompileArgs {
     source: CompilationSource,
     mode: Mode,
-    module_name: String,
+    module_name: Option<String>,
     crate_name: syn::Path,
 }
 
-pub fn impl_py_compile(
+pub(crate) fn impl_py_compile(
     input: TokenStream,
     compiler: &dyn Compiler,
 ) -> Result<TokenStream, Diagnostic> {
     let args = PyCompileArgs::parse(input, false)?;
 
     let crate_name = args.crate_name;
-    let code = args
-        .source
-        .compile_single(args.mode, args.module_name, compiler)?;
+    let code = args.source.compile_single(
+        args.mode,
+        args.module_name.as_deref().unwrap_or(DEFAULT_MODULE_NAME),
+        compiler,
+    )?;
 
     let frozen = frozen::FrozenCodeObject::encode(&code);
     let bytes = LitByteStr::new(&frozen.bytes, Span::call_site());
@@ -355,14 +382,16 @@ pub fn impl_py_compile(
     Ok(output)
 }
 
-pub fn impl_py_freeze(
+pub(crate) fn impl_py_freeze(
     input: TokenStream,
     compiler: &dyn Compiler,
 ) -> Result<TokenStream, Diagnostic> {
     let args = PyCompileArgs::parse(input, true)?;
 
     let crate_name = args.crate_name;
-    let code_map = args.source.compile(args.mode, args.module_name, compiler)?;
+    let code_map = args
+        .source
+        .compile(args.mode, args.module_name.as_deref(), compiler)?;
 
     let data = frozen::FrozenLib::encode(code_map.iter().map(|(k, v)| {
         let v = frozen::FrozenModule {

@@ -1,5 +1,4 @@
 pub(crate) use _js::{PyJsValue, PyPromise};
-use rustpython_vm::VirtualMachine;
 
 #[pymodule]
 mod _js {
@@ -8,16 +7,16 @@ mod _js {
         vm_class::{WASMVirtualMachine, stored_vm_from_wasm},
         weak_vm,
     };
+    use core::{cell, fmt, future};
     use js_sys::{Array, Object, Promise, Reflect};
     use rustpython_vm::{
         Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
         builtins::{PyBaseExceptionRef, PyFloat, PyStrRef, PyType, PyTypeRef},
         convert::{IntoObject, ToPyObject},
-        function::{ArgCallable, OptionalArg, OptionalOption, PosArgs},
+        function::{ArgCallable, OptionalArg, PosArgs},
         protocol::PyIterReturn,
-        types::{IterNext, Representable, SelfIter},
+        types::{IterNext, SelfIter},
     };
-    use std::{cell, fmt, future};
     use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
@@ -38,18 +37,25 @@ mod _js {
     extern "C" {
         #[wasm_bindgen(catch)]
         fn has_prop(target: &JsValue, prop: &JsValue) -> Result<bool, JsValue>;
+
         #[wasm_bindgen(catch)]
         fn get_prop(target: &JsValue, prop: &JsValue) -> Result<JsValue, JsValue>;
+
         #[wasm_bindgen(catch)]
         fn set_prop(target: &JsValue, prop: &JsValue, value: &JsValue) -> Result<(), JsValue>;
+
         #[wasm_bindgen]
         fn type_of(a: &JsValue) -> String;
+
         #[wasm_bindgen(catch)]
         fn instance_of(lhs: &JsValue, rhs: &JsValue) -> Result<bool, JsValue>;
+
         #[wasm_bindgen(catch)]
         fn call_func(func: &JsValue, args: &Array) -> Result<JsValue, JsValue>;
+
         #[wasm_bindgen(catch)]
         fn call_method(obj: &JsValue, method: &JsValue, args: &Array) -> Result<JsValue, JsValue>;
+
         #[wasm_bindgen]
         fn wrap_closure(closure: &JsValue) -> JsValue;
     }
@@ -57,9 +63,10 @@ mod _js {
     #[pyattr]
     #[pyclass(module = "_js", name = "JSValue")]
     #[derive(Debug, PyPayload)]
-    pub struct PyJsValue {
+    pub(crate) struct PyJsValue {
         pub(crate) value: JsValue,
     }
+
     type PyJsValueRef = PyRef<PyJsValue>;
 
     impl AsRef<JsValue> for PyJsValue {
@@ -76,60 +83,81 @@ mod _js {
     impl TryFromObject for JsProperty {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
             PyStrRef::try_from_object(vm, obj.clone())
-                .map(JsProperty::Str)
-                .or_else(|_| PyJsValueRef::try_from_object(vm, obj).map(JsProperty::Js))
+                .map(Self::Str)
+                .or_else(|_| PyJsValueRef::try_from_object(vm, obj).map(Self::Js))
         }
     }
 
     impl JsProperty {
         fn into_js_value(self) -> JsValue {
             match self {
-                JsProperty::Str(s) => s.as_str().into(),
-                JsProperty::Js(value) => value.value.clone(),
+                Self::Str(s) => s.expect_str().into(),
+                Self::Js(value) => value.value.clone(),
             }
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass]
     impl PyJsValue {
+        #[pymethod]
         #[inline]
-        pub fn new(value: impl Into<JsValue>) -> PyJsValue {
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(format!("{:?}", zelf.value)))
+        }
+
+        #[inline]
+        pub(crate) fn new(value: impl Into<JsValue>) -> Self {
             let value = value.into();
-            PyJsValue { value }
+            Self { value }
         }
 
         #[pymethod]
-        fn null(&self) -> PyJsValue {
-            PyJsValue::new(JsValue::NULL)
+        fn null(_zelf: &Py<Self>) -> Self {
+            Self::new(JsValue::NULL)
         }
 
         #[pymethod]
-        fn undefined(&self) -> PyJsValue {
-            PyJsValue::new(JsValue::UNDEFINED)
+        fn undefined(_zelf: &Py<Self>) -> Self {
+            Self::new(JsValue::UNDEFINED)
         }
 
         #[pymethod]
-        fn new_from_str(&self, s: PyStrRef) -> PyJsValue {
-            PyJsValue::new(s.as_str())
+        fn new_from_str(_zelf: &Py<Self>, s: PyStrRef) -> Self {
+            Self::new(s.expect_str())
         }
 
         #[pymethod]
-        fn new_from_float(&self, n: PyRef<PyFloat>) -> PyJsValue {
-            PyJsValue::new(n.to_f64())
+        fn new_from_float(_zelf: &Py<Self>, n: PyRef<PyFloat>) -> Self {
+            Self::new(n.to_f64())
         }
 
         #[pymethod]
-        fn new_closure(&self, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<JsClosure> {
+        fn new_closure(
+            _zelf: &Py<Self>,
+            obj: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<JsClosure> {
             JsClosure::new(obj, false, vm)
         }
 
         #[pymethod]
-        fn new_closure_once(&self, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<JsClosure> {
+        fn new_closure_once(
+            _zelf: &Py<Self>,
+            obj: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<JsClosure> {
             JsClosure::new(obj, true, vm)
         }
 
         #[pymethod]
-        fn new_object(&self, opts: NewObjectOptions, vm: &VirtualMachine) -> PyResult<PyJsValue> {
+        fn new_object(
+            _zelf: &Py<Self>,
+            opts: NewObjectOptions,
+            vm: &VirtualMachine,
+        ) -> PyResult<Self> {
             let value = if let Some(proto) = opts.prototype {
                 if let Some(proto) = proto.value.dyn_ref::<Object>() {
                     Object::create(proto)
@@ -141,20 +169,21 @@ mod _js {
             } else {
                 Object::new()
             };
-            Ok(PyJsValue::new(value))
+
+            Ok(Self::new(value))
         }
 
         #[pymethod]
-        fn has_prop(&self, name: JsProperty, vm: &VirtualMachine) -> PyResult<bool> {
-            has_prop(&self.value, &name.into_js_value()).map_err(|err| new_js_error(vm, err))
+        fn has_prop(zelf: &Py<Self>, name: JsProperty, vm: &VirtualMachine) -> PyResult<bool> {
+            has_prop(&zelf.value, &name.into_js_value()).map_err(|err| new_js_error(vm, err))
         }
 
         #[pymethod]
-        fn get_prop(&self, name: JsProperty, vm: &VirtualMachine) -> PyResult<PyJsValue> {
+        fn get_prop(zelf: &Py<Self>, name: JsProperty, vm: &VirtualMachine) -> PyResult<Self> {
             let name = &name.into_js_value();
-            if has_prop(&self.value, name).map_err(|err| new_js_error(vm, err))? {
-                get_prop(&self.value, name)
-                    .map(PyJsValue::new)
+            if has_prop(&zelf.value, name).map_err(|err| new_js_error(vm, err))? {
+                get_prop(&zelf.value, name)
+                    .map(Self::new)
                     .map_err(|err| new_js_error(vm, err))
             } else {
                 Err(vm.new_attribute_error(format!("No attribute {name:?} on JS value")))
@@ -163,55 +192,55 @@ mod _js {
 
         #[pymethod]
         fn set_prop(
-            &self,
+            zelf: &Py<Self>,
             name: JsProperty,
             value: PyJsValueRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            set_prop(&self.value, &name.into_js_value(), &value.value)
+            set_prop(&zelf.value, &name.into_js_value(), &value.value)
                 .map_err(|err| new_js_error(vm, err))
         }
 
         #[pymethod]
         fn call(
-            &self,
+            zelf: &Py<Self>,
             args: PosArgs<PyJsValueRef>,
             opts: CallOptions,
             vm: &VirtualMachine,
-        ) -> PyResult<PyJsValue> {
-            let func = self
+        ) -> PyResult<Self> {
+            let func = zelf
                 .value
                 .dyn_ref::<js_sys::Function>()
                 .ok_or_else(|| vm.new_type_error("JS value is not callable"))?;
-            let js_args = args.iter().map(|x| -> &PyJsValue { x }).collect::<Array>();
+            let js_args = args.iter().map(|x| -> &Self { x }).collect::<Array>();
             let res = match opts.this {
                 Some(this) => Reflect::apply(func, &this.value, &js_args),
                 None => call_func(func, &js_args),
             };
-            res.map(PyJsValue::new).map_err(|err| new_js_error(vm, err))
+            res.map(Self::new).map_err(|err| new_js_error(vm, err))
         }
 
         #[pymethod]
         fn call_method(
-            &self,
+            zelf: &Py<Self>,
             name: JsProperty,
             args: PosArgs<PyJsValueRef>,
             vm: &VirtualMachine,
-        ) -> PyResult<PyJsValue> {
-            let js_args = args.iter().map(|x| -> &PyJsValue { x }).collect::<Array>();
-            call_method(&self.value, &name.into_js_value(), &js_args)
-                .map(PyJsValue::new)
+        ) -> PyResult<Self> {
+            let js_args = args.iter().map(|x| -> &Self { x }).collect::<Array>();
+            call_method(&zelf.value, &name.into_js_value(), &js_args)
+                .map(Self::new)
                 .map_err(|err| new_js_error(vm, err))
         }
 
         #[pymethod]
         fn construct(
-            &self,
+            zelf: &Py<Self>,
             args: PosArgs<PyJsValueRef>,
             opts: NewObjectOptions,
             vm: &VirtualMachine,
-        ) -> PyResult<PyJsValue> {
-            let ctor = self
+        ) -> PyResult<Self> {
+            let ctor = zelf
                 .value
                 .dyn_ref::<js_sys::Function>()
                 .ok_or_else(|| vm.new_type_error("JS value is not callable"))?;
@@ -219,7 +248,7 @@ mod _js {
                 .prototype
                 .as_ref()
                 .and_then(|proto| proto.value.dyn_ref::<js_sys::Function>());
-            let js_args = args.iter().map(|x| -> &PyJsValue { x }).collect::<Array>();
+            let js_args = args.iter().map(|x| -> &Self { x }).collect::<Array>();
             let constructed_result = if let Some(proto) = proto {
                 Reflect::construct_with_new_target(ctor, &js_args, proto)
             } else {
@@ -227,47 +256,40 @@ mod _js {
             };
 
             constructed_result
-                .map(PyJsValue::new)
+                .map(Self::new)
                 .map_err(|err| new_js_error(vm, err))
         }
 
         #[pymethod]
-        fn as_str(&self) -> Option<String> {
-            self.value.as_string()
+        fn as_str(zelf: &Py<Self>) -> Option<String> {
+            zelf.value.as_string()
         }
 
         #[pymethod]
-        fn as_float(&self) -> Option<f64> {
-            self.value.as_f64()
+        fn as_float(zelf: &Py<Self>) -> Option<f64> {
+            zelf.value.as_f64()
         }
 
         #[pymethod]
-        fn as_bool(&self) -> Option<bool> {
-            self.value.as_bool()
+        fn as_bool(zelf: &Py<Self>) -> Option<bool> {
+            zelf.value.as_bool()
         }
 
         #[pymethod(name = "typeof")]
-        fn type_of(&self) -> String {
-            type_of(&self.value)
+        fn type_of(zelf: &Py<Self>) -> String {
+            type_of(&zelf.value)
         }
 
-        /// Checks that `typeof self == "object" && self !== null`. Use instead
-        /// of `value.typeof() == "object"`
+        // Checks that `typeof self == "object" && self !== null`. Use instead
+        // of `value.typeof() == "object"`
         #[pymethod]
-        fn is_object(&self) -> bool {
-            self.value.is_object()
+        fn is_object(zelf: &Py<Self>) -> bool {
+            zelf.value.is_object()
         }
 
         #[pymethod]
-        fn instanceof(&self, rhs: PyJsValueRef, vm: &VirtualMachine) -> PyResult<bool> {
-            instance_of(&self.value, &rhs.value).map_err(|err| new_js_error(vm, err))
-        }
-    }
-
-    impl Representable for PyJsValue {
-        #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("{:?}", zelf.value))
+        fn instanceof(zelf: &Py<Self>, rhs: PyJsValueRef, vm: &VirtualMachine) -> PyResult<bool> {
+            instance_of(&zelf.value, &rhs.value).map_err(|err| new_js_error(vm, err))
         }
     }
 
@@ -333,7 +355,7 @@ mod _js {
                 Closure::once(Box::new(f))
             };
             let wrapped = PyJsValue::new(wrap_closure(closure.as_ref())).into_ref(&vm.ctx);
-            Ok(JsClosure {
+            Ok(Self {
                 closure: Some((closure, wrapped)).into(),
                 destroyed: false.into(),
                 detached: false.into(),
@@ -341,37 +363,40 @@ mod _js {
         }
 
         #[pygetset]
-        fn value(&self) -> Option<PyJsValueRef> {
-            self.closure
+        fn value(zelf: &Py<Self>) -> Option<PyJsValueRef> {
+            zelf.closure
                 .borrow()
                 .as_ref()
                 .map(|(_, js_val)| js_val.clone())
         }
+
         #[pygetset]
-        fn destroyed(&self) -> bool {
-            self.destroyed.get()
+        fn destroyed(zelf: &Py<Self>) -> bool {
+            zelf.destroyed.get()
         }
+
         #[pygetset]
-        fn detached(&self) -> bool {
-            self.detached.get()
+        fn detached(zelf: &Py<Self>) -> bool {
+            zelf.detached.get()
         }
 
         #[pymethod]
-        fn destroy(&self, vm: &VirtualMachine) -> PyResult<()> {
-            let (closure, _) = self.closure.replace(None).ok_or_else(|| {
+        fn destroy(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            let (closure, _) = zelf.closure.replace(None).ok_or_else(|| {
                 vm.new_value_error("can't destroy closure has already been destroyed or detached")
             })?;
             drop(closure);
-            self.destroyed.set(true);
+            zelf.destroyed.set(true);
             Ok(())
         }
+
         #[pymethod]
-        fn detach(&self, vm: &VirtualMachine) -> PyResult<PyJsValueRef> {
-            let (closure, js_val) = self.closure.replace(None).ok_or_else(|| {
+        fn detach(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyJsValueRef> {
+            let (closure, js_val) = zelf.closure.replace(None).ok_or_else(|| {
                 vm.new_value_error("can't detach closure has already been detached or destroyed")
             })?;
             closure.forget();
-            self.detached.set(true);
+            zelf.detached.set(true);
             Ok(js_val)
         }
     }
@@ -379,7 +404,7 @@ mod _js {
     #[pyattr]
     #[pyclass(module = "_js", name = "Promise")]
     #[derive(Debug, Clone, PyPayload)]
-    pub struct PyPromise {
+    pub(crate) struct PyPromise {
         value: PromiseKind,
     }
 
@@ -391,20 +416,36 @@ mod _js {
         PyRejected(PyBaseExceptionRef),
     }
 
+    #[derive(FromArgs)]
+    struct ThenArgs {
+        #[pyarg(positional, optional)]
+        on_fulfill: Option<ArgCallable>,
+        #[pyarg(positional, optional)]
+        on_reject: Option<ArgCallable>,
+    }
+
+    #[derive(FromArgs)]
+    struct CatchArgs {
+        #[pyarg(positional, optional)]
+        on_reject: Option<ArgCallable>,
+    }
+
     #[pyclass]
     impl PyPromise {
-        pub fn new(value: Promise) -> PyPromise {
-            PyPromise {
+        pub(crate) fn new(value: Promise) -> Self {
+            Self {
                 value: PromiseKind::Js(value),
             }
         }
-        pub fn from_future<F>(future: F) -> PyPromise
+
+        pub(crate) fn from_future<F>(future: F) -> Self
         where
             F: future::Future<Output = Result<JsValue, JsValue>> + 'static,
         {
-            PyPromise::new(future_to_promise(future))
+            Self::new(future_to_promise(future))
         }
-        pub fn as_js(&self, vm: &VirtualMachine) -> Promise {
+
+        pub(crate) fn as_js(&self, vm: &VirtualMachine) -> Promise {
             match &self.value {
                 PromiseKind::Js(prom) => prom.clone(),
                 PromiseKind::PyProm { then } => Promise::new(&mut |js_resolve, js_reject| {
@@ -433,7 +474,7 @@ mod _js {
         }
 
         fn cast(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
-            let then = vm.get_attribute_opt(obj.clone(), "then")?;
+            let then = vm.get_attribute_opt(&obj, "then")?;
             let value = if let Some(then) = then.filter(|obj| obj.is_callable()) {
                 PromiseKind::PyProm { then }
             } else {
@@ -469,17 +510,15 @@ mod _js {
         }
 
         #[pymethod]
-        fn then(
-            &self,
-            on_fulfill: OptionalOption<ArgCallable>,
-            on_reject: OptionalOption<ArgCallable>,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyPromise> {
-            let (on_fulfill, on_reject) = (on_fulfill.flatten(), on_reject.flatten());
+        fn then(zelf: &Py<Self>, args: ThenArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            let ThenArgs {
+                on_fulfill,
+                on_reject,
+            } = args;
             if on_fulfill.is_none() && on_reject.is_none() {
-                return Ok(self.clone());
+                return Ok(<Self as Clone>::clone(zelf));
             }
-            match &self.value {
+            match &zelf.value {
                 PromiseKind::Js(prom) => {
                     let weak_vm = weak_vm(vm);
                     let prom = JsFuture::from(prom.clone());
@@ -509,7 +548,7 @@ mod _js {
                         }
                     };
 
-                    Ok(PyPromise::from_future(ret_future))
+                    Ok(Self::from_future(ret_future))
                 }
                 PromiseKind::PyProm { then } => Self::cast_result(
                     then.call(
@@ -523,26 +562,29 @@ mod _js {
                 ),
                 PromiseKind::PyResolved(res) => match on_fulfill {
                     Some(resolve) => Self::cast_result(resolve.invoke((res.clone(),), vm), vm),
-                    None => Ok(self.clone()),
+                    None => Ok(<Self as Clone>::clone(zelf)),
                 },
                 PromiseKind::PyRejected(err) => match on_reject {
                     Some(reject) => Self::cast_result(reject.invoke((err.clone(),), vm), vm),
-                    None => Ok(self.clone()),
+                    None => Ok(<Self as Clone>::clone(zelf)),
                 },
             }
         }
 
         #[pymethod]
-        fn catch(
-            &self,
-            on_reject: OptionalOption<ArgCallable>,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyPromise> {
-            self.then(OptionalArg::Present(None), on_reject, vm)
+        fn catch(zelf: &Py<Self>, args: CatchArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Self::then(
+                zelf,
+                ThenArgs {
+                    on_fulfill: None,
+                    on_reject: args.on_reject,
+                },
+                vm,
+            )
         }
 
-        #[pymethod(name = "__await__")]
-        fn r#await(zelf: PyRef<Self>) -> AwaitPromise {
+        #[pymethod]
+        fn __await__(zelf: PyRef<Self>) -> AwaitPromise {
             AwaitPromise {
                 obj: Some(zelf.into()).into(),
             }
@@ -564,8 +606,12 @@ mod _js {
     #[pyclass(with(IterNext))]
     impl AwaitPromise {
         #[pymethod]
-        fn send(&self, val: Option<PyObjectRef>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            match self.obj.take() {
+        fn send(
+            zelf: &Py<Self>,
+            val: Option<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyIterReturn> {
+            match zelf.obj.take() {
                 Some(prom) => {
                     if val.is_some() {
                         Err(vm.new_type_error("can't send non-None value to an AwaitPromise"))
@@ -579,7 +625,7 @@ mod _js {
 
         #[pymethod]
         fn throw(
-            &self,
+            _zelf: &Py<Self>,
             exc_type: PyObjectRef,
             exc_val: OptionalArg,
             exc_tb: OptionalArg,
@@ -595,9 +641,10 @@ mod _js {
     }
 
     impl SelfIter for AwaitPromise {}
+
     impl IterNext for AwaitPromise {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            zelf.send(None, vm)
+            Self::send(zelf, None, vm)
         }
     }
 
@@ -621,8 +668,4 @@ mod _js {
     }
 }
 
-pub(crate) use _js::make_module;
-
-pub fn setup_js_module(vm: &mut VirtualMachine) {
-    vm.add_native_module("_js".to_owned(), Box::new(make_module));
-}
+pub(crate) use _js::module_def;

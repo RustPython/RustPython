@@ -1,73 +1,30 @@
 // spell-checker:disable
 
-use crate::{PyRef, VirtualMachine, builtins::PyModule};
+pub(crate) use errno_mod::module_def;
 
-#[pymodule]
-mod errno {}
+#[pymodule(name = "errno")]
+mod errno_mod {
+    use crate::{Py, PyResult, VirtualMachine, builtins::PyModule};
 
-pub fn make_module(vm: &VirtualMachine) -> PyRef<PyModule> {
-    let module = errno::make_module(vm);
-    let errorcode = vm.ctx.new_dict();
-    extend_module!(vm, &module, {
-        "errorcode" => errorcode.clone(),
-    });
-    for (name, code) in ERROR_CODES {
-        let name = vm.ctx.intern_str(*name);
-        let code = vm.new_pyobj(*code);
-        errorcode
-            .set_item(&*code, name.to_owned().into(), vm)
-            .unwrap();
-        module.set_attr(name, code, vm).unwrap();
-    }
-    module
-}
+    pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
+        __module_exec(vm, module);
 
-#[cfg(any(unix, windows, target_os = "wasi"))]
-pub mod errors {
-    pub use libc::*;
-    #[cfg(windows)]
-    pub use windows_sys::Win32::{
-        Foundation::*,
-        Networking::WinSock::{
-            WSABASEERR, WSADESCRIPTION_LEN, WSAEACCES, WSAEADDRINUSE, WSAEADDRNOTAVAIL,
-            WSAEAFNOSUPPORT, WSAEALREADY, WSAEBADF, WSAECANCELLED, WSAECONNABORTED,
-            WSAECONNREFUSED, WSAECONNRESET, WSAEDESTADDRREQ, WSAEDISCON, WSAEDQUOT, WSAEFAULT,
-            WSAEHOSTDOWN, WSAEHOSTUNREACH, WSAEINPROGRESS, WSAEINTR, WSAEINVAL,
-            WSAEINVALIDPROCTABLE, WSAEINVALIDPROVIDER, WSAEISCONN, WSAELOOP, WSAEMFILE,
-            WSAEMSGSIZE, WSAENAMETOOLONG, WSAENETDOWN, WSAENETRESET, WSAENETUNREACH, WSAENOBUFS,
-            WSAENOMORE, WSAENOPROTOOPT, WSAENOTCONN, WSAENOTEMPTY, WSAENOTSOCK, WSAEOPNOTSUPP,
-            WSAEPFNOSUPPORT, WSAEPROCLIM, WSAEPROTONOSUPPORT, WSAEPROTOTYPE,
-            WSAEPROVIDERFAILEDINIT, WSAEREFUSED, WSAEREMOTE, WSAESHUTDOWN, WSAESOCKTNOSUPPORT,
-            WSAESTALE, WSAETIMEDOUT, WSAETOOMANYREFS, WSAEUSERS, WSAEWOULDBLOCK, WSAHOST_NOT_FOUND,
-            WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAID_DISCONNECTEX, WSAID_GETACCEPTEXSOCKADDRS,
-            WSAID_TRANSMITFILE, WSAID_TRANSMITPACKETS, WSAID_WSAPOLL, WSAID_WSARECVMSG, WSANO_DATA,
-            WSANO_RECOVERY, WSANOTINITIALISED, WSAPROTOCOL_LEN, WSASERVICE_NOT_FOUND,
-            WSASYS_STATUS_LEN, WSASYSCALLFAILURE, WSASYSNOTREADY, WSATRY_AGAIN, WSATYPE_NOT_FOUND,
-            WSAVERNOTSUPPORTED,
-        },
-    };
-    #[cfg(windows)]
-    macro_rules! reexport_wsa {
-        ($($errname:ident),*$(,)?) => {
-            paste::paste! {
-                $(pub const $errname: i32 = windows_sys::Win32::Networking::WinSock:: [<WSA $errname>] as i32;)*
-            }
+        let errorcode = vm.ctx.new_dict();
+        extend_module!(vm, module, {
+            "errorcode" => errorcode.clone(),
+        });
+        for (name, code) in super::ERROR_CODES {
+            let name = vm.ctx.intern_str(*name);
+            let code = vm.new_pyobj(*code);
+            errorcode.set_item(&*code, name.to_owned().into(), vm)?;
+            module.set_attr(name, code, vm)?;
         }
+        Ok(())
     }
-    #[cfg(windows)]
-    reexport_wsa! {
-        EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET,
-        EDESTADDRREQ, EDQUOT, EHOSTDOWN, EHOSTUNREACH, EINPROGRESS, EISCONN, ELOOP, EMSGSIZE,
-        ENETDOWN, ENETRESET, ENETUNREACH, ENOBUFS, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP,
-        EPFNOSUPPORT, EPROTONOSUPPORT, EPROTOTYPE, EREMOTE, ESHUTDOWN, ESOCKTNOSUPPORT, ESTALE,
-        ETIMEDOUT, ETOOMANYREFS, EUSERS, EWOULDBLOCK,
-        // TODO: EBADF should be here once winerrs are translated to errnos but it messes up some things atm
-    }
-    #[cfg(windows)]
-    pub const WSAHOS: i32 = WSAHOST_NOT_FOUND;
 }
 
-#[cfg(any(unix, windows, target_os = "wasi"))]
+pub use rustpython_host_env::errno::errors;
+
 macro_rules! e {
     ($name:ident) => {
         (stringify!($name), errors::$name as _)
@@ -207,6 +164,9 @@ const ERROR_CODES: &[(&str, i32)] = &[
         ENOANO
     ),
     e!(cfg(not(target_os = "wasi")), ESHUTDOWN),
+    // Like CPython, expose the EPIPE alias when WASI libc has no ESHUTDOWN.
+    #[cfg(target_os = "wasi")]
+    ("ESHUTDOWN", errors::EPIPE),
     e!(
         cfg(any(
             target_os = "android",
@@ -565,7 +525,7 @@ const ERROR_CODES: &[(&str, i32)] = &[
     e!(cfg(windows), WSAEDISCON),
     e!(cfg(windows), WSAEINTR),
     e!(cfg(windows), WSAEPROTOTYPE),
-    e!(cfg(windows), WSAHOS),
+    // TODO: e!(cfg(windows), WSAHOS),
     e!(cfg(windows), WSAEADDRINUSE),
     e!(cfg(windows), WSAEADDRNOTAVAIL),
     e!(cfg(windows), WSAEALREADY),
@@ -763,6 +723,11 @@ const ERROR_CODES: &[(&str, i32)] = &[
         EPROGUNAVAIL
     ),
     e!(cfg(target_vendor = "apple"), EPWROFF),
+    e!(cfg(target_vendor = "apple"), EQFULL),
+    e!(
+        cfg(any(target_vendor = "apple", target_os = "wasi")),
+        ENOTCAPABLE
+    ),
     e!(
         cfg(any(
             target_os = "dragonfly",
@@ -774,7 +739,51 @@ const ERROR_CODES: &[(&str, i32)] = &[
         ERPCMISMATCH
     ),
     e!(cfg(target_vendor = "apple"), ESHLIBVERS),
+    e!(
+        cfg(all(
+            unix,
+            any(target_os = "linux", target_os = "fuchsia"),
+            not(any(
+                target_os = "freebsd",
+                target_os = "android",
+                target_vendor = "apple",
+            ))
+        )),
+        EHWPOISON
+    ),
 ];
 
 #[cfg(not(any(unix, windows, target_os = "wasi")))]
-const ERROR_CODES: &[(&str, i32)] = &[];
+const ERROR_CODES: &[(&str, i32)] = &[
+    e!(EPERM),
+    e!(ENOENT),
+    e!(ESRCH),
+    e!(EINTR),
+    e!(EIO),
+    e!(EBADF),
+    e!(ECHILD),
+    e!(EACCES),
+    e!(EEXIST),
+    e!(ENOTDIR),
+    e!(EISDIR),
+    e!(EINVAL),
+    e!(EMFILE),
+    e!(EFBIG),
+    e!(ENOSPC),
+    e!(ESPIPE),
+    e!(EROFS),
+    e!(EPIPE),
+    e!(EAGAIN),
+    e!(EWOULDBLOCK),
+    e!(EINPROGRESS),
+    e!(EALREADY),
+    e!(ENOTSUP),
+    e!(EAFNOSUPPORT),
+    e!(ECONNABORTED),
+    e!(ECONNRESET),
+    e!(ETIMEDOUT),
+    e!(ECONNREFUSED),
+    e!(ENAMETOOLONG),
+    e!(EOVERFLOW),
+    e!(ENOTCAPABLE),
+];

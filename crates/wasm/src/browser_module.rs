@@ -1,13 +1,11 @@
-use rustpython_vm::VirtualMachine;
-
-pub(crate) use _browser::make_module;
+pub(crate) use _browser::module_def;
 
 #[pymodule]
 mod _browser {
     use crate::{convert, js_module::PyPromise, vm_class::weak_vm, wasm_builtins::window};
     use js_sys::Promise;
     use rustpython_vm::{
-        PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+        Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{PyDictRef, PyStrRef},
         class::PyClassImpl,
         convert::ToPyObject,
@@ -25,18 +23,19 @@ mod _browser {
 
     impl FetchResponseFormat {
         fn from_str(vm: &VirtualMachine, s: &str) -> PyResult<Self> {
-            match s {
-                "json" => Ok(FetchResponseFormat::Json),
-                "text" => Ok(FetchResponseFormat::Text),
-                "array_buffer" => Ok(FetchResponseFormat::ArrayBuffer),
-                _ => Err(vm.new_type_error("Unknown fetch response_format")),
-            }
+            Ok(match s {
+                "json" => Self::Json,
+                "text" => Self::Text,
+                "array_buffer" => Self::ArrayBuffer,
+                _ => return Err(vm.new_type_error("Unknown fetch response_format")),
+            })
         }
+
         fn get_response(&self, response: &web_sys::Response) -> Result<Promise, JsValue> {
             match self {
-                FetchResponseFormat::Json => response.json(),
-                FetchResponseFormat::Text => response.text(),
-                FetchResponseFormat::ArrayBuffer => response.array_buffer(),
+                Self::Json => response.json(),
+                Self::Text => response.text(),
+                Self::ArrayBuffer => response.array_buffer(),
             }
         }
     }
@@ -66,22 +65,19 @@ mod _browser {
         } = args;
 
         let response_format = match response_format {
-            Some(s) => FetchResponseFormat::from_str(vm, s.as_str())?,
+            Some(s) => FetchResponseFormat::from_str(vm, s.expect_str())?,
             None => FetchResponseFormat::Text,
         };
 
         let opts = web_sys::RequestInit::new();
 
-        match method {
-            Some(s) => opts.set_method(s.as_str()),
-            None => opts.set_method("GET"),
-        };
+        opts.set_method(method.as_ref().map_or("GET", |s| s.expect_str()));
 
         if let Some(body) = body {
             opts.set_body(&convert::py_to_js(vm, body));
         }
 
-        let request = web_sys::Request::new_with_str_and_init(url.as_str(), &opts)
+        let request = web_sys::Request::new_with_str_and_init(url.expect_str(), &opts)
             .map_err(|err| convert::js_py_typeerror(vm, err))?;
 
         if let Some(headers) = headers {
@@ -89,7 +85,7 @@ mod _browser {
             for (key, value) in headers {
                 let key = key.str(vm)?;
                 let value = value.str(vm)?;
-                h.set(key.as_str(), value.as_str())
+                h.set(key.expect_str(), value.expect_str())
                     .map_err(|err| convert::js_py_typeerror(vm, err))?;
             }
         }
@@ -97,7 +93,7 @@ mod _browser {
         if let Some(content_type) = content_type {
             request
                 .headers()
-                .set("Content-Type", content_type.as_str())
+                .set("Content-Type", content_type.expect_str())
                 .map_err(|err| convert::js_py_typeerror(vm, err))?;
         }
 
@@ -117,7 +113,8 @@ mod _browser {
 
     #[pyfunction]
     fn request_animation_frame(func: ArgCallable, vm: &VirtualMachine) -> PyResult {
-        use std::{cell::RefCell, rc::Rc};
+        use alloc::rc::Rc;
+        use core::cell::RefCell;
 
         // this basic setup for request_animation_frame taken from:
         // https://rustwasm.github.io/wasm-bindgen/examples/request-animation-frame.html
@@ -136,8 +133,7 @@ mod _browser {
                 let args = vec![vm.ctx.new_float(time).into()];
                 let _ = func.invoke(args, vm);
 
-                let closure = f.borrow_mut().take();
-                drop(closure);
+                let _closure = f.borrow_mut().take();
             })
         }) as Box<dyn Fn(f64)>));
 
@@ -169,10 +165,10 @@ mod _browser {
     #[pyclass]
     impl Document {
         #[pymethod]
-        fn query(&self, query: PyStrRef, vm: &VirtualMachine) -> PyResult {
-            let elem = self
+        fn query(zelf: &Py<Self>, query: PyStrRef, vm: &VirtualMachine) -> PyResult {
+            let elem = zelf
                 .doc
-                .query_selector(query.as_str())
+                .query_selector(query.expect_str())
                 .map_err(|err| convert::js_py_typeerror(vm, err))?
                 .map(|elem| Element { elem })
                 .to_pyobject(vm);
@@ -182,13 +178,11 @@ mod _browser {
 
     #[pyattr]
     fn document(vm: &VirtualMachine) -> PyRef<Document> {
-        PyRef::new_ref(
-            Document {
-                doc: window().document().expect("Document missing from window"),
-            },
-            Document::make_class(&vm.ctx),
-            None,
-        )
+        let _ = Document::make_static_type();
+        Document {
+            doc: window().document().expect("Document missing from window"),
+        }
+        .into_ref(&vm.ctx)
     }
 
     #[pyattr]
@@ -202,21 +196,26 @@ mod _browser {
     impl Element {
         #[pymethod]
         fn get_attr(
-            &self,
+            zelf: &Py<Self>,
             attr: PyStrRef,
             default: OptionalArg<PyObjectRef>,
             vm: &VirtualMachine,
         ) -> PyObjectRef {
-            match self.elem.get_attribute(attr.as_str()) {
+            match zelf.elem.get_attribute(attr.expect_str()) {
                 Some(s) => vm.ctx.new_str(s).into(),
                 None => default.unwrap_or_none(vm),
             }
         }
 
         #[pymethod]
-        fn set_attr(&self, attr: PyStrRef, value: PyStrRef, vm: &VirtualMachine) -> PyResult<()> {
-            self.elem
-                .set_attribute(attr.as_str(), value.as_str())
+        fn set_attr(
+            zelf: &Py<Self>,
+            attr: PyStrRef,
+            value: PyStrRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            zelf.elem
+                .set_attribute(attr.expect_str(), value.expect_str())
                 .map_err(|err| convert::js_py_typeerror(vm, err))
         }
     }
@@ -228,7 +227,7 @@ mod _browser {
         let opts = web_sys::RequestInit::new();
         opts.set_method("GET");
 
-        let request = web_sys::Request::new_with_str_and_init(path.as_str(), &opts)
+        let request = web_sys::Request::new_with_str_and_init(path.expect_str(), &opts)
             .map_err(|err| convert::js_py_typeerror(vm, err))?;
 
         let window = window();
@@ -245,7 +244,7 @@ mod _browser {
                 .expect("that the vm is valid when the promise resolves");
             stored_vm.interp.enter(move |vm| {
                 let resp_text = text.as_string().unwrap();
-                let res = import_source(vm, module.as_str(), &resp_text);
+                let res = import_source(vm, module.expect_str(), &resp_text);
                 match res {
                     Ok(_) => Ok(JsValue::null()),
                     Err(err) => Err(convert::py_err_to_js_err(vm, &err)),
@@ -255,9 +254,4 @@ mod _browser {
 
         Ok(PyPromise::from_future(future).into_pyobject(vm))
     }
-}
-
-pub fn setup_browser_module(vm: &mut VirtualMachine) {
-    vm.add_native_module("_browser".to_owned(), Box::new(make_module));
-    vm.add_frozen(py_freeze!(dir = "Lib"));
 }

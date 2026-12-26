@@ -1,28 +1,29 @@
-use self::types::{PyBaseException, PyBaseExceptionRef};
-use crate::common::lock::PyRwLock;
+use self::types::{PyBaseException, PyBaseExceptionRef, PyException, PyMemoryError};
+pub use super::exception_group::exception_group;
+use crate::common::{lock::PyRwLock, wtf8::Wtf8Buf};
 use crate::object::{Traverse, TraverseFn};
 use crate::{
-    AsObject, Context, Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
+    VirtualMachine,
     builtins::{
-        PyList, PyNone, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
+        PyDictRef, PyList, PyNone, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
         traceback::{PyTraceback, PyTracebackRef},
     },
     class::{PyClassImpl, StaticType},
-    convert::{ToPyException, ToPyObject},
-    function::{ArgIterable, FuncArgs, IntoFuncArgs},
+    convert::{IntoPyException, ToPyException, ToPyObject},
+    function::{FuncArgs, IntoFuncArgs, PySetterValue},
     py_io::{self, Write},
     stdlib::sys,
     suggestion::offer_suggestions,
-    types::{Callable, Constructor, Initializer, Representable},
+    types::{Callable, Constructor, Initializer},
 };
-use crossbeam_utils::atomic::AtomicCell;
+use core::fmt::{self, Display, Formatter};
+use core::sync::atomic::{AtomicBool, Ordering};
 use itertools::Itertools;
-use std::{
-    collections::HashSet,
-    io::{self, BufRead, BufReader},
-};
-
-pub use super::exception_group::exception_group;
+#[cfg(feature = "host_env")]
+use std::io::{BufRead, BufReader};
+use std::sync::Mutex;
+use std::{collections::HashSet, io};
 
 unsafe impl Traverse for PyBaseException {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
@@ -31,14 +32,41 @@ unsafe impl Traverse for PyBaseException {
         self.context.traverse(tracer_fn);
         self.args.traverse(tracer_fn);
     }
+
+    /// Detaches traceback, cause, and context references for deferred release.
+    ///
+    /// Moving references into `out` breaks these cycles without dropping children
+    /// during the collector's exclusive payload access. Arguments remain owned by
+    /// the payload until its destruction.
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        if let Some(traceback) = self.traceback.get_mut().take() {
+            out.push(traceback.into());
+        }
+
+        if let Some(cause) = self.cause.get_mut().take() {
+            out.push(cause.into());
+        }
+
+        if let Some(context) = self.context.get_mut().take() {
+            out.push(context.into());
+        }
+    }
 }
 
-impl std::fmt::Debug for PyBaseException {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for PyBaseException {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // TODO: implement more detailed, non-recursive Debug formatter
         f.write_str("PyBaseException")
     }
 }
+
+const MEMORY_ERROR_FREELIST_SIZE: usize = 16;
+
+struct MemoryErrorHusk(*mut PyObject);
+unsafe impl Send for MemoryErrorHusk {}
+
+static MEMORY_ERROR_FREELIST: Mutex<[Option<MemoryErrorHusk>; MEMORY_ERROR_FREELIST_SIZE]> =
+    Mutex::new([const { None }; MEMORY_ERROR_FREELIST_SIZE]);
 
 impl PyPayload for PyBaseException {
     #[inline]
@@ -47,33 +75,168 @@ impl PyPayload for PyBaseException {
     }
 }
 
+impl PyPayload for PyMemoryError {
+    const PAYLOAD_TYPE_ID: core::any::TypeId = <PyException as PyPayload>::PAYLOAD_TYPE_ID;
+    const HAS_FREELIST: bool = true;
+    const MAX_FREELIST: usize = MEMORY_ERROR_FREELIST_SIZE;
+
+    #[inline]
+    unsafe fn validate_downcastable_from(obj: &PyObject) -> bool {
+        obj.class()
+            .fast_issubclass(<Self as StaticType>::static_type())
+    }
+
+    fn class(_ctx: &Context) -> &'static Py<PyType> {
+        <Self as StaticType>::static_type()
+    }
+
+    unsafe fn freelist_push(obj: *mut PyObject) -> bool {
+        let Ok(mut list) = MEMORY_ERROR_FREELIST.lock() else {
+            return false;
+        };
+        match list.iter_mut().find(|element| element.is_none()) {
+            Some(element) => {
+                *element = Some(MemoryErrorHusk(obj));
+                true
+            }
+            None => false,
+        }
+    }
+
+    unsafe fn freelist_pop(_payload: &Self) -> Option<core::ptr::NonNull<PyObject>> {
+        let husk = MEMORY_ERROR_FREELIST
+            .lock()
+            .ok()?
+            .iter_mut()
+            .find_map(|element| element.take())?;
+        core::ptr::NonNull::new(husk.0)
+    }
+}
+
 impl VirtualMachine {
     // Why `impl VirtualMachine`?
     // These functions are natively free function in CPython - not methods of PyException
 
     /// Print exception chain by calling sys.excepthook
-    pub fn print_exception(&self, exc: PyBaseExceptionRef) {
+    pub fn print_exception(&self, exc: &Py<PyBaseException>) {
         let vm = self;
-        let write_fallback = |exc, errstr| {
-            if let Ok(stderr) = sys::get_stderr(vm) {
-                let mut stderr = py_io::PyWriter(stderr, vm);
-                // if this fails stderr might be closed -- ignore it
-                let _ = writeln!(stderr, "{errstr}");
-                let _ = self.write_exception(&mut stderr, exc);
-            } else {
-                eprintln!("{errstr}\nlost sys.stderr");
-                let _ = self.write_exception(&mut py_io::IoWriter(io::stderr()), exc);
-            }
-        };
         if let Ok(excepthook) = vm.sys_module.get_attr("excepthook", vm) {
-            let (exc_type, exc_val, exc_tb) = vm.split_exception(exc.clone());
+            let (exc_type, exc_val, exc_tb) = vm.split_exception(exc.to_owned());
             if let Err(eh_exc) = excepthook.call((exc_type, exc_val, exc_tb), vm) {
-                write_fallback(&eh_exc, "Error in sys.excepthook:");
-                write_fallback(&exc, "Original exception was:");
+                writeln!(sys::PyStderr(vm), "Error in sys.excepthook:");
+                vm.display_exception(&eh_exc);
+                writeln!(sys::PyStderr(vm), "Original exception was:");
+                vm.display_exception(exc);
             }
         } else {
-            write_fallback(&exc, "missing sys.excepthook");
+            writeln!(sys::PyStderr(vm), "missing sys.excepthook");
+            vm.display_exception(exc);
         }
+    }
+
+    /// PyErr_Print
+    ///
+    /// Record the exception as `sys.last_exc` and display it through
+    /// `sys.excepthook`. A `SystemExit` exits the process unless inspect mode
+    /// is enabled.
+    pub fn print_uncaught_exception(&self, exc: &Py<PyBaseException>) {
+        self.handle_system_exit(exc);
+        let (exc_type, exc_val, exc_tb) = self.split_exception(exc.to_owned());
+        for (name, value) in [
+            ("last_exc", &exc_val),
+            ("last_type", &exc_type),
+            ("last_value", &exc_val),
+            ("last_traceback", &exc_tb),
+        ] {
+            let _ = self.sys_module.set_attr(name, value.clone(), self);
+        }
+        let hook = self.sys_module.get_attr("excepthook", self).ok();
+        if let Err(audit_exc) = self.audit("sys.excepthook", || {
+            (
+                hook.clone().unwrap_or_else(|| self.ctx.none()),
+                exc_type.clone(),
+                exc_val.clone(),
+                exc_tb.clone(),
+            )
+        }) {
+            if audit_exc.fast_isinstance(self.ctx.exceptions.runtime_error) {
+                return;
+            }
+            self.run_unraisable(
+                audit_exc,
+                Some("Exception ignored in audit hook".to_owned()),
+                self.ctx.none(),
+            );
+        }
+        if let Some(hook) = hook {
+            if let Err(hook_exc) = hook.call((exc_type, exc_val, exc_tb), self) {
+                self.handle_system_exit(&hook_exc);
+                let _ = io::Write::flush(&mut io::stdout());
+                writeln!(sys::PyStderr(self), "Error in sys.excepthook:");
+                self.display_exception(&hook_exc);
+                writeln!(sys::PyStderr(self), "\nOriginal exception was:");
+                self.display_exception(exc);
+            }
+        } else {
+            writeln!(sys::PyStderr(self), "sys.excepthook is missing");
+            self.display_exception(exc);
+        }
+    }
+
+    /// handle_system_exit
+    fn handle_system_exit(&self, exc: &Py<PyBaseException>) {
+        if let Some(exit_code) = self.handle_system_exit_and_keyboard_interrupt(exc) {
+            self.exit_process(exit_code);
+        }
+    }
+
+    /// PyErr_Display
+    ///
+    /// Display `exc` on `sys.stderr`; nothing is written when it is `None`.
+    pub fn display_exception(&self, exc: &Py<PyBaseException>) {
+        let file = self.sys_module.dict().get_item_opt("stderr", self);
+        if let Ok(Some(file)) = &file {
+            if !self.is_none(file) {
+                self.display_exception_to(file, exc);
+            }
+            return;
+        }
+        self.dump_object(exc.as_object());
+        self.write_stderr_fmt(format_args!("lost sys.stderr\n"));
+        if let Err(err) = file {
+            self.dump_object(err.as_object());
+        }
+    }
+
+    /// _PyErr_Display
+    ///
+    /// Display `exc` through `traceback._print_exception_bltin`, falling back
+    /// to the native printer writing to `file`.
+    pub(crate) fn display_exception_to(&self, file: &PyObject, exc: &Py<PyBaseException>) {
+        if self.try_display_exception_to(file, exc.as_object()) {
+            return;
+        }
+        if self
+            .write_exception(&mut py_io::PyWriter(file.to_owned(), self), exc)
+            .is_err()
+        {
+            self.dump_object(exc.as_object());
+            self.write_stderr_fmt(format_args!("lost sys.stderr\n"));
+        }
+        let _ = self.call_method(file, "flush", ());
+    }
+
+    /// Try the shared Python formatter with the caller's retained output file.
+    /// Reporting paths provide their own native fallback if it is unavailable.
+    pub(crate) fn try_display_exception_to(&self, file: &PyObject, exc: &PyObject) -> bool {
+        self.import("traceback", 0)
+            .and_then(|traceback| traceback.get_attr("_print_exception_bltin", self))
+            .is_ok_and(|print_exception| {
+                print_exception.is_callable()
+                    && print_exception
+                        .call((exc.to_owned(), file.to_owned()), self)
+                        .is_ok()
+            })
     }
 
     pub fn write_exception<W: Write>(
@@ -135,22 +298,19 @@ impl VirtualMachine {
         exc: &Py<PyBaseException>,
     ) -> Result<(), W::Error> {
         let vm = self;
-        if let Some(tb) = exc.traceback.read().clone() {
-            writeln!(output, "Traceback (most recent call last):")?;
-            for tb in tb.iter() {
-                write_traceback_entry(output, &tb)?;
-            }
+
+        let traceback = exc.traceback.read().clone();
+        if let Some(tb) = traceback {
+            write_traceback(output, &tb, vm)?;
+        }
+
+        let exc_class = exc.class();
+        if exc_class.fast_issubclass(vm.ctx.exceptions.syntax_error) {
+            return self.write_syntaxerror(output, exc, exc_class);
         }
 
         let varargs = exc.args();
-        let args_repr = vm.exception_args_as_string(varargs, true);
-
-        let exc_class = exc.class();
-
-        if exc_class.fast_issubclass(vm.ctx.exceptions.syntax_error) {
-            return self.write_syntaxerror(output, exc, exc_class, &args_repr);
-        }
-
+        let args_repr = vm.exception_args_as_string(&varargs, true);
         let exc_name = exc_class.name();
         match args_repr.len() {
             0 => write!(output, "{exc_name}"),
@@ -163,23 +323,20 @@ impl VirtualMachine {
             ),
         }?;
 
-        match offer_suggestions(exc, vm) {
-            Some(suggestions) => writeln!(output, ". Did you mean: '{suggestions}'?"),
-            None => writeln!(output),
+        if let Some(suggestions) = offer_suggestions(exc, vm) {
+            writeln!(output, ". Did you mean: '{suggestions}'?")
+        } else {
+            writeln!(output)
         }
     }
 
     /// Format and write a SyntaxError
     /// This logic is derived from TracebackException._format_syntax_error
-    ///
-    /// The logic has support for `end_offset` to highlight a range in the source code,
-    /// but it looks like `end_offset` is not used yet when SyntaxErrors are created.
     fn write_syntaxerror<W: Write>(
         &self,
         output: &mut W,
         exc: &Py<PyBaseException>,
         exc_type: &Py<PyType>,
-        args_repr: &[PyRef<PyStr>],
     ) -> Result<(), W::Error> {
         let vm = self;
         debug_assert!(exc_type.fast_issubclass(vm.ctx.exceptions.syntax_error));
@@ -210,9 +367,17 @@ impl VirtualMachine {
         }
 
         if let Some(text) = maybe_text {
-            // if text ends with \n, remove it
-            let r_text = text.as_str().trim_end_matches('\n');
-            let l_text = r_text.trim_start_matches([' ', '\n', '\x0c']); // \x0c is \f
+            // if text ends with \n or \r\n, remove it
+            use rustpython_common::wtf8::CodePoint;
+            let text_wtf8 = text.as_wtf8();
+            let r_text = text_wtf8.trim_end_matches(|cp: CodePoint| {
+                cp == CodePoint::from_char('\n') || cp == CodePoint::from_char('\r')
+            });
+            let l_text = r_text.trim_start_matches(|cp: CodePoint| {
+                cp == CodePoint::from_char(' ')
+                    || cp == CodePoint::from_char('\n')
+                    || cp == CodePoint::from_char('\x0c') // \f
+            });
             let spaces = (r_text.len() - l_text.len()) as isize;
 
             writeln!(output, "    {l_text}")?;
@@ -223,54 +388,70 @@ impl VirtualMachine {
             if let Some(offset) = maybe_offset {
                 let maybe_end_offset: Option<isize> =
                     getattr("end_offset").and_then(|obj| obj.try_to_value::<isize>(vm).ok());
+                let maybe_end_lineno: Option<isize> =
+                    getattr("end_lineno").and_then(|obj| obj.try_to_value::<isize>(vm).ok());
+                let maybe_lineno_int: Option<isize> =
+                    getattr("lineno").and_then(|obj| obj.try_to_value::<isize>(vm).ok());
 
-                let mut end_offset = match maybe_end_offset {
-                    Some(0) | None => offset,
-                    Some(end_offset) => end_offset,
+                // Only show caret if end_lineno is same as lineno (or not set)
+                let same_line = match (maybe_lineno_int, maybe_end_lineno) {
+                    (Some(lineno), Some(end_lineno)) => lineno == end_lineno,
+                    _ => true,
                 };
 
-                if offset == end_offset || end_offset == -1 {
-                    end_offset = offset + 1;
-                }
+                // A lone continuation at EOF has no highlighted source span.
+                let lone_line_continuation =
+                    maybe_end_offset == Some(-1) && l_text.to_string_lossy() == "\\";
 
-                // Convert 1-based column offset to 0-based index into stripped text
-                let colno = offset - 1 - spaces;
-                let end_colno = end_offset - 1 - spaces;
-                if colno >= 0 {
-                    let caret_space = l_text
-                        .chars()
-                        .take(colno as usize)
-                        .map(|c| if c.is_whitespace() { c } else { ' ' })
-                        .collect::<String>();
+                if same_line && !lone_line_continuation {
+                    let mut end_offset = match maybe_end_offset {
+                        Some(0) | None => offset,
+                        Some(end_offset) => end_offset,
+                    };
 
-                    let mut error_width = end_colno - colno;
-                    if error_width < 1 {
-                        error_width = 1;
+                    if offset == end_offset || end_offset == -1 {
+                        end_offset = offset + 1;
                     }
 
-                    writeln!(
-                        output,
-                        "    {}{}",
-                        caret_space,
-                        "^".repeat(error_width as usize)
-                    )?;
+                    // Convert 1-based column offset to 0-based index into stripped text
+                    let colno = offset - 1 - spaces;
+                    let end_colno = end_offset - 1 - spaces;
+                    if colno >= 0 {
+                        let caret_space = l_text
+                            .code_points()
+                            .take(colno as usize)
+                            .map(|cp| cp.to_char().filter(|c| c.is_whitespace()).unwrap_or(' '))
+                            .collect::<String>();
+
+                        let mut error_width = end_colno - colno;
+                        if error_width < 1 {
+                            error_width = 1;
+                        }
+
+                        writeln!(
+                            output,
+                            "    {}{}",
+                            caret_space,
+                            "^".repeat(error_width as usize)
+                        )?;
+                    }
                 }
             }
         }
 
+        // SyntaxError.args can contain a location tuple. The traceback-style
+        // display renders msg, not the exception's constructor arguments.
+        let message = getattr("msg")
+            .filter(|msg| msg.try_to_bool(vm).unwrap_or(true))
+            .map_or_else(
+                || vm.ctx.new_str("<no detail available>"),
+                |msg| {
+                    msg.str(vm)
+                        .unwrap_or_else(|_| vm.ctx.new_str("<msg str() failed>"))
+                },
+            );
         let exc_name = exc_type.name();
-
-        match args_repr.len() {
-            0 => write!(output, "{exc_name}{filename_suffix}"),
-            1 => write!(output, "{}: {}{}", exc_name, args_repr[0], filename_suffix),
-            _ => write!(
-                output,
-                "{}: ({}){}",
-                exc_name,
-                args_repr.iter().format(", "),
-                filename_suffix
-            ),
-        }?;
+        write!(output, "{exc_name}: {message}{filename_suffix}")?;
 
         match offer_suggestions(exc, vm) {
             Some(suggestions) => writeln!(output, ". Did you mean: '{suggestions}'?"),
@@ -278,23 +459,24 @@ impl VirtualMachine {
         }
     }
 
-    fn exception_args_as_string(&self, varargs: PyTupleRef, str_single: bool) -> Vec<PyStrRef> {
+    fn exception_args_as_string(&self, varargs: &Py<PyTuple>, str_single: bool) -> Vec<PyStrRef> {
         let vm = self;
-        match varargs.len() {
+        match varargs.as_slice().len() {
             0 => vec![],
             1 => {
                 let args0_repr = if str_single {
-                    varargs[0]
+                    varargs.as_slice()[0]
                         .str(vm)
                         .unwrap_or_else(|_| PyStr::from("<element str() failed>").into_ref(&vm.ctx))
                 } else {
-                    varargs[0].repr(vm).unwrap_or_else(|_| {
+                    varargs.as_slice()[0].repr(vm).unwrap_or_else(|_| {
                         PyStr::from("<element repr() failed>").into_ref(&vm.ctx)
                     })
                 };
                 vec![args0_repr]
             }
             _ => varargs
+                .as_slice()
                 .iter()
                 .map(|vararg| {
                     vararg.repr(vm).unwrap_or_else(|_| {
@@ -309,7 +491,7 @@ impl VirtualMachine {
         &self,
         exc: PyBaseExceptionRef,
     ) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
-        let tb = exc.__traceback__().to_pyobject(self);
+        let tb = exc.traceback().to_pyobject(self);
         let class = exc.class().to_owned();
         (class.into(), exc.into(), tb)
     }
@@ -324,30 +506,37 @@ impl VirtualMachine {
         let ctor = ExceptionCtor::try_from_object(self, exc_type)?;
         let exc = ctor.instantiate_value(exc_val, self)?;
         if let Some(tb) = Option::<PyTracebackRef>::try_from_object(self, exc_tb)? {
-            exc.set_traceback_typed(Some(tb));
+            exc.set_traceback(Some(tb));
         }
         Ok(exc)
     }
 
     pub fn invoke_exception(
         &self,
-        cls: PyTypeRef,
+        cls: &Py<PyType>,
         args: Vec<PyObjectRef>,
     ) -> PyResult<PyBaseExceptionRef> {
         // TODO: fast-path built-in exceptions by directly instantiating them? Is that really worth it?
-        let res = PyType::call(&cls, args.into_args(self), self)?;
-        PyBaseExceptionRef::try_from_object(self, res)
+        let res = PyType::call(cls, args.into_args(self), self)?;
+        res.downcast::<PyBaseException>().map_err(|obj| {
+            self.new_type_error(format!(
+                "calling {} should have returned an instance of BaseException, not {}",
+                cls,
+                obj.class()
+            ))
+        })
     }
 }
 
+#[cfg(feature = "host_env")]
 fn print_source_line<W: Write>(
     output: &mut W,
-    filename: &str,
+    filename: &std::path::Path,
     lineno: usize,
 ) -> Result<(), W::Error> {
     // TODO: use io.open() method instead, when available, according to https://github.com/python/cpython/blob/main/Python/traceback.c#L393
     // TODO: support different encodings
-    let file = match std::fs::File::open(filename) {
+    let file = match crate::host_env::fs::open(filename) {
         Ok(file) => file,
         Err(_) => return Ok(()),
     };
@@ -366,20 +555,50 @@ fn print_source_line<W: Write>(
     Ok(())
 }
 
+pub(crate) fn write_traceback<W: Write>(
+    output: &mut W,
+    traceback: &PyTracebackRef,
+    vm: &VirtualMachine,
+) -> Result<(), W::Error> {
+    writeln!(output, "Traceback (most recent call last):")?;
+    for entry in traceback.iter() {
+        write_traceback_entry(output, &entry, vm)?;
+    }
+    Ok(())
+}
+
 /// Print exception occurrence location from traceback element
 fn write_traceback_entry<W: Write>(
     output: &mut W,
     tb_entry: &Py<PyTraceback>,
+    vm: &VirtualMachine,
 ) -> Result<(), W::Error> {
-    let filename = tb_entry.frame.code.source_path.as_str();
+    let filename = tb_entry.frame.iframe().code().source_path();
+    // This fallback writer accepts UTF-8, unlike Python's traceback formatter.
+    // Escape lone surrogates as stderr's backslashreplace handler does, rather
+    // than replacing them or letting the interned-string UTF-8 accessor panic.
+    let mut display_filename = String::new();
+    for point in filename.as_wtf8().code_points() {
+        if let Some(ch) = point.to_char() {
+            display_filename.push(ch);
+        } else {
+            display_filename.push_str(&format!("\\u{:04x}", point.to_u32()));
+        }
+    }
     writeln!(
         output,
         r##"  File "{}", line {}, in {}"##,
-        filename.trim_start_matches(r"\\?\"),
+        display_filename.trim_start_matches(r"\\?\"),
         tb_entry.lineno,
-        tb_entry.frame.code.obj_name
+        tb_entry.frame.iframe().code().obj_name
     )?;
-    print_source_line(output, filename, tb_entry.lineno.get())?;
+
+    #[cfg(feature = "host_env")]
+    if let Ok(path) = vm.fsencode(filename) {
+        print_source_line(output, path.as_ref(), tb_entry.lineno.get())?;
+    }
+    #[cfg(not(feature = "host_env"))]
+    let _ = vm;
 
     Ok(())
 }
@@ -413,7 +632,7 @@ impl TryFromObject for ExceptionCtor {
 impl ExceptionCtor {
     pub fn instantiate(self, vm: &VirtualMachine) -> PyResult<PyBaseExceptionRef> {
         match self {
-            Self::Class(cls) => vm.invoke_exception(cls, vec![]),
+            Self::Class(cls) => vm.invoke_exception(&cls, vec![]),
             Self::Instance(exc) => Ok(exc),
         }
     }
@@ -437,11 +656,11 @@ impl ExceptionCtor {
             (Self::Class(cls), _) => {
                 let args = match_class!(match value {
                     PyNone => vec![],
-                    tup @ PyTuple => tup.to_vec(),
-                    exc @ PyBaseException => exc.args().to_vec(),
+                    tup @ PyTuple => tup.as_slice().to_vec(),
+                    exc @ PyBaseException => exc.args().as_slice().to_vec(),
                     obj => vec![obj],
                 });
-                vm.invoke_exception(cls, args)
+                vm.invoke_exception(&cls, args)
             }
         }
     }
@@ -465,6 +684,7 @@ pub struct ExceptionZoo {
     pub attribute_error: &'static Py<PyType>,
     pub buffer_error: &'static Py<PyType>,
     pub eof_error: &'static Py<PyType>,
+    pub import_cycle_error: &'static Py<PyType>,
     pub import_error: &'static Py<PyType>,
     pub module_not_found_error: &'static Py<PyType>,
     pub lookup_error: &'static Py<PyType>,
@@ -493,6 +713,7 @@ pub struct ExceptionZoo {
     pub runtime_error: &'static Py<PyType>,
     pub not_implemented_error: &'static Py<PyType>,
     pub recursion_error: &'static Py<PyType>,
+    pub python_finalization_error: &'static Py<PyType>,
     pub syntax_error: &'static Py<PyType>,
     pub incomplete_input_error: &'static Py<PyType>,
     pub indentation_error: &'static Py<PyType>,
@@ -543,46 +764,223 @@ macro_rules! extend_exception {
     };
 }
 
+fn truncated_type_name(object: &PyObject, max_bytes: usize) -> String {
+    let name = object.class().slot_name();
+    name[..name.floor_char_boundary(max_bytes.min(name.len()))].to_owned()
+}
+
 impl PyBaseException {
     pub(crate) fn new(args: Vec<PyObjectRef>, vm: &VirtualMachine) -> Self {
         Self {
             traceback: PyRwLock::new(None),
             cause: PyRwLock::new(None),
             context: PyRwLock::new(None),
-            suppress_context: AtomicCell::new(false),
+            suppress_context: AtomicBool::new(false),
             args: PyRwLock::new(PyTuple::new_ref(args, &vm.ctx)),
         }
     }
 
     pub fn get_arg(&self, idx: usize) -> Option<PyObjectRef> {
-        self.args.read().get(idx).cloned()
+        self.args.read().as_slice().get(idx).cloned()
+    }
+
+    fn init_args(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        if !args.kwargs.is_empty() {
+            return Err(vm.new_type_error(format!(
+                "{}() takes no keyword arguments",
+                truncated_type_name(zelf.as_object(), 200)
+            )));
+        }
+        let args = PyTuple::new_ref(args.args, &vm.ctx);
+        // Retain the supplied tuple: releasing old args can reenter and replace
+        // the field before a specialized initializer finishes using it.
+        zelf.set_args_tuple(args.clone());
+        Ok(args)
+    }
+}
+
+impl PyBaseException {
+    // Replaced references may run Python finalizers. Release their locks
+    // before dropping the old values so those finalizers can reenter safely.
+    pub fn set_traceback(&self, traceback: Option<PyTracebackRef>) {
+        let _old = core::mem::replace(&mut *self.traceback.write(), traceback);
+    }
+
+    pub fn set_cause(&self, cause: Option<PyRef<Self>>) {
+        let _old = {
+            let mut current = self.cause.write();
+            self.set_suppress_context(true);
+            core::mem::replace(&mut *current, cause)
+        };
+    }
+
+    pub fn set_context(&self, context: Option<PyRef<Self>>) {
+        let _old = core::mem::replace(&mut *self.context.write(), context);
+    }
+
+    fn set_args_tuple(&self, args: PyTupleRef) {
+        let _old = core::mem::replace(&mut *self.args.write(), args);
+    }
+
+    pub(super) fn __suppress_context__(&self) -> bool {
+        self.suppress_context.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_suppress_context(&self, suppress_context: bool) {
+        self.suppress_context
+            .store(suppress_context, Ordering::Relaxed);
+    }
+
+    pub fn args(&self) -> PyTupleRef {
+        self.args.read().clone()
+    }
+    pub fn __traceback__(&self) -> Option<PyTracebackRef> {
+        self.traceback.read().clone()
+    }
+    pub fn __cause__(&self) -> Option<PyRef<Self>> {
+        self.cause.read().clone()
+    }
+    pub fn __context__(&self) -> Option<PyRef<Self>> {
+        self.context.read().clone()
     }
 }
 
 #[pyclass(
-    with(PyRef, Constructor, Initializer, Representable),
-    flags(BASETYPE, HAS_DICT)
+    with(Py, PyRef, Constructor, Initializer),
+    flags(BASETYPE, HAS_DICT, BASE_EXC_SUBCLASS)
 )]
 impl PyBaseException {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+    }
+}
+
+#[pyclass]
+impl Py<PyBaseException> {
+    #[inline]
+    pub fn traceback(&self) -> Option<PyTracebackRef> {
+        self.__traceback__()
+    }
+
+    #[pymethod]
+    pub(super) fn __str__(&self, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let args = self.args();
+        match args.as_slice() {
+            [] => Ok(vm.ctx.empty_str.to_owned()),
+            [arg] => arg.str(vm),
+            _ => args.as_object().str(vm),
+        }
+    }
+
+    pub(crate) fn diagnostic_str(&self, vm: &VirtualMachine) -> PyStrRef {
+        // Internal error decoration must still work if a formatter raises.
+        let str_args = vm.exception_args_as_string(&self.args(), true);
+        match str_args.into_iter().exactly_one() {
+            Err(i) if i.len() == 0 => vm.ctx.empty_str.to_owned(),
+            Ok(s) => s,
+            Err(i) => PyStr::from(format!("({})", i.format(", "))).into_ref(&vm.ctx),
+        }
+    }
+
+    #[pymethod]
+    fn add_note(&self, note: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let note = note.downcast::<PyStr>().map_err(|note| {
+            let name = if vm.is_none(&note) {
+                "None".to_owned()
+            } else {
+                truncated_type_name(&note, 50)
+            };
+            vm.new_type_error(format!("add_note() argument must be str, not {name}"))
+        })?;
+        self.add_note_str(note, vm)
+    }
+
+    pub fn add_note_str(&self, note: PyStrRef, vm: &VirtualMachine) -> PyResult<()> {
+        let notes = match vm.get_attribute_opt(self.as_object(), "__notes__")? {
+            Some(notes) => notes
+                .downcast::<PyList>()
+                .map_err(|_| vm.new_type_error("Cannot add note: __notes__ is not a list"))?,
+            None => {
+                let notes = vm.ctx.new_list(vec![]);
+                self.as_object().set_attr("__notes__", notes.clone(), vm)?;
+                notes
+            }
+        };
+        notes.append(note.into(), vm)
+    }
+
+    fn reduce_with_state(&self, state: Option<PyDictRef>, vm: &VirtualMachine) -> PyTupleRef {
+        let class = self.class().to_owned();
+        let args = self.args();
+        match state {
+            Some(state) => vm.new_tuple((class, args, state)),
+            None => vm.new_tuple((class, args)),
+        }
+    }
+
+    #[pymethod]
+    fn __reduce__(&self, vm: &VirtualMachine) -> PyTupleRef {
+        self.reduce_with_state(self.as_object().dict(), vm)
+    }
+
+    #[pymethod]
+    fn __setstate__(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        if !vm.is_none(&state) {
+            let dict = state
+                .downcast::<crate::builtins::PyDict>()
+                .map_err(|_| vm.new_type_error("state is not a dictionary"))?;
+
+            for (key, value) in &dict {
+                let key = key.downcast::<PyStr>().map_err(|key| {
+                    let name = truncated_type_name(&key, 200);
+                    vm.new_type_error(format!("attribute name must be string, not '{name}'"))
+                })?;
+                self.as_object().set_attr(&key, value, vm)?;
+            }
+        }
+        Ok(vm.ctx.none())
+    }
+
     #[pygetset]
-    pub fn args(&self) -> PyTupleRef {
-        self.args.read().clone()
+    fn __dict__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<crate::builtins::PyDictRef> {
+        crate::builtins::object::object_get_dict(zelf, vm)
     }
 
     #[pygetset(setter)]
-    fn set_args(&self, args: ArgIterable, vm: &VirtualMachine) -> PyResult<()> {
-        let args = args.iter(vm)?.collect::<PyResult<Vec<_>>>()?;
-        *self.args.write() = PyTuple::new_ref(args, &vm.ctx);
+    fn set___dict__(zelf: PyObjectRef, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        crate::builtins::object::object_generic_set_dict(zelf, value, vm)
+    }
+
+    #[pygetset]
+    pub fn args(&self) -> PyTupleRef {
+        self.payload.args()
+    }
+
+    #[pygetset(setter)]
+    fn set_args(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let PySetterValue::Assign(value) = value else {
+            return Err(vm.new_type_error("args may not be deleted"));
+        };
+        let args = PyTuple::from_sequence(&value, vm)?;
+        self.set_args_tuple(args);
         Ok(())
     }
 
     #[pygetset]
     pub fn __traceback__(&self) -> Option<PyTracebackRef> {
-        self.traceback.read().clone()
+        self.payload.__traceback__()
     }
 
     #[pygetset(setter)]
-    pub fn set___traceback__(&self, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    fn set___traceback__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let PySetterValue::Assign(value) = value else {
+            return Err(vm.new_type_error("__traceback__ may not be deleted"));
+        };
         let traceback = if vm.is_none(&value) {
             None
         } else {
@@ -593,114 +991,69 @@ impl PyBaseException {
                 }
             }
         };
-        self.set_traceback_typed(traceback);
+        self.set_traceback(traceback);
         Ok(())
     }
 
-    // Helper method for internal use that doesn't require PyObjectRef
-    pub(crate) fn set_traceback_typed(&self, traceback: Option<PyTracebackRef>) {
-        *self.traceback.write() = traceback;
-    }
-
     #[pygetset]
-    pub fn __cause__(&self) -> Option<PyRef<Self>> {
-        self.cause.read().clone()
+    pub fn __cause__(&self) -> Option<PyRef<PyBaseException>> {
+        self.payload.__cause__()
     }
 
     #[pygetset(setter)]
-    pub fn set___cause__(&self, cause: Option<PyRef<Self>>) {
-        let mut c = self.cause.write();
-        self.set_suppress_context(true);
-        *c = cause;
+    fn set___cause__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let PySetterValue::Assign(value) = value else {
+            return Err(vm.new_type_error("__cause__ may not be deleted"));
+        };
+        let cause = if vm.is_none(&value) {
+            None
+        } else {
+            match value.downcast::<PyBaseException>() {
+                Ok(exc) => Some(exc),
+                Err(_) => {
+                    return Err(vm.new_type_error(
+                        "exception cause must be None or derive from BaseException",
+                    ));
+                }
+            }
+        };
+        self.set_cause(cause);
+        Ok(())
     }
 
     #[pygetset]
-    pub fn __context__(&self) -> Option<PyRef<Self>> {
-        self.context.read().clone()
+    pub fn __context__(&self) -> Option<PyRef<PyBaseException>> {
+        self.payload.__context__()
     }
 
     #[pygetset(setter)]
-    pub fn set___context__(&self, context: Option<PyRef<Self>>) {
-        *self.context.write() = context;
-    }
-
-    #[pygetset]
-    pub(super) fn __suppress_context__(&self) -> bool {
-        self.suppress_context.load()
-    }
-
-    #[pygetset(name = "__suppress_context__", setter)]
-    fn set_suppress_context(&self, suppress_context: bool) {
-        self.suppress_context.store(suppress_context);
-    }
-
-    #[pymethod]
-    pub(super) fn __str__(&self, vm: &VirtualMachine) -> PyStrRef {
-        let str_args = vm.exception_args_as_string(self.args(), true);
-        match str_args.into_iter().exactly_one() {
-            Err(i) if i.len() == 0 => vm.ctx.empty_str.to_owned(),
-            Ok(s) => s,
-            Err(i) => PyStr::from(format!("({})", i.format(", "))).into_ref(&vm.ctx),
-        }
+    fn set___context__(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
+        let PySetterValue::Assign(value) = value else {
+            return Err(vm.new_type_error("__context__ may not be deleted"));
+        };
+        let context = if vm.is_none(&value) {
+            None
+        } else {
+            match value.downcast::<PyBaseException>() {
+                Ok(exc) => Some(exc),
+                Err(_) => {
+                    return Err(vm.new_type_error(
+                        "exception context must be None or derive from BaseException",
+                    ));
+                }
+            }
+        };
+        self.set_context(context);
+        Ok(())
     }
 }
 
 #[pyclass]
 impl PyRef<PyBaseException> {
     #[pymethod]
-    fn with_traceback(self, tb: Option<PyTracebackRef>) -> PyResult<Self> {
-        *self.traceback.write() = tb;
-        Ok(self)
-    }
-
-    #[pymethod]
-    fn add_note(self, note: PyStrRef, vm: &VirtualMachine) -> PyResult<()> {
-        let dict = self
-            .as_object()
-            .dict()
-            .ok_or_else(|| vm.new_attribute_error("Exception object has no __dict__"))?;
-
-        let notes = if let Ok(notes) = dict.get_item("__notes__", vm) {
-            notes
-        } else {
-            let new_notes = vm.ctx.new_list(vec![]);
-            dict.set_item("__notes__", new_notes.clone().into(), vm)?;
-            new_notes.into()
-        };
-
-        let notes = notes
-            .downcast::<PyList>()
-            .map_err(|_| vm.new_type_error("__notes__ must be a list"))?;
-
-        notes.borrow_vec_mut().push(note.into());
-        Ok(())
-    }
-
-    #[pymethod]
-    fn __reduce__(self, vm: &VirtualMachine) -> PyTupleRef {
-        if let Some(dict) = self.as_object().dict().filter(|x| !x.is_empty()) {
-            vm.new_tuple((self.class().to_owned(), self.args(), dict))
-        } else {
-            vm.new_tuple((self.class().to_owned(), self.args()))
-        }
-    }
-
-    #[pymethod]
-    fn __setstate__(self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-        if !vm.is_none(&state) {
-            let dict = state
-                .downcast::<crate::builtins::PyDict>()
-                .map_err(|_| vm.new_type_error("state is not a dictionary"))?;
-
-            for (key, value) in &dict {
-                let key_str = key.str(vm)?;
-                if key_str.as_str().starts_with("__") {
-                    continue;
-                }
-                self.as_object().set_attr(&key_str, value.clone(), vm)?;
-            }
-        }
-        Ok(vm.ctx.none())
+    fn with_traceback(self, tb: Option<PyTracebackRef>) -> Self {
+        self.set_traceback(tb);
+        self
     }
 }
 
@@ -708,34 +1061,47 @@ impl Constructor for PyBaseException {
     type Args = FuncArgs;
 
     fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        if cls.is(Self::class(&vm.ctx)) && !args.kwargs.is_empty() {
-            return Err(vm.new_type_error("BaseException() takes no keyword arguments"));
-        }
         Self::new(args.args, vm)
-            .into_ref_with_type(vm, cls)
+            .into_ref_with_type_lazy_dict(vm, cls)
             .map(Into::into)
     }
 
-    fn py_new(_cls: &Py<PyType>, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<Self> {
-        unimplemented!("use slot_new")
+    /// Creates an unallocated base payload preserving the supplied positional arguments.
+    fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+        Ok(Self::new(args.args, vm))
     }
 }
 
 impl Initializer for PyBaseException {
     type Args = FuncArgs;
 
-    fn init(zelf: PyRef<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        *zelf.args.write() = PyTuple::new_ref(args.args, &vm.ctx);
-        Ok(())
+    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+        Self::init_args(zelf, args, vm).map(drop)
     }
 }
 
-impl Representable for PyBaseException {
+impl PyBaseException {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        let repr_args = vm.exception_args_as_string(zelf.args(), false);
-        let cls = zelf.class();
-        Ok(format!("{}({})", cls.name(), repr_args.iter().format(", ")))
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        // Both the type name and args may change while an argument is rendered.
+        // Own the name before calling Python, without retaining its read lock.
+        let mut result = Wtf8Buf::from(
+            zelf.class()
+                .slot_name()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default(),
+        );
+        let args = zelf.args();
+        match args.as_slice() {
+            [arg] => {
+                result.push_char('(');
+                result.push_wtf8(arg.repr(vm)?.as_wtf8());
+                result.push_char(')');
+            }
+            _ => result.push_wtf8(args.as_object().repr(vm)?.as_wtf8()),
+        }
+        Ok(result)
     }
 }
 
@@ -765,6 +1131,7 @@ impl ExceptionZoo {
         let eof_error = PyEOFError::init_builtin_type();
 
         let import_error = PyImportError::init_builtin_type();
+        let import_cycle_error = PyImportCycleError::init_builtin_type();
         let module_not_found_error = PyModuleNotFoundError::init_builtin_type();
 
         let lookup_error = PyLookupError::init_builtin_type();
@@ -801,6 +1168,7 @@ impl ExceptionZoo {
         let runtime_error = PyRuntimeError::init_builtin_type();
         let not_implemented_error = PyNotImplementedError::init_builtin_type();
         let recursion_error = PyRecursionError::init_builtin_type();
+        let python_finalization_error = PyPythonFinalizationError::init_builtin_type();
 
         let syntax_error = PySyntaxError::init_builtin_type();
         let incomplete_input_error = PyIncompleteInputError::init_builtin_type();
@@ -848,6 +1216,7 @@ impl ExceptionZoo {
             attribute_error,
             buffer_error,
             eof_error,
+            import_cycle_error,
             import_error,
             module_not_found_error,
             lookup_error,
@@ -876,6 +1245,7 @@ impl ExceptionZoo {
             runtime_error,
             not_implemented_error,
             recursion_error,
+            python_finalization_error,
             syntax_error,
             incomplete_input_error,
             indentation_error,
@@ -907,8 +1277,11 @@ impl ExceptionZoo {
     }
 
     // TODO: remove it after fixing `errno` / `winerror` problem
-    #[allow(clippy::redundant_clone)]
-    pub fn extend(ctx: &Context) {
+    #[allow(
+        clippy::redundant_clone,
+        reason = "temporary workaround until errno/winerror handling is fixed"
+    )]
+    pub fn extend(ctx: &'static Context) {
         use self::types::*;
 
         let excs = &ctx.exceptions;
@@ -916,22 +1289,15 @@ impl ExceptionZoo {
         PyBaseException::extend_class(ctx, excs.base_exception_type);
 
         // Sorted By Hierarchy then alphabetized.
-        extend_exception!(PyBaseExceptionGroup, ctx, excs.base_exception_group, {
-            "message" => ctx.new_readonly_getset("message", excs.base_exception_group, make_arg_getter(0)),
-            "exceptions" => ctx.new_readonly_getset("exceptions", excs.base_exception_group, make_arg_getter(1)),
-        });
+        extend_exception!(PyBaseExceptionGroup, ctx, excs.base_exception_group);
 
-        extend_exception!(PySystemExit, ctx, excs.system_exit, {
-            "code" => ctx.new_readonly_getset("code", excs.system_exit, system_exit_code),
-        });
+        extend_exception!(PySystemExit, ctx, excs.system_exit);
         extend_exception!(PyKeyboardInterrupt, ctx, excs.keyboard_interrupt);
         extend_exception!(PyGeneratorExit, ctx, excs.generator_exit);
 
         extend_exception!(PyException, ctx, excs.exception_type);
 
-        extend_exception!(PyStopIteration, ctx, excs.stop_iteration, {
-            "value" => ctx.none(),
-        });
+        extend_exception!(PyStopIteration, ctx, excs.stop_iteration);
         extend_exception!(PyStopAsyncIteration, ctx, excs.stop_async_iteration);
 
         extend_exception!(PyArithmeticError, ctx, excs.arithmetic_error);
@@ -940,16 +1306,12 @@ impl ExceptionZoo {
         extend_exception!(PyZeroDivisionError, ctx, excs.zero_division_error);
 
         extend_exception!(PyAssertionError, ctx, excs.assertion_error);
-        extend_exception!(PyAttributeError, ctx, excs.attribute_error, {
-            "name" => ctx.none(),
-            "obj" => ctx.none(),
-        });
+        extend_exception!(PyAttributeError, ctx, excs.attribute_error);
         extend_exception!(PyBufferError, ctx, excs.buffer_error);
         extend_exception!(PyEOFError, ctx, excs.eof_error);
 
-        extend_exception!(PyImportError, ctx, excs.import_error, {
-            "msg" => ctx.new_readonly_getset("msg", excs.import_error, make_arg_getter(0)),
-        });
+        extend_exception!(PyImportError, ctx, excs.import_error);
+        extend_exception!(PyImportCycleError, ctx, excs.import_cycle_error);
         extend_exception!(PyModuleNotFoundError, ctx, excs.module_not_found_error);
 
         extend_exception!(PyLookupError, ctx, excs.lookup_error);
@@ -958,9 +1320,7 @@ impl ExceptionZoo {
         extend_exception!(PyKeyError, ctx, excs.key_error);
 
         extend_exception!(PyMemoryError, ctx, excs.memory_error);
-        extend_exception!(PyNameError, ctx, excs.name_error, {
-            "name" => ctx.none(),
-        });
+        extend_exception!(PyNameError, ctx, excs.name_error);
         extend_exception!(PyUnboundLocalError, ctx, excs.unbound_local_error);
 
         // os errors:
@@ -989,17 +1349,13 @@ impl ExceptionZoo {
         extend_exception!(PyRuntimeError, ctx, excs.runtime_error);
         extend_exception!(PyNotImplementedError, ctx, excs.not_implemented_error);
         extend_exception!(PyRecursionError, ctx, excs.recursion_error);
+        extend_exception!(
+            PyPythonFinalizationError,
+            ctx,
+            excs.python_finalization_error
+        );
 
-        extend_exception!(PySyntaxError, ctx, excs.syntax_error, {
-            "msg" => ctx.new_readonly_getset("msg", excs.syntax_error, make_arg_getter(0)),
-            // TODO: members
-            "filename" => ctx.none(),
-            "lineno" => ctx.none(),
-            "end_lineno" => ctx.none(),
-            "offset" => ctx.none(),
-            "end_offset" => ctx.none(),
-            "text" => ctx.none(),
-        });
+        extend_exception!(PySyntaxError, ctx, excs.syntax_error);
         extend_exception!(PyIncompleteInputError, ctx, excs.incomplete_input_error);
         extend_exception!(PyIndentationError, ctx, excs.indentation_error);
         extend_exception!(PyTabError, ctx, excs.tab_error);
@@ -1032,22 +1388,6 @@ impl ExceptionZoo {
         extend_exception!(PyResourceWarning, ctx, excs.resource_warning);
         extend_exception!(PyEncodingWarning, ctx, excs.encoding_warning);
     }
-}
-
-fn make_arg_getter(idx: usize) -> impl Fn(PyBaseExceptionRef) -> Option<PyObjectRef> {
-    move |exc| exc.get_arg(idx)
-}
-
-fn system_exit_code(exc: PyBaseExceptionRef) -> Option<PyObjectRef> {
-    exc.args.read().first().map(|code| {
-        match_class!(match code {
-            ref tup @ PyTuple => match tup.as_slice() {
-                [x] => x.clone(),
-                _ => code.clone(),
-            },
-            other => other.clone(),
-        })
-    })
 }
 
 #[cfg(feature = "serde")]
@@ -1095,7 +1435,7 @@ impl serde::Serialize for SerializeException<'_, '_> {
                     s.end()
                 }
             }
-            self.exc.__traceback__().map(Tracebacks)
+            self.exc.traceback().map(Tracebacks)
         };
         struc.serialize_field("traceback", &tbs)?;
         struc.serialize_field(
@@ -1120,6 +1460,7 @@ impl serde::Serialize for SerializeException<'_, '_> {
                 fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                     s.collect_seq(
                         self.1
+                            .as_slice()
                             .iter()
                             .map(|arg| crate::py_serde::PyObjectSerializer::new(self.0, arg)),
                     )
@@ -1142,24 +1483,78 @@ impl serde::Serialize for SerializeException<'_, '_> {
     }
 }
 
-pub fn cstring_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
+#[derive(Debug)]
+pub struct NulError;
+
+impl Display for NulError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "embedded null character")
+    }
+}
+
+pub fn nul_char_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
     vm.new_value_error("embedded null character")
 }
 
-impl ToPyException for std::ffi::NulError {
+pub fn nul_char_type_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_type_error("embedded null character")
+}
+
+pub fn nul_byte_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_value_error("embedded null byte")
+}
+
+impl ToPyException for alloc::ffi::NulError {
     fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
-        cstring_error(vm)
+        nul_char_error(vm)
+    }
+}
+
+impl ToPyException for alloc::ffi::FromVecWithNulError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        nul_char_error(vm)
+    }
+}
+
+impl ToPyException for core::ffi::FromBytesWithNulError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        nul_char_error(vm)
+    }
+}
+
+impl ToPyException for NulError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        nul_char_error(vm)
     }
 }
 
 #[cfg(windows)]
 impl<C> ToPyException for widestring::error::ContainsNul<C> {
     fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
-        cstring_error(vm)
+        nul_char_error(vm)
     }
 }
 
-#[cfg(any(unix, windows, target_os = "wasi"))]
+#[cfg(windows)]
+impl ToPyException for widestring::error::MissingNulTerminator {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        nul_char_error(vm)
+    }
+}
+
+#[cfg(windows)]
+impl<C> ToPyException for widestring::error::NulError<C> {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        nul_char_error(vm)
+    }
+}
+
+#[cfg(any(
+    unix,
+    windows,
+    target_os = "wasi",
+    all(target_arch = "wasm32", target_os = "unknown")
+))]
 pub(crate) fn errno_to_exc_type(errno: i32, vm: &VirtualMachine) -> Option<&'static Py<PyType>> {
     use crate::stdlib::errno::errors;
     let excs = &vm.ctx.exceptions;
@@ -1169,7 +1564,7 @@ pub(crate) fn errno_to_exc_type(errno: i32, vm: &VirtualMachine) -> Option<&'sta
         errors::EALREADY => Some(excs.blocking_io_error),
         errors::EINPROGRESS => Some(excs.blocking_io_error),
         errors::EPIPE => Some(excs.broken_pipe_error),
-        #[cfg(not(target_os = "wasi"))]
+        #[cfg(any(unix, windows))]
         errors::ESHUTDOWN => Some(excs.broken_pipe_error),
         errors::ECHILD => Some(excs.child_process_error),
         errors::ECONNABORTED => Some(excs.connection_aborted_error),
@@ -1182,149 +1577,426 @@ pub(crate) fn errno_to_exc_type(errno: i32, vm: &VirtualMachine) -> Option<&'sta
         errors::EINTR => Some(excs.interrupted_error),
         errors::EACCES => Some(excs.permission_error),
         errors::EPERM => Some(excs.permission_error),
+        // A process without the capability to reach a resource.
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "wasi",
+            all(target_arch = "wasm32", target_os = "unknown")
+        ))]
+        errors::ENOTCAPABLE => Some(excs.permission_error),
         errors::ESRCH => Some(excs.process_lookup_error),
         errors::ETIMEDOUT => Some(excs.timeout_error),
         _ => None,
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-pub(crate) fn errno_to_exc_type(_errno: i32, _vm: &VirtualMachine) -> Option<&'static Py<PyType>> {
-    None
+pub(crate) trait ToOSErrorBuilder {
+    fn to_os_error_builder(&self, vm: &VirtualMachine) -> OSErrorBuilder;
 }
 
-pub(crate) use types::{OSErrorBuilder, ToOSErrorBuilder};
+pub(crate) struct OSErrorBuilder {
+    exc_type: PyTypeRef,
+    errno: Option<i32>,
+    strerror: Option<PyObjectRef>,
+    filename: Option<PyObjectRef>,
+    #[cfg(windows)]
+    winerror: Option<PyObjectRef>,
+    filename2: Option<PyObjectRef>,
+}
+
+impl OSErrorBuilder {
+    #[must_use]
+    pub(crate) fn with_subtype(
+        exc_type: PyTypeRef,
+        errno: Option<i32>,
+        strerror: impl ToPyObject,
+        vm: &VirtualMachine,
+    ) -> Self {
+        let strerror = strerror.to_pyobject(vm);
+        Self {
+            exc_type,
+            errno,
+            strerror: Some(strerror),
+            filename: None,
+            #[cfg(windows)]
+            winerror: None,
+            filename2: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_errno(errno: i32, strerror: impl ToPyObject, vm: &VirtualMachine) -> Self {
+        let exc_type = errno_to_exc_type(errno, vm)
+            .unwrap_or(vm.ctx.exceptions.os_error)
+            .to_owned();
+        Self::with_subtype(exc_type, Some(errno), strerror, vm)
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn filename(mut self, filename: PyObjectRef) -> Self {
+        self.filename.replace(filename);
+        self
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn filename2(mut self, filename: PyObjectRef) -> Self {
+        self.filename2.replace(filename);
+        self
+    }
+
+    #[must_use]
+    #[cfg(windows)]
+    pub(crate) fn winerror(mut self, winerror: PyObjectRef) -> Self {
+        self.winerror.replace(winerror);
+        self
+    }
+
+    /// Strip winerror from the builder. Used for C runtime errors
+    /// (e.g. `_wopen`, `open`) that should produce `[Errno X]` format
+    /// instead of `[WinError X]`.
+    #[must_use]
+    #[cfg(windows)]
+    pub(crate) fn without_winerror(mut self) -> Self {
+        self.winerror = None;
+        self
+    }
+
+    pub(crate) fn build(self, vm: &VirtualMachine) -> PyRef<types::PyOSError> {
+        use types::PyOSError;
+
+        let Self {
+            exc_type,
+            errno,
+            strerror,
+            filename,
+            #[cfg(windows)]
+            winerror,
+            filename2,
+        } = self;
+
+        #[cfg(windows)]
+        let has_winerror = winerror.is_some();
+        let args = if let Some(errno) = errno {
+            let winerror = cfg_select! {
+                windows => winerror.to_pyobject(vm),
+                _ => vm.ctx.none(),
+            };
+
+            vec![
+                errno.to_pyobject(vm),
+                strerror.to_pyobject(vm),
+                filename.to_pyobject(vm),
+                winerror,
+                filename2.to_pyobject(vm),
+            ]
+        } else {
+            vec![strerror.to_pyobject(vm)]
+        };
+
+        let exc = vm
+            .new_payload_exception::<PyOSError>(exc_type, args.into())
+            .expect("new_os_error usage error");
+        // The builder uses None as an argument placeholder, not an explicit
+        // Python winerror value. Keep the underlying native field unset.
+        #[cfg(windows)]
+        if !has_winerror {
+            exc.clear_winerror(vm);
+        }
+        exc
+    }
+}
+
+impl IntoPyException for OSErrorBuilder {
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        self.build(vm).upcast()
+    }
+}
+
+impl ToOSErrorBuilder for std::io::Error {
+    fn to_os_error_builder(&self, vm: &VirtualMachine) -> OSErrorBuilder {
+        use crate::host_env::os::ErrorExt;
+
+        let errno = self.posix_errno();
+        #[cfg(windows)]
+        let msg = 'msg: {
+            // Use C runtime's strerror for POSIX errno values.
+            // For Windows-specific error codes, fall back to FormatMessage.
+            const MAX_POSIX_ERRNO: i32 = 127;
+            if errno > 0
+                && errno <= MAX_POSIX_ERRNO
+                && let Some(s) = crate::host_env::errno::strerror_string(errno)
+                && !s.starts_with("Unknown error")
+            {
+                break 'msg s;
+            }
+            self.to_string()
+        };
+        #[cfg(any(unix, target_os = "wasi"))]
+        let msg =
+            crate::host_env::errno::strerror_string(errno).unwrap_or_else(|| self.to_string());
+        #[cfg(not(any(windows, unix, target_os = "wasi")))]
+        let msg = self.to_string();
+
+        #[allow(unused_mut)]
+        let mut builder = OSErrorBuilder::with_errno(errno, msg, vm);
+        #[cfg(windows)]
+        if let Some(winerror) = self.raw_os_error() {
+            builder = builder.winerror(winerror.to_pyobject(vm));
+        }
+        builder
+    }
+}
+
+impl ToPyException for std::io::Error {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        let builder = self.to_os_error_builder(vm);
+        builder.into_pyexception(vm)
+    }
+}
+
+impl IntoPyException for std::io::Error {
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        self.to_pyexception(vm)
+    }
+}
+
+impl IntoPyException for alloc::collections::TryReserveError {
+    #[inline]
+    fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.no_memory_error()
+    }
+}
+
+#[cfg(unix)]
+impl ToPyException for rustpython_host_env::fcntl::LockfError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::InvalidCmd => vm.new_value_error("unrecognized lockf argument"),
+            Self::Overflow(e) => vm.new_overflow_error(e.clone()),
+            Self::Io(err) => err.to_pyexception(vm),
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+impl ToPyException for rustpython_host_env::socket::AncillaryPackError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::ItemTooLarge => vm.new_os_error("ancillary data item too large"),
+            Self::TooMuchData => vm.new_os_error("too much ancillary data"),
+            Self::UnexpectedNullFirstHeader => {
+                vm.new_runtime_error("unexpected NULL result from CMSG_FIRSTHDR()")
+            }
+            Self::UnexpectedNullNextHeader => {
+                vm.new_runtime_error("unexpected NULL result from CMSG_NXTHDR()")
+            }
+            Self::ItemSizeOutOfRange => vm.new_runtime_error("item size out of range"),
+            Self::DoesNotFit => {
+                vm.new_runtime_error("ancillary data does not fit in calculated space")
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ToPyException for rustpython_host_env::socket::AfAlgControlError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::UnexpectedNullFirstHeader => {
+                vm.new_runtime_error("unexpected NULL result from CMSG_FIRSTHDR")
+            }
+            Self::UnexpectedNullNextHeaderIv => {
+                vm.new_runtime_error("unexpected NULL result from CMSG_NXTHDR(iv)")
+            }
+            Self::UnexpectedNullNextHeaderAssoc => {
+                vm.new_runtime_error("unexpected NULL result from CMSG_NXTHDR(assoc)")
+            }
+            Self::NoMemory => vm.no_memory_error(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::time::TimestampError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::FiletimeOutOfRange => {
+                vm.new_overflow_error("timestamp out of range for Windows FILETIME")
+            }
+            Self::Os(error) => error.to_pyexception(vm),
+        }
+    }
+}
+
+#[cfg(any(unix, windows, target_os = "wasi"))]
+impl ToPyException for rustpython_host_env::time::CheckedTmError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::YearOutOfRange => vm.new_overflow_error("year out of range"),
+            Self::MonthOutOfRange => vm.new_value_error("month out of range"),
+            Self::DayOfMonthOutOfRange => vm.new_value_error("day of month out of range"),
+            Self::HourOutOfRange => vm.new_value_error("hour out of range"),
+            Self::MinuteOutOfRange => vm.new_value_error("minute out of range"),
+            Self::SecondsOutOfRange => vm.new_value_error("seconds out of range"),
+            Self::DayOfWeekOutOfRange => vm.new_value_error("day of week out of range"),
+            Self::DayOfYearOutOfRange => vm.new_value_error("day of year out of range"),
+            Self::EmbeddedNul => vm.new_value_error("embedded null character"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::winapi::BuildEnvironmentBlockError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Os(error) => error.to_pyexception(vm),
+            Self::ContainsNul => vm.new_value_error("embedded null character"),
+            Self::IllegalName => vm.new_value_error("illegal environment variable name"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::winapi::BatchedWaitError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Timeout => vm
+                .new_os_subtype_error(
+                    vm.ctx.exceptions.timeout_error.to_owned(),
+                    None,
+                    "timed out",
+                )
+                .upcast(),
+            Self::Interrupted => vm
+                .new_errno_error(libc::EINTR, "Interrupted system call")
+                .upcast(),
+            Self::Os(err) => vm.new_os_error(*err as i32),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::nt::ReadlinkError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Io(err) => err.to_pyexception(vm),
+            Self::NotSymbolicLink => {
+                vm.new_os_error("The file or directory is not a reparse point")
+            }
+            Self::InvalidReparseData => vm.new_os_error("Invalid reparse data"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::nt::ReadConsoleError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Io(err) => err.to_pyexception(vm),
+            Self::BufferTooSmall {
+                available,
+                required,
+            } => vm.new_system_error(format!(
+                "Buffer had room for {available} bytes but {required} bytes required",
+            )),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::winreg::ExpandEnvironmentStringsError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Os => vm.new_os_error("ExpandEnvironmentStringsW failed"),
+            Self::Utf16(e) => vm.new_value_error(format!("UTF16 error: {e}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::winreg::QueryStringError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::Code(err) => std::io::Error::from_raw_os_error(*err as i32).to_pyexception(vm),
+            Self::Utf16(e) => vm.new_value_error(format!("UTF16 error: {e}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ToPyException for rustpython_host_env::wmi::ExecQueryError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match self {
+            Self::MoreData => vm.new_os_error(format!(
+                "Query returns more than {} characters",
+                rustpython_host_env::wmi::BUFFER_SIZE
+            )),
+            Self::Code(err) => std::io::Error::from_raw_os_error(*err as i32).to_pyexception(vm),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl ToPyException for rustpython_host_env::multiprocessing::SemError {
+    fn to_pyexception(&self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        let excs = &vm.ctx.exceptions;
+        let exc_type = match self {
+            Self::AlreadyExists => excs.file_exists_error.to_owned(),
+            Self::NotFound => excs.file_not_found_error.to_owned(),
+            _ => excs.os_error.to_owned(),
+        };
+        vm.new_os_subtype_error(exc_type, Some(self.raw_os_error()), self.description())
+            .upcast()
+    }
+}
+
+// Generated `Constructor::py_new` calls this. One-field wrappers override it
+// with owned construction; other shapes keep the default and allocate via
+// `slot_new`.
+#[doc(hidden)]
+/// Connects generated exception constructors to shape-specific owned construction.
+pub trait PyExceptionOwnedConstructor: crate::class::PyClassDef + Sized {
+    /// Rejects owned construction unless the wrapper supplies an implementation.
+    ///
+    /// The default does not invoke `new_base`. Generated single-field wrappers
+    /// override it to wrap the base payload and propagate constructor errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this default is called for a shape requiring explicit construction.
+    fn __pyexception_new<F>(new_base: F) -> crate::PyResult<Self>
+    where
+        F: FnOnce() -> crate::PyResult<Self::Base>,
+    {
+        let _ = new_base;
+        unreachable!("slot_new is defined")
+    }
+}
 
 pub(super) mod types {
+    use crate::class::PyClassDef;
     use crate::common::lock::PyRwLock;
-    use crate::object::{MaybeTraverse, Traverse, TraverseFn};
+    use crate::object::{Traverse, TraverseFn};
     #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
     use crate::{
         AsObject, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         VirtualMachine,
         builtins::{
-            PyInt, PyStrRef, PyTupleRef, PyType, PyTypeRef, traceback::PyTracebackRef,
+            PyDictRef, PyInt, PyStrRef, PyTupleRef, PyType, PyTypeRef, traceback::PyTracebackRef,
             tuple::IntoPyTuple,
         },
-        convert::ToPyObject,
         convert::ToPyResult,
-        function::{ArgBytesLike, FuncArgs},
+        function::{ArgBytesLike, ArgSpec, FuncArgs, PySetterValue},
         types::{Constructor, Initializer},
     };
+    use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use crossbeam_utils::atomic::AtomicCell;
-    use itertools::Itertools;
-    use rustpython_common::str::UnicodeEscapeCodepoint;
-
-    pub(crate) trait ToOSErrorBuilder {
-        fn to_os_error_builder(&self, vm: &VirtualMachine) -> OSErrorBuilder;
-    }
-
-    pub struct OSErrorBuilder {
-        exc_type: PyTypeRef,
-        errno: Option<i32>,
-        strerror: Option<PyObjectRef>,
-        filename: Option<PyObjectRef>,
-        #[cfg(windows)]
-        winerror: Option<PyObjectRef>,
-        filename2: Option<PyObjectRef>,
-    }
-
-    impl OSErrorBuilder {
-        #[must_use]
-        pub fn with_subtype(
-            exc_type: PyTypeRef,
-            errno: Option<i32>,
-            strerror: impl ToPyObject,
-            vm: &VirtualMachine,
-        ) -> Self {
-            let strerror = strerror.to_pyobject(vm);
-            Self {
-                exc_type,
-                errno,
-                strerror: Some(strerror),
-                filename: None,
-                #[cfg(windows)]
-                winerror: None,
-                filename2: None,
-            }
-        }
-        #[must_use]
-        pub fn with_errno(errno: i32, strerror: impl ToPyObject, vm: &VirtualMachine) -> Self {
-            let exc_type = crate::exceptions::errno_to_exc_type(errno, vm)
-                .unwrap_or(vm.ctx.exceptions.os_error)
-                .to_owned();
-            Self::with_subtype(exc_type, Some(errno), strerror, vm)
-        }
-
-        // #[must_use]
-        // pub(crate) fn errno(mut self, errno: i32) -> Self {
-        //     self.errno.replace(errno);
-        //     self
-        // }
-
-        #[must_use]
-        pub(crate) fn filename(mut self, filename: PyObjectRef) -> Self {
-            self.filename.replace(filename);
-            self
-        }
-
-        #[must_use]
-        pub(crate) fn filename2(mut self, filename: PyObjectRef) -> Self {
-            self.filename2.replace(filename);
-            self
-        }
-
-        #[must_use]
-        #[cfg(windows)]
-        pub(crate) fn winerror(mut self, winerror: PyObjectRef) -> Self {
-            self.winerror.replace(winerror);
-            self
-        }
-
-        pub fn build(self, vm: &VirtualMachine) -> PyRef<PyOSError> {
-            let OSErrorBuilder {
-                exc_type,
-                errno,
-                strerror,
-                filename,
-                #[cfg(windows)]
-                winerror,
-                filename2,
-            } = self;
-
-            let args = if let Some(errno) = errno {
-                #[cfg(windows)]
-                let winerror = winerror.to_pyobject(vm);
-                #[cfg(not(windows))]
-                let winerror = vm.ctx.none();
-
-                vec![
-                    errno.to_pyobject(vm),
-                    strerror.to_pyobject(vm),
-                    filename.to_pyobject(vm),
-                    winerror,
-                    filename2.to_pyobject(vm),
-                ]
-            } else {
-                vec![strerror.to_pyobject(vm)]
-            };
-
-            let payload = PyOSError::py_new(&exc_type, args.clone().into(), vm)
-                .expect("new_os_error usage error");
-            let os_error = payload
-                .into_ref_with_type(vm, exc_type)
-                .expect("new_os_error usage error");
-            PyOSError::slot_init(os_error.as_object().to_owned(), args.into(), vm)
-                .expect("new_os_error usage error");
-            os_error
-        }
-    }
-
-    impl crate::convert::IntoPyException for OSErrorBuilder {
-        fn into_pyexception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
-            self.build(vm).upcast()
-        }
-    }
+    use rustpython_common::{
+        str::UnicodeEscapeCodepoint,
+        wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
+    };
 
     // Re-export exception group types from dedicated module
     pub use crate::exception_group::types::PyBaseExceptionGroup;
@@ -1342,14 +2014,78 @@ pub(super) mod types {
         pub(super) traceback: PyRwLock<Option<PyTracebackRef>>,
         pub(super) cause: PyRwLock<Option<PyRef<Self>>>,
         pub(super) context: PyRwLock<Option<PyRef<Self>>>,
-        pub(super) suppress_context: AtomicCell<bool>,
+        #[pymember(name = "__suppress_context__", writable)]
+        pub(super) suppress_context: AtomicBool,
         pub(super) args: PyRwLock<PyTupleRef>,
     }
 
-    #[pyexception(name, base = PyBaseException, ctx = "system_exit", impl)]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PySystemExit(PyBaseException);
+    #[pyexception(name, base = PyBaseException, ctx = "system_exit", traverse = "manual")]
+    #[repr(C)]
+    pub struct PySystemExit {
+        base: PyBaseException,
+        #[pymember(writable)]
+        code: PyAtomicRef<Option<PyObject>>,
+    }
+
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PySystemExit {
+        type Base = PyBaseException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    unsafe impl Traverse for PySystemExit {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.traverse(tracer_fn);
+            if let Some(obj) = self.code.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    impl core::fmt::Debug for PySystemExit {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PySystemExit").finish_non_exhaustive()
+        }
+    }
+
+    #[pyexception(with(Constructor, Initializer))]
+    impl PySystemExit {}
+
+    impl Initializer for PySystemExit {
+        type Args = FuncArgs;
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            // Call BaseException_init first (handles args)
+            let base: &Py<PyBaseException> =
+                zelf.downcast_ref().expect("SystemExit is a BaseException");
+            let args = PyBaseException::init_args(base, args, vm)?;
+            let code = match args.as_slice() {
+                [] => return Ok(()),
+                [code] => code.clone(),
+                _ => args.clone().into(),
+            };
+            let exc: &Py<Self> = zelf.downcast_ref::<Self>().unwrap();
+            exc.code.swap_to_temporary_refs(Some(code), vm);
+            Ok(())
+        }
+
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+            unreachable!("slot_init is defined")
+        }
+    }
+
+    impl Constructor for PySystemExit {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            let base_exception = PyBaseException::new(args.args, vm);
+            Ok(Self {
+                base: base_exception,
+                code: None.into(),
+            })
+        }
+    }
 
     #[pyexception(name, base = PyBaseException, ctx = "generator_exit", impl)]
     #[derive(Debug)]
@@ -1366,25 +2102,72 @@ pub(super) mod types {
     #[repr(transparent)]
     pub struct PyException(PyBaseException);
 
-    #[pyexception(name, base = PyException, ctx = "stop_iteration")]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyStopIteration(PyException);
+    #[pyexception(name, base = PyException, ctx = "stop_iteration", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyStopIteration {
+        base: PyException,
+        #[pymember(writable)]
+        value: PyAtomicRef<Option<PyObject>>,
+    }
 
-    #[pyexception(with(Initializer))]
-    impl PyStopIteration {}
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyStopIteration {
+        type Base = PyException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PyStopIteration {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PyStopIteration").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PyStopIteration {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.traverse(tracer_fn);
+            if let Some(obj) = self.value.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    impl Constructor for PyStopIteration {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            let base_exception = PyBaseException::new(args.args, vm);
+            Ok(Self {
+                base: PyException(base_exception),
+                value: None.into(),
+            })
+        }
+    }
 
     impl Initializer for PyStopIteration {
         type Args = FuncArgs;
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.set_attr("value", vm.unwrap_or_none(args.args.first().cloned()), vm)?;
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let base: &Py<PyBaseException> = zelf
+                .downcast_ref()
+                .expect("StopIteration is a BaseException");
+            let args = PyBaseException::init_args(base, args, vm)?;
+            let value = match args.first() {
+                Some(value) => value.clone(),
+                None => vm.ctx.none(),
+            };
+            let exc: &Py<Self> = zelf.downcast_ref::<Self>().unwrap();
+            exc.value.swap_to_temporary_refs(Some(value), vm);
             Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
+
+    #[pyexception(with(Constructor, Initializer))]
+    impl PyStopIteration {}
 
     #[pyexception(name, base = PyException, ctx = "stop_async_iteration", impl)]
     #[derive(Debug)]
@@ -1400,6 +2183,7 @@ pub(super) mod types {
     #[derive(Debug)]
     #[repr(transparent)]
     pub struct PyFloatingPointError(PyArithmeticError);
+
     #[pyexception(name, base = PyArithmeticError, ctx = "overflow_error", impl)]
     #[derive(Debug)]
     #[repr(transparent)]
@@ -1415,32 +2199,116 @@ pub(super) mod types {
     #[repr(transparent)]
     pub struct PyAssertionError(PyException);
 
-    #[pyexception(name, base = PyException, ctx = "attribute_error")]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyAttributeError(PyException);
+    #[pyexception(name, base = PyException, ctx = "attribute_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyAttributeError {
+        base: PyException,
+        #[pymember(writable)]
+        name: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        obj: PyAtomicRef<Option<PyObject>>,
+    }
 
-    #[pyexception(with(Initializer))]
-    impl PyAttributeError {}
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyAttributeError {
+        type Base = PyException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PyAttributeError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PyAttributeError").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PyAttributeError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.traverse(tracer_fn);
+            if let Some(obj) = self.name.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.obj.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    impl Constructor for PyAttributeError {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                base: PyException(PyBaseException::new(args.args, vm)),
+                name: None.into(),
+                obj: None.into(),
+            })
+        }
+    }
+
+    #[pyexception(with(Constructor, Initializer))]
+    impl PyAttributeError {
+        #[pymethod]
+        fn __getstate__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+            let obj = zelf.as_object();
+            let state = match obj.dict() {
+                Some(dict) => dict.copy().into_ref(&vm.ctx),
+                None => vm.ctx.new_dict(),
+            };
+            if let Some(name) = zelf.name.load_owned() {
+                state.set_item("name", name, vm)?;
+            }
+            let base: &Py<PyBaseException> = obj
+                .downcast_ref()
+                .expect("AttributeError is a BaseException");
+            // Only the native obj field is excluded, not a user dict entry.
+            state.set_item("args", base.args().into(), vm)?;
+            Ok(state)
+        }
+
+        #[pymethod]
+        fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+            let state = Self::__getstate__(zelf, vm)?;
+            let base: &Py<PyBaseException> = zelf
+                .as_object()
+                .downcast_ref()
+                .expect("AttributeError is a BaseException");
+            Ok(base.reduce_with_state(Some(state), vm))
+        }
+    }
 
     impl Initializer for PyAttributeError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.set_attr(
-                "name",
-                vm.unwrap_or_none(args.kwargs.get("name").cloned()),
-                vm,
-            )?;
-            zelf.set_attr(
-                "obj",
-                vm.unwrap_or_none(args.kwargs.get("obj").cloned()),
-                vm,
-            )?;
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            // Only 'name' and 'obj' kwargs are allowed
+            let kwargs = FuncArgs::from(args.kwargs);
+            // Pass args without kwargs to BaseException_init
+            let base: &Py<PyBaseException> = zelf
+                .downcast_ref()
+                .expect("AttributeError is a BaseException");
+            let _args = PyBaseException::init_args(base, args.args.into(), vm)?;
+
+            // Reject unknown kwargs after publishing args, without changing
+            // their order or releasing their values before the field updates.
+            let parsed = ArgSpec {
+                fname: Self::NAME,
+                keywords: &["name", "obj"],
+                required: 0,
+                max_positional: 0,
+            }
+            .parse(&kwargs, vm)?;
+
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("AttributeError instance has AttributeError payload");
+            exc.name.swap_to_temporary_refs(parsed[0].clone(), vm);
+            exc.obj.swap_to_temporary_refs(parsed[1].clone(), vm);
             Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
@@ -1455,54 +2323,193 @@ pub(super) mod types {
     #[repr(transparent)]
     pub struct PyEOFError(PyException);
 
-    #[pyexception(name, base = PyException, ctx = "import_error")]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyImportError(PyException);
+    #[pyexception(name, base = PyException, ctx = "import_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyImportError {
+        base: PyException,
+        #[pymember(writable)]
+        msg: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        name: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        path: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        name_from: PyAtomicRef<Option<PyObject>>,
+    }
 
-    #[pyexception(with(Initializer))]
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyImportError {
+        type Base = PyException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PyImportError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PyImportError").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PyImportError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.traverse(tracer_fn);
+            if let Some(obj) = self.msg.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.name.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.path.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.name_from.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    impl Constructor for PyImportError {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                base: PyException(PyBaseException::new(args.args, vm)),
+                msg: None.into(),
+                name: None.into(),
+                path: None.into(),
+                name_from: None.into(),
+            })
+        }
+    }
+
+    impl PyImportError {
+        fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+            let base: &Py<PyBaseException> = zelf
+                .as_object()
+                .downcast_ref()
+                .expect("ImportError is a BaseException");
+            let mut has_args = !base.args().is_empty();
+            if zelf.name.load_owned().is_none() && zelf.path.load_owned().is_none() {
+                return PyBaseException::repr_wtf8(base, vm);
+            }
+            let mut result = PyBaseException::repr_wtf8(base, vm)?;
+            result.pop();
+            for (name, field) in [("name", &zelf.name), ("path", &zelf.path)] {
+                if let Some(value) = field.load_owned() {
+                    if has_args {
+                        result.push_str(", ");
+                    }
+                    result.push_str(name);
+                    result.push_char('=');
+                    result.push_wtf8(value.repr(vm)?.as_wtf8());
+                    has_args = true;
+                }
+            }
+            result.push_char(')');
+            Ok(result)
+        }
+    }
+
+    #[pyexception(with(Constructor, Initializer))]
     impl PyImportError {
         #[pymethod]
-        fn __reduce__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyTupleRef {
-            let obj = exc.as_object().to_owned();
-            let mut result: Vec<PyObjectRef> = vec![
-                obj.class().to_owned().into(),
-                vm.new_tuple((exc.get_arg(0).unwrap(),)).into(),
-            ];
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyImportError>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyImportError::repr_wtf8(zelf, vm)?))
+        }
 
-            if let Some(dict) = obj.dict().filter(|x| !x.is_empty()) {
-                result.push(dict.into());
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("slot wrapper checked ImportError");
+            if let Some(msg) = exc.msg.load_owned()
+                && msg.class().is(vm.ctx.types.str_type)
+            {
+                return msg.str(vm);
             }
+            let base: &Py<PyBaseException> =
+                zelf.downcast_ref().expect("ImportError is a BaseException");
+            base.__str__(vm)
+        }
 
-            result.into_pytuple(vm)
+        #[pymethod]
+        fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+            let obj = zelf.as_object();
+            let exc = zelf;
+            let base: &Py<PyBaseException> =
+                obj.downcast_ref().expect("ImportError is a BaseException");
+            let mut state = obj.dict();
+            if exc.name.load_owned().is_some()
+                || exc.path.load_owned().is_some()
+                || exc.name_from.load_owned().is_some()
+            {
+                let dict = match state {
+                    Some(dict) => dict.copy().into_ref(&vm.ctx),
+                    None => vm.ctx.new_dict(),
+                };
+                for (key, field) in [
+                    ("name", &exc.name),
+                    ("path", &exc.path),
+                    ("name_from", &exc.name_from),
+                ] {
+                    if let Some(value) = field.load_owned() {
+                        dict.set_item(key, value, vm)?;
+                    }
+                }
+                state = Some(dict);
+            }
+            Ok(base.reduce_with_state(state, vm))
         }
     }
 
     impl Initializer for PyImportError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let mut kwargs = args.kwargs.clone();
-            let name = kwargs.swap_remove("name");
-            let path = kwargs.swap_remove("path");
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            // Only 'name', 'path', 'name_from' kwargs are allowed
+            let kwargs = FuncArgs::from(args.kwargs);
+            let base: &Py<PyBaseException> =
+                zelf.downcast_ref().expect("ImportError is a BaseException");
+            let args = PyBaseException::init_args(base, args.args.into(), vm)?;
 
-            // Check for any remaining invalid keyword arguments
-            if let Some(invalid_key) = kwargs.keys().next() {
-                return Err(vm.new_type_error(format!(
-                    "'{invalid_key}' is an invalid keyword argument for ImportError"
-                )));
+            // Validate keyword counts and names before changing native fields.
+            let parsed = ArgSpec {
+                fname: Self::NAME,
+                keywords: &["name", "path", "name_from"],
+                required: 0,
+                max_positional: 0,
             }
+            .parse(&kwargs, vm)?;
 
-            let dict = zelf.dict().unwrap();
-            dict.set_item("name", vm.unwrap_or_none(name), vm)?;
-            dict.set_item("path", vm.unwrap_or_none(path), vm)?;
-            PyBaseException::slot_init(zelf, args, vm)
+            let msg = if args.len() == 1 {
+                Some(args[0].clone())
+            } else {
+                None
+            };
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("ImportError instance has ImportError payload");
+            exc.name.swap_to_temporary_refs(parsed[0].clone(), vm);
+            exc.path.swap_to_temporary_refs(parsed[1].clone(), vm);
+            exc.name_from.swap_to_temporary_refs(parsed[2].clone(), vm);
+            exc.msg.swap_to_temporary_refs(msg, vm);
+            Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
+
+    #[pyexception(name, base = PyImportError, ctx = "import_cycle_error", impl)]
+    #[derive(Debug)]
+    #[repr(transparent)]
+    pub struct PyImportCycleError(PyImportError);
 
     #[pyexception(name, base = PyImportError, ctx = "module_not_found_error", impl)]
     #[derive(Debug)]
@@ -1527,62 +2534,159 @@ pub(super) mod types {
     #[pyexception]
     impl PyKeyError {
         #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyStrRef {
-            let args = exc.args();
-            if args.len() == 1 {
-                vm.exception_args_as_string(args, false)
-                    .into_iter()
-                    .exactly_one()
-                    .unwrap()
+        fn __str__(zelf: &Py<PyBaseException>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let args = zelf.args();
+            if let [arg] = args.as_slice() {
+                arg.repr(vm)
             } else {
-                exc.__str__(vm)
+                zelf.__str__(vm)
             }
         }
     }
 
-    #[pyexception(name, base = PyException, ctx = "memory_error", impl)]
+    #[pyexception(name, base = PyException, ctx = "memory_error", impl, payload = "manual", traverse = "manual")]
     #[derive(Debug)]
     #[repr(transparent)]
     pub struct PyMemoryError(PyException);
 
-    #[pyexception(name, base = PyException, ctx = "name_error", impl)]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyNameError(PyException);
-
-    #[pyexception(name, base = PyNameError, ctx = "unbound_local_error", impl)]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyUnboundLocalError(PyNameError);
-
-    #[pyexception(name, base = PyException, ctx = "os_error")]
-    #[repr(C)]
-    pub struct PyOSError {
-        base: PyException,
-        errno: PyAtomicRef<Option<PyObject>>,
-        strerror: PyAtomicRef<Option<PyObject>>,
-        filename: PyAtomicRef<Option<PyObject>>,
-        filename2: PyAtomicRef<Option<PyObject>>,
-        #[cfg(windows)]
-        winerror: PyAtomicRef<Option<PyObject>>,
+    impl PyMemoryError {
+        pub(crate) fn empty(vm: &VirtualMachine) -> Self {
+            Self(PyException(PyBaseException::new(vec![], vm)))
+        }
     }
 
-    impl crate::class::PySubclass for PyOSError {
+    unsafe impl Traverse for PyMemoryError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.0.0.traverse(tracer_fn);
+        }
+
+        /// Delegates cycle breaking to the shared base-exception payload.
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            self.0.0.clear(out);
+        }
+    }
+
+    #[pyexception(name, base = PyException, ctx = "name_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyNameError {
+        base: PyException,
+        #[pymember(writable)]
+        name: PyAtomicRef<Option<PyObject>>,
+    }
+
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyNameError {
         type Base = PyException;
         fn as_base(&self) -> &Self::Base {
             &self.base
         }
     }
 
-    impl std::fmt::Debug for PyOSError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl core::fmt::Debug for PyNameError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PyNameError").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PyNameError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.traverse(tracer_fn);
+            if let Some(obj) = self.name.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    impl Constructor for PyNameError {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                base: PyException(PyBaseException::new(args.args, vm)),
+                name: None.into(),
+            })
+        }
+    }
+
+    // NameError_init: handles the .name kwarg
+    #[pyexception(with(Constructor, Initializer))]
+    impl PyNameError {}
+
+    impl Initializer for PyNameError {
+        type Args = FuncArgs;
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            // Only 'name' kwarg is allowed
+            let kwargs = FuncArgs::from(args.kwargs);
+            // Pass args without kwargs to BaseException_init
+            let base: &Py<PyBaseException> =
+                zelf.downcast_ref().expect("NameError is a BaseException");
+            let _args = PyBaseException::init_args(base, args.args.into(), vm)?;
+
+            // Reject unknown kwargs after publishing args.
+            let parsed = ArgSpec {
+                fname: Self::NAME,
+                keywords: &["name"],
+                required: 0,
+                max_positional: 0,
+            }
+            .parse(&kwargs, vm)?;
+
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("NameError instance has NameError payload");
+            // Absent keyword clears the field. Re-init must not keep the old name.
+            exc.name.swap_to_temporary_refs(parsed[0].clone(), vm);
+            Ok(())
+        }
+
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+            unreachable!("slot_init is defined")
+        }
+    }
+
+    #[pyexception(name, base = PyNameError, ctx = "unbound_local_error", impl)]
+    #[derive(Debug)]
+    #[repr(transparent)]
+    pub struct PyUnboundLocalError(PyNameError);
+
+    #[pyexception(name, base = PyException, ctx = "os_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyOSError {
+        base: PyException,
+        #[pymember(writable)]
+        errno: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        strerror: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        filename: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        filename2: PyAtomicRef<Option<PyObject>>,
+        #[cfg(windows)]
+        #[pymember(writable)]
+        winerror: PyAtomicRef<Option<PyObject>>,
+        // For BlockingIOError: characters written before blocking occurred
+        // -1 means not set (AttributeError when accessed)
+        written: AtomicCell<isize>,
+    }
+
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyOSError {
+        type Base = PyException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PyOSError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("PyOSError").finish_non_exhaustive()
         }
     }
 
     unsafe impl Traverse for PyOSError {
+        /// Visits base-exception references and the operating-system error's object fields.
         fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
-            self.base.try_traverse(tracer_fn);
+            self.base.traverse(tracer_fn);
             if let Some(obj) = self.errno.deref() {
                 tracer_fn(obj);
             }
@@ -1606,310 +2710,300 @@ pub(super) mod types {
     impl Constructor for PyOSError {
         type Args = FuncArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
-            let len = args.args.len();
-            // CPython only sets errno/strerror when args len is 2-5
-            let (errno, strerror) = if (2..=5).contains(&len) {
-                (Some(args.args[0].clone()), Some(args.args[1].clone()))
-            } else {
-                (None, None)
-            };
-            let filename = if (3..=5).contains(&len) {
-                Some(args.args[2].clone())
-            } else {
-                None
-            };
-            let filename2 = if len == 5 {
-                args.args.get(4).cloned()
-            } else {
-                None
-            };
-            // Truncate args for base exception when 3-5 args
-            let base_args = if (3..=5).contains(&len) {
-                args.args[..2].to_vec()
-            } else {
-                args.args.to_vec()
-            };
-            let base_exception = PyBaseException::new(base_args, vm);
+        fn py_new(_cls: &Py<PyType>, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self {
-                base: PyException(base_exception),
-                errno: errno.into(),
-                strerror: strerror.into(),
-                filename: filename.into(),
-                filename2: filename2.into(),
+                base: PyException(PyBaseException::new(vec![], vm)),
+                errno: None.into(),
+                strerror: None.into(),
+                filename: None.into(),
+                filename2: None.into(),
                 #[cfg(windows)]
                 winerror: None.into(),
+                written: AtomicCell::new(-1),
             })
         }
 
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            if oserror_use_init(&cls) {
+                return Self::py_new(&cls, args, vm)?
+                    .into_ref_with_type_lazy_dict(vm, cls)
+                    .map(Into::into);
+            }
+
+            if !args.kwargs.is_empty() {
+                return Err(
+                    vm.new_type_error(format!("{}() takes no keyword arguments", cls.slot_name()))
+                );
+            }
+
             // We need this method, because of how `CPython` copies `init`
             // from `BaseException` in `SimpleExtendsException` macro.
             // See: `BaseException_new`
-            if *cls.name() == *vm.ctx.exceptions.os_error.name() {
+            if cls.is(vm.ctx.exceptions.os_error) {
                 let args_vec = args.args.to_vec();
                 let len = args_vec.len();
-                if (2..=5).contains(&len) {
-                    let errno = &args_vec[0];
-                    if let Some(error) = errno
-                        .downcast_ref::<PyInt>()
-                        .and_then(|errno| errno.try_to_primitive::<i32>(vm).ok())
-                        .and_then(|errno| super::errno_to_exc_type(errno, vm))
-                        .and_then(|typ| vm.invoke_exception(typ.to_owned(), args_vec).ok())
-                    {
-                        return error.to_pyresult(vm);
+                if (2..=5).contains(&len)
+                    && let Some(typ) = oserror_type_for_errno(&args_vec[0], vm)?
+                {
+                    return vm
+                        .new_payload_exception::<Self>(typ.to_owned(), args_vec.into())?
+                        .to_pyresult(vm);
+                }
+            }
+            let payload = Self::py_new(&cls, args.clone(), vm)?;
+            let obj = payload.into_ref_with_type_lazy_dict(vm, cls)?;
+            oserror_init(obj.as_object(), args, vm)?;
+            Ok(obj.into())
+        }
+    }
+
+    fn oserror_use_init(cls: &Py<PyType>) -> bool {
+        let init = cls.slots.init.load();
+        let new = cls.slots.new.load();
+        let slot_init: fn(&PyObject, FuncArgs, &VirtualMachine) -> PyResult<()> =
+            PyOSError::slot_init;
+        let slot_new: fn(PyTypeRef, FuncArgs, &VirtualMachine) -> PyResult = PyOSError::slot_new;
+        !matches!(init, Some(f) if core::ptr::fn_addr_eq(f, slot_init))
+            && matches!(new, Some(f) if core::ptr::fn_addr_eq(f, slot_new))
+    }
+
+    fn oserror_type_for_errno(
+        errno: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<&'static Py<PyType>>> {
+        let Some(int) = errno.downcast_ref::<PyInt>() else {
+            return Ok(None);
+        };
+        if errno.class().is(vm.ctx.types.int_type) {
+            return Ok(int
+                .try_to_primitive::<i32>(vm)
+                .ok()
+                .and_then(|errno| super::errno_to_exc_type(errno, vm)));
+        }
+
+        // CPython looks up the original int subclass in a dict of exact int
+        // keys. Positive errno keys are small enough for hash(key) == key,
+        // so the native table selects the one possible key without allocating
+        // a dictionary or skipping the original key's Python callbacks.
+        let hash = crate::builtins::PyDict::hash_or_unhashable(errno, vm)?;
+        let Ok(key) = i32::try_from(hash) else {
+            return Ok(None);
+        };
+        let Some(typ) = super::errno_to_exc_type(key, vm) else {
+            return Ok(None);
+        };
+        let stored = vm.ctx.new_int(key);
+        Ok(vm.bool_eq(stored.as_object(), errno)?.then_some(typ))
+    }
+
+    fn oserror_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let len = args.args.len();
+        let mut new_args = args;
+
+        // All OSError subclasses use #[repr(transparent)] wrapping PyOSError,
+        // so we can safely access the PyOSError fields through pointer cast
+        // SAFETY: All OSError subclasses (FileNotFoundError, etc.) are
+        // #[repr(transparent)] wrappers around PyOSError with identical memory layout
+        #[allow(deprecated)]
+        let exc: &Py<PyOSError> = zelf.downcast_ref::<PyOSError>().unwrap();
+
+        if (2..=5).contains(&len) {
+            let mut took_filename = false;
+            if let Some(filename) = new_args.args.get(2).filter(|obj| !vm.is_none(obj)) {
+                if zelf.class().is(vm.ctx.exceptions.blocking_io_error)
+                    && crate::protocol::PyNumber::check(filename)
+                {
+                    let written = filename
+                        .try_index(vm)?
+                        .try_to_primitive::<isize>(vm)
+                        .map_err(|_| {
+                            vm.new_value_error(format!(
+                                "cannot fit '{}' into an index-sized integer",
+                                super::truncated_type_name(filename, 200)
+                            ))
+                        })?;
+                    exc.written.store(written);
+                } else {
+                    took_filename = true;
+                    exc.filename
+                        .swap_to_temporary_refs(Some(filename.clone()), vm);
+                    if let Some(filename2) = new_args.args.get(4).filter(|obj| !vm.is_none(obj)) {
+                        exc.filename2
+                            .swap_to_temporary_refs(Some(filename2.clone()), vm);
                     }
                 }
             }
-            let payload = Self::py_new(&cls, args, vm)?;
-            payload.into_ref_with_type(vm, cls).map(Into::into)
+
+            #[cfg(windows)]
+            {
+                let winerror = new_args.args.get(3).cloned();
+                if let Some(errno) = winerror
+                    .as_ref()
+                    .and_then(|w| w.downcast_ref::<crate::builtins::PyInt>())
+                    .and_then(|w| w.try_to_primitive::<i32>(vm).ok())
+                    .map(crate::host_env::os::winerror_to_errno)
+                {
+                    new_args.args[0] = vm.new_pyobj(errno);
+                }
+                exc.winerror.swap_to_temporary_refs(winerror, vm);
+            }
+            exc.errno
+                .swap_to_temporary_refs(Some(new_args.args[0].clone()), vm);
+            exc.strerror
+                .swap_to_temporary_refs(Some(new_args.args[1].clone()), vm);
+
+            // Only a filename taken from these arguments shortens args. An
+            // existing filename on a reinitialized object does not count.
+            if took_filename {
+                new_args.args.truncate(2);
+            }
+        } else {
+            exc.errno.swap_to_temporary_refs(None, vm);
+            exc.strerror.swap_to_temporary_refs(None, vm);
+            #[cfg(windows)]
+            exc.winerror.swap_to_temporary_refs(None, vm);
         }
+        PyBaseException::slot_init(zelf, new_args, vm)
     }
 
     impl Initializer for PyOSError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let len = args.args.len();
-            let mut new_args = args;
-
-            // All OSError subclasses use #[repr(transparent)] wrapping PyOSError,
-            // so we can safely access the PyOSError fields through pointer cast
-            // SAFETY: All OSError subclasses (FileNotFoundError, etc.) are
-            // #[repr(transparent)] wrappers around PyOSError with identical memory layout
-            #[allow(deprecated)]
-            let exc: &Py<PyOSError> = zelf.downcast_ref::<PyOSError>().unwrap();
-
-            // SAFETY: slot_init is called during object initialization,
-            // so fields are None and swap result can be safely ignored
-            if len <= 5 {
-                // Only set errno/strerror when args len is 2-5
-                if 2 <= len {
-                    let _ = unsafe { exc.errno.swap(Some(new_args.args[0].clone())) };
-                    let _ = unsafe { exc.strerror.swap(Some(new_args.args[1].clone())) };
-                }
-                if 3 <= len {
-                    let _ = unsafe { exc.filename.swap(Some(new_args.args[2].clone())) };
-                }
-                #[cfg(windows)]
-                if 4 <= len {
-                    let winerror = new_args.args.get(3).cloned();
-                    // Store original winerror
-                    let _ = unsafe { exc.winerror.swap(winerror.clone()) };
-
-                    // Convert winerror to errno and update errno + args[0]
-                    if let Some(errno) = winerror
-                        .as_ref()
-                        .and_then(|w| w.downcast_ref::<crate::builtins::PyInt>())
-                        .and_then(|w| w.try_to_primitive::<i32>(vm).ok())
-                        .map(crate::common::os::winerror_to_errno)
-                    {
-                        let errno_obj = vm.new_pyobj(errno);
-                        let _ = unsafe { exc.errno.swap(Some(errno_obj.clone())) };
-                        new_args.args[0] = errno_obj;
-                    }
-                }
-                if len == 5 {
-                    let _ = unsafe { exc.filename2.swap(new_args.args.get(4).cloned()) };
-                }
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            if !oserror_use_init(zelf.class()) {
+                return Ok(());
             }
-
-            // args are truncated to 2 for compatibility (only when 2-5 args and filename is not None)
-            // truncation happens inside "if (filename && filename != Py_None)" block
-            let has_filename = exc.filename.to_owned().filter(|f| !vm.is_none(f)).is_some();
-            if (3..=5).contains(&len) && has_filename {
-                new_args.args.truncate(2);
+            if !args.kwargs.is_empty() {
+                return Err(vm.new_type_error(format!(
+                    "{}() takes no keyword arguments",
+                    zelf.class().slot_name()
+                )));
             }
-            PyBaseException::slot_init(zelf, new_args, vm)
+            oserror_init(zelf, args, vm)
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
 
     #[pyexception(with(Constructor, Initializer))]
     impl PyOSError {
-        #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-            let obj = exc.as_object().to_owned();
+        #[cfg(windows)]
+        pub(super) fn clear_winerror(&self, vm: &VirtualMachine) {
+            self.winerror.swap_to_temporary_refs(None, vm);
+        }
 
-            // Get OSError fields directly
-            let errno_field = obj.get_attr("errno", vm).ok().filter(|v| !vm.is_none(v));
-            let strerror = obj.get_attr("strerror", vm).ok().filter(|v| !vm.is_none(v));
-            let filename = obj.get_attr("filename", vm).ok().filter(|v| !vm.is_none(v));
-            let filename2 = obj
-                .get_attr("filename2", vm)
-                .ok()
-                .filter(|v| !vm.is_none(v));
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            #[allow(deprecated)]
+            let exc: &Py<Self> = zelf.downcast_ref().expect("OSError payload");
+            let filename = exc.filename.load_owned();
+            let filename2 = exc.filename2.load_owned();
+            let strerror = exc.strerror.load_owned();
+            let errno = exc.errno.load_owned();
+            #[cfg(not(windows))]
+            let (label, code) = ("Errno", errno);
             #[cfg(windows)]
-            let winerror = obj.get_attr("winerror", vm).ok().filter(|v| !vm.is_none(v));
+            let (label, code) = match exc.winerror.load_owned() {
+                Some(winerror) => ("WinError", Some(winerror)),
+                None => ("Errno", errno),
+            };
 
-            // Windows: winerror takes priority over errno
-            #[cfg(windows)]
-            if let Some(ref win_err) = winerror {
-                let code = win_err.str(vm)?;
-                if let Some(ref f) = filename {
-                    let msg = strerror
-                        .as_ref()
-                        .map(|s| s.str(vm))
-                        .transpose()?
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "None".to_owned());
-                    if let Some(ref f2) = filename2 {
-                        return Ok(vm.ctx.new_str(format!(
-                            "[WinError {}] {}: {} -> {}",
-                            code,
-                            msg,
-                            f.repr(vm)?,
-                            f2.repr(vm)?
-                        )));
+            if filename.is_some() || (code.is_some() && strerror.is_some()) {
+                let code = code.unwrap_or_else(|| vm.ctx.none()).str(vm)?;
+                let msg = strerror.unwrap_or_else(|| vm.ctx.none()).str(vm)?;
+                let mut result = wtf8_concat!("[", label, " ", code.as_wtf8(), "] ", msg.as_wtf8());
+                if let Some(filename) = filename {
+                    result.push_str(": ");
+                    result.push_wtf8(filename.repr(vm)?.as_wtf8());
+                    if let Some(filename2) = filename2 {
+                        result.push_str(" -> ");
+                        result.push_wtf8(filename2.repr(vm)?.as_wtf8());
                     }
-                    return Ok(vm.ctx.new_str(format!(
-                        "[WinError {}] {}: {}",
-                        code,
-                        msg,
-                        f.repr(vm)?
-                    )));
                 }
-                // winerror && strerror (no filename)
-                if let Some(ref s) = strerror {
-                    return Ok(vm
-                        .ctx
-                        .new_str(format!("[WinError {}] {}", code, s.str(vm)?)));
-                }
-            }
-
-            // Non-Windows or fallback: use errno
-            if let Some(ref f) = filename {
-                let errno_str = errno_field
-                    .as_ref()
-                    .map(|e| e.str(vm))
-                    .transpose()?
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "None".to_owned());
-                let msg = strerror
-                    .as_ref()
-                    .map(|s| s.str(vm))
-                    .transpose()?
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "None".to_owned());
-                if let Some(ref f2) = filename2 {
-                    return Ok(vm.ctx.new_str(format!(
-                        "[Errno {}] {}: {} -> {}",
-                        errno_str,
-                        msg,
-                        f.repr(vm)?,
-                        f2.repr(vm)?
-                    )));
-                }
-                return Ok(vm.ctx.new_str(format!(
-                    "[Errno {}] {}: {}",
-                    errno_str,
-                    msg,
-                    f.repr(vm)?
-                )));
-            }
-
-            // errno && strerror (no filename)
-            if let (Some(e), Some(s)) = (&errno_field, &strerror) {
-                return Ok(vm
-                    .ctx
-                    .new_str(format!("[Errno {}] {}", e.str(vm)?, s.str(vm)?)));
+                return Ok(vm.ctx.new_str(result));
             }
 
             // fallback to BaseException.__str__
-            Ok(exc.__str__(vm))
+            let base: &Py<PyBaseException> =
+                zelf.downcast_ref().expect("OSError is a BaseException");
+            base.__str__(vm)
         }
 
         #[pymethod]
-        fn __reduce__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyTupleRef {
-            let args = exc.args();
-            let obj = exc.as_object().to_owned();
-            let mut result: Vec<PyObjectRef> = vec![obj.class().to_owned().into()];
-
-            if args.len() >= 2 && args.len() <= 5 {
-                // SAFETY: len() == 2 is checked so get_arg 1 or 2 won't panic
-                let errno = exc.get_arg(0).unwrap();
-                let msg = exc.get_arg(1).unwrap();
-
-                if let Ok(filename) = obj.get_attr("filename", vm) {
-                    if !vm.is_none(&filename) {
-                        let mut args_reduced: Vec<PyObjectRef> = vec![errno, msg, filename];
-
-                        if let Ok(filename2) = obj.get_attr("filename2", vm)
-                            && !vm.is_none(&filename2)
-                        {
-                            args_reduced.push(filename2);
-                        }
-                        result.push(args_reduced.into_pytuple(vm).into());
-                    } else {
-                        result.push(vm.new_tuple((errno, msg)).into());
-                    }
+        fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyTupleRef {
+            let obj = zelf.as_object();
+            let base: &Py<PyBaseException> =
+                obj.downcast_ref().expect("OSError is a BaseException");
+            let args = base.args();
+            // Only the two-argument constructor form omits the stored location.
+            // Do not run Python attribute access or reread args while reducing it.
+            let args = if let [errno, message] = args.as_slice()
+                && let Some(filename) = zelf.filename.load_owned()
+            {
+                let mut restored = vec![errno.clone(), message.clone(), filename];
+                let filename2 = zelf.filename2.load_owned();
+                #[cfg(windows)]
+                let winerror = zelf.winerror.load_owned().filter(|code| !vm.is_none(code));
+                if let Some(filename2) = filename2 {
+                    #[cfg(windows)]
+                    let code = winerror.unwrap_or_else(|| vm.ctx.none());
+                    #[cfg(not(windows))]
+                    let code = vm.ctx.none();
+                    restored.extend([code, filename2]);
                 } else {
-                    result.push(vm.new_tuple((errno, msg)).into());
+                    // Preserve the existing RustPython Windows pickle behavior.
+                    #[cfg(windows)]
+                    restored.extend(winerror);
                 }
+                restored.into_pytuple(vm)
             } else {
-                result.push(args.into());
+                args
+            };
+            let class = obj.class().to_owned();
+            match obj.dict() {
+                Some(state) => vm.new_tuple((class, args, state)),
+                None => vm.new_tuple((class, args)),
             }
+        }
 
-            if let Some(dict) = obj.dict().filter(|x| !x.is_empty()) {
-                result.push(dict.into());
+        #[pygetset]
+        fn characters_written(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<isize> {
+            let written = zelf.written.load();
+            if written == -1 {
+                Err(vm.new_attribute_error("characters_written"))
+            } else {
+                Ok(written)
             }
-            result.into_pytuple(vm)
-        }
-
-        // Getters and setters for OSError fields
-        #[pygetset]
-        fn errno(&self) -> Option<PyObjectRef> {
-            self.errno.to_owned()
         }
 
         #[pygetset(setter)]
-        fn set_errno(&self, value: Option<PyObjectRef>, vm: &VirtualMachine) {
-            self.errno.swap_to_temporary_refs(value, vm);
-        }
-
-        #[pygetset]
-        fn strerror(&self) -> Option<PyObjectRef> {
-            self.strerror.to_owned()
-        }
-
-        #[pygetset(setter, name = "strerror")]
-        fn set_strerror(&self, value: Option<PyObjectRef>, vm: &VirtualMachine) {
-            self.strerror.swap_to_temporary_refs(value, vm);
-        }
-
-        #[pygetset]
-        fn filename(&self) -> Option<PyObjectRef> {
-            self.filename.to_owned()
-        }
-
-        #[pygetset(setter)]
-        fn set_filename(&self, value: Option<PyObjectRef>, vm: &VirtualMachine) {
-            self.filename.swap_to_temporary_refs(value, vm);
-        }
-
-        #[pygetset]
-        fn filename2(&self) -> Option<PyObjectRef> {
-            self.filename2.to_owned()
-        }
-
-        #[pygetset(setter)]
-        fn set_filename2(&self, value: Option<PyObjectRef>, vm: &VirtualMachine) {
-            self.filename2.swap_to_temporary_refs(value, vm);
-        }
-
-        #[cfg(windows)]
-        #[pygetset]
-        fn winerror(&self) -> Option<PyObjectRef> {
-            self.winerror.to_owned()
-        }
-
-        #[cfg(windows)]
-        #[pygetset(setter)]
-        fn set_winerror(&self, value: Option<PyObjectRef>, vm: &VirtualMachine) {
-            self.winerror.swap_to_temporary_refs(value, vm);
+        fn set_characters_written(
+            zelf: &Py<Self>,
+            value: PySetterValue,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            match value {
+                PySetterValue::Delete => {
+                    if zelf.written.load() == -1 {
+                        Err(vm.new_attribute_error("characters_written"))
+                    } else {
+                        zelf.written.store(-1);
+                        Ok(())
+                    }
+                }
+                PySetterValue::Assign(v) => {
+                    let n = v
+                        .try_index(vm)?
+                        .try_to_primitive::<isize>(vm)
+                        .map_err(|_| {
+                            vm.new_value_error("cannot convert characters_written value to isize")
+                        })?;
+                    zelf.written.store(n);
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -2018,127 +3112,251 @@ pub(super) mod types {
     #[repr(transparent)]
     pub struct PyRecursionError(PyRuntimeError);
 
-    #[pyexception(name, base = PyException, ctx = "syntax_error")]
+    #[pyexception(name, base = PyRuntimeError, ctx = "python_finalization_error", impl)]
     #[derive(Debug)]
     #[repr(transparent)]
-    pub struct PySyntaxError(PyException);
+    pub struct PyPythonFinalizationError(PyRuntimeError);
 
-    #[pyexception(with(Initializer))]
+    #[pyexception(name, base = PyException, ctx = "syntax_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PySyntaxError {
+        base: PyException,
+        #[pymember(writable)]
+        msg: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        filename: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        lineno: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        offset: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        text: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        end_lineno: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        end_offset: PyAtomicRef<Option<PyObject>>,
+        #[pymember(writable)]
+        print_file_and_line: PyAtomicRef<Option<PyObject>>,
+        #[pymember(name = "_metadata", writable)]
+        metadata: PyAtomicRef<Option<PyObject>>,
+    }
+
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PySyntaxError {
+        type Base = PyException;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PySyntaxError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PySyntaxError").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PySyntaxError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.traverse(tracer_fn);
+            for cell in [
+                &self.msg,
+                &self.filename,
+                &self.lineno,
+                &self.offset,
+                &self.text,
+                &self.end_lineno,
+                &self.end_offset,
+                &self.print_file_and_line,
+                &self.metadata,
+            ] {
+                if let Some(obj) = cell.deref() {
+                    tracer_fn(obj);
+                }
+            }
+        }
+    }
+
+    impl Constructor for PySyntaxError {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                base: PyException(PyBaseException::new(args.args, vm)),
+                msg: None.into(),
+                filename: None.into(),
+                lineno: None.into(),
+                offset: None.into(),
+                text: None.into(),
+                end_lineno: None.into(),
+                end_offset: None.into(),
+                print_file_and_line: None.into(),
+                metadata: None.into(),
+            })
+        }
+    }
+
+    #[pyexception(with(Constructor, Initializer))]
     impl PySyntaxError {
-        #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyStrRef {
-            fn basename(filename: &str) -> &str {
-                let splitted = if cfg!(windows) {
-                    filename.rsplit(&['/', '\\']).next()
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("slot wrapper checked SyntaxError");
+            fn basename(filename: &Wtf8) -> &Wtf8 {
+                let bytes = filename.as_bytes();
+                let pos = if cfg!(windows) {
+                    bytes.iter().rposition(|&b| b == b'/' || b == b'\\')
                 } else {
-                    filename.rsplit('/').next()
+                    bytes.iter().rposition(|&b| b == b'/')
                 };
-                splitted.unwrap_or(filename)
+                match pos {
+                    // SAFETY: splitting at ASCII byte boundary preserves WTF-8 validity
+                    Some(pos) => unsafe { Wtf8::from_bytes_unchecked(&bytes[pos + 1..]) },
+                    None => filename,
+                }
             }
 
-            let maybe_lineno = exc.as_object().get_attr("lineno", vm).ok().map(|obj| {
-                obj.str(vm)
-                    .unwrap_or_else(|_| vm.ctx.new_str("<lineno str() failed>"))
-            });
-            let maybe_filename = exc.as_object().get_attr("filename", vm).ok().map(|obj| {
-                obj.str(vm)
-                    .unwrap_or_else(|_| vm.ctx.new_str("<filename str() failed>"))
-            });
+            let maybe_lineno = exc
+                .lineno
+                .load_owned()
+                .filter(|obj| obj.class().is(vm.ctx.types.int_type))
+                .and_then(|obj| {
+                    obj.downcast_ref::<PyInt>()
+                        .map(|int| int.as_bigint().to_string())
+                });
+            let maybe_filename = exc
+                .filename
+                .load_owned()
+                .filter(|obj| obj.fast_isinstance(vm.ctx.types.str_type))
+                .map(|obj| {
+                    obj.str(vm)
+                        .unwrap_or_else(|_| vm.ctx.new_str("<filename str() failed>"))
+                });
 
-            let args = exc.args();
-
-            let msg = if args.len() == 1 {
-                vm.exception_args_as_string(args, false)
-                    .into_iter()
-                    .exactly_one()
-                    .unwrap()
-            } else {
-                return exc.__str__(vm);
+            let msg = match exc.msg.load_owned() {
+                Some(obj) => obj
+                    .str(vm)
+                    .unwrap_or_else(|_| vm.ctx.new_str("<msg str() failed>")),
+                None => vm.ctx.none().str(vm)?,
             };
 
-            let msg_with_location_info: String = match (maybe_lineno, maybe_filename) {
-                (Some(lineno), Some(filename)) => {
-                    format!("{} ({}, line {})", msg, basename(filename.as_str()), lineno)
-                }
+            let msg_with_location_info: Wtf8Buf = match (maybe_lineno, maybe_filename) {
+                (Some(lineno), Some(filename)) => wtf8_concat!(
+                    msg.as_wtf8(),
+                    " (",
+                    basename(filename.as_wtf8()),
+                    ", line ",
+                    lineno.as_str(),
+                    ")"
+                ),
                 (Some(lineno), None) => {
-                    format!("{msg} (line {lineno})")
+                    wtf8_concat!(msg.as_wtf8(), " (line ", lineno.as_str(), ")")
                 }
                 (None, Some(filename)) => {
-                    format!("{} ({})", msg, basename(filename.as_str()))
+                    wtf8_concat!(msg.as_wtf8(), " (", basename(filename.as_wtf8()), ")")
                 }
-                (None, None) => msg.to_string(),
+                (None, None) => msg.as_wtf8().to_owned(),
             };
 
-            vm.ctx.new_str(msg_with_location_info)
+            Ok(vm.ctx.new_str(msg_with_location_info))
         }
     }
 
     impl Initializer for PySyntaxError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             let len = args.args.len();
             let new_args = args;
 
-            zelf.set_attr("print_file_and_line", vm.ctx.none(), vm)?;
+            let mut filename = None;
+            let mut lineno = None;
+            let mut offset = None;
+            let mut text = None;
+            let mut end_lineno = None;
+            let mut end_offset = None;
+            let mut metadata = None;
 
-            if len == 2
+            let have_location = if len == 2
                 && let Ok(location_tuple) = new_args.args[1]
                     .clone()
                     .downcast::<crate::builtins::PyTuple>()
             {
-                let location_tup_len = location_tuple.len();
-                for (i, &attr) in [
-                    "filename",
-                    "lineno",
-                    "offset",
-                    "text",
-                    "end_lineno",
-                    "end_offset",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if location_tup_len > i {
-                        zelf.set_attr(attr, location_tuple[i].to_owned(), vm)?;
-                    } else {
-                        break;
+                let location_tup_len = location_tuple.as_slice().len();
+
+                match location_tup_len {
+                    4 | 6 | 7 => {}
+                    5 => {
+                        return Err(vm.new_type_error(
+                            "end_offset must be provided when end_lineno is provided",
+                        ));
+                    }
+                    given if given < 4 => {
+                        return Err(vm.new_type_error(format!(
+                            "function takes at least 4 arguments ({given} given)"
+                        )));
+                    }
+                    given => {
+                        return Err(vm.new_type_error(format!(
+                            "function takes at most 7 arguments ({given} given)"
+                        )));
                     }
                 }
-            }
 
-            PyBaseException::slot_init(zelf, new_args, vm)
+                let at = |index: usize| -> Option<PyObjectRef> {
+                    (location_tup_len > index).then(|| location_tuple.as_slice()[index].to_owned())
+                };
+                filename = at(0);
+                lineno = at(1);
+                offset = at(2);
+                text = at(3);
+                end_lineno = at(4);
+                end_offset = at(5);
+                metadata = at(6);
+                true
+            } else {
+                false
+            };
+
+            PyBaseException::slot_init(zelf, new_args, vm)?;
+            let exc: &Py<Self> = zelf
+                .downcast_ref()
+                .expect("SyntaxError instance has SyntaxError payload");
+            if len >= 1 {
+                exc.msg.swap_to_temporary_refs(
+                    Some(exc.base.0.get_arg(0).expect("args len >= 1")),
+                    vm,
+                );
+            }
+            exc.print_file_and_line
+                .swap_to_temporary_refs(Some(vm.ctx.none()), vm);
+            if have_location {
+                exc.filename.swap_to_temporary_refs(filename, vm);
+                exc.lineno.swap_to_temporary_refs(lineno, vm);
+                exc.offset.swap_to_temporary_refs(offset, vm);
+                exc.text.swap_to_temporary_refs(text, vm);
+                exc.end_lineno.swap_to_temporary_refs(end_lineno, vm);
+                exc.end_offset.swap_to_temporary_refs(end_offset, vm);
+                exc.metadata.swap_to_temporary_refs(metadata, vm);
+            }
+            Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
 
+    // MiddlingExtendsException: inherits __init__ from SyntaxError via MRO
     #[pyexception(
         name = "_IncompleteInputError",
         base = PySyntaxError,
-        ctx = "incomplete_input_error"
+        ctx = "incomplete_input_error",
+        impl
     )]
     #[derive(Debug)]
     #[repr(transparent)]
     pub struct PyIncompleteInputError(PySyntaxError);
-
-    #[pyexception(with(Initializer))]
-    impl PyIncompleteInputError {}
-
-    impl Initializer for PyIncompleteInputError {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.set_attr("name", vm.ctx.new_str("SyntaxError"), vm)?;
-            PySyntaxError::slot_init(zelf, args, vm)
-        }
-
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
-        }
-    }
 
     #[pyexception(name, base = PySyntaxError, ctx = "indentation_error", impl)]
     #[derive(Debug)]
@@ -2165,61 +3383,202 @@ pub(super) mod types {
     #[repr(transparent)]
     pub struct PyValueError(PyException);
 
-    #[pyexception(name, base = PyValueError, ctx = "unicode_error", impl)]
-    #[derive(Debug)]
-    #[repr(transparent)]
-    pub struct PyUnicodeError(PyValueError);
+    /// Check the fixed arity expected by the tuple parser before converting
+    /// any of the values it was given.
+    fn parse_tuple_arity(args: &FuncArgs, count: usize, vm: &VirtualMachine) -> PyResult<()> {
+        let given = args.args.len();
+        if given == count {
+            return Ok(());
+        }
+        Err(vm.new_type_error(format!(
+            "function takes exactly {count} arguments ({given} given)"
+        )))
+    }
+
+    fn unicode_error_payload(exc: &PyObject) -> &Py<PyUnicodeError> {
+        exc.downcast_ref()
+            .expect("slot wrapper checked the unicode error type")
+    }
+
+    /// `PyObject_Str` of a nullable object member. A null pointer stringifies
+    /// as `<NULL>`; a stored object uses its own `__str__`.
+    fn unicode_cell_str(
+        cell: &PyAtomicRef<Option<PyObject>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyStrRef> {
+        match cell.load_owned() {
+            Some(obj) => obj.str(vm),
+            None => Ok(vm.ctx.new_str("<NULL>")),
+        }
+    }
+
+    fn unicode_error_object(
+        exc: &Py<PyUnicodeError>,
+        as_bytes: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyObjectRef> {
+        let Some(obj) = exc.object.load_owned() else {
+            return Err(vm.new_type_error("UnicodeError 'object' attribute is not set"));
+        };
+        let ok = if as_bytes {
+            obj.fast_isinstance(vm.ctx.types.bytes_type)
+        } else {
+            obj.fast_isinstance(vm.ctx.types.str_type)
+        };
+        if !ok {
+            let kind = if as_bytes { "bytes" } else { "string" };
+            return Err(
+                vm.new_type_error(format!("UnicodeError 'object' attribute must be a {kind}"))
+            );
+        }
+        Ok(obj)
+    }
+
+    #[pyexception(name, base = PyValueError, ctx = "unicode_error", traverse = "manual")]
+    #[repr(C)]
+    pub struct PyUnicodeError {
+        base: PyValueError,
+        encoding: PyAtomicRef<Option<PyObject>>,
+        object: PyAtomicRef<Option<PyObject>>,
+        start: AtomicIsize,
+        end: AtomicIsize,
+        reason: PyAtomicRef<Option<PyObject>>,
+    }
+
+    // SAFETY: pyexception checks the base field offset, payload offset, and alignment.
+    unsafe impl crate::class::PySubclass for PyUnicodeError {
+        type Base = PyValueError;
+        fn as_base(&self) -> &Self::Base {
+            &self.base
+        }
+    }
+
+    impl core::fmt::Debug for PyUnicodeError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PyUnicodeError").finish_non_exhaustive()
+        }
+    }
+
+    unsafe impl Traverse for PyUnicodeError {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.base.0.0.traverse(tracer_fn);
+            if let Some(obj) = self.encoding.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.object.deref() {
+                tracer_fn(obj);
+            }
+            if let Some(obj) = self.reason.deref() {
+                tracer_fn(obj);
+            }
+        }
+    }
+
+    fn store_unicode_error(
+        zelf: &PyObject,
+        encoding: Option<PyObjectRef>,
+        object: Option<PyObjectRef>,
+        start: isize,
+        end: isize,
+        reason: Option<PyObjectRef>,
+        vm: &VirtualMachine,
+    ) {
+        let exc: &Py<PyUnicodeError> = zelf
+            .downcast_ref()
+            .expect("unicode error subclass has PyUnicodeError payload");
+        exc.encoding.swap_to_temporary_refs(encoding, vm);
+        exc.object.swap_to_temporary_refs(object, vm);
+        exc.start.store(start, Ordering::Relaxed);
+        exc.end.store(end, Ordering::Relaxed);
+        exc.reason.swap_to_temporary_refs(reason, vm);
+    }
+
+    #[pyexception(with(Constructor))]
+    impl PyUnicodeError {}
+
+    impl Constructor for PyUnicodeError {
+        type Args = FuncArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                base: PyValueError(PyException(PyBaseException::new(args.args, vm))),
+                encoding: None.into(),
+                object: None.into(),
+                start: AtomicIsize::new(0),
+                end: AtomicIsize::new(0),
+                reason: None.into(),
+            })
+        }
+    }
 
     #[pyexception(name, base = PyUnicodeError, ctx = "unicode_decode_error")]
     #[derive(Debug)]
     #[repr(transparent)]
-    pub struct PyUnicodeDecodeError(PyUnicodeError);
+    pub struct PyUnicodeDecodeError(
+        #[pymember(name = "encoding", path = "encoding", writable)]
+        #[pymember(name = "object", path = "object", writable)]
+        #[pymember(name = "start", path = "start", writable)]
+        #[pymember(name = "end", path = "end", writable)]
+        #[pymember(name = "reason", path = "reason", writable)]
+        PyUnicodeError,
+    );
 
     #[pyexception(with(Initializer))]
     impl PyUnicodeDecodeError {
-        #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyResult<String> {
-            let Ok(object) = exc.as_object().get_attr("object", vm) else {
-                return Ok("".to_owned());
-            };
-            let object: ArgBytesLike = object.try_into_value(vm)?;
-            let encoding: PyStrRef = exc
-                .as_object()
-                .get_attr("encoding", vm)?
-                .try_into_value(vm)?;
-            let start: usize = exc.as_object().get_attr("start", vm)?.try_into_value(vm)?;
-            let end: usize = exc.as_object().get_attr("end", vm)?.try_into_value(vm)?;
-            let reason: PyStrRef = exc.as_object().get_attr("reason", vm)?.try_into_value(vm)?;
-            if start < object.len() && end <= object.len() && end == start + 1 {
-                let b = object.borrow_buf()[start];
-                Ok(format!(
-                    "'{encoding}' codec can't decode byte {b:#02x} in position {start}: {reason}"
-                ))
-            } else {
-                Ok(format!(
-                    "'{encoding}' codec can't decode bytes in position {start}-{}: {reason}",
-                    end - 1,
-                ))
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let payload = unicode_error_payload(zelf);
+            if payload.object.deref().is_none() {
+                return Ok(vm.ctx.empty_str.to_owned());
             }
+            let reason = unicode_cell_str(&payload.reason, vm)?;
+            let encoding = unicode_cell_str(&payload.encoding, vm)?;
+            let object: ArgBytesLike =
+                unicode_error_object(payload, true, vm)?.try_into_value(vm)?;
+            let start = payload.start.load(Ordering::Relaxed);
+            let end = payload.end.load(Ordering::Relaxed);
+            let start_u = usize::try_from(start).ok();
+            let end_u = usize::try_from(end).ok();
+            Ok(vm.ctx.new_str(
+                if let (Some(start_u), Some(end_u)) = (start_u, end_u)
+                    && start_u < object.len()
+                    && end_u <= object.len()
+                    && end_u == start_u + 1
+                {
+                    let b = object.borrow_buf()[start_u];
+                    format!(
+                        "'{encoding}' codec can't decode byte {b:#04x} in position {start}: {reason}"
+                    )
+                } else {
+                    format!(
+                        "'{encoding}' codec can't decode bytes in position {start}-{}: {reason}",
+                        end - 1,
+                    )
+                },
+            ))
         }
     }
 
     impl Initializer for PyUnicodeDecodeError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 5, vm)?;
             type Args = (PyStrRef, ArgBytesLike, isize, isize, PyStrRef);
             let (encoding, object, start, end, reason): Args = args.bind(vm)?;
-            zelf.set_attr("encoding", encoding, vm)?;
-            let object_as_bytes = vm.ctx.new_bytes(object.borrow_buf().to_vec());
-            zelf.set_attr("object", object_as_bytes, vm)?;
-            zelf.set_attr("start", vm.ctx.new_int(start), vm)?;
-            zelf.set_attr("end", vm.ctx.new_int(end), vm)?;
-            zelf.set_attr("reason", reason, vm)?;
+            store_unicode_error(
+                zelf,
+                Some(encoding.into()),
+                Some(vm.ctx.new_bytes(object.borrow_buf().to_vec()).into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
             Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
@@ -2227,53 +3586,71 @@ pub(super) mod types {
     #[pyexception(name, base = PyUnicodeError, ctx = "unicode_encode_error")]
     #[derive(Debug)]
     #[repr(transparent)]
-    pub struct PyUnicodeEncodeError(PyUnicodeError);
+    pub struct PyUnicodeEncodeError(
+        #[pymember(name = "encoding", path = "encoding", writable)]
+        #[pymember(name = "object", path = "object", writable)]
+        #[pymember(name = "start", path = "start", writable)]
+        #[pymember(name = "end", path = "end", writable)]
+        #[pymember(name = "reason", path = "reason", writable)]
+        PyUnicodeError,
+    );
 
     #[pyexception(with(Initializer))]
     impl PyUnicodeEncodeError {
-        #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyResult<String> {
-            let Ok(object) = exc.as_object().get_attr("object", vm) else {
-                return Ok("".to_owned());
-            };
-            let object: PyStrRef = object.try_into_value(vm)?;
-            let encoding: PyStrRef = exc
-                .as_object()
-                .get_attr("encoding", vm)?
-                .try_into_value(vm)?;
-            let start: usize = exc.as_object().get_attr("start", vm)?.try_into_value(vm)?;
-            let end: usize = exc.as_object().get_attr("end", vm)?.try_into_value(vm)?;
-            let reason: PyStrRef = exc.as_object().get_attr("reason", vm)?.try_into_value(vm)?;
-            if start < object.char_len() && end <= object.char_len() && end == start + 1 {
-                let ch = object.as_wtf8().code_points().nth(start).unwrap();
-                Ok(format!(
-                    "'{encoding}' codec can't encode character '{}' in position {start}: {reason}",
-                    UnicodeEscapeCodepoint(ch)
-                ))
-            } else {
-                Ok(format!(
-                    "'{encoding}' codec can't encode characters in position {start}-{}: {reason}",
-                    end - 1,
-                ))
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let payload = unicode_error_payload(zelf);
+            if payload.object.deref().is_none() {
+                return Ok(vm.ctx.empty_str.to_owned());
             }
+            let reason = unicode_cell_str(&payload.reason, vm)?;
+            let encoding = unicode_cell_str(&payload.encoding, vm)?;
+            let object: PyStrRef = unicode_error_object(payload, false, vm)?.try_into_value(vm)?;
+            let start = payload.start.load(Ordering::Relaxed);
+            let end = payload.end.load(Ordering::Relaxed);
+            let start_u = usize::try_from(start).ok();
+            let end_u = usize::try_from(end).ok();
+            Ok(vm.ctx.new_str(
+                if let (Some(start_u), Some(end_u)) = (start_u, end_u)
+                    && start_u < object.char_len()
+                    && end_u <= object.char_len()
+                    && end_u == start_u + 1
+                {
+                    let ch = object.as_wtf8().code_points().nth(start_u).unwrap();
+                    format!(
+                        "'{encoding}' codec can't encode character '{}' in position {start}: {reason}",
+                        UnicodeEscapeCodepoint(ch)
+                    )
+                } else {
+                    format!(
+                        "'{encoding}' codec can't encode characters in position {start}-{}: {reason}",
+                        end - 1,
+                    )
+                },
+            ))
         }
     }
 
     impl Initializer for PyUnicodeEncodeError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 5, vm)?;
             type Args = (PyStrRef, PyStrRef, isize, isize, PyStrRef);
             let (encoding, object, start, end, reason): Args = args.bind(vm)?;
-            zelf.set_attr("encoding", encoding, vm)?;
-            zelf.set_attr("object", object, vm)?;
-            zelf.set_attr("start", vm.ctx.new_int(start), vm)?;
-            zelf.set_attr("end", vm.ctx.new_int(end), vm)?;
-            zelf.set_attr("reason", reason, vm)?;
+            store_unicode_error(
+                zelf,
+                Some(encoding.into()),
+                Some(object.into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
             Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
@@ -2281,53 +3658,75 @@ pub(super) mod types {
     #[pyexception(name, base = PyUnicodeError, ctx = "unicode_translate_error")]
     #[derive(Debug)]
     #[repr(transparent)]
-    pub struct PyUnicodeTranslateError(PyUnicodeError);
+    pub struct PyUnicodeTranslateError(
+        #[pymember(name = "encoding", path = "encoding", writable)]
+        #[pymember(name = "object", path = "object", writable)]
+        #[pymember(name = "start", path = "start", writable)]
+        #[pymember(name = "end", path = "end", writable)]
+        #[pymember(name = "reason", path = "reason", writable)]
+        PyUnicodeError,
+    );
 
     #[pyexception(with(Initializer))]
     impl PyUnicodeTranslateError {
-        #[pymethod]
-        fn __str__(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyResult<String> {
-            let Ok(object) = exc.as_object().get_attr("object", vm) else {
-                return Ok("".to_owned());
-            };
-            let object: PyStrRef = object.try_into_value(vm)?;
-            let start: usize = exc.as_object().get_attr("start", vm)?.try_into_value(vm)?;
-            let end: usize = exc.as_object().get_attr("end", vm)?.try_into_value(vm)?;
-            let reason: PyStrRef = exc.as_object().get_attr("reason", vm)?.try_into_value(vm)?;
-            if start < object.char_len() && end <= object.char_len() && end == start + 1 {
-                let ch = object.as_wtf8().code_points().nth(start).unwrap();
-                Ok(format!(
-                    "can't translate character '{}' in position {start}: {reason}",
-                    UnicodeEscapeCodepoint(ch)
-                ))
-            } else {
-                Ok(format!(
-                    "can't translate characters in position {start}-{}: {reason}",
-                    end - 1,
-                ))
+        #[pyslot]
+        fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let payload = unicode_error_payload(zelf);
+            if payload.object.deref().is_none() {
+                return Ok(vm.ctx.empty_str.to_owned());
             }
+            let reason = unicode_cell_str(&payload.reason, vm)?;
+            let object: PyStrRef = unicode_error_object(payload, false, vm)?.try_into_value(vm)?;
+            let start = payload.start.load(Ordering::Relaxed);
+            let end = payload.end.load(Ordering::Relaxed);
+            let start_u = usize::try_from(start).ok();
+            let end_u = usize::try_from(end).ok();
+            Ok(vm.ctx.new_str(
+                if let (Some(start_u), Some(end_u)) = (start_u, end_u)
+                    && start_u < object.char_len()
+                    && end_u <= object.char_len()
+                    && end_u == start_u + 1
+                {
+                    let ch = object.as_wtf8().code_points().nth(start_u).unwrap();
+                    format!(
+                        "can't translate character '{}' in position {start}: {reason}",
+                        UnicodeEscapeCodepoint(ch)
+                    )
+                } else {
+                    format!(
+                        "can't translate characters in position {start}-{}: {reason}",
+                        end - 1,
+                    )
+                },
+            ))
         }
     }
 
     impl Initializer for PyUnicodeTranslateError {
         type Args = FuncArgs;
 
-        fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 4, vm)?;
             type Args = (PyStrRef, isize, isize, PyStrRef);
             let (object, start, end, reason): Args = args.bind(vm)?;
-            zelf.set_attr("object", object, vm)?;
-            zelf.set_attr("start", vm.ctx.new_int(start), vm)?;
-            zelf.set_attr("end", vm.ctx.new_int(end), vm)?;
-            zelf.set_attr("reason", reason, vm)?;
+            store_unicode_error(
+                zelf,
+                None,
+                Some(object.into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
             Ok(())
         }
 
-        fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
             unreachable!("slot_init is defined")
         }
     }
 
-    /// JIT error.
+    // JIT error.
     #[cfg(feature = "jit")]
     #[pyexception(name, base = PyException, ctx = "jit_error", impl)]
     #[derive(Debug)]
@@ -2394,4 +3793,272 @@ pub(super) mod types {
     #[derive(Debug)]
     #[repr(transparent)]
     pub struct PyEncodingWarning(PyWarning);
+}
+
+/// Check if match_type is valid for except* (must be exception type, not ExceptionGroup).
+fn check_except_star_type_valid(match_type: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+    let base_exc: PyObjectRef = vm.ctx.exceptions.base_exception_type.to_owned().into();
+    let base_eg: PyObjectRef = vm.ctx.exceptions.base_exception_group.to_owned().into();
+
+    // Helper to check a single type
+    let check_one = |exc_type: &PyObject| -> PyResult<()> {
+        // Must be a subclass of BaseException
+        if !exc_type.is_subclass(&base_exc, vm)? {
+            return Err(vm.new_type_error(
+                "catching classes that do not inherit from BaseException is not allowed",
+            ));
+        }
+        // Must not be a subclass of BaseExceptionGroup
+        if exc_type.is_subclass(&base_eg, vm)? {
+            return Err(vm.new_type_error(
+                "catching ExceptionGroup with except* is not allowed. Use except instead.",
+            ));
+        }
+        Ok(())
+    };
+
+    // If it's a tuple, check each element
+    if let Ok(tuple) = match_type.to_owned().downcast::<PyTuple>() {
+        for item in tuple.as_slice() {
+            check_one(item)?;
+        }
+    } else {
+        check_one(match_type)?;
+    }
+    Ok(())
+}
+
+/// Match exception against except* handler type.
+/// Returns (rest, match) tuple.
+/// A caller matching a naked exception must attach the handler-frame
+/// traceback to the resulting wrapper before exposing it.
+pub fn exception_group_match(
+    exc_value: &PyObject,
+    match_type: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<(PyObjectRef, PyObjectRef)> {
+    // Implements _PyEval_ExceptionGroupMatch
+
+    // If exc_value is None, return (None, None)
+    if vm.is_none(exc_value) {
+        return Ok((vm.ctx.none(), vm.ctx.none()));
+    }
+
+    // Validate match_type and reject ExceptionGroup/BaseExceptionGroup
+    check_except_star_type_valid(match_type, vm)?;
+
+    // Check if exc_value matches match_type
+    if exc_value.is_instance(match_type, vm)? {
+        // Full match of exc itself
+        let is_eg = exc_value.fast_isinstance(vm.ctx.exceptions.base_exception_group);
+        let matched = if is_eg {
+            exc_value.to_owned()
+        } else {
+            // Naked exception: let BaseExceptionGroup choose the group type.
+            let excs = vm.ctx.new_tuple(vec![exc_value.to_owned()]);
+            let eg_type: PyObjectRef = vm.ctx.exceptions.base_exception_group.to_owned().into();
+            eg_type.call((vm.ctx.new_str(""), excs), vm)?
+        };
+        return Ok((vm.ctx.none(), matched));
+    }
+
+    // Check for partial match if it's an exception group
+    if exc_value.fast_isinstance(vm.ctx.exceptions.base_exception_group) {
+        let pair = vm.call_method(exc_value, "split", (match_type.to_owned(),))?;
+        if !pair.class().is(vm.ctx.types.tuple_type) {
+            return Err(vm.new_type_error(format!(
+                "{}.split must return a tuple, not {}",
+                exc_value.class().name(),
+                pair.class().name()
+            )));
+        }
+        let pair_tuple: PyTupleRef = pair.try_into_value(vm)?;
+        if pair_tuple.as_slice().len() < 2 {
+            return Err(vm.new_type_error(format!(
+                "{}.split must return a 2-tuple, got tuple of size {}",
+                exc_value.class().name(),
+                pair_tuple.as_slice().len()
+            )));
+        }
+        let matched = pair_tuple.as_slice()[0].clone();
+        let rest = pair_tuple.as_slice()[1].clone();
+        return Ok((rest, matched));
+    }
+
+    // No match
+    Ok((exc_value.to_owned(), vm.ctx.none()))
+}
+
+/// Prepare exception for reraise in except* block.
+/// Implements _PyExc_PrepReraiseStar
+pub fn prep_reraise_star(orig: &PyObject, excs: &PyObject, vm: &VirtualMachine) -> PyResult {
+    use crate::builtins::PyList;
+
+    let excs_list = excs
+        .downcast_ref::<PyList>()
+        .ok_or_else(|| vm.new_type_error("expected list for prep_reraise_star"))?;
+
+    let excs_vec: Vec<PyObjectRef> = excs_list.borrow_vec().to_vec();
+
+    // If no exceptions to process, return None
+    if excs_vec.is_empty() {
+        return Ok(vm.ctx.none());
+    }
+
+    // Special case: naked exception (not an ExceptionGroup)
+    // Only one except* clause could have executed, so there's at most one exception to raise
+    if !orig.fast_isinstance(vm.ctx.exceptions.base_exception_group) {
+        // Find first non-None exception
+        let first = excs_vec.into_iter().find(|e| !vm.is_none(e));
+        return Ok(first.unwrap_or_else(|| vm.ctx.none()));
+    }
+
+    // Split excs into raised (new) and reraised (from original) by comparing metadata
+    let mut raised: Vec<PyObjectRef> = Vec::new();
+    let mut reraised: Vec<PyObjectRef> = Vec::new();
+
+    for exc in excs_vec {
+        if vm.is_none(&exc) {
+            continue;
+        }
+        // Check if this exception came from the original group
+        if is_exception_from_orig(&exc, orig, vm) {
+            reraised.push(exc);
+        } else {
+            raised.push(exc);
+        }
+    }
+
+    // If no exceptions to reraise, return None
+    if raised.is_empty() && reraised.is_empty() {
+        return Ok(vm.ctx.none());
+    }
+
+    // Project reraised exceptions onto original structure to preserve nesting
+    let reraised_eg = exception_group_projection(orig, &reraised, vm)?;
+
+    // If no new raised exceptions, just return the reraised projection
+    if raised.is_empty() {
+        return Ok(reraised_eg);
+    }
+
+    // Combine raised with reraised_eg
+    if !vm.is_none(&reraised_eg) {
+        raised.push(reraised_eg);
+    }
+
+    // If only one exception, return it directly
+    if raised.len() == 1 {
+        return Ok(raised.into_iter().next().unwrap());
+    }
+
+    // Let BaseExceptionGroup select ExceptionGroup when all children permit it.
+    let excs_tuple = vm.ctx.new_tuple(raised);
+    let eg_type: PyObjectRef = vm.ctx.exceptions.base_exception_group.to_owned().into();
+    eg_type.call((vm.ctx.new_str(""), excs_tuple), vm)
+}
+
+/// Check if an exception came from the original group (for reraise detection).
+/// Instead of comparing metadata (which can be modified when caught), we compare
+/// leaf exception object IDs. split() preserves leaf exception identity.
+fn is_exception_from_orig(exc: &PyObject, orig: &PyObject, vm: &VirtualMachine) -> bool {
+    // Collect leaf exception IDs from exc
+    let mut exc_leaf_ids = HashSet::new();
+    collect_exception_group_leaf_ids(exc, &mut exc_leaf_ids, vm);
+
+    if exc_leaf_ids.is_empty() {
+        return false;
+    }
+
+    // Collect leaf exception IDs from orig
+    let mut orig_leaf_ids = HashSet::new();
+    collect_exception_group_leaf_ids(orig, &mut orig_leaf_ids, vm);
+
+    // If ALL of exc's leaves are in orig's leaves, it's a reraise
+    exc_leaf_ids.iter().all(|id| orig_leaf_ids.contains(id))
+}
+
+/// Collect all leaf exception IDs from an exception (group).
+fn collect_exception_group_leaf_ids(
+    exc: &PyObject,
+    leaf_ids: &mut HashSet<usize>,
+    vm: &VirtualMachine,
+) {
+    if vm.is_none(exc) {
+        return;
+    }
+
+    // If not an exception group, it's a leaf - add its ID
+    if !exc.fast_isinstance(vm.ctx.exceptions.base_exception_group) {
+        leaf_ids.insert(exc.get_id());
+        return;
+    }
+
+    // Recurse into exception group's exceptions
+    if let Ok(excs_attr) = exc.get_attr("exceptions", vm)
+        && let Ok(tuple) = excs_attr.downcast::<PyTuple>()
+    {
+        for e in tuple.as_slice() {
+            collect_exception_group_leaf_ids(e, leaf_ids, vm);
+        }
+    }
+}
+
+/// Project orig onto keep list, preserving nested structure.
+/// Returns an exception group containing only the exceptions from orig
+/// that are also in the keep list.
+fn exception_group_projection(
+    orig: &PyObject,
+    keep: &[PyObjectRef],
+    vm: &VirtualMachine,
+) -> PyResult {
+    if keep.is_empty() {
+        return Ok(vm.ctx.none());
+    }
+
+    // Collect all leaf IDs from keep list
+    let mut leaf_ids = HashSet::new();
+    for e in keep {
+        collect_exception_group_leaf_ids(e, &mut leaf_ids, vm);
+    }
+
+    // Split orig by matching leaf IDs, preserving structure
+    split_by_leaf_ids(orig, &leaf_ids, vm)
+}
+
+/// Recursively split an exception (group) by leaf IDs.
+/// Returns the projection containing only matching leaves with preserved structure.
+fn split_by_leaf_ids(exc: &PyObject, leaf_ids: &HashSet<usize>, vm: &VirtualMachine) -> PyResult {
+    if vm.is_none(exc) {
+        return Ok(vm.ctx.none());
+    }
+
+    // If not an exception group, check if it's in our set
+    if !exc.fast_isinstance(vm.ctx.exceptions.base_exception_group) {
+        if leaf_ids.contains(&exc.get_id()) {
+            return Ok(exc.to_owned());
+        }
+        return Ok(vm.ctx.none());
+    }
+
+    // Exception group - recurse and reconstruct
+    let excs_attr = exc.get_attr("exceptions", vm)?;
+    let tuple: PyTupleRef = excs_attr.try_into_value(vm)?;
+
+    let mut matched = Vec::new();
+    for e in tuple.as_slice() {
+        let m = split_by_leaf_ids(e, leaf_ids, vm)?;
+        if !vm.is_none(&m) {
+            matched.push(m);
+        }
+    }
+
+    if matched.is_empty() {
+        return Ok(vm.ctx.none());
+    }
+
+    let group = exc
+        .downcast_ref::<crate::exception_group::types::PyBaseExceptionGroup>()
+        .ok_or_else(|| vm.new_type_error("expected a BaseExceptionGroup"))?;
+    crate::exception_group::types::derive_and_copy_attributes(group, matched, vm)
 }

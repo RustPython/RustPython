@@ -1,13 +1,12 @@
 use crate::{
     AsObject, PyObject, PyObjectRef, PyResult,
-    builtins::PyIntRef,
     function::OptionalArg,
-    sliceable::SequenceIndexOp,
+    sliceable::to_saturated_index,
     types::PyComparisonOp,
     vm::{MAX_MEMORY_SIZE, VirtualMachine},
 };
+use core::ops::{Deref, Range};
 use optional::Optioned;
-use std::ops::{Deref, Range};
 
 pub trait MutObjectSequenceOp {
     type Inner: ?Sized;
@@ -99,12 +98,20 @@ where
 {
     fn mul(&self, vm: &VirtualMachine, n: isize) -> PyResult<Vec<T>> {
         let n = vm.check_repeat_or_overflow_error(self.as_ref().len(), n)?;
-
-        if n > 1 && std::mem::size_of_val(self.as_ref()) >= MAX_MEMORY_SIZE / n {
-            return Err(vm.new_memory_error(""));
+        if self.as_ref().is_empty() {
+            return Ok(Vec::new());
         }
 
-        let mut v = Vec::with_capacity(n * self.as_ref().len());
+        if n > 1 && core::mem::size_of_val(self.as_ref()) >= MAX_MEMORY_SIZE / n {
+            return Err(vm.no_memory_error());
+        }
+
+        let total = n
+            .checked_mul(self.as_ref().len())
+            .ok_or_else(|| vm.no_memory_error())?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(total)
+            .map_err(|_| vm.no_memory_error())?;
         for _ in 0..n {
             v.extend_from_slice(self.as_ref());
         }
@@ -114,6 +121,47 @@ where
 
 impl<T: Clone> SequenceExt<T> for [T] {}
 
+/// Repeat immutable bytes, including the encoded representation of str.
+#[inline]
+pub(crate) fn repeat_byte_slice(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    if n >= 16 && (1..=64).contains(&seed.len()) {
+        repeat_short_seed(seed, n, vm)
+    } else {
+        seed.mul(vm, n)
+    }
+}
+
+#[inline(never)]
+fn repeat_short_seed(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let len = seed.len();
+    let n = vm.check_repeat_or_overflow_error(len, n)?;
+    if len >= MAX_MEMORY_SIZE / n {
+        return Err(vm.no_memory_error());
+    }
+    let total = len * n;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(total)
+        .map_err(|_| vm.no_memory_error())?;
+    bytes.extend_from_slice(seed);
+    fill_repeated_prefix(&mut bytes, total);
+    Ok(bytes)
+}
+
+#[inline]
+pub(crate) fn fill_repeated_prefix(bytes: &mut Vec<u8>, total: usize) {
+    if bytes.len() == 1 {
+        bytes.resize(total, bytes[0]);
+    } else {
+        // As in CPython's _PyBytes_Repeat, copy from the entire
+        // initialized prefix instead of copying the seed n - 1 times.
+        while bytes.len() < total {
+            let copied = bytes.len().min(total - bytes.len());
+            bytes.extend_from_within(..copied);
+        }
+    }
+}
+
 pub trait SequenceMutExt<T: Clone>
 where
     Self: AsRef<[T]>,
@@ -122,17 +170,22 @@ where
 
     fn imul(&mut self, vm: &VirtualMachine, n: isize) -> PyResult<()> {
         let n = vm.check_repeat_or_overflow_error(self.as_ref().len(), n)?;
+
+        if n > 1 && core::mem::size_of_val(self.as_ref()) >= MAX_MEMORY_SIZE / n {
+            // TODO: make a global static NoMemory shared exc object and return its reference.
+            return Err(vm.no_memory_error());
+        }
+
         if n == 0 {
             self.as_vec_mut().clear();
-        } else if n != 1 {
-            let mut sample = self.as_vec_mut().clone();
-            if n != 2 {
-                self.as_vec_mut().reserve(sample.len() * (n - 1));
-                for _ in 0..n - 2 {
-                    self.as_vec_mut().extend_from_slice(&sample);
-                }
+        } else if n != 1 && !self.as_ref().is_empty() {
+            let len = self.as_ref().len();
+            let v = self.as_vec_mut();
+            v.try_reserve_exact(len * (n - 1))
+                .map_err(|_| vm.no_memory_error())?;
+            for _ in 1..n {
+                v.extend_from_within(..len);
             }
-            self.as_vec_mut().append(&mut sample);
         }
         Ok(())
     }
@@ -146,20 +199,49 @@ impl<T: Clone> SequenceMutExt<T> for Vec<T> {
 
 #[derive(FromArgs)]
 pub struct OptionalRangeArgs {
-    #[pyarg(positional, optional)]
-    start: OptionalArg<PyObjectRef>,
-    #[pyarg(positional, optional)]
+    #[pyarg(positional, default = 0)]
+    start: PyObjectRef,
+    // Platform ssize maximum; a growing list may reach beyond its initial length.
+    #[pyarg(positional, optional, py_default = "sys.maxsize")]
     stop: OptionalArg<PyObjectRef>,
 }
 
+impl Drop for OptionalRangeArgs {
+    fn drop(&mut self) {
+        // Call arguments are released right to left after conversion and search.
+        // Keep both bounds alive until then, but release stop before start.
+        drop(core::mem::replace(&mut self.stop, OptionalArg::Missing));
+    }
+}
+
 impl OptionalRangeArgs {
-    pub fn saturate(self, len: usize, vm: &VirtualMachine) -> PyResult<(usize, usize)> {
-        let saturate = |obj: PyObjectRef| -> PyResult<_> {
-            obj.try_into_value(vm)
-                .map(|int: PyIntRef| int.as_bigint().saturated_at(len))
+    pub fn index_range(
+        &self,
+        len: impl FnOnce() -> usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Range<usize>> {
+        let convert = |obj: &PyObject| {
+            to_saturated_index(
+                vm,
+                obj,
+                "slice indices must be integers or have an __index__ method",
+            )
         };
-        let start = self.start.map_or(Ok(0), saturate)?;
-        let stop = self.stop.map_or(Ok(len), saturate)?;
-        Ok((start, stop))
+        let start = convert(&self.start)?;
+        let stop = match &self.stop {
+            OptionalArg::Present(stop) => convert(stop)?,
+            OptionalArg::Missing => isize::MAX,
+        };
+        // Both conversions may mutate the list. Normalize negative bounds only
+        // after they finish, and leave positive bounds open to later growth.
+        let len = len() as isize;
+        let normalize = |index: isize| {
+            if index < 0 {
+                index.saturating_add(len).max(0) as usize
+            } else {
+                index as usize
+            }
+        };
+        Ok(normalize(start)..normalize(stop))
     }
 }

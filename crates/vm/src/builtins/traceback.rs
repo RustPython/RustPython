@@ -1,7 +1,7 @@
-use super::PyType;
+use super::{PyList, PyType};
 use crate::{
-    Context, Py, PyPayload, PyRef, PyResult, VirtualMachine, class::PyClassImpl, frame::FrameRef,
-    types::Constructor,
+    AsObject, Context, Py, PyPayload, PyRef, PyResult, VirtualMachine, class::PyClassImpl,
+    frame::FrameObjectRef, function::PySetterValue, types::Constructor,
 };
 use rustpython_common::lock::PyMutex;
 use rustpython_compiler_core::OneIndexed;
@@ -10,14 +10,16 @@ use rustpython_compiler_core::OneIndexed;
 #[derive(Debug)]
 pub struct PyTraceback {
     pub next: PyMutex<Option<PyTracebackRef>>,
-    pub frame: FrameRef,
+    #[pymember(name = "tb_frame", audit_read)]
+    pub frame: FrameObjectRef,
+    #[pymember(name = "tb_lasti")]
     #[pytraverse(skip)]
-    pub lasti: u32,
+    pub lasti: i32,
     #[pytraverse(skip)]
     pub lineno: OneIndexed,
 }
 
-pub type PyTracebackRef = PyRef<PyTraceback>;
+pub(crate) type PyTracebackRef = PyRef<PyTraceback>;
 
 impl PyPayload for PyTraceback {
     #[inline]
@@ -26,12 +28,12 @@ impl PyPayload for PyTraceback {
     }
 }
 
-#[pyclass(with(Constructor))]
 impl PyTraceback {
+    #[must_use]
     pub const fn new(
         next: Option<PyRef<Self>>,
-        frame: FrameRef,
-        lasti: u32,
+        frame: FrameObjectRef,
+        lasti: i32,
         lineno: OneIndexed,
     ) -> Self {
         Self {
@@ -41,51 +43,96 @@ impl PyTraceback {
             lineno,
         }
     }
+}
 
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
+impl Py<PyTraceback> {
     #[pygetset]
-    fn tb_frame(&self) -> FrameRef {
-        self.frame.clone()
-    }
-
-    #[pygetset]
-    const fn tb_lasti(&self) -> u32 {
-        self.lasti
-    }
-
-    #[pygetset]
-    const fn tb_lineno(&self) -> usize {
+    fn tb_lineno(&self) -> usize {
         self.lineno.get()
     }
 
     #[pygetset]
-    fn tb_next(&self) -> Option<PyRef<Self>> {
+    fn tb_next(&self) -> Option<PyRef<PyTraceback>> {
         self.next.lock().as_ref().cloned()
     }
 
+    #[pymethod]
+    fn __dir__(&self, vm: &VirtualMachine) -> PyList {
+        PyList::from(
+            ["tb_frame", "tb_next", "tb_lasti", "tb_lineno"]
+                .iter()
+                .map(|&s| vm.ctx.new_str(s).into())
+                .collect::<Vec<_>>(),
+        )
+    }
+
     #[pygetset(setter)]
-    fn set_tb_next(&self, value: Option<PyRef<Self>>) {
-        *self.next.lock() = value;
+    fn set_tb_next(
+        zelf: &Self,
+        value: PySetterValue<Option<PyRef<PyTraceback>>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let value = match value {
+            PySetterValue::Assign(v) => v,
+            PySetterValue::Delete => {
+                return Err(vm.new_type_error("can't delete tb_next attribute"));
+            }
+        };
+        if let Some(ref new_next) = value {
+            let mut cursor = new_next.clone();
+            loop {
+                if cursor.is(zelf) {
+                    return Err(vm.new_value_error("traceback loop detected"));
+                }
+                let next = cursor.next.lock().clone();
+                match next {
+                    Some(n) => cursor = n,
+                    None => break,
+                }
+            }
+        }
+        // Dropping the old chain can finalize a frame whose locals reenter
+        // this traceback. Publish the replacement before releasing the lock.
+        let _old = core::mem::replace(&mut *zelf.next.lock(), value);
+        Ok(())
     }
 }
 
+#[derive(FromArgs)]
+pub struct TracebackArgs {
+    #[pyarg(any)]
+    tb_next: Option<PyRef<PyTraceback>>,
+    #[pyarg(any)]
+    tb_frame: FrameObjectRef,
+    #[pyarg(any)]
+    tb_lasti: i32,
+    #[pyarg(any)]
+    tb_lineno: usize,
+}
+
 impl Constructor for PyTraceback {
-    type Args = (Option<PyRef<Self>>, FrameRef, u32, usize);
+    type Args = TracebackArgs;
 
     fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-        let (next, frame, lasti, lineno) = args;
-        let lineno = OneIndexed::new(lineno)
-            .ok_or_else(|| vm.new_value_error("lineno must be positive".to_owned()))?;
-        Ok(Self::new(next, frame, lasti, lineno))
+        let lineno = OneIndexed::new(args.tb_lineno)
+            .ok_or_else(|| vm.new_value_error("lineno must be positive"))?;
+        Ok(Self::new(
+            args.tb_next,
+            args.tb_frame,
+            args.tb_lasti,
+            lineno,
+        ))
     }
 }
 
 impl PyTracebackRef {
     pub fn iter(&self) -> impl Iterator<Item = Self> {
-        std::iter::successors(Some(self.clone()), |tb| tb.next.lock().clone())
+        core::iter::successors(Some(self.clone()), |tb| tb.next.lock().clone())
     }
 }
 
-pub fn init(context: &Context) {
+pub(crate) fn init(context: &'static Context) {
     PyTraceback::extend_class(context, context.types.traceback_type);
 }
 
@@ -95,9 +142,12 @@ impl serde::Serialize for PyTraceback {
         use serde::ser::SerializeStruct;
 
         let mut struc = s.serialize_struct("PyTraceback", 3)?;
-        struc.serialize_field("name", self.frame.code.obj_name.as_str())?;
+        struc.serialize_field("name", self.frame.iframe().code().obj_name.as_str())?;
         struc.serialize_field("lineno", &self.lineno.get())?;
-        struc.serialize_field("filename", self.frame.code.source_path.as_str())?;
+        struc.serialize_field(
+            "filename",
+            &self.frame.iframe().code().source_path().to_string_lossy(),
+        )?;
         struc.end()
     }
 }

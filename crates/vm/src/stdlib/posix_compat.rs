@@ -1,38 +1,180 @@
 // spell-checker:disable
 
 //! `posix` compatible module for `not(any(unix, windows))`
-use crate::{PyRef, VirtualMachine, builtins::PyModule};
 
-pub(crate) fn make_module(vm: &VirtualMachine) -> PyRef<PyModule> {
-    let module = module::make_module(vm);
-    super::os::extend_module(vm, &module);
-    module
-}
+pub(crate) use module::module_def;
 
-#[pymodule(name = "posix", with(super::os::_os))]
+#[pymodule(name = "posix", with(
+    super::os::_os,
+    #[cfg(any(unix, target_os = "wasi"))]
+    super::posix_unix_like::_posix_unix_like,
+))]
 pub(crate) mod module {
+    #[cfg(not(target_os = "wasi"))]
+    use crate::builtins::PyStrRef;
+    #[cfg(target_os = "wasi")]
     use crate::{
-        PyObjectRef, PyResult, VirtualMachine,
-        builtins::PyStrRef,
-        ospath::OsPath,
-        stdlib::os::{_os, DirFd, SupportFunc, TargetIsDirectory},
+        AsObject, TryFromObject,
+        function::{ArgCInt, ArgIntoBool, OptionalArg},
+        ospath::PathConverter,
+        stdlib::os::{AccessPath, warn_if_bool_fd},
     };
-    use std::env;
+    use crate::{
+        Py, PyObjectRef, PyResult, VirtualMachine,
+        ospath::OsPath,
+        stdlib::os::{_os, DirFd, SupportFunc, SymlinkArgs},
+    };
 
+    #[cfg(target_os = "wasi")]
+    #[derive(FromArgs)]
+    struct ChmodArgs {
+        #[pyarg(any)]
+        path: PyObjectRef,
+        #[pyarg(any)]
+        mode: PyObjectRef,
+        #[pyarg(named, default = None)]
+        dir_fd: Option<PyObjectRef>,
+        #[pyarg(named, optional, py_default = "(os.name != 'nt')")]
+        follow_symlinks: OptionalArg<PyObjectRef>,
+    }
+
+    #[cfg(target_os = "wasi")]
     #[pyfunction]
-    pub(super) fn access(_path: PyStrRef, _mode: u8, vm: &VirtualMachine) -> PyResult<bool> {
+    fn chmod(args: ChmodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        // Keep the clinic conversion order even though WASI has no chmod syscall.
+        let path = PathConverter::new()
+            .function("chmod")
+            .argument("path")
+            .try_path(args.path, vm)?;
+        let mode = args.mode.try_index(vm)?;
+        let mode = i32::try_from(mode.as_bigint())
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C int"))?;
+        if let Some(dir_fd) = args.dir_fd {
+            super::super::os::warn_if_bool_fd(&dir_fd, vm)?;
+            let fd = dir_fd.try_index_opt(vm).unwrap_or_else(|| {
+                Err(vm.new_type_error(format!(
+                    "argument should be integer or None, not {}",
+                    dir_fd.class().name()
+                )))
+            })?;
+            let fd = i32::try_from(fd.as_bigint()).map_err(|_| {
+                vm.new_overflow_error(if fd.as_bigint().sign() == rustpython_bigint::Sign::Minus {
+                    "fd is less than minimum"
+                } else {
+                    "fd is greater than maximum"
+                })
+            })?;
+            if fd != rustpython_host_env::os::AT_FDCWD {
+                return Err(vm.new_not_implemented_error("dir_fd unavailable on this platform"));
+            }
+        }
+        let follow_symlinks = match args.follow_symlinks {
+            OptionalArg::Present(value) => value.try_to_bool(vm)?,
+            OptionalArg::Missing => true,
+        };
+        if !follow_symlinks {
+            return Err(
+                vm.new_not_implemented_error("chmod: follow_symlinks unavailable on this platform")
+            );
+        }
+        let filename = path.filename(vm)?;
+        vm.audit("os.chmod", || (filename, mode, -1))?;
+        // CPython 3.15 posixmodule.c explicitly ignores the absent WASI syscall
+        // after argument conversion and auditing. No supports_* capability is set.
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[derive(FromArgs)]
+    struct AccessArgs<'a> {
+        #[pyarg(any)]
+        path: PyStrRef,
+        #[pyarg(any)]
+        mode: u8,
+        #[pyarg(flatten)]
+        dir_fd: DirFd<'a, 0>,
+        #[pyarg(named, default)]
+        effective_ids: bool,
+        #[pyarg(named, default = true)]
+        follow_symlinks: bool,
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[pyfunction]
+    pub(super) fn access(args: AccessArgs<'_>, vm: &VirtualMachine) -> PyResult<bool> {
+        let [] = args.dir_fd.0;
+        let _ = (
+            args.path,
+            args.mode,
+            args.effective_ids,
+            args.follow_symlinks,
+        );
         os_unimpl("os.access", vm)
     }
 
+    // Pass the raw fd through: libc ignores it for an absolute path.
+    #[cfg(target_os = "wasi")]
+    struct AccessDirFd(i32);
+
+    #[cfg(target_os = "wasi")]
+    impl TryFromObject for AccessDirFd {
+        fn try_from_object(vm: &VirtualMachine, fd: PyObjectRef) -> PyResult<Self> {
+            warn_if_bool_fd(&fd, vm)?;
+            fd.try_index_opt(vm)
+                .unwrap_or_else(|| {
+                    Err(vm.new_type_error(format!(
+                        "argument should be integer or None, not {}",
+                        fd.class().name()
+                    )))
+                })?
+                .try_to_primitive::<i32>(vm)
+                .map(Self)
+        }
+    }
+
+    #[cfg(target_os = "wasi")]
     #[derive(FromArgs)]
-    #[allow(unused)]
-    pub(super) struct SymlinkArgs<'a> {
-        src: OsPath,
-        dst: OsPath,
+    struct AccessArgs {
+        #[pyarg(any)]
+        path: AccessPath,
+        #[pyarg(any)]
+        mode: ArgCInt,
+        #[pyarg(named, default = None)]
+        dir_fd: Option<AccessDirFd>,
+        #[pyarg(named, default = ArgIntoBool::FALSE)]
+        effective_ids: ArgIntoBool,
+        #[pyarg(named, default = ArgIntoBool::TRUE)]
+        follow_symlinks: ArgIntoBool,
+    }
+
+    #[cfg(target_os = "wasi")]
+    #[pyfunction]
+    fn access(args: AccessArgs, vm: &VirtualMachine) -> PyResult<bool> {
+        let path = args.path.0.into_cstring(vm)?;
+        Ok(rustpython_host_env::posix::check_access_raw(
+            args.dir_fd.map(|fd| fd.0),
+            &path,
+            args.mode.into_primitive(),
+            args.effective_ids.into_bool(),
+            args.follow_symlinks.into_bool(),
+        ))
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[derive(FromArgs)]
+    struct RemoveArgs<'a> {
+        #[pyarg(any)]
+        path: OsPath,
         #[pyarg(flatten)]
-        _target_is_directory: TargetIsDirectory,
-        #[pyarg(flatten)]
-        _dir_fd: DirFd<'a, { _os::SYMLINK_DIR_FD as usize }>,
+        dir_fd: DirFd<'a, 0>,
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[pyfunction]
+    #[pyfunction(name = "unlink")]
+    fn remove(args: RemoveArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
+        let [] = args.dir_fd.0;
+        fs::remove_file(&args.path).map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -40,27 +182,21 @@ pub(crate) mod module {
         os_unimpl("os.symlink", vm)
     }
 
-    #[cfg(target_os = "wasi")]
-    #[pyattr]
-    fn environ(vm: &VirtualMachine) -> crate::builtins::PyDictRef {
-        use rustpython_common::os::ffi::OsStringExt;
-
-        let environ = vm.ctx.new_dict();
-        for (key, value) in env::vars_os() {
-            let key: PyObjectRef = vm.ctx.new_bytes(key.into_vec()).into();
-            let value: PyObjectRef = vm.ctx.new_bytes(value.into_vec()).into();
-            environ.set_item(&*key, value, vm).unwrap();
-        }
-
-        environ
-    }
-
     #[allow(dead_code)]
     fn os_unimpl<T>(func: &str, vm: &VirtualMachine) -> PyResult<T> {
-        Err(vm.new_os_error(format!("{} is not supported on this platform", func)))
+        Err(vm.new_os_error(format!("{func} is not supported on this platform")))
     }
 
     pub(crate) fn support_funcs() -> Vec<SupportFunc> {
         Vec::new()
+    }
+
+    pub(crate) fn module_exec(
+        vm: &VirtualMachine,
+        module: &Py<crate::builtins::PyModule>,
+    ) -> PyResult<()> {
+        __module_exec(vm, module);
+        super::super::os::module_exec(vm, module)?;
+        Ok(())
     }
 }

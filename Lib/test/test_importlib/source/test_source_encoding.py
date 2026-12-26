@@ -61,16 +61,12 @@ class EncodingTest:
     def test_default_encoding(self):
         self.run_test(self.source_line.encode('utf-8'))
 
-    # TODO: RUSTPYTHON, UnicodeDecodeError: invalid utf-8 sequence of 1 bytes from index 17
-    @unittest.expectedFailure
     # [encoding first line]
     def test_encoding_on_first_line(self):
         encoding = 'Latin-1'
         source = self.create_source(encoding)
         self.run_test(source)
 
-    # TODO: RUSTPYTHON, UnicodeDecodeError: invalid utf-8 sequence of 1 bytes from index 34
-    @unittest.expectedFailure
     # [encoding second line]
     def test_encoding_on_second_line(self):
         source = b"#/usr/bin/python\n" + self.create_source('Latin-1')
@@ -85,8 +81,6 @@ class EncodingTest:
         source = codecs.BOM_UTF8 + self.create_source('utf-8')
         self.run_test(source)
 
-    # TODO: RUSTPYTHON, UnicodeDecodeError: invalid utf-8 sequence of 1 bytes from index 20
-    @unittest.expectedFailure
     # [BOM conflict]
     def test_bom_conflict(self):
         source = codecs.BOM_UTF8 + self.create_source('latin-1')
@@ -106,19 +100,6 @@ class EncodingTestPEP451(EncodingTest):
 (Frozen_EncodingTestPEP451,
  Source_EncodingTestPEP451
  ) = util.test_both(EncodingTestPEP451, machinery=machinery)
-
-
-class EncodingTestPEP302(EncodingTest):
-
-    def load(self, loader):
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', DeprecationWarning)
-            return loader.load_module(self.module_name)
-
-
-(Frozen_EncodingTestPEP302,
- Source_EncodingTestPEP302
- ) = util.test_both(EncodingTestPEP302, machinery=machinery)
 
 
 class LineEndingTest:
@@ -162,19 +143,6 @@ class LineEndingTestPEP451(LineEndingTest):
 (Frozen_LineEndingTestPEP451,
  Source_LineEndingTestPEP451
  ) = util.test_both(LineEndingTestPEP451, machinery=machinery)
-
-
-class LineEndingTestPEP302(LineEndingTest):
-
-    def load(self, loader, module_name):
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', DeprecationWarning)
-            return loader.load_module(module_name)
-
-
-(Frozen_LineEndingTestPEP302,
- Source_LineEndingTestPEP302
- ) = util.test_both(LineEndingTestPEP302, machinery=machinery)
 
 
 if __name__ == '__main__':

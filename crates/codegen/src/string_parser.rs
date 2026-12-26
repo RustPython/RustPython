@@ -5,14 +5,15 @@
 //! after ruff has already successfully parsed the string literal, meaning
 //! we don't need to do any validation or error handling.
 
-use std::convert::Infallible;
+use core::convert::Infallible;
 
-use ruff_python_ast::{AnyStringFlags, StringFlags};
+use ruff_python_ast::{self as ast, StringFlags as _};
 use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
 
 // use ruff_python_parser::{LexicalError, LexicalErrorType};
 type LexicalError = Infallible;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EscapedChar {
     Literal(CodePoint),
     Escape(char),
@@ -24,11 +25,11 @@ struct StringParser {
     /// Current position of the parser in the source.
     cursor: usize,
     /// Flags that can be used to query information about the string.
-    flags: AnyStringFlags,
+    flags: ast::AnyStringFlags,
 }
 
 impl StringParser {
-    const fn new(source: Box<str>, flags: AnyStringFlags) -> Self {
+    const fn new(source: Box<str>, flags: ast::AnyStringFlags) -> Self {
         Self {
             source,
             cursor: 0,
@@ -68,7 +69,7 @@ impl StringParser {
         self.source[self.cursor..].as_bytes().first().copied()
     }
 
-    fn parse_unicode_literal(&mut self, literal_number: usize) -> Result<CodePoint, LexicalError> {
+    fn parse_unicode_literal(&mut self, literal_number: usize) -> CodePoint {
         let mut p: u32 = 0u32;
         for i in 1..=literal_number {
             match self.next_char() {
@@ -79,7 +80,7 @@ impl StringParser {
                 None => unreachable!(),
             }
         }
-        Ok(CodePoint::from_u32(p).unwrap())
+        CodePoint::from_u32(p).unwrap()
     }
 
     fn parse_octet(&mut self, o: u8) -> char {
@@ -96,7 +97,7 @@ impl StringParser {
         }
 
         // OK because radix_bytes is always going to be in the ASCII range.
-        let radix_str = std::str::from_utf8(&radix_bytes[..len]).expect("ASCII bytes");
+        let radix_str = core::str::from_utf8(&radix_bytes[..len]).expect("ASCII bytes");
         let value = u32::from_str_radix(radix_str, 8).unwrap();
         char::from_u32(value).unwrap()
     }
@@ -113,7 +114,7 @@ impl StringParser {
         let name_and_ending = self.skip_bytes(close_idx + 1);
         let name = &name_and_ending[..name_and_ending.len() - 1];
 
-        unicode_names2::character(name).ok_or_else(|| unreachable!())
+        rustpython_unicode::lookup_character(name).ok_or_else(|| unreachable!())
     }
 
     /// Parse an escaped character, returning the new character.
@@ -134,9 +135,9 @@ impl StringParser {
             't' => '\t'.into(),
             'v' => '\x0b'.into(),
             o @ '0'..='7' => self.parse_octet(o as u8).into(),
-            'x' => self.parse_unicode_literal(2)?,
-            'u' if !self.flags.is_byte_string() => self.parse_unicode_literal(4)?,
-            'U' if !self.flags.is_byte_string() => self.parse_unicode_literal(8)?,
+            'x' => self.parse_unicode_literal(2),
+            'u' if !self.flags.is_byte_string() => self.parse_unicode_literal(4),
+            'U' if !self.flags.is_byte_string() => self.parse_unicode_literal(8),
             'N' if !self.flags.is_byte_string() => self.parse_unicode_name()?.into(),
             // Special cases where the escape sequence is not a single character
             '\n' => return Ok(None),
@@ -167,12 +168,16 @@ impl StringParser {
             value.push_str(before);
 
             // Add the escaped character to the string.
-            match &self.source.as_bytes()[self.cursor - 1] {
+            match self.source.as_bytes()[self.cursor - 1] {
                 // If there are any curly braces inside a `FStringMiddle` token,
                 // then they were escaped (i.e. `{{` or `}}`). This means that
                 // we need increase the location by 2 instead of 1.
-                b'{' => value.push_char('{'),
-                b'}' => value.push_char('}'),
+                brace @ (b'{' | b'}') => {
+                    if self.peek_byte() == Some(brace) {
+                        self.next_byte();
+                    }
+                    value.push_char(char::from(brace));
+                }
                 // We can encounter a `\` as the last character in a `FStringMiddle`
                 // token which is valid in this context. For example,
                 //
@@ -195,12 +200,19 @@ impl StringParser {
                 // be supported in the future, refer to point 3: https://peps.python.org/pep-0701/#rejected-ideas
                 b'\\' => {
                     if !self.flags.is_raw_string() && self.peek_byte().is_some() {
-                        match self.parse_escaped_char()? {
-                            None => {}
-                            Some(EscapedChar::Literal(c)) => value.push(c),
-                            Some(EscapedChar::Escape(c)) => {
-                                value.push_char('\\');
-                                value.push_char(c);
+                        if let Some(brace @ (b'{' | b'}')) = self.peek_byte()
+                            && self.source.as_bytes().get(self.cursor + 1).copied() == Some(brace)
+                        {
+                            // Let the next iteration collapse the doubled brace.
+                            value.push_char('\\');
+                        } else {
+                            match self.parse_escaped_char()? {
+                                None => {}
+                                Some(EscapedChar::Literal(c)) => value.push(c),
+                                Some(EscapedChar::Escape(c)) => {
+                                    value.push_char('\\');
+                                    value.push_char(c);
+                                }
                             }
                         }
                     } else {
@@ -272,15 +284,25 @@ impl StringParser {
     }
 }
 
-pub(crate) fn parse_string_literal(source: &str, flags: AnyStringFlags) -> Box<Wtf8> {
-    let source = &source[flags.opener_len().to_usize()..];
-    let source = &source[..source.len() - flags.quote_len().to_usize()];
+pub(crate) fn parse_string_literal(source: &str, flags: ast::AnyStringFlags) -> Box<Wtf8> {
+    let opener_len = flags.opener_len().to_usize();
+    let quote_len = flags.quote_len().to_usize();
+    if source.len() < opener_len + quote_len {
+        // Source unavailable (e.g., compiling from an AST object with no
+        // backing source text).  Return the raw source as-is.
+        return Box::<Wtf8>::from(source);
+    }
+    let source = &source[opener_len..];
+    let source = &source[..source.len() - quote_len];
     StringParser::new(source.into(), flags)
         .parse_string()
         .unwrap_or_else(|x| match x {})
 }
 
-pub(crate) fn parse_fstring_literal_element(source: Box<str>, flags: AnyStringFlags) -> Box<Wtf8> {
+pub(crate) fn parse_fstring_literal_element(
+    source: Box<str>,
+    flags: ast::AnyStringFlags,
+) -> Box<Wtf8> {
     StringParser::new(source, flags)
         .parse_fstring_middle()
         .unwrap_or_else(|x| match x {})

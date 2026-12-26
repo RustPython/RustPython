@@ -5,7 +5,9 @@ biguint
 bindgen
 bitand
 bitflags
+bitflagset
 bitor
+bitvec
 bitxor
 bstr
 byteorder
@@ -28,6 +30,7 @@ hexf
 hexversion
 idents
 illumos
+ilog
 indexmap
 insta
 keccak
@@ -47,6 +50,7 @@ modpow
 msvc
 muldiv
 nanos
+noalias
 nonoverlapping
 objclass
 peekable
@@ -56,7 +60,9 @@ powf
 powi
 prepended
 punct
+qself
 replacen
+retag
 rmatch
 rposition
 rsplitn
@@ -77,6 +83,8 @@ trai
 ulonglong
 unic
 unistd
+unparked
+unparking
 unraw
 unsync
 wasip1
@@ -86,4 +94,5 @@ wasmer
 wasmtime
 widestring
 winapi
+winresource
 winsock

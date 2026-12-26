@@ -1,20 +1,18 @@
 // spell-checker:disable
 
-pub(crate) use pwd::make_module;
+pub(crate) use pwd::module_def;
 
 #[pymodule]
 mod pwd {
     use crate::{
-        PyResult, VirtualMachine,
-        builtins::{PyIntRef, PyUtf8StrRef},
-        convert::IntoPyException,
-        exceptions,
-        types::PyStructSequence,
+        AsObject, PyObjectRef, PyResult, VirtualMachine, builtins::PyUtf8StrRef,
+        convert::TryFromObject, exceptions, stdlib::posix::module::RawUid, types::PyStructSequence,
     };
-    use nix::unistd::{self, User};
+    use core::hint::cold_path;
+    use rustpython_host_env::pwd as host_pwd;
 
     #[cfg(not(target_os = "android"))]
-    use crate::{PyObjectRef, convert::ToPyObject};
+    use crate::convert::ToPyObject;
 
     #[pystruct_sequence_data]
     struct PasswdData {
@@ -34,41 +32,32 @@ mod pwd {
     #[pyclass(with(PyStructSequence))]
     impl PyPasswd {}
 
-    impl From<User> for PasswdData {
-        fn from(user: User) -> Self {
-            // this is just a pain...
-            let cstr_lossy = |s: std::ffi::CString| {
-                s.into_string()
-                    .unwrap_or_else(|e| e.into_cstring().to_string_lossy().into_owned())
-            };
-            let pathbuf_lossy = |p: std::path::PathBuf| {
-                p.into_os_string()
-                    .into_string()
-                    .unwrap_or_else(|s| s.to_string_lossy().into_owned())
-            };
-            PasswdData {
+    impl From<host_pwd::Passwd> for PasswdData {
+        fn from(user: host_pwd::Passwd) -> Self {
+            Self {
                 pw_name: user.name,
-                pw_passwd: cstr_lossy(user.passwd),
-                pw_uid: user.uid.as_raw(),
-                pw_gid: user.gid.as_raw(),
-                pw_gecos: cstr_lossy(user.gecos),
-                pw_dir: pathbuf_lossy(user.dir),
-                pw_shell: pathbuf_lossy(user.shell),
+                pw_passwd: user.passwd,
+                pw_uid: user.uid,
+                pw_gid: user.gid,
+                pw_gecos: user.gecos,
+                pw_dir: user.dir,
+                pw_shell: user.shell,
             }
         }
     }
 
     #[pyfunction]
     fn getpwnam(name: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult<PasswdData> {
-        let pw_name = name.as_str();
-        if pw_name.contains('\0') {
-            return Err(exceptions::cstring_error(vm));
+        if name.as_pystr().contains_nuls() {
+            cold_path();
+            return Err(exceptions::nul_char_error(vm));
         }
-        let user = User::from_name(name.as_str()).ok().flatten();
+        let name = name.as_str();
+        let user = host_pwd::getpwnam(name);
         let user = user.ok_or_else(|| {
             vm.new_key_error(
                 vm.ctx
-                    .new_str(format!("getpwnam(): name not found: {pw_name}"))
+                    .new_str(format!("getpwnam(): name not found: {name}"))
                     .into(),
             )
         })?;
@@ -76,19 +65,30 @@ mod pwd {
     }
 
     #[pyfunction]
-    fn getpwuid(uid: PyIntRef, vm: &VirtualMachine) -> PyResult<PasswdData> {
-        let uid_t = libc::uid_t::try_from(uid.as_bigint())
-            .map(unistd::Uid::from_raw)
-            .ok();
-        let user = uid_t
-            .map(User::from_uid)
-            .transpose()
-            .map_err(|err| err.into_pyexception(vm))?
-            .flatten();
+    fn getpwuid(uidobj: PyObjectRef, vm: &VirtualMachine) -> PyResult<PasswdData> {
+        let uid = RawUid::try_from_object(vm, uidobj)
+            .map_err(|err| {
+                if err.fast_isinstance(vm.ctx.exceptions.overflow_error) {
+                    vm.new_key_error(vm.ctx.new_str("getpwuid(): uid not found").into())
+                } else {
+                    err
+                }
+            })?
+            .0;
+        let user = match host_pwd::getpwuid(uid) {
+            Ok(user) => user,
+            Err(err) if err.raw_os_error() == Some(libc::ENOMEM) => {
+                return Err(vm.no_memory_error());
+            }
+            Err(_) => None,
+        };
         let user = user.ok_or_else(|| {
             vm.new_key_error(
                 vm.ctx
-                    .new_str(format!("getpwuid(): uid not found: {}", uid.as_bigint()))
+                    .new_str(format!(
+                        "getpwuid(): uid not found: {}",
+                        if uid == u32::MAX { -1 } else { i64::from(uid) }
+                    ))
                     .into(),
             )
         })?;
@@ -98,20 +98,11 @@ mod pwd {
     // TODO: maybe merge this functionality into nix?
     #[cfg(not(target_os = "android"))]
     #[pyfunction]
-    fn getpwall(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
-        // setpwent, getpwent, etc are not thread safe. Could use fgetpwent_r, but this is easier
-        static GETPWALL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _guard = GETPWALL.lock();
-        let mut list = Vec::new();
-
-        unsafe { libc::setpwent() };
-        while let Some(ptr) = std::ptr::NonNull::new(unsafe { libc::getpwent() }) {
-            let user = User::from(unsafe { ptr.as_ref() });
-            let passwd = PasswdData::from(user).to_pyobject(vm);
-            list.push(passwd);
-        }
-        unsafe { libc::endpwent() };
-
-        Ok(list)
+    fn getpwall(vm: &VirtualMachine) -> Vec<PyObjectRef> {
+        host_pwd::getpwall()
+            .into_iter()
+            .map(PasswdData::from)
+            .map(|passwd| passwd.to_pyobject(vm))
+            .collect()
     }
 }

@@ -1,11 +1,12 @@
 use super::{PyStrRef, PyType, PyTypeRef};
 use crate::{
-    Context, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-    class::PyClassImpl,
+    Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+    class::{PyClassDef, PyClassImpl},
+    common::hash::PyHash,
     convert::ToPyObject,
-    function::FuncArgs,
+    function::{FuncArgs, PyComparisonValue},
     protocol::PyNumberMethods,
-    types::{AsNumber, Constructor, Representable},
+    types::{AsNumber, Comparable, Constructor, PyComparisonOp},
 };
 
 #[pyclass(module = false, name = "NoneType")]
@@ -40,7 +41,7 @@ impl Constructor for PyNone {
     type Args = ();
 
     fn slot_new(_cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let _: () = args.bind(vm)?;
+        let _: () = args.bind_for(vm, Self::NAME)?;
         Ok(vm.ctx.none.clone().into())
     }
 
@@ -49,23 +50,30 @@ impl Constructor for PyNone {
     }
 }
 
-#[pyclass(with(Constructor, AsNumber, Representable))]
+#[pyclass(with(Constructor, AsNumber, Comparable), flags(IMMUTABLETYPE))]
 impl PyNone {
     #[pymethod]
-    const fn __bool__(&self) -> bool {
-        false
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let _zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        Ok(0xFCA86420u32 as PyHash)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(Self::repr(zelf, vm))
     }
 }
 
-impl Representable for PyNone {
+impl PyNone {
     #[inline]
-    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(vm.ctx.names.None.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
+    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
+        vm.ctx.names.None.to_owned()
     }
 }
 
@@ -76,6 +84,20 @@ impl AsNumber for PyNone {
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
+    }
+}
+
+impl Comparable for PyNone {
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &crate::PyObject,
+        op: PyComparisonOp,
+        _vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        Ok(op.identical_optimization(zelf, other).map_or(
+            PyComparisonValue::NotImplemented,
+            PyComparisonValue::Implemented,
+        ))
     }
 }
 
@@ -94,7 +116,7 @@ impl Constructor for PyNotImplemented {
     type Args = ();
 
     fn slot_new(_cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let _: () = args.bind(vm)?;
+        let _: () = args.bind_for(vm, Self::NAME)?;
         Ok(vm.ctx.not_implemented.clone().into())
     }
 
@@ -103,14 +125,15 @@ impl Constructor for PyNotImplemented {
     }
 }
 
-#[pyclass(with(Constructor))]
-impl PyNotImplemented {
-    // TODO: As per https://bugs.python.org/issue35712, using NotImplemented
-    // in boolean contexts will need to raise a DeprecationWarning in 3.9
-    // and, eventually, a TypeError.
+#[pyclass(with(Constructor, AsNumber), flags(IMMUTABLETYPE))]
+impl Py<PyNotImplemented> {
     #[pymethod]
-    const fn __bool__(&self) -> bool {
-        true
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyNotImplemented>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(PyNotImplemented::repr(zelf, vm))
     }
 
     #[pymethod]
@@ -119,19 +142,26 @@ impl PyNotImplemented {
     }
 }
 
-impl Representable for PyNotImplemented {
-    #[inline]
-    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Ok(vm.ctx.names.NotImplemented.to_owned())
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
+impl AsNumber for PyNotImplemented {
+    fn as_number() -> &'static PyNumberMethods {
+        static AS_NUMBER: PyNumberMethods = PyNumberMethods {
+            boolean: Some(|_number, vm| {
+                Err(vm.new_type_error("NotImplemented should not be used in a boolean context"))
+            }),
+            ..PyNumberMethods::NOT_IMPLEMENTED
+        };
+        &AS_NUMBER
     }
 }
 
-pub fn init(context: &Context) {
+impl PyNotImplemented {
+    #[inline]
+    fn repr(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
+        vm.ctx.names.NotImplemented.to_owned()
+    }
+}
+
+pub(crate) fn init(context: &'static Context) {
     PyNone::extend_class(context, context.types.none_type);
     PyNotImplemented::extend_class(context, context.types.not_implemented_type);
 }

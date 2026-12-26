@@ -1,65 +1,97 @@
 use super::PyMethod;
 use crate::{
-    builtins::{PyBaseExceptionRef, PyList, PyStrInterned, pystr::AsPyStr},
+    builtins::{PyBaseExceptionRef, PyList, PyListRef, PyStrInterned, pystr::AsPyStr},
     function::IntoFuncArgs,
     object::{AsObject, PyObject, PyObjectRef, PyResult},
-    stdlib::sys,
     vm::VirtualMachine,
 };
 
 /// PyObject support
 impl VirtualMachine {
+    /// PyObject_Dump
+    ///
+    /// Write a description of `obj` to the process stderr, bypassing
+    /// `sys.stderr`.
+    pub fn dump_object(&self, obj: &PyObject) {
+        let class = obj.class();
+        self.write_stderr_fmt(format_args!("object address  : {obj:p}\n"));
+        self.write_stderr_fmt(format_args!("object refcount : {}\n", obj.strong_count()));
+        self.write_stderr_fmt(format_args!("object type     : {class:p}\n"));
+        self.write_stderr_fmt(format_args!("object type name: {}\n", class.slot_name()));
+        self.write_stderr_fmt(format_args!("object repr     : "));
+        if let Ok(repr) = obj.repr(self) {
+            self.write_stderr_fmt(format_args!("{}", repr.as_wtf8()));
+        }
+        self.write_stderr_fmt(format_args!("\n"));
+    }
+
     #[track_caller]
     #[cold]
     fn _py_panic_failed(&self, exc: PyBaseExceptionRef, msg: &str) -> ! {
-        #[cfg(not(all(
-            target_arch = "wasm32",
-            not(any(target_os = "emscripten", target_os = "wasi")),
-        )))]
-        {
-            self.print_exception(exc);
-            self.flush_std();
-            panic!("{msg}")
-        }
-        #[cfg(all(
-            target_arch = "wasm32",
-            feature = "wasmbind",
-            not(any(target_os = "emscripten", target_os = "wasi")),
-        ))]
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi"), feature = "wasmbind"))]
-        {
-            use wasm_bindgen::prelude::*;
-            #[wasm_bindgen]
-            extern "C" {
-                #[wasm_bindgen(js_namespace = console)]
-                fn error(s: &str);
+        cfg_select! {
+            all(
+                target_arch = "wasm32",
+                not(any(target_os = "emscripten", target_os = "wasi"))
+            ) => cfg_select! {
+                feature = "wasmbind" => {
+                    use wasm_bindgen::prelude::*;
+                    #[wasm_bindgen]
+                    extern "C" {
+                        #[wasm_bindgen(js_namespace = console)]
+                        fn error(s: &str);
+                    }
+                    let mut s = String::new();
+                    self.write_exception(&mut s, &exc).unwrap();
+                    error(&s);
+                    panic!("{msg}; exception backtrace above")
+                }
+                _ => {
+                    use crate::convert::ToPyObject;
+                    let err_string: String = exc.to_pyobject(self).repr(self).unwrap().to_string();
+                    eprintln!("{err_string}");
+                    panic!("{msg}; python exception not available")
+                }
+            },
+            _ => {
+                self.print_exception(&exc);
+                self.flush_std();
+                panic!("{msg}")
             }
-            let mut s = String::new();
-            self.write_exception(&mut s, &exc).unwrap();
-            error(&s);
-            panic!("{msg}; exception backtrace above")
-        }
-        #[cfg(all(
-            target_arch = "wasm32",
-            not(feature = "wasmbind"),
-            not(any(target_os = "emscripten", target_os = "wasi")),
-        ))]
-        {
-            use crate::convert::ToPyObject;
-            let err_string: String = exc.to_pyobject(self).repr(self).unwrap().to_string();
-            eprintln!("{err_string}");
-            panic!("{msg}; python exception not available")
         }
     }
 
-    pub(crate) fn flush_std(&self) {
-        let vm = self;
-        if let Ok(stdout) = sys::get_stdout(vm) {
-            let _ = vm.call_method(&stdout, identifier!(vm, flush).as_str(), ());
+    /// Returns true if the file object's `closed` attribute is truthy.
+    fn file_is_closed(&self, file: &PyObject) -> bool {
+        file.get_attr("closed", self)
+            .is_ok_and(|v| v.try_to_bool(self).unwrap_or_default())
+    }
+
+    pub(crate) fn flush_std(&self) -> i32 {
+        let mut status = 0;
+        for name in ["stdout", "stderr"] {
+            // Keep the stream alive until its failure has been reported: a
+            // flush or hook can replace the reference stored in sys.__dict__.
+            let file = self.sys_module.dict().get_item_opt(name, self);
+            let result = match &file {
+                Ok(Some(file)) if !self.is_none(file) && !self.file_is_closed(file) => {
+                    self.call_method(file, "flush", ()).map(drop)
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = result {
+                status = -1;
+                if name == "stdout" {
+                    self.run_unraisable(
+                        error,
+                        Some("Exception ignored while flushing sys.stdout".to_owned()),
+                        self.ctx.none(),
+                    );
+                }
+                // Reporting a stderr failure could require the broken stream.
+            }
         }
-        if let Ok(stderr) = sys::get_stderr(vm) {
-            let _ = vm.call_method(&stderr, identifier!(vm, flush).as_str(), ());
-        }
+        status
     }
 
     #[track_caller]
@@ -71,6 +103,7 @@ impl VirtualMachine {
             }
         }
     }
+
     #[track_caller]
     pub fn expect_pyresult<T>(&self, result: PyResult<T>, msg: &str) -> T {
         match result {
@@ -83,9 +116,11 @@ impl VirtualMachine {
     pub fn is_none(&self, obj: &PyObject) -> bool {
         obj.is(&self.ctx.none)
     }
+
     pub fn option_if_none(&self, obj: PyObjectRef) -> Option<PyObjectRef> {
         if self.is_none(&obj) { None } else { Some(obj) }
     }
+
     pub fn unwrap_or_none(&self, obj: Option<PyObjectRef>) -> PyObjectRef {
         obj.unwrap_or_else(|| self.ctx.none())
     }
@@ -93,22 +128,19 @@ impl VirtualMachine {
     pub fn call_get_descriptor_specific(
         &self,
         descr: &PyObject,
-        obj: Option<PyObjectRef>,
-        cls: Option<PyObjectRef>,
+        obj: Option<&PyObject>,
+        cls: Option<&PyObject>,
     ) -> Option<PyResult> {
-        let descr_get = descr
-            .class()
-            .mro_find_map(|cls| cls.slots.descr_get.load())?;
-        Some(descr_get(descr.to_owned(), obj, cls, self))
+        let descr_get = descr.class().slots().descr_get.load()?;
+        Some(descr_get(descr, obj, cls, self))
     }
 
-    pub fn call_get_descriptor(&self, descr: &PyObject, obj: PyObjectRef) -> Option<PyResult> {
-        let cls = obj.class().to_owned().into();
-        self.call_get_descriptor_specific(descr, Some(obj), Some(cls))
+    pub fn call_get_descriptor(&self, descr: &PyObject, obj: &PyObject) -> Option<PyResult> {
+        self.call_get_descriptor_specific(descr, Some(obj), Some(obj.class().as_object()))
     }
 
     pub fn call_if_get_descriptor(&self, attr: &PyObject, obj: PyObjectRef) -> PyResult {
-        self.call_get_descriptor(attr, obj)
+        self.call_get_descriptor(attr, &obj)
             .unwrap_or_else(|| Ok(attr.to_owned()))
     }
 
@@ -130,20 +162,33 @@ impl VirtualMachine {
         PyMethod::get(obj.to_owned(), name, self)?.invoke(args, self)
     }
 
-    pub fn dir(&self, obj: Option<PyObjectRef>) -> PyResult<PyList> {
-        let seq = match obj {
-            Some(obj) => self
-                .get_special_method(&obj, identifier!(self, __dir__))?
-                .ok_or_else(|| self.new_type_error("object does not provide __dir__"))?
-                .invoke((), self)?,
-            None => self.call_method(
-                self.current_locals()?.as_object(),
-                identifier!(self, keys).as_str(),
-                (),
-            )?,
+    pub fn dir(&self, obj: Option<PyObjectRef>) -> PyResult<PyListRef> {
+        // Keep the input alive until collection and sorting have both finished.
+        let lst = match obj.as_ref() {
+            Some(obj) => {
+                let seq =
+                    PyMethod::get_special_ex::<false>(obj, identifier!(self, __dir__), self, true)?
+                        .ok_or_else(|| self.new_type_error("object does not provide __dir__"))?
+                        .invoke((), self)?;
+                // PySequence_List asks the returned iterable for its length hint.
+                let items = self.extract_elements_sized(&seq, &|| 0, Ok);
+                drop(seq);
+                self.ctx.new_list(items?)
+            }
+            None => {
+                let locals = self.current_locals()?;
+                let keys = locals.mapping().keys(self)?;
+                // Mapping keys preserve an exact list returned by user code.
+                // The exact-dict fast path instead supplies a keys view.
+                match keys.downcast::<PyList>() {
+                    Ok(list) => list,
+                    Err(keys) => {
+                        self.ctx
+                            .new_list(self.extract_elements_sized(&keys, &|| 0, Ok)?)
+                    }
+                }
+            }
         };
-        let items: Vec<_> = seq.try_to_value(self)?;
-        let lst = PyList::from(items);
         lst.sort(Default::default(), self)?;
         Ok(lst)
     }
@@ -157,6 +202,20 @@ impl VirtualMachine {
         PyMethod::get_special::<false>(obj, method, self)
     }
 
+    /// Call a special method, treating AttributeError from descriptor binding
+    /// as a missing method. Errors raised by the method itself are preserved.
+    #[doc(hidden)]
+    pub fn call_special_method_opt(
+        &self,
+        obj: &PyObject,
+        method: &'static PyStrInterned,
+        args: impl IntoFuncArgs,
+    ) -> PyResult<Option<PyObjectRef>> {
+        self.get_special_method(obj, method)?
+            .map(|method| method.invoke(args, self))
+            .transpose()
+    }
+
     /// NOT PUBLIC API
     #[doc(hidden)]
     pub fn call_special_method(
@@ -165,7 +224,8 @@ impl VirtualMachine {
         method: &'static PyStrInterned,
         args: impl IntoFuncArgs,
     ) -> PyResult {
-        self.get_special_method(obj, method)?
+        // lookup_method: AttributeError from a data descriptor is kept.
+        PyMethod::get_special_ex::<false>(obj, method, self, true)?
             .ok_or_else(|| self.new_attribute_error(method.as_str().to_owned()))?
             .invoke(args, self)
     }

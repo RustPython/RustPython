@@ -1,14 +1,13 @@
 use crate::{
-    PyResult, VirtualMachine,
+    AsObject, PyObject,
     builtins::{
-        PyByteArray, PyBytes, PyComplex, PyDict, PyDictRef, PyEllipsis, PyFloat, PyFrozenSet,
-        PyInt, PyIntRef, PyList, PyListRef, PyNone, PyNotImplemented, PyStr, PyStrInterned,
-        PyTuple, PyTupleRef, PyType, PyTypeRef,
+        PyByteArray, PyBytes, PyCapsule, PyComplex, PyDict, PyDictRef, PyEllipsis, PyFloat,
+        PyFrozenSet, PyInt, PyIntRef, PyList, PyListRef, PyNone, PyNotImplemented, PyStr,
+        PyStrInterned, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
         bool_::PyBool,
-        code::{self, PyCode},
         descriptor::{
-            MemberGetter, MemberKind, MemberSetter, MemberSetterFunc, PyDescriptorOwned,
-            PyMemberDef, PyMemberDescriptor,
+            MemberAccess, MemberKind, PyDescriptorOwned, PyMemberDef, PyMemberDescriptor,
+            PyMemberFlags,
         },
         getset::PyGetSet,
         object, pystr,
@@ -18,16 +17,17 @@ use crate::{
     common::rc::PyRc,
     exceptions,
     function::{
-        HeapMethodDef, IntoPyGetterFunc, IntoPyNativeFn, IntoPySetterFunc, PyMethodDef,
-        PyMethodFlags,
+        HeapMethodDef, IntoPyGetterFunc, IntoPyNativeFn, IntoPySetterFunc, ItemDoc, PyMethodDef,
+        PyMethodFlags, plain_doc,
     },
     intern::{InternableString, MaybeInternedString, StringPool},
     object::{Py, PyObjectPayload, PyObjectRef, PyPayload, PyRef},
     types::{PyTypeFlags, PyTypeSlots, TypeZoo},
 };
-use malachite_bigint::BigInt;
+use core::ffi::{CStr, c_void};
 use num_complex::Complex64;
 use num_traits::ToPrimitive;
+use rustpython_bigint::BigInt;
 use rustpython_common::lock::PyRwLock;
 
 #[derive(Debug)]
@@ -42,15 +42,18 @@ pub struct Context {
     pub ellipsis: PyRef<PyEllipsis>,
     pub not_implemented: PyRef<PyNotImplemented>,
 
-    pub typing_no_default: PyRef<crate::stdlib::typing::NoDefault>,
+    pub typing_no_default: PyRef<crate::stdlib::_typing::NoDefault>,
 
     pub types: TypeZoo,
     pub exceptions: exceptions::ExceptionZoo,
     pub int_cache_pool: Vec<PyIntRef>,
+    pub(crate) latin1_char_cache: Vec<PyRef<PyStr>>,
+    pub(crate) ascii_char_cache: Vec<PyRef<PyStr>>,
     // there should only be exact objects of str in here, no non-str objects and no subclasses
     pub(crate) string_pool: StringPool,
     pub(crate) slot_new_wrapper: PyMethodDef,
     pub names: ConstName,
+    // GC module state (callbacks and garbage lists)
 }
 
 macro_rules! declare_const_name {
@@ -91,11 +94,15 @@ declare_const_name! {
     __all__,
     __and__,
     __anext__,
+    __annotate__,
+    __annotate_func__,
     __annotations__,
+    __annotations_cache__,
     __args__,
     __await__,
     __bases__,
     __bool__,
+    __buffer__,
     __build_class__,
     __builtins__,
     __bytes__,
@@ -106,6 +113,7 @@ declare_const_name! {
     __class__,
     __class_getitem__,
     __classcell__,
+    __classdictcell__,
     __complex__,
     __contains__,
     __copy__,
@@ -123,6 +131,7 @@ declare_const_name! {
     __eq__,
     __exit__,
     __file__,
+    __firstlineno__,
     __float__,
     __floor__,
     __floordiv__,
@@ -135,6 +144,7 @@ declare_const_name! {
     __getformat__,
     __getitem__,
     __getnewargs__,
+    __getnewargs_ex__,
     __getstate__,
     __gt__,
     __hash__,
@@ -195,6 +205,7 @@ declare_const_name! {
     __rdivmod__,
     __reduce__,
     __reduce_ex__,
+    __release_buffer__,
     __repr__,
     __reversed__,
     __rfloordiv__,
@@ -230,12 +241,18 @@ declare_const_name! {
     __typing_is_unpacked_typevartuple__,
     __typing_prepare_subst__,
     __typing_unpacked_tuple_args__,
+    __weakref__,
     __xor__,
 
     // common names
     _attributes,
     _fields,
+    _defaultaction,
+    _onceregistry,
     _showwarnmsg,
+    defaultaction,
+    onceregistry,
+    filters,
     backslashreplace,
     close,
     copy,
@@ -246,6 +263,7 @@ declare_const_name! {
     items,
     keys,
     modules,
+    mro,
     n_fields,
     n_sequence_fields,
     n_unnamed_fields,
@@ -264,24 +282,34 @@ declare_const_name! {
 
 // Basic objects:
 impl Context {
-    pub const INT_CACHE_POOL_RANGE: std::ops::RangeInclusive<i32> = (-5)..=256;
+    pub const INT_CACHE_POOL_RANGE: core::ops::RangeInclusive<i32> = (-5)..=256;
     const INT_CACHE_POOL_MIN: i32 = *Self::INT_CACHE_POOL_RANGE.start();
 
+    #[must_use]
     pub fn genesis() -> &'static PyRc<Self> {
         rustpython_common::static_cell! {
             static CONTEXT: PyRc<Context>;
         }
-        CONTEXT.get_or_init(|| PyRc::new(Self::init_genesis()))
+        CONTEXT.get_or_init(|| {
+            let ctx = PyRc::new(Self::init_genesis());
+            // SAFETY: ctx is heap-allocated via PyRc and will be stored in
+            // the CONTEXT static cell, so the Context lives for 'static.
+            let ctx_ref: &'static Self = unsafe { &*PyRc::as_ptr(&ctx) };
+            crate::types::TypeZoo::extend(ctx_ref);
+            crate::exceptions::ExceptionZoo::extend(ctx_ref);
+            ctx
+        })
     }
 
     fn init_genesis() -> Self {
         flame_guard!("init Context");
-        let types = TypeZoo::init();
+        let (types, empty_tuple) = TypeZoo::init();
         let exceptions = exceptions::ExceptionZoo::init();
 
         #[inline]
         fn create_object<T: PyObjectPayload>(payload: T, cls: &'static Py<PyType>) -> PyRef<T> {
-            PyRef::new_ref(payload, cls.to_owned(), None)
+            // SAFETY: every call below passes the class of T.
+            unsafe { PyRef::new_ref(payload, cls.to_owned(), None) }
         }
 
         let none = create_object(PyNone, PyNone::static_type());
@@ -289,45 +317,80 @@ impl Context {
         let not_implemented = create_object(PyNotImplemented, PyNotImplemented::static_type());
 
         let typing_no_default = create_object(
-            crate::stdlib::typing::NoDefault,
-            crate::stdlib::typing::NoDefault::static_type(),
+            crate::stdlib::_typing::NoDefault,
+            crate::stdlib::_typing::NoDefault::static_type(),
         );
 
         let int_cache_pool = Self::INT_CACHE_POOL_RANGE
-            .map(|v| {
-                PyRef::new_ref(
-                    PyInt::from(BigInt::from(v)),
-                    types.int_type.to_owned(),
-                    None,
-                )
+            .map(|v| create_object(PyInt::from(BigInt::from(v)), types.int_type))
+            .collect::<Vec<PyIntRef>>();
+
+        let string_pool = StringPool::default();
+
+        // The one-character latin-1 strings are interned, so that every route
+        // to one of them lands on the same object.
+        let latin1_char_cache = (u8::MIN..=u8::MAX)
+            .map(|b| {
+                let s = unsafe {
+                    string_pool.intern(char::from(b).to_string(), types.str_type.to_owned())
+                };
+                s.to_owned()
             })
-            .collect();
+            .collect::<Vec<PyRef<PyStr>>>();
+
+        let ascii_char_cache = latin1_char_cache[..128].to_vec();
 
         let true_value = create_object(PyBool(PyInt::from(1)), types.bool_type);
         let false_value = create_object(PyBool(PyInt::from(0)), types.bool_type);
 
-        let empty_tuple = create_object(
-            PyTuple::new_unchecked(Vec::new().into_boxed_slice()),
-            types.tuple_type,
-        );
-        let empty_frozenset = PyRef::new_ref(
-            PyFrozenSet::default(),
-            types.frozenset_type.to_owned(),
-            None,
-        );
+        let empty_frozenset = create_object(PyFrozenSet::default(), types.frozenset_type);
 
-        let string_pool = StringPool::default();
         let names = unsafe { ConstName::new(&string_pool, types.str_type) };
 
-        let slot_new_wrapper = PyMethodDef::new_const(
+        let slot_new_wrapper = PyMethodDef::new_method_const(
             names.__new__.as_str(),
             PyType::__new__,
             PyMethodFlags::METHOD,
-            None,
+            ItemDoc::static_text(
+                "__new__($type, *args, **kwargs)\n--\n\nCreate and return a new object.  See help(type) for accurate signature.",
+            ),
         );
-
         let empty_str = unsafe { string_pool.intern("", types.str_type.to_owned()) };
         let empty_bytes = create_object(PyBytes::from(Vec::new()), types.bytes_type);
+
+        // Everything above is created once and kept by this `Context` for the
+        // life of the process, so none of it can ever be deallocated. Saying
+        // so in the refcount word turns every reference operation on a
+        // singleton — the `True`/`False` a `TO_BOOL` pushes and a
+        // `POP_JUMP_IF_*` pops, the `None` behind every bare `return`, the
+        // small ints a `LOAD_CONST` hands out — from an atomic
+        // read-modify-write into a branch.
+        for obj in [
+            none.as_object(),
+            ellipsis.as_object(),
+            not_implemented.as_object(),
+            typing_no_default.as_object(),
+            true_value.as_object(),
+            false_value.as_object(),
+            empty_tuple.as_object(),
+            empty_frozenset.as_object(),
+            empty_bytes.as_object(),
+            empty_str.as_object(),
+        ] {
+            obj.make_immortal();
+        }
+        for int in &int_cache_pool {
+            int.as_object().make_immortal();
+        }
+        // The interned one-character strings. `StringPool::intern` already
+        // immortalized these; stating it here keeps the singletons from
+        // depending on that.
+        for s in &latin1_char_cache {
+            s.as_object().make_immortal();
+        }
+
+        // GC callbacks and garbage lists
+
         Self {
             true_value,
             false_value,
@@ -344,6 +407,8 @@ impl Context {
             types,
             exceptions,
             int_cache_pool,
+            latin1_char_cache,
+            ascii_char_cache,
             string_pool,
             slot_new_wrapper,
             names,
@@ -374,14 +439,14 @@ impl Context {
     #[inline]
     pub fn empty_tuple_typed<T>(&self) -> &Py<PyTuple<T>> {
         let py: &Py<PyTuple> = &self.empty_tuple;
-        unsafe { std::mem::transmute(py) }
+        unsafe { core::mem::transmute(py) }
     }
 
     // universal pyref constructor
     pub fn new_pyref<T, P>(&self, value: T) -> PyRef<P>
     where
         T: Into<P>,
-        P: PyPayload + std::fmt::Debug,
+        P: PyPayload + core::fmt::Debug,
     {
         value.into().into_ref(self)
     }
@@ -396,7 +461,15 @@ impl Context {
             let inner_idx = (i - Self::INT_CACHE_POOL_MIN) as usize;
             return self.int_cache_pool[inner_idx].clone();
         }
-        PyInt::from(i).into_ref(self)
+        PyRef::new_exact_ref(PyInt::from(i), self)
+    }
+
+    /// Borrow a cached small integer whose lifetime is tied to this context.
+    #[inline(always)]
+    pub(crate) fn cached_int(&self, i: i32) -> &Py<PyInt> {
+        debug_assert!(Self::INT_CACHE_POOL_RANGE.contains(&i));
+        let inner_idx = (i - Self::INT_CACHE_POOL_MIN) as usize;
+        &self.int_cache_pool[inner_idx]
     }
 
     #[inline]
@@ -412,7 +485,7 @@ impl Context {
 
     #[inline]
     pub fn new_float(&self, value: f64) -> PyRef<PyFloat> {
-        PyFloat::from(value).into_ref(self)
+        PyRef::new_exact_ref(PyFloat::from(value), self)
     }
 
     #[inline]
@@ -421,7 +494,34 @@ impl Context {
     }
 
     #[inline]
+    pub fn latin1_char(&self, ch: u8) -> PyRef<PyStr> {
+        self.latin1_char_cache[ch as usize].clone()
+    }
+
+    #[inline]
+    pub(crate) fn latin1_singleton_index(s: &PyStr) -> Option<u8> {
+        let mut cps = s.as_wtf8().code_points();
+        let cp = cps.next()?;
+
+        cps.next()
+            .is_none()
+            .then(|| u8::try_from(cp.to_u32()).ok())?
+    }
+
+    #[inline]
     pub fn new_str(&self, s: impl Into<pystr::PyStr>) -> PyRef<PyStr> {
+        let s = s.into();
+        if s.is_empty() {
+            self.empty_str.to_owned()
+        } else if let Some(ch) = Self::latin1_singleton_index(&s) {
+            self.latin1_char(ch)
+        } else {
+            s.into_ref(self)
+        }
+    }
+
+    #[inline]
+    pub fn new_utf8_str(&self, s: impl Into<PyUtf8Str>) -> PyRef<PyUtf8Str> {
         s.into().into_ref(self)
     }
 
@@ -430,15 +530,20 @@ impl Context {
         S: Into<PyStr> + AsRef<M>,
         M: MaybeInternedString,
     {
-        match self.interned_str(s.as_ref()) {
-            Some(s) => s.to_owned(),
-            None => self.new_str(s),
+        if let Some(s) = self.interned_str(s.as_ref()) {
+            s.to_owned()
+        } else {
+            self.new_str(s)
         }
     }
 
     #[inline]
     pub fn new_bytes(&self, data: Vec<u8>) -> PyRef<PyBytes> {
-        PyBytes::from(data).into_ref(self)
+        if data.is_empty() {
+            self.empty_bytes.clone()
+        } else {
+            PyBytes::from(data).into_ref(self)
+        }
     }
 
     #[inline]
@@ -493,25 +598,39 @@ impl Context {
         .unwrap()
     }
 
+    /// Create an exception type owned by the interpreter running now, which
+    /// collects it once it is unreachable. Keep it in an
+    /// [`InterpreterCell`](crate::vm::InterpreterCell) rather than in a
+    /// process-wide static.
     pub fn new_exception_type(
         &self,
         module: &str,
         name: &str,
         bases: Option<Vec<PyTypeRef>>,
     ) -> PyTypeRef {
-        let bases = if let Some(bases) = bases {
-            bases
-        } else {
-            vec![self.exceptions.exception_type.to_owned()]
-        };
+        self.new_exception_type_with_doc(module, name, bases, ItemDoc::NONE)
+    }
+
+    /// Like `new_exception_type`, with `doc` as the new type's `__doc__`.
+    pub fn new_exception_type_with_doc(
+        &self,
+        module: &str,
+        name: &str,
+        bases: Option<Vec<PyTypeRef>>,
+        doc: ItemDoc,
+    ) -> PyTypeRef {
+        let bases = bases.unwrap_or_else(|| vec![self.exceptions.exception_type.to_owned()]);
         let mut attrs = PyAttributes::default();
         attrs.insert(identifier!(self, __module__), self.new_str(module).into());
+        if let Some(text) = plain_doc(doc) {
+            attrs.insert(identifier!(self, __doc__), self.new_str(text).into());
+        }
 
         let interned_name = self.intern_str(name);
         let slots = PyTypeSlots {
             name: interned_name.as_str(),
             basicsize: 0,
-            flags: PyTypeFlags::heap_type_flags() | PyTypeFlags::HAS_DICT,
+            flags: crate::types::AtomicPyTypeFlags::from_plain(PyTypeFlags::HEAP_TYPE_WITH_DICT),
             ..PyTypeSlots::default()
         };
         PyType::new_heap(
@@ -530,65 +649,100 @@ impl Context {
         name: &'static str,
         f: F,
         flags: PyMethodFlags,
-        doc: Option<&'static str>,
+        doc: ItemDoc,
     ) -> PyRef<HeapMethodDef>
     where
         F: IntoPyNativeFn<FKind>,
     {
-        let def = PyMethodDef {
+        let payload = HeapMethodDef::with_owned_function(
             name,
-            func: Box::leak(Box::new(f.into_func())),
-            flags,
+            Box::new(f.into_func()),
+            flags.with_call_convention(F::ARGS),
             doc,
-        };
-        let payload = HeapMethodDef::new(def);
-        PyRef::new_ref(payload, self.types.method_def.to_owned(), None)
+        );
+        payload.into_ref(self)
+    }
+
+    pub fn new_raw_method_def(
+        &self,
+        name: &'static str,
+        f: impl crate::function::PyNativeFn,
+        flags: PyMethodFlags,
+        doc: ItemDoc,
+    ) -> PyRef<HeapMethodDef> {
+        let payload = HeapMethodDef::with_owned_function(name, Box::new(f), flags, doc);
+        payload.into_ref(self)
     }
 
     #[inline]
     pub fn new_member(
         &self,
         name: &str,
-        member_kind: MemberKind,
-        getter: fn(&VirtualMachine, PyObjectRef) -> PyResult,
-        setter: MemberSetterFunc,
+        kind: MemberKind,
+        offset: isize,
+        flags: PyMemberFlags,
         class: &'static Py<PyType>,
+        doc: ItemDoc,
     ) -> PyRef<PyMemberDescriptor> {
-        let member_def = PyMemberDef {
-            name: name.to_owned(),
-            kind: member_kind,
-            getter: MemberGetter::Getter(getter),
-            setter: MemberSetter::Setter(setter),
-            doc: None,
-        };
         let member_descriptor = PyMemberDescriptor {
             common: PyDescriptorOwned {
                 typ: class.to_owned(),
                 name: self.intern_str(name),
                 qualname: PyRwLock::new(None),
             },
-            member: member_def,
+            member: PyMemberDef {
+                name: name.to_owned(),
+                kind,
+                offset,
+                flags,
+                doc,
+            },
+            access: MemberAccess::Offset,
+        };
+        member_descriptor.into_ref(self)
+    }
+
+    pub fn new_readonly_tuple_member(
+        &self,
+        name: &str,
+        class: &'static Py<PyType>,
+        index: usize,
+        doc: ItemDoc,
+    ) -> PyRef<PyMemberDescriptor> {
+        let member_descriptor = PyMemberDescriptor {
+            common: PyDescriptorOwned {
+                typ: class.to_owned(),
+                name: self.intern_str(name),
+                qualname: PyRwLock::new(None),
+            },
+            member: PyMemberDef {
+                name: name.to_owned(),
+                kind: MemberKind::Object,
+                offset: index as isize,
+                flags: PyMemberFlags::READONLY,
+                doc,
+            },
+            access: MemberAccess::TupleItem,
         };
         member_descriptor.into_ref(self)
     }
 
     pub fn new_readonly_getset<F, T>(
         &self,
-        name: impl Into<String>,
+        name: &str,
         class: &'static Py<PyType>,
         f: F,
     ) -> PyRef<PyGetSet>
     where
         F: IntoPyGetterFunc<T>,
     {
-        let name = name.into();
-        let getset = PyGetSet::new(name, class).with_get(f);
-        PyRef::new_ref(getset, self.types.getset_type.to_owned(), None)
+        let getset = PyGetSet::new(name, class, self).with_get(f);
+        getset.into_ref(self)
     }
 
     pub fn new_static_getset<G, S, T, U>(
         &self,
-        name: impl Into<String>,
+        name: &str,
         class: &'static Py<PyType>,
         g: G,
         s: S,
@@ -597,19 +751,14 @@ impl Context {
         G: IntoPyGetterFunc<T>,
         S: IntoPySetterFunc<U>,
     {
-        let name = name.into();
-        let getset = PyGetSet::new(name, class).with_get(g).with_set(s);
-        PyRef::new_ref(getset, self.types.getset_type.to_owned(), None)
+        let getset = PyGetSet::new(name, class, self).with_get(g).with_set(s);
+        getset.into_ref(self)
     }
 
-    /// Creates a new `PyGetSet` with a heap type.
-    ///
-    /// # Safety
-    /// In practice, this constructor is safe because a getset is always owned by its `class` type.
-    /// However, it can be broken if used unconventionally.
-    pub unsafe fn new_getset<G, S, T, U>(
+    /// Creates a new [`PyGetSet`] with a heap type.
+    pub fn new_getset<G, S, T, U>(
         &self,
-        name: impl Into<String>,
+        name: &str,
         class: &Py<PyType>,
         g: G,
         s: S,
@@ -618,21 +767,32 @@ impl Context {
         G: IntoPyGetterFunc<T>,
         S: IntoPySetterFunc<U>,
     {
-        let class = unsafe { &*(class as *const _) };
-        self.new_static_getset(name, class, g, s)
+        let getset = PyGetSet::new(name, class, self).with_get(g).with_set(s);
+        getset.into_ref(self)
     }
 
     pub fn new_base_object(&self, class: PyTypeRef, dict: Option<PyDictRef>) -> PyObjectRef {
         debug_assert_eq!(
-            class.slots.flags.contains(PyTypeFlags::HAS_DICT),
+            class.slots.flags.has_feature(PyTypeFlags::HAS_DICT),
             dict.is_some()
         );
-        PyRef::new_ref(object::PyBaseObject, class, dict).into()
+        assert_eq!(
+            class.slots.basicsize,
+            self.types.object_type.slots.basicsize,
+            "'{}' has a native payload of its own",
+            class.name()
+        );
+        // SAFETY: just checked that class adds no native payload to object.
+        unsafe { PyRef::new_ref(object::PyBaseObject, class, dict) }.into()
     }
 
-    pub fn new_code(&self, code: impl code::IntoCodeObject) -> PyRef<PyCode> {
-        let code = code.into_code_object(self);
-        PyRef::new_ref(PyCode { code }, self.types.code_type.to_owned(), None)
+    pub fn new_capsule(
+        &self,
+        ptr: *mut c_void,
+        name: Option<&'static CStr>,
+        destructor: Option<unsafe extern "C" fn(_: *mut PyObject)>,
+    ) -> PyRef<PyCapsule> {
+        PyCapsule::new(ptr, name, destructor).into_ref(self)
     }
 }
 

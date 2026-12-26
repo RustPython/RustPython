@@ -1,20 +1,38 @@
 //! Infamous code object. The python class `code`
 
-use super::{PyBytesRef, PyStrRef, PyTupleRef, PyType};
+mod const_cache;
+
+use super::descriptor::{MemberKind, MemberLayout, MemberWrapper};
+use super::{PyBytesRef, PyStrRef, PyTupleRef, PyType, set::PyFrozenSet};
+use crate::common::lock::{OnceCell, PyMutex};
+#[cfg(feature = "host_env")]
+use crate::convert::ToPyException;
 use crate::{
-    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
+    VirtualMachine,
     builtins::PyStrInterned,
-    bytecode::{self, AsBag, BorrowedConstant, CodeFlags, Constant, ConstantBag},
+    bytecode::{
+        self, BorrowedConstant, CodeFlags, Constant, ConstantBag, Instruction, UnverifiedCodeObject,
+    },
     class::{PyClassImpl, StaticType},
     convert::ToPyObject,
     frozen,
-    function::OptionalArg,
-    types::{Constructor, Representable},
+    function::{
+        ArgumentError, FromArgs, FuncArgs, KwArgs, NameChanges, OptionalArg, Param, PosArgs,
+    },
+    object::{Traverse, TraverseFn},
+    types::{Comparable, Constructor},
 };
-use malachite_bigint::BigInt;
+use alloc::fmt;
+use core::{
+    borrow::Borrow,
+    ops::Deref,
+    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
+};
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
+use rustpython_common::wtf8::Wtf8Buf;
 use rustpython_compiler_core::{OneIndexed, bytecode::CodeUnits, bytecode::PyCodeLocationInfoKind};
-use std::{borrow::Borrow, fmt, ops::Deref};
 
 /// State for iterating through code address ranges
 struct PyCodeAddressRange<'a> {
@@ -63,7 +81,7 @@ impl<'a> PyCodeAddressRange<'a> {
         let line_delta = self.get_line_delta(code);
 
         // Update computed line
-        self.computed_line += line_delta;
+        self.computed_line = self.computed_line.wrapping_add(line_delta);
 
         // Check for NO_LINE marker
         if Self::is_no_line_marker(first_byte) {
@@ -74,7 +92,7 @@ impl<'a> PyCodeAddressRange<'a> {
 
         // Update address range
         self.ar_start = self.ar_end;
-        self.ar_end += length * 2; // sizeof(_Py_CODEUNIT) = 2
+        self.ar_end = self.ar_end.wrapping_add(length * 2); // sizeof(_Py_CODEUNIT) = 2
 
         // Skip remaining bytes for this entry
         while !self.reader.at_end() {
@@ -132,44 +150,77 @@ impl<'a> PyCodeAddressRange<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CodeInt(i32);
+
+impl TryFromObject for CodeInt {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        let value = obj.try_index(vm)?;
+        i32::try_from(value.as_bigint())
+            .map(Self)
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C int"))
+    }
+}
+
+// Keep the caller's objects alive while derived conversion consumes its copy.
+// An early __index__ argument must survive later conversions and the audit hook.
+pub struct CodeArgs<T> {
+    values: T,
+    _owners: FuncArgs,
+}
+
+impl<T: FromArgs> FromArgs for CodeArgs<T> {
+    const PARAMS: Option<&'static [Param]> = T::PARAMS;
+    const BINDING_PARAMS: Option<&'static [Param]> = T::BINDING_PARAMS;
+
+    fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+        let owners = args.clone();
+        let values = T::from_args(vm, args)?;
+        Ok(Self {
+            values,
+            _owners: owners,
+        })
+    }
+}
+
 #[derive(FromArgs)]
-pub struct ReplaceArgs {
+struct ReplaceArgs {
     #[pyarg(named, optional)]
-    co_posonlyargcount: OptionalArg<u32>,
+    co_argcount: OptionalArg<CodeInt>,
     #[pyarg(named, optional)]
-    co_argcount: OptionalArg<u32>,
+    co_posonlyargcount: OptionalArg<CodeInt>,
     #[pyarg(named, optional)]
-    co_kwonlyargcount: OptionalArg<u32>,
+    co_kwonlyargcount: OptionalArg<CodeInt>,
+    #[pyarg(named, optional)]
+    co_nlocals: OptionalArg<CodeInt>,
+    #[pyarg(named, optional)]
+    co_stacksize: OptionalArg<CodeInt>,
+    #[pyarg(named, optional)]
+    co_flags: OptionalArg<CodeInt>,
+    #[pyarg(named, optional)]
+    co_firstlineno: OptionalArg<CodeInt>,
+    #[pyarg(named, optional)]
+    co_code: OptionalArg<PyBytesRef>,
+    #[pyarg(named, optional)]
+    co_consts: OptionalArg<PyTupleRef>,
+    #[pyarg(named, optional)]
+    co_names: OptionalArg<PyTupleRef>,
+    #[pyarg(named, optional)]
+    co_varnames: OptionalArg<PyTupleRef>,
+    #[pyarg(named, optional)]
+    co_freevars: OptionalArg<PyTupleRef>,
+    #[pyarg(named, optional)]
+    co_cellvars: OptionalArg<PyTupleRef>,
     #[pyarg(named, optional)]
     co_filename: OptionalArg<PyStrRef>,
     #[pyarg(named, optional)]
-    co_firstlineno: OptionalArg<u32>,
-    #[pyarg(named, optional)]
-    co_consts: OptionalArg<Vec<PyObjectRef>>,
-    #[pyarg(named, optional)]
     co_name: OptionalArg<PyStrRef>,
     #[pyarg(named, optional)]
-    co_names: OptionalArg<Vec<PyObjectRef>>,
-    #[pyarg(named, optional)]
-    co_flags: OptionalArg<u16>,
-    #[pyarg(named, optional)]
-    co_varnames: OptionalArg<Vec<PyObjectRef>>,
-    #[pyarg(named, optional)]
-    co_nlocals: OptionalArg<u32>,
-    #[pyarg(named, optional)]
-    co_stacksize: OptionalArg<u32>,
-    #[pyarg(named, optional)]
-    co_code: OptionalArg<crate::builtins::PyBytesRef>,
-    #[pyarg(named, optional)]
-    co_linetable: OptionalArg<crate::builtins::PyBytesRef>,
-    #[pyarg(named, optional)]
-    co_exceptiontable: OptionalArg<crate::builtins::PyBytesRef>,
-    #[pyarg(named, optional)]
-    co_freevars: OptionalArg<Vec<PyObjectRef>>,
-    #[pyarg(named, optional)]
-    co_cellvars: OptionalArg<Vec<PyObjectRef>>,
-    #[pyarg(named, optional)]
     co_qualname: OptionalArg<PyStrRef>,
+    #[pyarg(named, optional)]
+    co_linetable: OptionalArg<PyBytesRef>,
+    #[pyarg(named, optional)]
+    co_exceptiontable: OptionalArg<PyBytesRef>,
 }
 
 #[derive(Clone)]
@@ -188,6 +239,12 @@ impl From<Literal> for PyObjectRef {
     }
 }
 
+impl From<PyObjectRef> for Literal {
+    fn from(obj: PyObjectRef) -> Self {
+        Self(obj)
+    }
+}
+
 fn borrow_obj_constant(obj: &PyObject) -> BorrowedConstant<'_, Literal> {
     match_class!(match obj {
         ref i @ super::int::PyInt => {
@@ -202,7 +259,7 @@ fn borrow_obj_constant(obj: &PyObject) -> BorrowedConstant<'_, Literal> {
         }
         ref f @ super::float::PyFloat => BorrowedConstant::Float { value: f.to_f64() },
         ref c @ super::complex::PyComplex => BorrowedConstant::Complex {
-            value: c.to_complex()
+            value: c.as_complex()
         },
         ref s @ super::pystr::PyStr => BorrowedConstant::Str { value: s.as_wtf8() },
         ref b @ super::bytes::PyBytes => BorrowedConstant::Bytes {
@@ -220,56 +277,126 @@ fn borrow_obj_constant(obj: &PyObject) -> BorrowedConstant<'_, Literal> {
         }
         super::singletons::PyNone => BorrowedConstant::None,
         super::slice::PyEllipsis => BorrowedConstant::Ellipsis,
+        ref s @ super::slice::PySlice => {
+            // Constant pool slices always store Some() for start/step (even for None).
+            // Box::leak the array so it outlives the borrow. Leak is acceptable since
+            // constant pool objects live for the program's lifetime.
+            let start = s.start.clone().unwrap();
+            let stop = s.stop.clone();
+            let step = s.step.clone().unwrap();
+            let arr = Box::leak(Box::new([Literal(start), Literal(stop), Literal(step)]));
+            BorrowedConstant::Slice { elements: arr }
+        }
+        ref fs @ super::set::PyFrozenSet => {
+            // Box::leak the elements so they outlive the borrow. Leak is acceptable since
+            // constant pool objects live for the program's lifetime.
+            let elems: Vec<Literal> = fs.elements().into_iter().map(Literal).collect();
+            let elements = Box::leak(elems.into_boxed_slice());
+            BorrowedConstant::Frozenset { elements }
+        }
         _ => panic!("unexpected payload for constant python value"),
     })
 }
 
+/// `co_consts` viewed as constants.
+#[derive(Clone)]
+pub struct LiteralTuple(PyTupleRef);
+
+impl LiteralTuple {
+    pub const fn as_pytuple(&self) -> &PyTupleRef {
+        &self.0
+    }
+}
+
+impl Deref for LiteralTuple {
+    type Target = [Literal];
+
+    fn deref(&self) -> &[Literal] {
+        let elements = self.0.as_slice();
+        // SAFETY: Literal is repr(transparent) over PyObjectRef.
+        unsafe { &*(elements as *const [PyObjectRef] as *const [Literal]) }
+    }
+}
+
+impl FromIterator<Literal> for LiteralTuple {
+    fn from_iter<T: IntoIterator<Item = Literal>>(iter: T) -> Self {
+        Self(Context::genesis().new_tuple(iter.into_iter().map(|c| c.0).collect()))
+    }
+}
+
 impl Constant for Literal {
+    type Tuple = LiteralTuple;
     type Name = &'static PyStrInterned;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.get_id()
+    }
+
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         borrow_obj_constant(&self.0)
     }
 }
 
-impl<'a> AsBag for &'a Context {
-    type Bag = PyObjBag<'a>;
-    fn as_bag(self) -> PyObjBag<'a> {
-        PyObjBag(self)
-    }
-}
-
-impl<'a> AsBag for &'a VirtualMachine {
-    type Bag = PyObjBag<'a>;
-    fn as_bag(self) -> PyObjBag<'a> {
-        PyObjBag(&self.ctx)
-    }
+/// Whether a string constant reads as a name. Those are the ones interned,
+/// the way `all_name_chars` picks them out.
+fn is_name_chars(value: &crate::common::wtf8::Wtf8) -> bool {
+    value
+        .as_bytes()
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[derive(Clone, Copy)]
-pub struct PyObjBag<'a>(pub &'a Context);
+pub(crate) struct PyVmBag<'a>(pub &'a VirtualMachine);
 
-impl ConstantBag for PyObjBag<'_> {
+impl ConstantBag for PyVmBag<'_> {
     type Constant = Literal;
 
     fn make_constant<C: Constant>(&self, constant: BorrowedConstant<'_, C>) -> Self::Constant {
-        let ctx = self.0;
+        let vm = self.0;
+        let ctx = &vm.ctx;
         let obj = match constant {
             BorrowedConstant::Integer { value } => ctx.new_bigint(value).into(),
             BorrowedConstant::Float { value } => ctx.new_float(value).into(),
             BorrowedConstant::Complex { value } => ctx.new_complex(value).into(),
-            BorrowedConstant::Str { value } if value.len() <= 20 => {
+            BorrowedConstant::Str { value } if is_name_chars(value) => {
                 ctx.intern_str(value).to_object()
             }
             BorrowedConstant::Str { value } => ctx.new_str(value).into(),
             BorrowedConstant::Bytes { value } => ctx.new_bytes(value.to_vec()).into(),
             BorrowedConstant::Boolean { value } => ctx.new_bool(value).into(),
-            BorrowedConstant::Code { code } => ctx.new_code(code.map_clone_bag(self)).into(),
+            BorrowedConstant::Code { code } => {
+                PyCode::new_ref_with_bag(vm, code.map_clone_bag(self)).into()
+            }
             BorrowedConstant::Tuple { elements } => {
                 let elements = elements
                     .iter()
                     .map(|constant| self.make_constant(constant.borrow_constant()).0)
                     .collect();
                 ctx.new_tuple(elements).into()
+            }
+            BorrowedConstant::Slice { elements } => {
+                let [start, stop, step] = elements;
+                let start_obj = self.make_constant(start.borrow_constant()).0;
+                let stop_obj = self.make_constant(stop.borrow_constant()).0;
+                let step_obj = self.make_constant(step.borrow_constant()).0;
+                use crate::builtins::PySlice;
+                PySlice {
+                    start: Some(start_obj),
+                    stop: stop_obj,
+                    step: Some(step_obj),
+                }
+                .into_ref(ctx)
+                .into()
+            }
+            BorrowedConstant::Frozenset { elements } => {
+                let elements = elements
+                    .iter()
+                    .map(|constant| self.make_constant(constant.borrow_constant()).0);
+                PyFrozenSet::from_iter(vm, elements)
+                    .unwrap()
+                    .into_ref(ctx)
+                    .into()
             }
             BorrowedConstant::None => ctx.none(),
             BorrowedConstant::Ellipsis => ctx.ellipsis.clone().into(),
@@ -279,49 +406,170 @@ impl ConstantBag for PyObjBag<'_> {
     }
 
     fn make_name(&self, name: &str) -> &'static PyStrInterned {
-        self.0.intern_str(name)
+        self.0.ctx.intern_str(name)
     }
 
     fn make_int(&self, value: BigInt) -> Self::Constant {
-        Literal(self.0.new_int(value).into())
+        Literal(self.0.ctx.new_int(value).into())
     }
 
     fn make_tuple(&self, elements: impl Iterator<Item = Self::Constant>) -> Self::Constant {
-        Literal(self.0.new_tuple(elements.map(|lit| lit.0).collect()).into())
+        Literal(
+            self.0
+                .ctx
+                .new_tuple(elements.map(|lit| lit.0).collect())
+                .into(),
+        )
     }
 
     fn make_code(&self, code: CodeObject) -> Self::Constant {
-        Literal(self.0.new_code(code).into())
+        Literal(PyCode::new_ref_with_bag(self.0, code).into())
     }
 }
 
-pub type CodeObject = bytecode::CodeObject<Literal>;
+pub(crate) type CodeObject = bytecode::CodeObject<Literal>;
 
 pub trait IntoCodeObject {
-    fn into_code_object(self, ctx: &Context) -> CodeObject;
+    fn into_code_object(self, vm: &VirtualMachine) -> CodeObject;
+
+    fn into_pycode(self, vm: &VirtualMachine) -> PyCode
+    where
+        Self: Sized,
+    {
+        let mut code = PyCode::new(self.into_code_object(vm), &vm.ctx);
+        code.apply_debug_ranges(vm);
+        code
+    }
 }
 
 impl IntoCodeObject for CodeObject {
-    fn into_code_object(self, _ctx: &Context) -> Self {
+    fn into_code_object(self, _vm: &VirtualMachine) -> Self {
         self
     }
 }
 
 impl IntoCodeObject for bytecode::CodeObject {
-    fn into_code_object(self, ctx: &Context) -> CodeObject {
-        self.map_bag(PyObjBag(ctx))
+    fn into_code_object(self, vm: &VirtualMachine) -> CodeObject {
+        const_cache::into_code_object(self, vm)
+    }
+
+    fn into_pycode(self, vm: &VirtualMachine) -> PyCode {
+        const_cache::into_pycode(self, vm)
     }
 }
 
 impl<B: AsRef<[u8]>> IntoCodeObject for frozen::FrozenCodeObject<B> {
-    fn into_code_object(self, ctx: &Context) -> CodeObject {
-        self.decode(ctx)
+    fn into_code_object(self, vm: &VirtualMachine) -> CodeObject {
+        self.decode(PyVmBag(vm))
     }
 }
 
-#[pyclass(module = false, name = "code")]
+/// Per-code-object monitoring data (_PyCoMonitoringData).
+/// Stores original opcodes displaced by INSTRUMENTED_LINE / INSTRUMENTED_INSTRUCTION.
+pub struct CoMonitoringData {
+    /// Original opcodes at positions with INSTRUMENTED_LINE.
+    /// Indexed by instruction index. 0 = not instrumented for LINE.
+    pub line_opcodes: Vec<u8>,
+
+    /// Original opcodes at positions with INSTRUMENTED_INSTRUCTION.
+    /// Indexed by instruction index. 0 = not instrumented for INSTRUCTION.
+    pub per_instruction_opcodes: Vec<u8>,
+}
+
+impl CoMonitoringData {
+    fn original_opcode(&self, i: usize, op: Instruction) -> Instruction {
+        let op = match op {
+            Instruction::InstrumentedLine => Instruction::try_from(self.line_opcodes[i])
+                .expect("INSTRUMENTED_LINE without original opcode"),
+            op => op,
+        };
+        match op {
+            Instruction::InstrumentedInstruction => {
+                Instruction::try_from(self.per_instruction_opcodes[i])
+                    .expect("INSTRUMENTED_INSTRUCTION without original opcode")
+            }
+            op => op,
+        }
+    }
+}
+
+/// `_PyCoCached`: objects created on first use.
+#[derive(Default)]
+struct CoCached {
+    code: OnceCell<PyBytesRef>,
+    varnames: OnceCell<PyTupleRef>,
+    cellvars: OnceCell<PyTupleRef>,
+    freevars: OnceCell<PyTupleRef>,
+}
+
+#[pyclass(module = false, name = "code", traverse = "manual", clear = false)]
 pub struct PyCode {
+    #[pymember(name = "co_argcount", path = "arg_count", transparent)]
+    #[pymember(name = "co_posonlyargcount", path = "posonlyarg_count", transparent)]
+    #[pymember(name = "co_kwonlyargcount", path = "kwonlyarg_count", transparent)]
+    #[pymember(name = "co_stacksize", path = "max_stackdepth", transparent)]
+    #[pymember(name = "co_flags", path = "flags", transparent)]
     pub code: CodeObject,
+    /// Slot-indexed names, equivalent to CPython's `co_localsplusnames`.
+    /// Derived once so frame-local proxy operations do not repeatedly scan
+    /// merged cell variables.
+    localsplus_names: Box<[&'static PyStrInterned]>,
+    pub(crate) co_name: PyStrRef,
+    #[pymember(name = "co_qualname")]
+    qualified_name: PyStrRef,
+    pub(crate) co_names: PyTupleRef,
+    pub(crate) co_localsplusnames: PyTupleRef,
+    pub(crate) co_localspluskinds: PyBytesRef,
+    pub(crate) co_linetable: PyBytesRef,
+    pub(crate) co_exceptiontable: PyBytesRef,
+    co_cached: CoCached,
+    /// `_co_firsttraceable`: the index of the first `RESUME` that does not
+    /// start a generator expression, or the code length if there is none.
+    pub(crate) first_traceable: usize,
+    #[pymember(name = "co_filename")]
+    source_path: AtomicPtr<PyStrInterned>,
+    #[pymember(name = "co_nlocals")]
+    nlocals: i32,
+    /// Version counter for lazy re-instrumentation.
+    /// Compared against `PyGlobalState::instrumentation_version` at RESUME.
+    pub instrumentation_version: AtomicU64,
+    /// Side-table for INSTRUMENTED_LINE / INSTRUMENTED_INSTRUCTION.
+    pub monitoring_data: PyMutex<Option<CoMonitoringData>>,
+    /// Whether adaptive counters have been initialized (lazy quickening).
+    pub quickened: core::sync::atomic::AtomicBool,
+    /// Whether the bytecode contains any instruction that mutates the current
+    /// exc_info slot (`vm.set_exception`). When false, a normal frame call for
+    /// this code cannot leave the slot unbalanced, so `with_frame` skips the
+    /// exc_info save/restore. Computed once by scanning the instruction stream.
+    pub has_exc_handling: bool,
+}
+
+// SAFETY: Visit each owned reference once, including initialized cache cells.
+// Constant elements belong to the constants tuple and are not direct edges.
+// Interned names and source paths are borrowed static references.
+unsafe impl Traverse for PyCode {
+    fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+        self.co_consts().traverse(tracer);
+        self.co_name.traverse(tracer);
+        self.qualified_name.traverse(tracer);
+        self.co_names.traverse(tracer);
+        self.co_localsplusnames.traverse(tracer);
+        self.co_localspluskinds.traverse(tracer);
+        self.co_linetable.traverse(tracer);
+        self.co_exceptiontable.traverse(tracer);
+        if let Some(value) = self.co_cached.code.get() {
+            value.traverse(tracer);
+        }
+        if let Some(value) = self.co_cached.varnames.get() {
+            value.traverse(tracer);
+        }
+        if let Some(value) = self.co_cached.cellvars.get() {
+            value.traverse(tracer);
+        }
+        if let Some(value) = self.co_cached.freevars.get() {
+            value.traverse(tracer);
+        }
+    }
 }
 
 impl Deref for PyCode {
@@ -331,15 +579,384 @@ impl Deref for PyCode {
     }
 }
 
+fn build_localspluskinds(
+    varnames: &[&'static PyStrInterned],
+    cellvars: &[&'static PyStrInterned],
+    freevars: &[&'static PyStrInterned],
+    arg_counts: (u32, u32, u32),
+    flags: CodeFlags,
+    instructions: &CodeUnits,
+) -> Result<Box<[u8]>, usize> {
+    use rustpython_compiler_core::bytecode::{
+        CO_FAST_ARG_KW, CO_FAST_ARG_POS, CO_FAST_ARG_VAR, CO_FAST_CELL, CO_FAST_FREE,
+        CO_FAST_HIDDEN, CO_FAST_LOCAL, OpArgState,
+    };
+
+    let num_merged_cells = cellvars
+        .iter()
+        .filter(|cell| varnames.iter().any(|local| *local == **cell))
+        .count();
+    let mut kinds = vec![0; varnames.len() + cellvars.len() - num_merged_cells + freevars.len()];
+
+    let (posonlyarg_count, arg_count, kwonlyarg_count) = arg_counts;
+    let positional_only = posonlyarg_count as usize;
+    let positional_or_keyword = arg_count.saturating_sub(posonlyarg_count) as usize;
+    let argument_kinds = [
+        (positional_only, CO_FAST_ARG_POS),
+        (positional_or_keyword, CO_FAST_ARG_POS | CO_FAST_ARG_KW),
+        (kwonlyarg_count as usize, CO_FAST_ARG_KW),
+        (
+            usize::from(flags.contains(CodeFlags::VARARGS)),
+            CO_FAST_ARG_VAR | CO_FAST_ARG_POS,
+        ),
+        (
+            usize::from(flags.contains(CodeFlags::VARKEYWORDS)),
+            CO_FAST_ARG_VAR | CO_FAST_ARG_KW,
+        ),
+        (usize::MAX, 0),
+    ];
+    let mut local_index = 0;
+    let mut argument_end = 0usize;
+    for (count, argument_kind) in argument_kinds {
+        argument_end = argument_end.saturating_add(count);
+        while local_index < argument_end && local_index < varnames.len() {
+            kinds[local_index] = CO_FAST_LOCAL | argument_kind;
+            local_index += 1;
+        }
+    }
+
+    let mut dropped_cells = 0;
+    for (cell_index, cell) in cellvars.iter().enumerate() {
+        if let Some(local_index) = varnames.iter().position(|local| *local == *cell) {
+            kinds[local_index] |= CO_FAST_CELL;
+            dropped_cells += 1;
+        } else {
+            kinds[varnames.len() + cell_index - dropped_cells] = CO_FAST_CELL;
+        }
+    }
+
+    let free_start = varnames.len() + cellvars.len() - num_merged_cells;
+    for kind in kinds.iter_mut().skip(free_start) {
+        *kind = CO_FAST_FREE;
+    }
+
+    if !flags.contains(CodeFlags::OPTIMIZED) {
+        let mut arg_state = OpArgState::default();
+        for unit in instructions.iter().copied() {
+            let (instruction, arg) = arg_state.get(unit);
+            if matches!(instruction, Instruction::LoadFastAndClear { .. }) {
+                let index = u32::from(arg) as usize;
+                let Some(kind) = kinds.get_mut(index) else {
+                    return Err(index);
+                };
+                *kind |= CO_FAST_HIDDEN;
+            }
+        }
+    }
+
+    Ok(kinds.into_boxed_slice())
+}
+
+fn holds_names(tuple: &super::PyTuple, names: &[&'static PyStrInterned]) -> bool {
+    tuple.len() == names.len() && tuple.iter().zip(names).all(|(item, name)| item.is(*name))
+}
+
+// SAFETY: `bytecode::CodeObject` is `repr(transparent)` over its target.
+unsafe impl MemberWrapper for CodeObject {
+    type Inner = UnverifiedCodeObject<Literal>;
+}
+
+impl MemberLayout for CodeFlags {
+    const KIND: MemberKind = MemberKind::Int;
+}
+
 impl PyCode {
-    pub const fn new(code: CodeObject) -> Self {
-        Self { code }
+    pub fn new(mut code: CodeObject, ctx: &Context) -> Self {
+        code.fixup_get_iter();
+        let sp = code.source_path as *const PyStrInterned as *mut PyStrInterned;
+        let nlocals = i32::try_from(code.varnames.len()).unwrap_or(i32::MAX);
+        let localsplus_names = {
+            let varname_ids = code
+                .varnames
+                .iter()
+                .map(|name| name.get_id())
+                .collect::<std::collections::HashSet<_>>();
+            let names = code
+                .varnames
+                .iter()
+                .chain(
+                    code.cellvars
+                        .iter()
+                        .filter(|name| !varname_ids.contains(&name.get_id())),
+                )
+                .chain(code.freevars.iter())
+                .copied()
+                .collect::<Box<[_]>>();
+            debug_assert_eq!(names.len(), code.localspluskinds.len());
+            names
+        };
+        // The only opcodes that call `vm.set_exception` (mutating the shared
+        // exc_info slot); instrumented variants only replace these base opcodes
+        // in place, so scanning the freshly-built stream is a sound predicate.
+        let has_exc_handling = code.instructions.iter().any(|u| {
+            matches!(
+                u.op,
+                Instruction::PushExcInfo
+                    | Instruction::PopExcept
+                    | Instruction::CheckEgMatch
+                    | Instruction::EndAsyncFor
+                    | Instruction::InstrumentedEndAsyncFor
+            )
+        });
+        let first_traceable = code
+            .instructions
+            .iter()
+            .position(|unit| {
+                matches!(unit.op, Instruction::Resume { .. })
+                    && u32::from(u8::from(unit.arg)) & bytecode::oparg::ResumeContext::LOCATION_MASK
+                        != bytecode::oparg::ResumeLocation::AtGenExprStart.as_u32()
+            })
+            .unwrap_or(code.instructions.len());
+        let names_tuple = |names: &[&'static PyStrInterned]| {
+            ctx.new_tuple(names.iter().map(|name| name.to_object()).collect())
+        };
+        Self {
+            first_traceable,
+            co_name: code.obj_name.to_owned(),
+            qualified_name: code.qualname.to_owned(),
+            co_names: names_tuple(code.names.as_slice()),
+            co_localsplusnames: names_tuple(&localsplus_names),
+            co_localspluskinds: ctx.new_bytes(code.localspluskinds.to_vec()),
+            co_linetable: ctx.new_bytes(code.linetable.to_vec()),
+            co_exceptiontable: ctx.new_bytes(code.exceptiontable.to_vec()),
+            co_cached: CoCached::default(),
+            code,
+            localsplus_names,
+            source_path: AtomicPtr::new(sp),
+            nlocals,
+            instrumentation_version: AtomicU64::new(0),
+            monitoring_data: PyMutex::new(None),
+            quickened: core::sync::atomic::AtomicBool::new(false),
+            has_exc_handling,
+        }
+    }
+
+    /// The code object `r_object` creates from a TYPE_CODE record. It keeps
+    /// the objects read for the object-valued fields.
+    pub(crate) fn from_marshal(
+        mut code: UnverifiedCodeObject<Literal>,
+        fields: rustpython_compiler_core::marshal::CodeFields<PyObjectRef>,
+        ctx: &Context,
+    ) -> Result<Self, rustpython_compiler_core::marshal::MarshalError> {
+        use rustpython_compiler_core::marshal::MarshalError;
+        fn downcast<T: PyPayload>(obj: PyObjectRef) -> Result<PyRef<T>, MarshalError> {
+            obj.downcast().map_err(|_| MarshalError::BadType)
+        }
+        code.constants = bytecode::Constants::new(LiteralTuple(downcast(fields.consts)?));
+        // The compiler's string conversion is lossy for surrogates; retain the
+        // decoded value and apply code construction's exact-string interning.
+        let qualname = downcast::<super::PyStr>(fields.qualname)?;
+        code.qualname = ctx.intern_str(qualname.as_wtf8());
+        let mut code = Self::new(code.verify()?, ctx);
+        code.set_names(downcast(fields.names)?);
+        code.set_localsplusnames(downcast(fields.localsplusnames)?);
+        code.co_localspluskinds = downcast(fields.localspluskinds)?;
+        code.co_linetable = downcast(fields.linetable)?;
+        code.co_exceptiontable = downcast(fields.exceptiontable)?;
+        Ok(code)
+    }
+
+    /// Keep `names` as `co_names` when it holds the interned names, the way
+    /// `intern_strings` interns a names tuple in place.
+    fn set_names(&mut self, names: PyTupleRef) {
+        if holds_names(&names, self.code.names.as_slice()) {
+            self.co_names = names;
+        }
+    }
+
+    /// Keep `localsplusnames` as `co_localsplusnames`; see [`Self::set_names`].
+    fn set_localsplusnames(&mut self, localsplusnames: PyTupleRef) {
+        if holds_names(&localsplusnames, &self.localsplus_names) {
+            self.co_localsplusnames = localsplusnames;
+        }
+    }
+
+    pub(crate) fn apply_debug_ranges(&mut self, vm: &VirtualMachine) {
+        if !vm.state.config.settings.code_debug_ranges
+            && let Some(linetable) = remove_column_info(&self.code.linetable)
+        {
+            self.co_linetable = vm.ctx.new_bytes(linetable.to_vec());
+            self.code.remove_columns(linetable);
+        }
+    }
+
+    pub(crate) fn co_qualname(&self) -> PyStrRef {
+        self.qualified_name.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn localsplus_name(&self, index: usize) -> &'static PyStrInterned {
+        // Bytecode operands and frame-proxy indices are validated against
+        // localspluskinds, whose length is kept equal to localsplus_names by
+        // every CodeObject construction path.
+        self.localsplus_names[index]
+    }
+
+    pub(crate) fn co_consts(&self) -> &PyTupleRef {
+        self.code.constants.as_tuple().as_pytuple()
+    }
+
+    /// `_PyCode_GetCode`
+    pub(crate) fn get_code(&self, vm: &VirtualMachine) -> PyBytesRef {
+        self.co_cached
+            .code
+            .get_or_init(|| vm.ctx.new_bytes(self.deopt_code()))
+            .clone()
+    }
+
+    /// `deopt_code`: the instructions with each opcode replaced by its base
+    /// opcode (`_Py_GetBaseCodeUnit`) and the inline caches zeroed.
+    fn deopt_code(&self) -> Vec<u8> {
+        let monitoring_data = self.monitoring_data.lock();
+        self.code.instructions.original_bytes_with(|i, op| {
+            monitoring_data
+                .as_ref()
+                .map_or(op, |data| data.original_opcode(i, op))
+        })
+    }
+
+    pub fn source_path(&self) -> &'static PyStrInterned {
+        // SAFETY: always points to a valid &'static PyStrInterned (interned strings are never deallocated)
+        unsafe { &*self.source_path.load(Ordering::Relaxed) }
+    }
+
+    pub fn set_source_path(&self, new: &'static PyStrInterned) {
+        self.source_path.store(
+            new as *const PyStrInterned as *mut PyStrInterned,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn new_ref_with_bag(vm: &VirtualMachine, code: CodeObject) -> PyRef<Self> {
+        let mut code = Self::new(code, &vm.ctx);
+        code.apply_debug_ranges(vm);
+        code.into_ref(&vm.ctx)
+    }
+
+    pub fn new_ref_from_bytecode(vm: &VirtualMachine, code: bytecode::CodeObject) -> PyRef<Self> {
+        code.into_pycode(vm).into_ref(&vm.ctx)
+    }
+
+    pub fn new_ref_from_frozen<B: AsRef<[u8]>>(
+        vm: &VirtualMachine,
+        code: frozen::FrozenCodeObject<B>,
+    ) -> PyRef<Self> {
+        let py_code = Self::new_ref_with_bag(vm, code.decode(PyVmBag(vm)));
+        apply_frozen_co_filename(&py_code, vm);
+        py_code
+    }
+
+    #[cfg(feature = "host_env")]
+    pub fn from_pyc_path(path: &std::path::Path, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        let name = match path.file_stem() {
+            Some(stem) => stem.display().to_string(),
+            None => "".to_owned(),
+        };
+        let content = crate::host_env::fs::read(path).map_err(|e| e.to_pyexception(vm))?;
+        Self::from_pyc(
+            &content,
+            Some(&name),
+            Some(&path.display().to_string()),
+            Some("<source>"),
+            vm,
+        )
+    }
+    #[cfg(not(feature = "host_env"))]
+    pub fn from_pyc_path(_path: &std::path::Path, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        Err(vm.new_runtime_error("loading a pyc file requires the `host_env` feature"))
+    }
+    pub fn from_pyc(
+        pyc_bytes: &[u8],
+        name: Option<&str>,
+        bytecode_path: Option<&str>,
+        source_path: Option<&str>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyRef<Self>> {
+        if !crate::import::check_pyc_magic_number_bytes(pyc_bytes) {
+            return Err(vm.new_value_error("pyc bytes has wrong MAGIC"));
+        }
+        let bootstrap_external = vm.import("_frozen_importlib_external", 0)?;
+        let compile_bytecode = bootstrap_external.get_attr("_compile_bytecode", vm)?;
+        // 16 is the pyc header length
+        let Some((_, code_bytes)) = pyc_bytes.split_at_checked(16) else {
+            return Err(vm.new_value_error(format!(
+                "pyc_bytes header is broken. 16 bytes expected but {} bytes given.",
+                pyc_bytes.len()
+            )));
+        };
+        let code_bytes_obj = vm.ctx.new_bytes(code_bytes.to_vec());
+        let compiled =
+            compile_bytecode.call((code_bytes_obj, name, bytecode_path, source_path), vm)?;
+        compiled.try_downcast(vm)
+    }
+}
+
+fn frozen_co_filename(path: &str) -> Option<&'static str> {
+    match path {
+        "_frozen_importlib" => Some("<frozen importlib._bootstrap>"),
+        "_frozen_importlib_external" => Some("<frozen importlib._bootstrap_external>"),
+        _ => None,
+    }
+}
+
+fn apply_frozen_co_filename(code: &PyCode, vm: &VirtualMachine) {
+    let Some(new) = code.source_path().to_str().and_then(frozen_co_filename) else {
+        return;
+    };
+    set_source_path_tree(code, vm.ctx.intern_str(new));
+}
+
+pub(crate) fn set_source_path_tree(code: &PyCode, interned: &'static PyStrInterned) {
+    code.set_source_path(interned);
+    for constant in code.constants.iter() {
+        set_source_path_in_const(&constant.0, interned);
+    }
+}
+
+fn set_source_path_in_const(obj: &PyObject, interned: &'static PyStrInterned) {
+    if let Some(inner) = obj.downcast_ref::<PyCode>() {
+        set_source_path_tree(inner, interned);
+    } else if let Some(tup) = obj.downcast_ref::<super::PyTuple>() {
+        for item in tup {
+            set_source_path_in_const(item, interned);
+        }
     }
 }
 
 impl fmt::Debug for PyCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "code: {:?}", self.code)
+    }
+}
+
+impl PyCode {
+    /// Line number for a byte offset, or -1 when the linetable has no line.
+    pub fn addr2line(&self, lasti_bytes: i32) -> i32 {
+        if lasti_bytes < 0 {
+            return self.code.first_line_number.map_or(-1, |n| n.get() as i32);
+        }
+        let linetable = self.code.linetable.as_ref();
+        if linetable.is_empty() {
+            return self.code.first_line_number.map_or(-1, |n| n.get() as i32);
+        }
+        let first_line = self.code.first_line_number.map_or(0, |n| n.get() as i32);
+        let mut range = PyCodeAddressRange::new(linetable, first_line);
+        while range.ar_end <= lasti_bytes {
+            if !range.advance() {
+                return -1;
+            }
+        }
+        range.ar_line
     }
 }
 
@@ -350,203 +967,523 @@ impl PyPayload for PyCode {
     }
 }
 
-impl Representable for PyCode {
+impl PyCode {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
         let code = &zelf.code;
-        Ok(format!(
-            "<code object {} at {:#x} file {:?}, line {}>",
+        let mut repr = Wtf8Buf::from(format!(
+            "<code object {} at {:#x}, file \"",
             code.obj_name,
             zelf.get_id(),
-            code.source_path.as_str(),
+        ));
+        repr.push_wtf8(zelf.source_path().as_wtf8());
+        repr.push_str(&format!(
+            "\", line {}>",
             code.first_line_number.map_or(-1, |n| n.get() as i32)
-        ))
+        ));
+        repr
+    }
+}
+
+/// `_PyCode_ConstantKey`
+pub(crate) fn constant_key(op: &PyObject, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+    use super::{PyBool, PyBytes, PyComplex, PyFloat, PyInt, PySlice, PyStr, PyTuple};
+
+    let ctx = &vm.ctx;
+    let class = op.class();
+    let pair = |first: PyObjectRef| ctx.new_tuple(vec![first, op.to_owned()]).into();
+    let triple = |tag: PyObjectRef| {
+        ctx.new_tuple(vec![class.to_owned().into(), op.to_owned(), tag])
+            .into()
+    };
+    let is_neg_zero = |d: f64| d == 0.0 && d.is_sign_negative();
+
+    let key = if vm.is_none(op)
+        || op.is(&ctx.ellipsis)
+        || class.is(PyInt::static_type())
+        || class.is(PyStr::static_type())
+        || op.downcast_ref::<PyCode>().is_some()
+    {
+        // Objects of these types are always different from object of other
+        // type and from tuples.
+        op.to_owned()
+    } else if class.is(PyBool::static_type()) || class.is(PyBytes::static_type()) {
+        // Make booleans different from integers 0 and 1.
+        pair(class.to_owned().into())
+    } else if let Some(float) = op.downcast_ref_if_exact::<PyFloat>(vm) {
+        if is_neg_zero(float.to_f64()) {
+            triple(ctx.none())
+        } else {
+            pair(class.to_owned().into())
+        }
+    } else if let Some(complex) = op.downcast_ref_if_exact::<PyComplex>(vm) {
+        // All four complex zeros must be distinguished.
+        let z = complex.to_complex();
+        match (is_neg_zero(z.re), is_neg_zero(z.im)) {
+            (true, true) => triple(ctx.new_bool(true).into()),
+            (false, true) => triple(ctx.new_bool(false).into()),
+            (true, false) => triple(ctx.none()),
+            (false, false) => pair(class.to_owned().into()),
+        }
+    } else if let Some(tuple) = op.downcast_ref_if_exact::<PyTuple>(vm) {
+        let keys = tuple
+            .iter()
+            .map(|item| constant_key(item, vm))
+            .collect::<PyResult<_>>()?;
+        pair(ctx.new_tuple(keys).into())
+    } else if let Some(set) = op.downcast_ref_if_exact::<PyFrozenSet>(vm) {
+        let keys = set
+            .elements()
+            .iter()
+            .map(|item| constant_key(item, vm))
+            .collect::<PyResult<Vec<_>>>()?;
+        pair(PyFrozenSet::from_iter(vm, keys)?.into_ref(ctx).into())
+    } else if let Some(slice) = op.downcast_ref::<PySlice>() {
+        let key = |item: Option<&PyObjectRef>| match item {
+            Some(item) => constant_key(item, vm),
+            None => Ok(ctx.none()),
+        };
+        let slice_key = PySlice {
+            start: Some(key(slice.start.as_ref())?),
+            stop: key(Some(&slice.stop))?,
+            step: Some(key(slice.step.as_ref())?),
+        };
+        pair(slice_key.into_ref(ctx).into())
+    } else {
+        // For other types, use the object identifier as a unique identifier
+        // to ensure that they are seen as unequal.
+        pair(ctx.new_int(op.get_id()).into())
+    };
+    Ok(key)
+}
+
+impl Comparable for PyCode {
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: crate::types::PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<crate::function::PyComparisonValue> {
+        op.eq_only(|| {
+            let other = class_or_notimplemented!(Self, other);
+            let a = &zelf.code;
+            let b = &other.code;
+            let eq = vm.bool_eq(zelf.co_name.as_object(), other.co_name.as_object())?
+                && a.arg_count == b.arg_count
+                && a.posonlyarg_count == b.posonlyarg_count
+                && a.kwonlyarg_count == b.kwonlyarg_count
+                && a.flags == b.flags
+                && a.first_line_number == b.first_line_number
+                && a.instructions.len() == b.instructions.len()
+                && zelf.get_code(vm).as_bytes() == other.get_code(vm).as_bytes()
+                && {
+                    let left = constant_key(Self::co_consts(zelf).as_object(), vm)?;
+                    let right = constant_key(Self::co_consts(other).as_object(), vm)?;
+                    let eq = vm.bool_eq(&left, &right);
+                    // Release both temporary keys in comparison order, including
+                    // on errors, before comparing the remaining code fields.
+                    drop(left);
+                    eq?
+                }
+                && vm.bool_eq(zelf.co_names.as_object(), other.co_names.as_object())?
+                && vm.bool_eq(
+                    zelf.co_localsplusnames.as_object(),
+                    other.co_localsplusnames.as_object(),
+                )?
+                && vm.bool_eq(
+                    zelf.co_linetable.as_object(),
+                    other.co_linetable.as_object(),
+                )?
+                && vm.bool_eq(
+                    zelf.co_exceptiontable.as_object(),
+                    other.co_exceptiontable.as_object(),
+                )?;
+            Ok(eq.into())
+        })
     }
 }
 
 // Arguments for code object constructor
 #[derive(FromArgs)]
 pub struct PyCodeNewArgs {
-    argcount: u32,
-    posonlyargcount: u32,
-    kwonlyargcount: u32,
-    nlocals: u32,
-    stacksize: u32,
-    flags: u16,
+    #[pyarg(positional)]
+    argcount: CodeInt,
+    #[pyarg(positional)]
+    posonlyargcount: CodeInt,
+    #[pyarg(positional)]
+    kwonlyargcount: CodeInt,
+    #[pyarg(positional)]
+    nlocals: CodeInt,
+    #[pyarg(positional)]
+    stacksize: CodeInt,
+    #[pyarg(positional)]
+    flags: CodeInt,
+    #[pyarg(positional)]
+    codestring: PyBytesRef,
+    #[pyarg(positional)]
+    constants: PyTupleRef,
+    #[pyarg(positional)]
+    names: PyTupleRef,
+    #[pyarg(positional)]
+    varnames: PyTupleRef,
+    #[pyarg(positional)]
+    filename: PyStrRef,
+    #[pyarg(positional)]
+    name: PyStrRef,
+    #[pyarg(positional)]
+    qualname: PyStrRef,
+    #[pyarg(positional)]
+    firstlineno: CodeInt,
+    #[pyarg(positional)]
+    linetable: PyBytesRef,
+    #[pyarg(positional)]
+    exceptiontable: PyBytesRef,
+    #[pyarg(positional, optional, py_default = "()")]
+    freevars: OptionalArg<PyTupleRef>,
+    #[pyarg(positional, optional, py_default = "()")]
+    cellvars: OptionalArg<PyTupleRef>,
+}
+
+struct CodeConstructor {
+    argcount: i32,
+    posonlyargcount: i32,
+    kwonlyargcount: i32,
+    nlocals: i32,
+    stacksize: i32,
+    flags: i32,
     co_code: PyBytesRef,
     consts: PyTupleRef,
     names: PyTupleRef,
     varnames: PyTupleRef,
+    freevars: PyTupleRef,
+    cellvars: PyTupleRef,
     filename: PyStrRef,
     name: PyStrRef,
     qualname: PyStrRef,
     firstlineno: i32,
     linetable: PyBytesRef,
     exceptiontable: PyBytesRef,
-    freevars: PyTupleRef,
-    cellvars: PyTupleRef,
 }
 
-impl Constructor for PyCode {
-    type Args = PyCodeNewArgs;
-
-    fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-        // Convert names tuple to vector of interned strings
-        let names: Box<[&'static PyStrInterned]> = args
-            .names
-            .iter()
-            .map(|obj| {
-                let s = obj.downcast_ref::<super::pystr::PyStr>().ok_or_else(|| {
-                    vm.new_type_error("names must be tuple of strings".to_owned())
-                })?;
-                Ok(vm.ctx.intern_str(s.as_str()))
+fn copy_name_tuple(tuple: &super::PyTuple, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+    let values = tuple
+        .as_slice()
+        .iter()
+        .map(|obj| {
+            let string = obj.downcast_ref::<super::PyStr>().ok_or_else(|| {
+                let class = obj.class();
+                let name = class.slot_name();
+                let name = &name[..name.floor_char_boundary(500)];
+                vm.new_type_error(format!(
+                    "name tuples must contain only strings, not '{name}'"
+                ))
+            })?;
+            Ok(if obj.class().is(vm.ctx.types.str_type) {
+                obj.clone()
+            } else {
+                vm.ctx.new_str(string.as_wtf8()).into()
             })
-            .collect::<PyResult<Vec<_>>>()?
-            .into_boxed_slice();
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(vm.ctx.new_tuple(values))
+}
 
-        let varnames: Box<[&'static PyStrInterned]> = args
-            .varnames
-            .iter()
-            .map(|obj| {
-                let s = obj.downcast_ref::<super::pystr::PyStr>().ok_or_else(|| {
-                    vm.new_type_error("varnames must be tuple of strings".to_owned())
-                })?;
-                Ok(vm.ctx.intern_str(s.as_str()))
-            })
-            .collect::<PyResult<Vec<_>>>()?
-            .into_boxed_slice();
+fn intern_name_tuple(
+    tuple: &super::PyTuple,
+    vm: &VirtualMachine,
+) -> PyResult<Box<[&'static PyStrInterned]>> {
+    // CPython's intern_strings works backwards and requires exact strings.
+    let mut names = tuple
+        .as_slice()
+        .iter()
+        .rev()
+        .map(|obj| {
+            let string = obj
+                .downcast_ref_if_exact::<super::PyStr>(vm)
+                .ok_or_else(|| vm.new_system_error("non-string found in code slot"))?;
+            Ok(vm.ctx.intern_str(string.as_wtf8()))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    names.reverse();
+    Ok(names.into_boxed_slice())
+}
 
-        let cellvars: Box<[&'static PyStrInterned]> = args
-            .cellvars
-            .iter()
-            .map(|obj| {
-                let s = obj.downcast_ref::<super::pystr::PyStr>().ok_or_else(|| {
-                    vm.new_type_error("cellvars must be tuple of strings".to_owned())
-                })?;
-                Ok(vm.ctx.intern_str(s.as_str()))
-            })
-            .collect::<PyResult<Vec<_>>>()?
-            .into_boxed_slice();
+fn audit_code_new(
+    code: &PyBytesRef,
+    filename: &PyStrRef,
+    name: &PyStrRef,
+    integers: [i32; 6],
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    vm.audit("code.__new__", || {
+        let mut values = vec![
+            code.clone().into(),
+            filename.clone().into(),
+            name.clone().into(),
+        ];
+        values.extend(integers.map(|value| value.to_pyobject(vm)));
+        PosArgs::new(values)
+    })
+}
 
-        let freevars: Box<[&'static PyStrInterned]> = args
-            .freevars
-            .iter()
-            .map(|obj| {
-                let s = obj.downcast_ref::<super::pystr::PyStr>().ok_or_else(|| {
-                    vm.new_type_error("freevars must be tuple of strings".to_owned())
-                })?;
-                Ok(vm.ctx.intern_str(s.as_str()))
-            })
-            .collect::<PyResult<Vec<_>>>()?
-            .into_boxed_slice();
-
-        // Check nlocals matches varnames length
-        if args.nlocals as usize != varnames.len() {
-            return Err(vm.new_value_error(format!(
-                "nlocals ({}) != len(varnames) ({})",
-                args.nlocals,
-                varnames.len()
-            )));
+impl CodeConstructor {
+    fn build(&self, previous: Option<&CodeObject>, vm: &VirtualMachine) -> PyResult<PyCode> {
+        if self.argcount < self.posonlyargcount
+            || self.posonlyargcount < 0
+            || self.kwonlyargcount < 0
+            || self.stacksize < 0
+            || self.flags < 0
+        {
+            return Err(vm.new_system_error("bad argument to internal function"));
+        }
+        let bytecode = self.co_code.as_bytes();
+        if bytecode.len() > i32::MAX as usize {
+            return Err(vm.new_overflow_error("code: co_code larger than INT_MAX"));
+        }
+        if !bytecode.len().is_multiple_of(2) {
+            return Err(vm.new_value_error("code: co_code is malformed"));
+        }
+        let instructions = CodeUnits::try_from(bytecode)
+            .map_err(|_| vm.new_value_error("invalid bytecode: unknown opcode"))?;
+        let flags = CodeFlags::from_bits_retain(self.flags as u32);
+        let nargs = self.argcount as u64
+            + self.kwonlyargcount as u64
+            + u64::from(flags.contains(CodeFlags::VARARGS))
+            + u64::from(flags.contains(CodeFlags::VARKEYWORDS));
+        if (self.varnames.len() as u64) < nargs {
+            return Err(vm.new_value_error("code: co_varnames is too small"));
+        }
+        if self.nlocals as usize != self.varnames.len() {
+            return Err(vm.new_value_error("code: co_nlocals != len(co_varnames)"));
         }
 
-        // Parse and validate bytecode from bytes
-        let bytecode_bytes = args.co_code.as_bytes();
-        let instructions = CodeUnits::try_from(bytecode_bytes)
-            .map_err(|e| vm.new_value_error(format!("invalid bytecode: {}", e)))?;
-
-        // Convert constants
-        let constants: Box<[Literal]> = args
-            .consts
-            .iter()
-            .map(|obj| {
-                // Convert PyObject to Literal constant
-                // For now, just wrap it
-                Literal(obj.clone())
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        // Create locations
-        let row = if args.firstlineno > 0 {
-            OneIndexed::new(args.firstlineno as usize).unwrap_or(OneIndexed::MIN)
+        // Constructor inputs have already been copied to exact strings;
+        // replace inputs reach this check only after structural validation.
+        let names = intern_name_tuple(&self.names, vm)?;
+        let varnames = intern_name_tuple(&self.varnames, vm)?;
+        let cellvars = intern_name_tuple(&self.cellvars, vm)?;
+        let freevars = intern_name_tuple(&self.freevars, vm)?;
+        let localspluskinds = build_localspluskinds(
+            &varnames,
+            &cellvars,
+            &freevars,
+            (
+                self.posonlyargcount as u32,
+                self.argcount as u32,
+                self.kwonlyargcount as u32,
+            ),
+            flags,
+            &instructions,
+        )
+        .map_err(|index| {
+            vm.new_value_error(format!(
+                "code: LOAD_FAST_AND_CLEAR oparg {index} out of range"
+            ))
+        })?;
+        let first_line_number = if self.firstlineno > 0 {
+            OneIndexed::new(self.firstlineno as usize)
         } else {
-            OneIndexed::MIN
+            None
         };
-        let locations: Box<[rustpython_compiler_core::SourceLocation]> = vec![
-                rustpython_compiler_core::SourceLocation {
-                    line: row,
-                    character_offset: OneIndexed::from_zero_indexed(0),
-                };
-                instructions.len()
-            ]
-        .into_boxed_slice();
-
-        // Build the CodeObject
-        let code = CodeObject {
+        // `locations` duplicates `linetable`. It can be removed once every reader
+        // uses the linetable only.
+        let linetable = self.linetable.as_bytes();
+        let locations = match previous {
+            Some(previous)
+                if previous.locations.len() == instructions.len()
+                    && *previous.linetable == *linetable
+                    && previous.first_line_number == first_line_number =>
+            {
+                previous.locations.clone()
+            }
+            _ => rustpython_compiler_core::marshal::linetable_to_locations(
+                linetable,
+                first_line_number.map_or(0, |line| line.get() as i32),
+                instructions.len(),
+            ),
+        };
+        let code = UnverifiedCodeObject {
             instructions,
             locations,
-            flags: CodeFlags::from_bits_truncate(args.flags),
-            posonlyarg_count: args.posonlyargcount,
-            arg_count: args.argcount,
-            kwonlyarg_count: args.kwonlyargcount,
-            source_path: vm.ctx.intern_str(args.filename.as_str()),
-            first_line_number: if args.firstlineno > 0 {
-                OneIndexed::new(args.firstlineno as usize)
-            } else {
-                None
-            },
-            max_stackdepth: args.stacksize,
-            obj_name: vm.ctx.intern_str(args.name.as_str()),
-            qualname: vm.ctx.intern_str(args.qualname.as_str()),
-            cell2arg: None, // TODO: reuse `fn cell2arg`
-            constants,
-            names,
+            flags,
+            posonlyarg_count: self.posonlyargcount as u32,
+            arg_count: self.argcount as u32,
+            kwonlyarg_count: self.kwonlyargcount as u32,
+            source_path: vm.ctx.intern_str(self.filename.as_wtf8()),
+            first_line_number,
+            // Room for one value is always reserved, even where nothing is pushed.
+            max_stackdepth: self.stacksize.max(1) as u32,
+            obj_name: vm.ctx.intern_str(self.name.as_wtf8()),
+            qualname: vm.ctx.intern_str(self.qualname.as_wtf8()),
+            constants: bytecode::Constants::new(LiteralTuple(self.consts.clone())),
+            names: names.into(),
             varnames,
             cellvars,
             freevars,
-            linetable: args.linetable.as_bytes().to_vec().into_boxed_slice(),
-            exceptiontable: args.exceptiontable.as_bytes().to_vec().into_boxed_slice(),
-        };
-
-        Ok(PyCode::new(code))
+            localspluskinds,
+            linetable: linetable.into(),
+            exceptiontable: self.exceptiontable.as_bytes().into(),
+        }
+        .verify()
+        .map_err(|err| vm.new_value_error(format!("invalid bytecode: {err}")))?;
+        let mut code = PyCode::new(code, &vm.ctx);
+        code.co_name = self.name.clone();
+        if !self.qualname.class().is(vm.ctx.types.str_type) {
+            code.qualified_name = self.qualname.clone();
+        }
+        code.set_names(self.names.clone());
+        code.co_linetable = self.linetable.clone();
+        code.co_exceptiontable = self.exceptiontable.clone();
+        code.apply_debug_ranges(vm);
+        Ok(code)
     }
 }
 
-#[pyclass(with(Representable, Constructor))]
+impl Constructor for PyCode {
+    type Args = CodeArgs<PyCodeNewArgs>;
+
+    fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        let CodeArgs {
+            values: args,
+            _owners,
+        } = args;
+        let mut constructor = CodeConstructor {
+            argcount: args.argcount.0,
+            posonlyargcount: args.posonlyargcount.0,
+            kwonlyargcount: args.kwonlyargcount.0,
+            nlocals: args.nlocals.0,
+            stacksize: args.stacksize.0,
+            flags: args.flags.0,
+            co_code: args.codestring,
+            consts: args.constants,
+            names: args.names,
+            varnames: args.varnames,
+            freevars: args
+                .freevars
+                .unwrap_or_else(|| vm.ctx.new_tuple(Vec::new())),
+            cellvars: args
+                .cellvars
+                .unwrap_or_else(|| vm.ctx.new_tuple(Vec::new())),
+            filename: args.filename,
+            name: args.name,
+            qualname: args.qualname,
+            firstlineno: args.firstlineno.0,
+            linetable: args.linetable,
+            exceptiontable: args.exceptiontable,
+        };
+        audit_code_new(
+            &constructor.co_code,
+            &constructor.filename,
+            &constructor.name,
+            [
+                constructor.argcount,
+                constructor.posonlyargcount,
+                constructor.kwonlyargcount,
+                constructor.nlocals,
+                constructor.stacksize,
+                constructor.flags,
+            ],
+            vm,
+        )?;
+        for (name, value) in [
+            ("argcount", constructor.argcount),
+            ("posonlyargcount", constructor.posonlyargcount),
+            ("kwonlyargcount", constructor.kwonlyargcount),
+            ("nlocals", constructor.nlocals),
+        ] {
+            if value < 0 {
+                return Err(vm.new_value_error(format!("code: {name} must not be negative")));
+            }
+        }
+        constructor.names = copy_name_tuple(&constructor.names, vm)?;
+        constructor.varnames = copy_name_tuple(&constructor.varnames, vm)?;
+        constructor.freevars = copy_name_tuple(&constructor.freevars, vm)?;
+        constructor.cellvars = copy_name_tuple(&constructor.cellvars, vm)?;
+        constructor.build(None, vm)
+    }
+}
+
 impl PyCode {
-    #[pygetset]
-    const fn co_posonlyargcount(&self) -> usize {
-        self.code.posonlyarg_count as usize
-    }
-
-    #[pygetset]
-    const fn co_argcount(&self) -> usize {
-        self.code.arg_count as usize
-    }
-
-    #[pygetset]
-    const fn co_stacksize(&self) -> u32 {
-        self.code.max_stackdepth
-    }
-
-    #[pygetset]
     pub fn co_filename(&self) -> PyStrRef {
-        self.code.source_path.to_owned()
+        self.source_path().to_owned()
+    }
+}
+
+#[pyclass(
+    itemsize = core::mem::size_of::<u16>(),
+    with(Constructor, Comparable),
+    flags(HAS_WEAKREF)
+)]
+impl Py<PyCode> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<crate::common::hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyCode>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        use crate::common::hash::{self, PyHash, PyUHash};
+
+        let code = &zelf.code;
+        let mut hash: PyUHash = 20_221_211;
+        let mut scramble = |value: PyUHash| {
+            hash = (hash ^ value).wrapping_mul(hash::MULTIPLIER as PyUHash);
+        };
+
+        // Hash the retained Python objects in code_hash order: subclass hooks
+        // and exceptions must be observed before reading the instruction stream.
+        for field in [
+            zelf.co_name.as_object(),
+            PyCode::co_consts(zelf).as_object(),
+            zelf.co_names.as_object(),
+            zelf.co_localsplusnames.as_object(),
+            zelf.co_linetable.as_object(),
+            zelf.co_exceptiontable.as_object(),
+        ] {
+            scramble(field.hash(vm)? as PyUHash);
+        }
+        for value in [
+            code.arg_count as PyUHash,
+            code.posonlyarg_count as PyUHash,
+            code.kwonlyarg_count as PyUHash,
+            code.flags.bits() as PyUHash,
+            code.first_line_number.map_or(0, |n| n.get()) as PyUHash,
+            code.instructions.len() as PyUHash,
+        ] {
+            scramble(value);
+        }
+
+        // Share co_code's original instruction and cache traversal, without hashing
+        // adaptive counters or holding the monitoring lock across Python calls.
+        let monitoring_data = zelf.monitoring_data.lock();
+        let instructions = code.instructions.original_instructions_with(|i, op| {
+            monitoring_data
+                .as_ref()
+                .map_or(op, |data| data.original_opcode(i, op))
+        });
+        for unit in instructions {
+            scramble(u8::from(unit.op) as PyUHash);
+            scramble(u8::from(unit.arg) as PyUHash);
+        }
+        Ok(hash::fix_sentinel(hash as PyHash))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyCode>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyCode::repr_wtf8(zelf, vm)))
     }
 
     #[pygetset]
     pub fn co_cellvars(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let cellvars = self
+        self.co_cached
             .cellvars
-            .iter()
-            .map(|name| name.to_pyobject(vm))
-            .collect();
-        vm.ctx.new_tuple(cellvars)
-    }
-
-    #[pygetset]
-    fn co_nlocals(&self) -> usize {
-        self.code.varnames.len()
+            .get_or_init(|| {
+                vm.ctx
+                    .new_tuple(self.cellvars.iter().map(|name| name.to_object()).collect())
+            })
+            .clone()
     }
 
     #[pygetset]
@@ -555,53 +1492,46 @@ impl PyCode {
     }
 
     #[pygetset]
-    const fn co_kwonlyargcount(&self) -> usize {
-        self.code.kwonlyarg_count as usize
-    }
-
-    #[pygetset]
-    fn co_consts(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let consts = self.code.constants.iter().map(|x| x.0.clone()).collect();
-        vm.ctx.new_tuple(consts)
-    }
-
-    #[pygetset]
     fn co_name(&self) -> PyStrRef {
-        self.code.obj_name.to_owned()
-    }
-    #[pygetset]
-    fn co_qualname(&self) -> PyStrRef {
-        self.code.qualname.to_owned()
+        self.co_name.clone()
     }
 
     #[pygetset]
-    fn co_names(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let names = self
-            .code
-            .names
-            .deref()
-            .iter()
-            .map(|name| name.to_pyobject(vm))
-            .collect();
-        vm.ctx.new_tuple(names)
+    fn co_consts(&self) -> PyTupleRef {
+        PyCode::co_consts(self).clone()
     }
 
     #[pygetset]
-    const fn co_flags(&self) -> u16 {
-        self.code.flags.bits()
+    fn co_names(&self) -> PyTupleRef {
+        self.co_names.clone()
     }
 
     #[pygetset]
     pub fn co_varnames(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let varnames = self.code.varnames.iter().map(|s| s.to_object()).collect();
-        vm.ctx.new_tuple(varnames)
+        self.co_cached
+            .varnames
+            .get_or_init(|| {
+                vm.ctx.new_tuple(
+                    self.code
+                        .varnames
+                        .iter()
+                        .map(|name| name.to_object())
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     #[pygetset]
-    pub fn co_code(&self, vm: &VirtualMachine) -> crate::builtins::PyBytesRef {
-        // SAFETY: CodeUnit is #[repr(C)] with size 2, so we can safely transmute to bytes
+    pub fn co_code(&self, vm: &VirtualMachine) -> PyBytesRef {
+        self.get_code(vm)
+    }
+
+    #[pygetset]
+    pub fn _co_code_adaptive(&self, vm: &VirtualMachine) -> PyBytesRef {
+        // Return current (possibly quickened/specialized) bytecode
         let bytes = unsafe {
-            std::slice::from_raw_parts(
+            core::slice::from_raw_parts(
                 self.code.instructions.as_ptr() as *const u8,
                 self.code.instructions.len() * 2,
             )
@@ -611,27 +1541,34 @@ impl PyCode {
 
     #[pygetset]
     pub fn co_freevars(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let names = self
-            .code
+        self.co_cached
             .freevars
-            .deref()
-            .iter()
-            .map(|name| name.to_pyobject(vm))
-            .collect();
-        vm.ctx.new_tuple(names)
+            .get_or_init(|| {
+                vm.ctx.new_tuple(
+                    self.code
+                        .freevars
+                        .iter()
+                        .map(|name| name.to_object())
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     #[pygetset]
-    pub fn co_linetable(&self, vm: &VirtualMachine) -> crate::builtins::PyBytesRef {
-        // Return the actual linetable from the code object
-        vm.ctx.new_bytes(self.code.linetable.to_vec())
+    pub fn co_linetable(&self) -> PyBytesRef {
+        self.co_linetable.clone()
     }
 
     #[pygetset]
-    pub fn co_exceptiontable(&self, vm: &VirtualMachine) -> crate::builtins::PyBytesRef {
-        // Return the actual exception table from the code object
-        vm.ctx.new_bytes(self.code.exceptiontable.to_vec())
+    pub fn co_exceptiontable(&self) -> PyBytesRef {
+        self.co_exceptiontable.clone()
     }
+
+    // spell-checker: ignore lnotab
+    // co_lnotab is intentionally not implemented.
+    // It was deprecated since 3.12 and scheduled for removal in 3.14.
+    // Use co_lines() or co_linetable instead.
 
     #[pymethod]
     pub fn co_lines(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
@@ -791,7 +1728,7 @@ impl PyCode {
                 };
 
                 // Update line number
-                line += line_delta;
+                line = line.wrapping_add(line_delta);
 
                 // Generate position tuples for each instruction covered by this entry
                 for _ in 0..length {
@@ -805,10 +1742,9 @@ impl PyCode {
                     let final_endline = if kind == PyCodeLocationInfoKind::None {
                         None
                     } else {
-                        Some(line + end_line_delta)
+                        Some(line.wrapping_add(end_line_delta))
                     };
 
-                    // Convert Option to PyObject (None or int)
                     let line_obj = final_line.to_pyobject(vm);
                     let end_line_obj = final_endline.to_pyobject(vm);
                     let column_obj = column.to_pyobject(vm);
@@ -827,174 +1763,200 @@ impl PyCode {
     }
 
     #[pymethod]
-    pub fn replace(&self, args: ReplaceArgs, vm: &VirtualMachine) -> PyResult<Self> {
-        let ReplaceArgs {
-            co_posonlyargcount,
-            co_argcount,
-            co_kwonlyargcount,
-            co_filename,
-            co_firstlineno,
-            co_consts,
-            co_name,
-            co_names,
-            co_flags,
-            co_varnames,
-            co_nlocals,
-            co_stacksize,
-            co_code,
-            co_linetable,
-            co_exceptiontable,
-            co_freevars,
-            co_cellvars,
-            co_qualname,
-        } = args;
-        let posonlyarg_count = match co_posonlyargcount {
-            OptionalArg::Present(posonlyarg_count) => posonlyarg_count,
-            OptionalArg::Missing => self.code.posonlyarg_count,
-        };
+    pub fn co_branches(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        let instructions = &self.code.instructions;
+        let mut branches = Vec::new();
+        let mut extended_arg: u32 = 0;
 
-        let arg_count = match co_argcount {
-            OptionalArg::Present(arg_count) => arg_count,
-            OptionalArg::Missing => self.code.arg_count,
-        };
+        for (i, unit) in instructions.iter().enumerate() {
+            // De-instrument: use base opcode for instrumented variants
+            let op = unit.op.to_base().unwrap_or(unit.op);
+            let raw_arg = u32::from(u8::from(unit.arg));
 
-        let source_path = match co_filename {
-            OptionalArg::Present(source_path) => source_path,
-            OptionalArg::Missing => self.code.source_path.to_owned(),
-        };
-
-        let first_line_number = match co_firstlineno {
-            OptionalArg::Present(first_line_number) => OneIndexed::new(first_line_number as _),
-            OptionalArg::Missing => self.code.first_line_number,
-        };
-
-        let kwonlyarg_count = match co_kwonlyargcount {
-            OptionalArg::Present(kwonlyarg_count) => kwonlyarg_count,
-            OptionalArg::Missing => self.code.kwonlyarg_count,
-        };
-
-        let constants = match co_consts {
-            OptionalArg::Present(constants) => constants,
-            OptionalArg::Missing => self.code.constants.iter().map(|x| x.0.clone()).collect(),
-        };
-
-        let obj_name = match co_name {
-            OptionalArg::Present(obj_name) => obj_name,
-            OptionalArg::Missing => self.code.obj_name.to_owned(),
-        };
-
-        let names = match co_names {
-            OptionalArg::Present(names) => names,
-            OptionalArg::Missing => self
-                .code
-                .names
-                .deref()
-                .iter()
-                .map(|name| name.to_pyobject(vm))
-                .collect(),
-        };
-
-        let flags = match co_flags {
-            OptionalArg::Present(flags) => flags,
-            OptionalArg::Missing => self.code.flags.bits(),
-        };
-
-        let varnames = match co_varnames {
-            OptionalArg::Present(varnames) => varnames,
-            OptionalArg::Missing => self.code.varnames.iter().map(|s| s.to_object()).collect(),
-        };
-
-        let qualname = match co_qualname {
-            OptionalArg::Present(qualname) => qualname,
-            OptionalArg::Missing => self.code.qualname.to_owned(),
-        };
-
-        let max_stackdepth = match co_stacksize {
-            OptionalArg::Present(stacksize) => stacksize,
-            OptionalArg::Missing => self.code.max_stackdepth,
-        };
-
-        let instructions = match co_code {
-            OptionalArg::Present(code_bytes) => {
-                // Parse and validate bytecode from bytes
-                CodeUnits::try_from(code_bytes.as_bytes())
-                    .map_err(|e| vm.new_value_error(format!("invalid bytecode: {}", e)))?
+            if matches!(op, Instruction::ExtendedArg) {
+                extended_arg = (extended_arg | raw_arg) << 8;
+                continue;
             }
-            OptionalArg::Missing => self.code.instructions.clone(),
-        };
 
-        let cellvars = match co_cellvars {
-            OptionalArg::Present(cellvars) => cellvars
-                .into_iter()
-                .map(|o| o.as_interned_str(vm).unwrap())
-                .collect(),
-            OptionalArg::Missing => self.code.cellvars.clone(),
-        };
+            let oparg = extended_arg | raw_arg;
+            extended_arg = 0;
 
-        let freevars = match co_freevars {
-            OptionalArg::Present(freevars) => freevars
-                .into_iter()
-                .map(|o| o.as_interned_str(vm).unwrap())
-                .collect(),
-            OptionalArg::Missing => self.code.freevars.clone(),
-        };
+            let caches = op.cache_entries();
+            let (src, left, right) = match op {
+                Instruction::ForIter { .. } => {
+                    // left = fall-through past CACHE entries (continue iteration)
+                    // right = next_offset + oparg + 2 (skip END_FOR and POP_ITER)
+                    let after_cache = i + 1 + caches;
+                    let target = after_cache + oparg as usize;
+                    let right = if matches!(
+                        instructions.get(target).map(|u| u.op),
+                        Some(Instruction::EndFor | Instruction::InstrumentedEndFor)
+                    ) {
+                        (target + 2) * 2
+                    } else {
+                        target * 2
+                    };
+                    (i * 2, after_cache * 2, right)
+                }
+                Instruction::PopJumpIfFalse { .. }
+                | Instruction::PopJumpIfTrue { .. }
+                | Instruction::PopJumpIfNone { .. }
+                | Instruction::PopJumpIfNotNone { .. } => {
+                    // left = fall-through past CACHE entries (skip NOT_TAKEN if present)
+                    // right = jump target (relative forward from after instruction+caches)
+                    let after_cache = i + 1 + caches;
+                    let next_op = instructions
+                        .get(after_cache)
+                        .map(|u| u.op.to_base().unwrap_or(u.op));
+                    let fallthrough = if matches!(next_op, Some(Instruction::NotTaken)) {
+                        (after_cache + 1) * 2
+                    } else {
+                        after_cache * 2
+                    };
+                    let right_target = after_cache + oparg as usize;
+                    (i * 2, fallthrough, right_target * 2)
+                }
+                Instruction::EndAsyncFor => {
+                    // src = END_SEND position (next_i - oparg)
+                    let next_i = i + 1;
+                    let Some(src_i) = next_i.checked_sub(oparg as usize) else {
+                        continue;
+                    };
+                    // left = fall-through past NOT_TAKEN
+                    (src_i * 2, (src_i + 2) * 2, next_i * 2)
+                }
+                _ => continue,
+            };
 
-        // Validate co_nlocals if provided
-        if let OptionalArg::Present(nlocals) = co_nlocals
-            && nlocals as usize != varnames.len()
-        {
-            return Err(vm.new_value_error(format!(
-                "co_nlocals ({}) != len(co_varnames) ({})",
-                nlocals,
-                varnames.len()
-            )));
+            let tuple = vm.ctx.new_tuple(vec![
+                vm.ctx.new_int(src).into(),
+                vm.ctx.new_int(left).into(),
+                vm.ctx.new_int(right).into(),
+            ]);
+            branches.push(tuple.into());
         }
 
-        // Handle linetable and exceptiontable
-        let linetable = match co_linetable {
-            OptionalArg::Present(linetable) => linetable.as_bytes().to_vec().into_boxed_slice(),
-            OptionalArg::Missing => self.code.linetable.clone(),
-        };
+        let list = vm.ctx.new_list(branches);
+        vm.call_method(list.as_object(), "__iter__", ())
+    }
 
-        let exceptiontable = match co_exceptiontable {
-            OptionalArg::Present(exceptiontable) => {
-                exceptiontable.as_bytes().to_vec().into_boxed_slice()
+    #[pymethod]
+    pub fn __replace__(
+        &self,
+        args: KwArgs<PyObjectRef, NameChanges>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyCode> {
+        self.replace(args, vm)
+    }
+
+    #[pymethod]
+    pub fn replace(
+        &self,
+        args: KwArgs<PyObjectRef, NameChanges>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyCode> {
+        // _fix_co_filename can change the source path from an __index__ hook.
+        // Capture the default before conversion, as the Clinic wrapper does.
+        let default_filename = self.source_path().to_owned();
+        let CodeArgs {
+            values: args,
+            _owners,
+        } = FuncArgs::from(args).bind_for::<CodeArgs<ReplaceArgs>>(vm, "replace")?;
+        let argcount = args
+            .co_argcount
+            .map(|value| value.0)
+            .unwrap_or(self.code.arg_count as i32);
+        let posonlyargcount = args
+            .co_posonlyargcount
+            .map(|value| value.0)
+            .unwrap_or(self.code.posonlyarg_count as i32);
+        let kwonlyargcount = args
+            .co_kwonlyargcount
+            .map(|value| value.0)
+            .unwrap_or(self.code.kwonlyarg_count as i32);
+        let nlocals = args.co_nlocals.map(|value| value.0).unwrap_or(self.nlocals);
+        let stacksize = args
+            .co_stacksize
+            .map(|value| value.0)
+            .unwrap_or(self.code.max_stackdepth as i32);
+        let flags = args
+            .co_flags
+            .map(|value| value.0)
+            .unwrap_or(self.code.flags.bits() as i32);
+        let firstlineno = args.co_firstlineno.map(|value| value.0).unwrap_or_else(|| {
+            self.code
+                .first_line_number
+                .map_or(0, |line| line.get() as i32)
+        });
+        for (name, value) in [
+            ("co_argcount", argcount),
+            ("co_posonlyargcount", posonlyargcount),
+            ("co_kwonlyargcount", kwonlyargcount),
+            ("co_nlocals", nlocals),
+            ("co_stacksize", stacksize),
+            ("co_flags", flags),
+            ("co_firstlineno", firstlineno),
+        ] {
+            if value < 0 {
+                return Err(vm.new_value_error(format!("{name} must be a positive integer")));
             }
-            OptionalArg::Missing => self.code.exceptiontable.clone(),
+        }
+        let co_code = args.co_code.unwrap_or_else(|| self.get_code(vm));
+        let filename = args.co_filename.unwrap_or(default_filename);
+        let name = args.co_name.unwrap_or_else(|| self.co_name.clone());
+        audit_code_new(
+            &co_code,
+            &filename,
+            &name,
+            [
+                argcount,
+                posonlyargcount,
+                kwonlyargcount,
+                nlocals,
+                stacksize,
+                flags,
+            ],
+            vm,
+        )?;
+        let names_tuple = |names: &[&'static PyStrInterned]| {
+            vm.ctx
+                .new_tuple(names.iter().map(|name| name.to_object()).collect())
         };
-
-        let new_code = CodeObject {
-            flags: CodeFlags::from_bits_truncate(flags),
-            posonlyarg_count,
-            arg_count,
-            kwonlyarg_count,
-            source_path: source_path.as_object().as_interned_str(vm).unwrap(),
-            first_line_number,
-            obj_name: obj_name.as_object().as_interned_str(vm).unwrap(),
-            qualname: qualname.as_object().as_interned_str(vm).unwrap(),
-
-            max_stackdepth,
-            instructions,
-            // FIXME: invalid locations. Actually locations is a duplication of linetable.
-            // It can be removed once we move every other code to use linetable only.
-            locations: self.code.locations.clone(),
-            constants: constants.into_iter().map(Literal).collect(),
-            names: names
-                .into_iter()
-                .map(|o| o.as_interned_str(vm).unwrap())
-                .collect(),
-            varnames: varnames
-                .into_iter()
-                .map(|o| o.as_interned_str(vm).unwrap())
-                .collect(),
-            cellvars,
-            freevars,
-            cell2arg: self.code.cell2arg.clone(),
-            linetable,
-            exceptiontable,
+        let constructor = CodeConstructor {
+            argcount,
+            posonlyargcount,
+            kwonlyargcount,
+            nlocals,
+            stacksize,
+            flags,
+            co_code,
+            consts: args
+                .co_consts
+                .unwrap_or_else(|| PyCode::co_consts(self).clone()),
+            names: args.co_names.unwrap_or_else(|| self.co_names.clone()),
+            varnames: args
+                .co_varnames
+                .unwrap_or_else(|| names_tuple(&self.code.varnames)),
+            cellvars: args
+                .co_cellvars
+                .unwrap_or_else(|| names_tuple(&self.code.cellvars)),
+            freevars: args
+                .co_freevars
+                .unwrap_or_else(|| names_tuple(&self.code.freevars)),
+            filename,
+            name,
+            qualname: args
+                .co_qualname
+                .unwrap_or_else(|| self.qualified_name.clone()),
+            firstlineno,
+            linetable: args
+                .co_linetable
+                .unwrap_or_else(|| self.co_linetable.clone()),
+            exceptiontable: args
+                .co_exceptiontable
+                .unwrap_or_else(|| self.co_exceptiontable.clone()),
         };
-
-        Ok(PyCode::new(new_code))
+        constructor.build(Some(&self.code), vm)
     }
 
     #[pymethod]
@@ -1002,26 +1964,123 @@ impl PyCode {
         let idx_err = |vm: &VirtualMachine| vm.new_index_error("tuple index out of range");
 
         let idx = usize::try_from(opcode).map_err(|_| idx_err(vm))?;
-        let name = self.code.varnames.get(idx).ok_or_else(|| idx_err(vm))?;
-        Ok(name.to_object())
-    }
-}
 
-impl fmt::Display for PyCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (**self).fmt(f)
+        let varnames_len = self.code.varnames.len();
+        // Non-parameter cells: cellvars that are NOT also in varnames
+        let nonparam_cellvars: Vec<_> = self
+            .code
+            .cellvars
+            .iter()
+            .filter(|s| {
+                let s_str: &str = s.as_ref();
+                !self.code.varnames.iter().any(|v| {
+                    let v_str: &str = v.as_ref();
+                    v_str == s_str
+                })
+            })
+            .collect();
+        let nonparam_len = nonparam_cellvars.len();
+
+        let name = if idx < varnames_len {
+            // Index in varnames (includes parameter cells)
+            self.code.varnames.get(idx).ok_or_else(|| idx_err(vm))?
+        } else if idx < varnames_len + nonparam_len {
+            // Index in non-parameter cellvars
+            *nonparam_cellvars
+                .get(idx - varnames_len)
+                .ok_or_else(|| idx_err(vm))?
+        } else {
+            // Index in freevars
+            self.code
+                .freevars
+                .get(idx - varnames_len - nonparam_len)
+                .ok_or_else(|| idx_err(vm))?
+        };
+        Ok(name.to_object())
     }
 }
 
 impl ToPyObject for CodeObject {
     fn to_pyobject(self, vm: &VirtualMachine) -> PyObjectRef {
-        vm.ctx.new_code(self).into()
+        vm.new_code(self).into()
     }
 }
 
 impl ToPyObject for bytecode::CodeObject {
     fn to_pyobject(self, vm: &VirtualMachine) -> PyObjectRef {
-        vm.ctx.new_code(self).into()
+        PyCode::new_ref_from_bytecode(vm, self).into()
+    }
+}
+
+// Preserve entry lengths and line deltas while dropping columns, as code
+// construction does under -X no_debug_ranges in CPython. Decode and re-encode
+// signed deltas to normalize redundant encodings, including negative zero.
+// Leave unconvertible tables unchanged rather than inventing line deltas or
+// introducing new constructor errors. This is not a general table validator.
+fn remove_column_info(linetable: &[u8]) -> Option<Box<[u8]>> {
+    let mut result = Vec::with_capacity(linetable.len());
+    let mut reader = LineTableReader::new(linetable);
+    while let Some(header) = reader.read_byte() {
+        if header & 0x80 == 0 {
+            return None;
+        }
+        let kind = (header >> 3) & 15;
+        if kind == PyCodeLocationInfoKind::None as u8 {
+            result.push(header);
+        } else {
+            result.push(0x80 | ((PyCodeLocationInfoKind::NoColumns as u8) << 3) | (header & 7));
+            let delta = match PyCodeLocationInfoKind::from_code(kind) {
+                Some(PyCodeLocationInfoKind::Long | PyCodeLocationInfoKind::NoColumns) => {
+                    read_location_delta(&mut reader)?
+                }
+                Some(PyCodeLocationInfoKind::OneLine1) => 1,
+                Some(PyCodeLocationInfoKind::OneLine2) => 2,
+                _ => 0,
+            };
+            let mut encoded = (delta.unsigned_abs() << 1) | u32::from(delta < 0);
+            while encoded >= 64 {
+                result.push(0x40 | (encoded & 0x3f) as u8);
+                encoded >>= 6;
+            }
+            result.push(encoded as u8);
+        }
+        while reader.peek_byte().is_some_and(|byte| byte & 0x80 == 0) {
+            reader.read_byte();
+        }
+    }
+    Some(result.into_boxed_slice())
+}
+
+// Location deltas use an unsigned 32-bit sign/magnitude representation. Allow
+// redundant zero groups, but reject overflow and truncation without unchecked
+// shifts or consuming the next header. This does not validate absolute lines.
+fn read_location_delta(reader: &mut LineTableReader<'_>) -> Option<i32> {
+    let mut value = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = reader.peek_byte()?;
+        if byte & 0x80 != 0 {
+            return None;
+        }
+        reader.read_byte();
+        let digit = u32::from(byte & 0x3f);
+        if shift < u32::BITS {
+            if digit > (u32::MAX >> shift) {
+                return None;
+            }
+            value |= digit << shift;
+        } else if digit != 0 {
+            return None;
+        }
+        if byte & 0x40 == 0 {
+            let magnitude = (value >> 1) as i32;
+            return Some(if value & 1 != 0 {
+                -magnitude
+            } else {
+                magnitude
+            });
+        }
+        shift = (shift + 6).min(u32::BITS);
     }
 }
 
@@ -1054,15 +2113,16 @@ impl<'a> LineTableReader<'a> {
         }
     }
 
+    /// Bits that do not fit are dropped.
     fn read_varint(&mut self) -> u32 {
         if let Some(first) = self.read_byte() {
             let mut val = (first & 0x3f) as u32;
-            let mut shift = 0;
+            let mut shift = 0u32;
             let mut byte = first;
             while (byte & 0x40) != 0 {
                 if let Some(next) = self.read_byte() {
-                    shift += 6;
-                    val |= ((next & 0x3f) as u32) << shift;
+                    shift = (shift + 6).min(u32::BITS);
+                    val |= u32::from(next & 0x3f).checked_shl(shift).unwrap_or(0);
                     byte = next;
                 } else {
                     break;
@@ -1088,6 +2148,6 @@ impl<'a> LineTableReader<'a> {
     }
 }
 
-pub fn init(ctx: &Context) {
+pub(crate) fn init(ctx: &'static Context) {
     PyCode::extend_class(ctx, ctx.types.code_type);
 }

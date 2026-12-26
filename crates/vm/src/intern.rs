@@ -6,14 +6,12 @@ use crate::{
     common::lock::PyRwLock,
     convert::ToPyObject,
 };
-use std::{
-    borrow::{Borrow, ToOwned},
-    ops::Deref,
-};
+use alloc::borrow::ToOwned;
+use core::{borrow::Borrow, ops::Deref};
 
 #[derive(Debug)]
-pub struct StringPool {
-    inner: PyRwLock<std::collections::HashSet<CachedPyStrRef, ahash::RandomState>>,
+pub(crate) struct StringPool {
+    inner: PyRwLock<std::collections::HashSet<CachedPyStrRef, rapidhash::quality::RandomState>>,
 }
 
 impl Default for StringPool {
@@ -33,8 +31,18 @@ impl Clone for StringPool {
 }
 
 impl StringPool {
+    /// Reset the inner RwLock to unlocked state after fork().
+    ///
+    /// # Safety
+    /// Must only be called after fork() in the child process when no other
+    /// threads exist.
+    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    pub(crate) unsafe fn reinit_after_fork(&self) {
+        unsafe { crate::common::lock::reinit_rwlock_after_fork(&self.inner) };
+    }
+
     #[inline]
-    pub unsafe fn intern<S: InternableString>(
+    pub(crate) unsafe fn intern<S: InternableString>(
         &self,
         s: S,
         typ: PyTypeRef,
@@ -46,15 +54,21 @@ impl StringPool {
         #[cold]
         fn miss(zelf: &StringPool, s: PyRefExact<PyStr>) -> &'static PyStrInterned {
             let cache = CachedPyStrRef { inner: s };
-            let inserted = zelf.inner.write().insert(cache.clone());
-            if inserted {
+            let mut inner = zelf.inner.write();
+            if inner.insert(cache.clone()) {
                 let interned = unsafe { cache.as_interned_str() };
+                // `mark_intern` also makes the object immortal: the pool
+                // never gives an entry up and its refcount could already never
+                // reach zero, so this frees no memory that would otherwise
+                // have been freed — it only takes the atomic
+                // read-modify-write off every incref and decref of an
+                // attribute name, a dict key or a docstring.
                 unsafe { interned.as_object().mark_intern() };
+                // Publish the interned flag before another lookup can return this entry.
                 interned
             } else {
                 unsafe {
-                    zelf.inner
-                        .read()
+                    inner
                         .get(cache.as_ref())
                         .expect("inserted is false")
                         .as_interned_str()
@@ -66,7 +80,7 @@ impl StringPool {
     }
 
     #[inline]
-    pub fn interned<S: MaybeInternedString + ?Sized>(
+    pub(crate) fn interned<S: MaybeInternedString + ?Sized>(
         &self,
         s: &S,
     ) -> Option<&'static PyStrInterned> {
@@ -82,12 +96,12 @@ impl StringPool {
 
 #[derive(Debug, Clone)]
 #[repr(transparent)]
-pub struct CachedPyStrRef {
+pub(crate) struct CachedPyStrRef {
     inner: PyRefExact<PyStr>,
 }
 
-impl std::hash::Hash for CachedPyStrRef {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl core::hash::Hash for CachedPyStrRef {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.inner.as_wtf8().hash(state)
     }
 }
@@ -100,7 +114,7 @@ impl PartialEq for CachedPyStrRef {
 
 impl Eq for CachedPyStrRef {}
 
-impl std::borrow::Borrow<Wtf8> for CachedPyStrRef {
+impl core::borrow::Borrow<Wtf8> for CachedPyStrRef {
     #[inline]
     fn borrow(&self) -> &Wtf8 {
         self.as_wtf8()
@@ -119,7 +133,7 @@ impl CachedPyStrRef {
     /// the given cache must be alive while returned reference is alive
     #[inline]
     const unsafe fn as_interned_str(&self) -> &'static PyStrInterned {
-        unsafe { std::mem::transmute_copy(self) }
+        unsafe { core::mem::transmute_copy(self) }
     }
 
     #[inline]
@@ -128,14 +142,29 @@ impl CachedPyStrRef {
     }
 }
 
+#[repr(transparent)]
 pub struct PyInterned<T> {
     inner: Py<T>,
+}
+
+impl PyInterned<PyStr> {
+    /// Returns `&str` for interned strings.
+    ///
+    /// # Panics
+    /// Panics if the interned string contains unpaired surrogates (WTF-8 content).
+    /// Most interned strings are valid UTF-8, so this is an ergonomic default.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.inner
+            .to_str()
+            .expect("interned str is always valid UTF-8")
+    }
 }
 
 impl<T: PyPayload> PyInterned<T> {
     #[inline]
     pub fn leak(cache: PyRef<T>) -> &'static Self {
-        unsafe { std::mem::transmute(cache) }
+        unsafe { core::mem::transmute(cache) }
     }
 
     #[inline]
@@ -163,9 +192,9 @@ impl<T: PyPayload> Borrow<PyObject> for PyInterned<T> {
 
 // NOTE: std::hash::Hash of Self and Self::Borrowed *must* be the same
 // This is ok only because PyObject doesn't implement Hash
-impl<T: PyPayload> std::hash::Hash for PyInterned<T> {
+impl<T: PyPayload> core::hash::Hash for PyInterned<T> {
     #[inline(always)]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.get_id().hash(state)
     }
 }
@@ -188,15 +217,15 @@ impl<T> Deref for PyInterned<T> {
 impl<T: PyPayload> PartialEq for PyInterned<T> {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
+        core::ptr::eq(self, other)
     }
 }
 
 impl<T: PyPayload> Eq for PyInterned<T> {}
 
-impl<T: std::fmt::Debug + PyPayload> std::fmt::Debug for PyInterned<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&**self, f)?;
+impl<T: core::fmt::Debug + PyPayload> core::fmt::Debug for PyInterned<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)?;
         write!(f, "@{:p}", self.as_ptr())
     }
 }
@@ -234,6 +263,7 @@ mod sealed {
 /// A sealed marker trait for `DictKey` types that always become an exact instance of `str`
 pub trait InternableString: sealed::SealedInternable + ToPyObject + AsRef<Self::Interned> {
     type Interned: MaybeInternedString + ?Sized;
+
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr>;
 }
 
@@ -241,13 +271,14 @@ impl InternableString for String {
     type Interned = str;
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 
 impl InternableString for &str {
     type Interned = str;
+
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
         self.to_owned().into_pyref_exact(str_type)
@@ -256,14 +287,16 @@ impl InternableString for &str {
 
 impl InternableString for Wtf8Buf {
     type Interned = Wtf8;
+
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 
 impl InternableString for &Wtf8 {
     type Interned = Wtf8;
+
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
         self.to_owned().into_pyref_exact(str_type)
     }
@@ -271,6 +304,7 @@ impl InternableString for &Wtf8 {
 
 impl InternableString for PyRefExact<PyStr> {
     type Interned = Py<PyStr>;
+
     #[inline]
     fn into_pyref_exact(self, _str_type: PyTypeRef) -> PyRefExact<PyStr> {
         self
@@ -308,7 +342,7 @@ impl MaybeInternedString for Py<PyStr> {
     #[inline(always)]
     fn as_interned(&self) -> Option<&'static PyStrInterned> {
         if self.as_object().is_interned() {
-            Some(unsafe { std::mem::transmute::<&Self, &PyInterned<PyStr>>(self) })
+            Some(unsafe { core::mem::transmute::<&Self, &PyInterned<PyStr>>(self) })
         } else {
             None
         }

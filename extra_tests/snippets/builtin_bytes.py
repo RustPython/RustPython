@@ -11,8 +11,38 @@ assert b"bla"
 assert bytes("bla", "utf8") == bytes("bla", encoding="utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytes(IndexStr("bla"))
+assert bytes(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytes("bla", encoding=b"jilj")
+with assert_raises(ValueError):
+    bytes("bla", "utf-8\x00")
+with assert_raises(ValueError):
+    bytes("bla", "utf-8", "strict\x00")
+with assert_raises(ValueError):
+    bytes(b"bla", "\x00", [])
+
+
+class IterList(list):
+    def __iter__(self):
+        return iter([65, 66])
+
+
+class IterTuple(tuple):
+    def __iter__(self):
+        return iter([67])
+
+
+assert bytes(IterList([1, 2, 3])) == b"AB"
+assert bytes(IterTuple((9,))) == b"C"
 
 assert (
     b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
@@ -54,6 +84,36 @@ assert b"foobar".__gt__(2) == NotImplemented
 assert b"foobar".__ge__(2) == NotImplemented
 assert b"foobar".__lt__(2) == NotImplemented
 assert b"foobar".__le__(2) == NotImplemented
+assert bytes.__eq__(b"a", bytearray(b"a")) is NotImplemented
+assert bytes.__lt__(b"a", bytearray(b"b")) is NotImplemented
+assert bytes.__ne__(b"a", memoryview(b"b")) is NotImplemented
+assert bytes.__ge__(b"a", memoryview(b"b")) is NotImplemented
+
+
+class CompareByteArray(bytearray):
+    def __eq__(self, other):
+        return "CompareByteArray.__eq__"
+
+
+assert (b"a" == CompareByteArray(b"a")) == "CompareByteArray.__eq__"
+assert b"a" == memoryview(b"a")
+with assert_raises(TypeError):
+    b"a" >= memoryview(b"b")
+
+
+class OtherBufferBytes(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+class BadBufferBytes(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+assert bytes.__eq__(b"a", OtherBufferBytes(b"a")) is True
+assert bytes.__lt__(b"a", OtherBufferBytes(b"a")) is False
+assert bytes.__eq__(b"a", BadBufferBytes(b"a")) is True
 
 # hash
 hash(a) == hash(b"abcd")
@@ -64,6 +124,28 @@ assert list(bytes(3)) == [0, 0, 0]
 
 # add
 assert a + b == b"abcdab"
+
+
+class AddBadBuffer(bytes):
+    def __buffer__(self, flags):
+        raise RuntimeError
+
+
+class AddOtherBuffer(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"zz")
+
+
+with assert_raises(TypeError) as cm:
+    bytes.__add__(AddBadBuffer(b"a"), b"b")
+assert str(cm.exception) == "can't concat bytes to AddBadBuffer"
+with assert_raises(TypeError) as cm:
+    b"a" + AddBadBuffer(b"b")
+assert str(cm.exception) == "can't concat AddBadBuffer to bytes"
+assert bytes.__add__(AddOtherBuffer(b"a"), b"b") == b"zzb"
+with assert_raises(TypeError) as cm:
+    b"a" + 1
+assert str(cm.exception) == "can't concat int to bytes"
 
 # contains
 assert b"ab" in b"abcd"
@@ -93,9 +175,13 @@ assert d[8:1:-2] == b"igec"
 
 assert bytes(b"1a23").isalnum()
 assert not bytes(b"1%a23").isalnum()
+assert not bytes(b"\xea").isalnum()
+assert not bytes(b"a\xb2").isalnum()
 
 assert bytes(b"abc").isalpha()
 assert not bytes(b"abc1").isalpha()
+assert not bytes(b"\xb5").isalpha()
+assert not bytes(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytes(b'xyz').isascii()
@@ -137,16 +223,41 @@ assert b"AaBbCc123'@/".swapcase() == b"aAbBcC123'@/"
 # hex from hex
 assert bytes([0, 1, 9, 23, 90, 234]).hex() == "000109175aea"
 
-bytes.fromhex("62 6c7a 34350a ") == b"blz45\n"
+# fromhex with str
+assert bytes.fromhex("62 6c7a 34350a ") == b"blz45\n"
+
+# fromhex with bytes
+assert bytes.fromhex(b"62 6c7a 34350a ") == b"blz45\n"
+assert bytes.fromhex(b"B9 01EF") == b"\xb9\x01\xef"
+
+# fromhex with bytearray (bytes-like object)
+assert bytes.fromhex(bytearray(b"4142")) == b"AB"
+
+# fromhex with memoryview (bytes-like object)
+assert bytes.fromhex(memoryview(b"4142")) == b"AB"
+
+# fromhex error: non-hexadecimal character
 try:
     bytes.fromhex("62 a 21")
 except ValueError as e:
-    str(e) == "non-hexadecimal number found in fromhex() arg at position 4"
+    assert str(e) == "non-hexadecimal number found in fromhex() arg at position 4"
 try:
     bytes.fromhex("6Z2")
 except ValueError as e:
-    str(e) == "non-hexadecimal number found in fromhex() arg at position 1"
+    assert str(e) == "non-hexadecimal number found in fromhex() arg at position 1"
+
+# fromhex error: odd number of hex digits
+try:
+    bytes.fromhex("abc")
+except ValueError as e:
+    assert str(e) == "fromhex() arg must contain an even number of hexadecimal digits"
+
+# fromhex error: wrong type
 with assert_raises(TypeError):
+    bytes.fromhex(123)
+
+# fromhex with bytes containing invalid hex raises ValueError
+with assert_raises(ValueError):
     bytes.fromhex(b"hhjjk")
 # center
 assert [b"koki".center(i, b"|") for i in range(3, 10)] == [
@@ -275,6 +386,106 @@ with assert_raises(TypeError):
 assert b"abc".join((b"123", b"xyz")) == b"123abcxyz"
 
 
+class JoinListIterator(list):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinIterable:
+    def __iter__(self):
+        return JoinListIterator([b"a", b"b"])
+
+
+assert b"-".join(JoinIterable()) == b"a-b"
+assert bytearray(b"-").join(JoinIterable()) == bytearray(b"a-b")
+
+
+class JoinIntIterator(int):
+    def __next__(self):
+        raise RuntimeError("__next__ called")
+
+
+class JoinReturnsInt:
+    def __iter__(self):
+        return JoinIntIterator(5)
+
+
+with assert_raises(TypeError) as cm:
+    b"-".join(JoinReturnsInt())
+assert str(cm.exception) == "'JoinIntIterator' object is not iterable"
+
+
+class JoinBytes(bytes):
+    def __buffer__(self, flags):
+        return memoryview(b"override")
+
+
+class JoinBuffer:
+    def __init__(self, action=None):
+        self.action = action
+
+    def __buffer__(self, flags):
+        if self.action is None:
+            join_chunk[0] = ord("b")
+        else:
+            self.action()
+        return memoryview(b"x")
+
+    def __release_buffer__(self, view):
+        join_events.append("release")
+
+
+for join_type in (bytes, bytearray):
+    join_separator = join_type(b",")
+
+    def join_mutable_chunks():
+        chunk = bytearray(b"a")
+        yield chunk
+        chunk[:] = b"bc"
+        yield chunk
+
+    assert join_separator.join(join_mutable_chunks()) == b"bc,bc"
+
+    def join_broken_iterable():
+        yield 42
+        yield b"a"
+        raise RuntimeError("producer failed")
+
+    with assert_raises(RuntimeError):
+        join_separator.join(join_broken_iterable())
+
+    for sequence_type in (list, tuple):
+
+        class JoinSequence(sequence_type):
+            def __iter__(self):
+                return iter([b"a", b"b"])
+
+        assert join_separator.join(JoinSequence([42])) == b"a,b"
+
+    result = join_separator.join([JoinBytes(b"original")])
+    assert result == b"override" and type(result) is join_type
+
+    join_chunk = bytearray(b"a")
+    join_events = []
+    assert join_separator.join([join_chunk, JoinBuffer()]) == b"b,x"
+    assert join_events == ["release"]
+    with assert_raises(TypeError):
+        join_separator.join([join_chunk, JoinBuffer(lambda: join_chunk.extend(b"c"))])
+    join_chunk.extend(b"c")
+    join_items = []
+    join_exporter = JoinBuffer(join_items.clear)
+    join_items[:] = [join_exporter, b"y"]
+    with assert_raises(RuntimeError):
+        join_separator.join(join_items)
+    join_events.clear()
+    with assert_raises(TypeError):
+        join_separator.join([JoinBuffer(), 42])
+    assert join_events == ["release"]
+
+join_single = b"single item"
+assert b",".join([join_single]) is join_single
+
+
 # endswith startswith
 assert b"abcde".endswith(b"de")
 assert b"abcde".endswith(b"")
@@ -349,6 +560,12 @@ assert b" \n  spacious   ".lstrip() == b"spacious   "
 assert b"www.example.com".lstrip(b"cmowz.") == b"example.com"
 assert b"   spacious \n  ".rstrip() == b"   spacious"
 assert b"mississippi".rstrip(b"ipz") == b"mississ"
+assert b"\xc3a".strip(b"\xfd") == b"\xc3a"
+assert b"\xc3\xa9a".lstrip(b"\xc3") == b"\xa9a"
+assert b"a\xff".rstrip(b"\xfd") == b"a\xff"
+assert b"\xc2\xa0x\xc2\xa0".strip() == b"\xc2\xa0x\xc2\xa0"
+assert b"\x85x".lstrip() == b"\x85x"
+assert b"x\x1c".rstrip() == b"x\x1c"
 
 
 # split
@@ -571,6 +788,9 @@ assert b"ab c\n\nde fg\rkl\r\n".splitlines(keepends=True) == [
 ]
 assert b"".splitlines() == []
 assert b"One line\n".splitlines() == [b"One line"]
+assert b"a\nb".splitlines(None) == [b"a", b"b"]
+assert b"a\nb".splitlines("x") == [b"a\n", b"b"]
+assert b"a\nb".splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 
@@ -619,6 +839,14 @@ assert b"-\xff".decode(sys.getfilesystemencoding(), "surrogateescape") == "-\udc
 # mod
 assert b"rust%bpython%b" % (b" ", b"!") == b"rust python!"
 assert b"x=%i y=%f" % (1, 2.5) == b"x=1 y=2.500000"
+for precision in (-1, -3, -(2**31)):
+    assert b"%.*b" % (precision, b"hello") == b""
+assert b"%.*s" % (-3, bytearray(b"hello")) == b""
+assert b"%.*a" % (-3, "hello") == b""
+assert b"%*.*d" % (-6, -3, 12) == b"12    "
+assert b"%.*f" % (-3, 1.25) == b"1"
+assert_raises(OverflowError, b"%.*b".__mod__, (-(2**31) - 1, b"abc"))
+assert_raises(TypeError, b"%.*b".__mod__, (1.0, b"abc"))
 
 
 # __bytes__
@@ -663,6 +891,26 @@ class SubBytes(bytes):
     pass
 
 
+# Unchanged operations reuse exact bytes but must not preserve a subclass.
+for method, args in (
+    ("strip", ()),
+    ("lstrip", ()),
+    ("rstrip", ()),
+    ("removeprefix", (b"!",)),
+    ("removesuffix", (b"!",)),
+    ("replace", (b"!", b"?")),
+    ("replace", (b"!", b"")),
+    ("replace", (b"!", b"longer")),
+    ("replace", (b"", b"")),
+    ("replace", (b"a", b"b", 0)),
+):
+    original = b"unchanged payload"
+    assert getattr(original, method)(*args) is original
+    result = getattr(SubBytes(original), method)(*args)
+    assert result == original
+    assert type(result) is bytes
+
+
 b = SubBytes(b"0123abc*&")
 assert id(b) == id(b)
 assert id(b) != id(b * -1)
@@ -683,3 +931,146 @@ b = B1.fromhex("a0a1a2")
 assert b.foo == "bar"
 
 skip_if_unsupported(3, 11, test__bytes__)
+
+assert " \f\n\r\t\v".encode("utf-8").isspace()
+assert " \f\n\r\t\v".encode("latin-1").isspace()
+
+# bytes.istitle tests
+s = b"Aa6A"
+assert s.istitle(), f"{s}"
+s = b"Aa6aA"
+assert not s.istitle(), f"{s}"
+s = b"Python Is Fun"
+assert s.istitle(), f"{s}"
+s = b"Python is fun"
+assert not s.istitle(), f"{s}"
+s = b"PYTHON IS FUN"
+assert not s.istitle(), f"{s}"
+s = b"Python 3.9 Is Awesome!"
+assert s.istitle(), f"{s}"
+s = b""
+assert not s.istitle(), f"{s}"
+s = b"Hello Is Amazing"
+assert s.istitle(), f"{s}"
+s = b"Not--a Titlecase String"
+assert not s.istitle(), f"{s}"
+s = b"123A"
+assert s.istitle(), f"{s}"
+s = b"123a"
+assert not s.istitle(), f"{s}"
+s = b"123A\ta"
+assert not s.istitle(), f"{s}"
+SUBSTR = b"123456"
+s = b"".join([b"A", b"a" * 64, SUBSTR])
+assert s.istitle(), f"{s}"
+s += b"A"
+assert s.istitle(), f"{s}"
+s += b"aA"
+assert not s.istitle(), f"{s}"
+assert "123A".istitle(), f"{s}"
+assert not "123a".istitle(), f"{s}"
+assert not "123A\ta".istitle(), f"{s}"
+
+
+def test_huge_size():
+    # An unrepresentable size overflows before allocation on 32-bit builds.
+    size_error = MemoryError if sys.maxsize >= 2**62 else OverflowError
+    for factory in (bytes, bytearray):
+        assert_raises(size_error, lambda factory=factory: factory(2**62))
+        for meth in ("center", "ljust", "rjust", "zfill"):
+            assert_raises(
+                size_error,
+                lambda factory=factory, meth=meth: getattr(factory(b"a"), meth)(
+                    1 << 62
+                ),
+            )
+        assert_raises(
+            OverflowError, lambda factory=factory: factory(b"\ta").expandtabs(2**31)
+        )
+
+
+test_huge_size()
+
+
+# bytes() asks the object it was handed how long it is, so what answering
+# raises is the answer; the bytearray constructor asks nothing.
+class BadLen:
+    def __iter__(self):
+        return iter([1, 2, 3])
+
+    def __len__(self):
+        raise RuntimeError("hello")
+
+
+with assert_raises(RuntimeError):
+    bytes(BadLen())
+with assert_raises(RuntimeError):
+    int.from_bytes(BadLen(), "big")
+assert bytearray(BadLen()) == bytearray(b"\x01\x02\x03")
+with assert_raises(RuntimeError):
+    bytearray(b"ab").extend(BadLen())
+holder = bytearray(b"xyz")
+holder[:] = BadLen()
+assert holder == bytearray(b"\x01\x02\x03")
+
+
+# What could not be turned into bytes is answered for by whatever was asked,
+# rather than by the iteration protocol.
+def cannot(fn, message):
+    try:
+        fn()
+    except TypeError as e:
+        assert str(e) == message, e
+    else:
+        raise AssertionError(f"expected TypeError: {message}")
+
+
+cannot(lambda: bytes(object()), "cannot convert 'object' object to bytes")
+cannot(lambda: bytes(1.5), "cannot convert 'float' object to bytes")
+cannot(lambda: bytearray(object()), "cannot convert 'object' object to bytearray")
+cannot(
+    lambda: bytearray(b"ab").__setitem__(slice(0, 2), object()),
+    "cannot convert 'object' object to bytearray",
+)
+cannot(lambda: bytearray().extend(object()), "can't extend bytearray with object")
+cannot(
+    lambda: bytearray(b"ab").__setitem__(slice(0, 2), "ab"),
+    "can assign only bytes, buffers, or iterables of ints in range(0, 256)",
+)
+
+
+def out_of_range(fn, message):
+    try:
+        fn()
+    except ValueError as e:
+        assert str(e) == message, e
+    else:
+        raise AssertionError(f"expected ValueError: {message}")
+
+
+# `bytes` is the one entry point that does not name a single byte, and both the
+# sized and unsized iterator paths report it that way.
+out_of_range(lambda: bytes([256]), "bytes must be in range(0, 256)")
+out_of_range(lambda: bytes(iter([256])), "bytes must be in range(0, 256)")
+out_of_range(lambda: bytes([-1]), "bytes must be in range(0, 256)")
+out_of_range(lambda: bytearray([256]), "byte must be in range(0, 256)")
+out_of_range(lambda: bytearray(iter([256])), "byte must be in range(0, 256)")
+out_of_range(lambda: bytearray().extend([256]), "byte must be in range(0, 256)")
+
+
+class NewArgsBytes(bytes):
+    pass
+
+
+for bytes_type in (bytes, NewArgsBytes):
+    newargs = bytes_type(b"a\x00b").__getnewargs__()
+    assert newargs == (b"a\x00b",)
+    assert type(newargs[0]) is bytes
+
+assert "__reduce__" not in bytes.__dict__
+assert "__reduce_ex__" not in bytes.__dict__
+with assert_raises(TypeError):
+    object.__reduce_ex__(b"x", 0)
+with assert_raises(TypeError):
+    b"x".__reduce_ex__(1)
+assert b"x".__reduce_ex__(2)[1] == (bytes, b"x")

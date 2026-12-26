@@ -3,10 +3,12 @@ use crate::{
     builtins::{PyBytes, PyBytesRef, PyStrRef},
     convert::{IntoPyException, ToPyObject},
     function::PyStr,
-    protocol::PyBuffer,
 };
-use std::{borrow::Cow, ffi::OsStr, path::PathBuf};
+use alloc::borrow::Cow;
+use core::hint::cold_path;
+use std::{ffi::OsStr, path::PathBuf};
 
+/// Helper to implement os.fspath()
 #[derive(Clone)]
 pub enum FsPath {
     Str(PyStrRef),
@@ -27,28 +29,27 @@ impl FsPath {
         )
     }
 
-    // PyOS_FSPath in CPython
+    // PyOS_FSPath
     pub fn try_from(
         obj: PyObjectRef,
         check_for_nul: bool,
         msg: &'static str,
         vm: &VirtualMachine,
     ) -> PyResult<Self> {
-        let check_nul = |b: &[u8]| {
-            if !check_for_nul || memchr::memchr(b'\0', b).is_none() {
-                Ok(())
-            } else {
-                Err(crate::exceptions::cstring_error(vm))
-            }
-        };
         let match1 = |obj: PyObjectRef| {
             let pathlike = match_class!(match obj {
                 s @ PyStr => {
-                    check_nul(s.as_bytes())?;
+                    if check_for_nul && s.contains_nuls() {
+                        cold_path();
+                        return Err(crate::exceptions::nul_char_error(vm));
+                    }
                     Self::Str(s)
                 }
                 b @ PyBytes => {
-                    check_nul(&b)?;
+                    if check_for_nul && b.payload.contains_nuls() {
+                        cold_path();
+                        return Err(crate::exceptions::nul_char_error(vm));
+                    }
                     Self::Bytes(b)
                 }
                 obj => return Ok(Err(obj)),
@@ -83,10 +84,11 @@ impl FsPath {
         // TODO: FS encodings
         match self {
             Self::Str(s) => vm.fsencode(s),
-            Self::Bytes(b) => Self::bytes_as_os_str(b.as_bytes(), vm).map(Cow::Borrowed),
+            Self::Bytes(b) => Self::bytes_as_os_str(b.as_bytes(), vm),
         }
     }
 
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         // TODO: FS encodings
         match self {
@@ -95,23 +97,33 @@ impl FsPath {
         }
     }
 
+    #[must_use]
     pub fn to_string_lossy(&self) -> Cow<'_, str> {
         match self {
             Self::Str(s) => s.to_string_lossy(),
-            Self::Bytes(s) => String::from_utf8_lossy(s),
+            Self::Bytes(s) => String::from_utf8_lossy(s.as_bytes()),
         }
     }
 
     pub fn to_path_buf(&self, vm: &VirtualMachine) -> PyResult<PathBuf> {
         let path = match self {
-            Self::Str(s) => PathBuf::from(s.as_str()),
-            Self::Bytes(b) => PathBuf::from(Self::bytes_as_os_str(b, vm)?),
+            Self::Str(s) => PathBuf::from(vm.fsencode(s)?.as_ref() as &OsStr),
+            Self::Bytes(b) => PathBuf::from(Self::bytes_as_os_str(b.as_bytes(), vm)?.into_owned()),
         };
         Ok(path)
     }
 
-    pub fn to_cstring(&self, vm: &VirtualMachine) -> PyResult<std::ffi::CString> {
-        std::ffi::CString::new(self.as_bytes()).map_err(|e| e.into_pyexception(vm))
+    pub fn to_cstring(&self, vm: &VirtualMachine) -> PyResult<alloc::ffi::CString> {
+        #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p2"))))]
+        let os_str = self.as_os_str(vm)?;
+        #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p2"))))]
+        let bytes = {
+            use rustpython_host_env::os::ffi::OsStrExt;
+            os_str.as_bytes()
+        };
+        #[cfg(not(any(unix, all(target_os = "wasi", not(target_env = "p2")))))]
+        let bytes = self.as_bytes();
+        alloc::ffi::CString::new(bytes).map_err(|e| e.into_pyexception(vm))
     }
 
     #[cfg(windows)]
@@ -120,9 +132,40 @@ impl FsPath {
             .map_err(|err| err.into_pyexception(vm))
     }
 
-    pub fn bytes_as_os_str<'a>(b: &'a [u8], vm: &VirtualMachine) -> PyResult<&'a std::ffi::OsStr> {
-        rustpython_common::os::bytes_as_os_str(b)
-            .map_err(|_| vm.new_unicode_decode_error("can't decode path for utf-8"))
+    #[cfg(windows)]
+    pub fn bytes_as_os_str<'a>(b: &'a [u8], vm: &VirtualMachine) -> PyResult<Cow<'a, OsStr>> {
+        use std::os::windows::ffi::OsStringExt;
+
+        if !vm.state.config.settings.legacy_windows_fs_encoding
+            && let Ok(value) = core::str::from_utf8(b)
+        {
+            return Ok(Cow::Borrowed(OsStr::new(value)));
+        }
+        // CPython path_converter(make_wide=True) decodes bytes with the
+        // filesystem codec before constructing a Windows wide string.
+        let decoded = vm.state.codec_registry.decode_text(
+            vm.ctx.new_bytes(b.to_vec()).into(),
+            vm.fs_encoding().as_ref(),
+            Some(vm.fs_encode_errors().to_owned()),
+            vm,
+        )?;
+        let wide: Vec<u16> = decoded.as_wtf8().encode_wide().collect();
+        Ok(Cow::Owned(std::ffi::OsString::from_wide(&wide)))
+    }
+
+    #[cfg(not(windows))]
+    pub fn bytes_as_os_str<'a>(b: &'a [u8], vm: &VirtualMachine) -> PyResult<Cow<'a, OsStr>> {
+        rustpython_host_env::os::bytes_as_os_str(b)
+            .map(Cow::Borrowed)
+            .map_err(|e| {
+                vm.new_unicode_decode_error(
+                    vm.ctx.new_str("utf-8"),
+                    vm.ctx.new_bytes(b.to_vec()),
+                    e.valid_up_to(),
+                    e.error_len().map_or(b.len(), |n| e.valid_up_to() + n),
+                    vm.ctx.new_str("can't decode path for utf-8"),
+                )
+            })
     }
 }
 
@@ -136,16 +179,9 @@ impl ToPyObject for FsPath {
 }
 
 impl TryFromObject for FsPath {
-    // PyUnicode_FSDecoder in CPython
+    // PyUnicode_FSDecoder, which takes what PyOS_FSPath takes: str, bytes, or an
+    // object with __fspath__, and nothing that merely exports a buffer.
     fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-        let obj = match obj.try_to_value::<PyBuffer>(vm) {
-            Ok(buffer) => {
-                let mut bytes = vec![];
-                buffer.append_to(&mut bytes);
-                vm.ctx.new_bytes(bytes).into()
-            }
-            Err(_) => obj,
-        };
         Self::try_from_path_like(obj, true, vm)
     }
 }

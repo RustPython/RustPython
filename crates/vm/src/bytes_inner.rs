@@ -1,24 +1,51 @@
 // spell-checker:ignore unchunked
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, VirtualMachine,
+    AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, TryFromObject,
+    VirtualMachine,
     anystr::{self, AnyStr, AnyStrContainer, AnyStrWrapper},
     builtins::{
-        PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyInt, PyIntRef, PyStr, PyStrRef,
-        pystr,
+        PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyInt, PyIntRef, PyList, PyListRef,
+        PyStr, PyStrRef, PyTuple, PyTupleRef, pystr,
     },
-    byte::bytes_from_object,
     cformat::cformat_bytes,
-    common::hash,
-    function::{ArgIterable, Either, OptionalArg, OptionalOption, PyComparisonValue},
+    codecs::{DEFAULT_ENCODING, TextCodecArgs},
+    common::wtf8::is_py_ascii_whitespace,
+    common::{borrow::BorrowedValue, hash},
+    function::{
+        ArgBytesLike, ArgBytesOrStr, ArgIndex, ArgIterable, ArgNulFreeStr, Either, OptionalArg,
+    },
     literal::escape::Escape,
-    protocol::PyBuffer,
-    sequence::{SequenceExt, SequenceMutExt},
+    protocol::{BufferFlags, PyBuffer},
+    sequence::{SequenceExt, fill_repeated_prefix},
     types::PyComparisonOp,
+    vm::MAX_MEMORY_SIZE,
 };
+/// How a source object that is neither a size nor a string is turned into
+/// bytes: [`crate::byte::bytes_from_object`] or
+/// [`crate::byte::bytearray_from_object`].
+pub(crate) type FromObject = fn(&VirtualMachine, &PyObject) -> PyResult<Vec<u8>>;
+
+use alloc::borrow::Cow;
 use bstr::ByteSlice;
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_traits::ToPrimitive;
+use rustpython_bigint::BigInt;
+
+// Replacement branches compute the full output length before writing. Reserve
+// it once so subsequent pushes and slice copies cannot allocate.
+fn replace_output(capacity: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(capacity)
+        .map_err(|_| vm.no_memory_error())?;
+    Ok(result)
+}
+
+pub(crate) fn copy_replace_output(bytes: &[u8], vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let mut result = replace_output(bytes.len(), vm)?;
+    result.extend_from_slice(bytes);
+    Ok(result)
+}
 
 const STRING_WITHOUT_ENCODING: &str = "string argument without an encoding";
 const ENCODING_WITHOUT_STRING: &str = "encoding without a string argument";
@@ -34,9 +61,126 @@ impl From<Vec<u8>> for PyBytesInner {
     }
 }
 
+// Keep exact lists live while acquiring buffers: an exporter can replace items
+// or resize the list. No list lock may span a call to the buffer protocol.
+pub(crate) struct BytesJoin {
+    items: Either<PyListRef, PyTupleRef>,
+}
+
+impl BytesJoin {
+    pub(crate) fn new(iterable: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        let items = if let Some(list) = iterable.downcast_ref_if_exact::<PyList>(vm) {
+            Either::A(list.to_owned())
+        } else if let Some(tuple) = iterable.downcast_ref_if_exact::<PyTuple>(vm) {
+            Either::B(tuple.to_owned())
+        } else {
+            // PySequence_Fast exhausts the iterator before inspecting its items.
+            let iterable = ArgIterable::<PyObjectRef>::try_from_object(vm, iterable)
+                .map_err(|_| vm.new_type_error("can only join an iterable"))?;
+            let items = iterable.collect_sized(vm)?;
+            Either::B(vm.ctx.new_tuple(items))
+        };
+        Ok(Self { items })
+    }
+
+    fn len(&self) -> usize {
+        match &self.items {
+            Either::A(list) => list.borrow_vec().len(),
+            Either::B(tuple) => tuple.as_slice().len(),
+        }
+    }
+
+    fn item(&self, i: usize) -> Option<PyObjectRef> {
+        match &self.items {
+            Either::A(list) => list.borrow_vec().get(i).cloned(),
+            Either::B(tuple) => tuple.as_slice().get(i).cloned(),
+        }
+    }
+
+    pub(crate) fn single_bytes(&self, vm: &VirtualMachine) -> Option<PyBytesRef> {
+        if self.len() != 1 {
+            return None;
+        }
+        self.item(0)?
+            .downcast_ref_if_exact::<PyBytes>(vm)
+            .map(ToOwned::to_owned)
+    }
+
+    // stringlib_bytes_join
+    pub(crate) fn join<'a>(
+        &self,
+        separator_len: usize,
+        mut separator: impl FnMut() -> BorrowedValue<'a, [u8]>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
+        let count = self.len();
+        let mut objects = Vec::with_capacity(count);
+        let mut buffers = Vec::new();
+        let mut len = 0usize;
+        let overflow = || vm.new_overflow_error("join() result is too long");
+        let changed = || vm.new_runtime_error("sequence changed size during iteration");
+        for i in 0..count {
+            let obj = self.item(i).ok_or_else(changed)?;
+            let item_len = if let Some(bytes) = obj.downcast_ref_if_exact::<PyBytes>(vm) {
+                bytes.as_bytes().len()
+            } else {
+                // Whatever the buffer lookup ran into, the item is only ever
+                // reported as the wrong kind of thing.
+                let type_error = || {
+                    vm.new_type_error(format!(
+                        "sequence item {i}: expected a bytes-like object, {} found",
+                        obj.class().slot_name()
+                    ))
+                };
+                let buffer = PyBuffer::from_object(vm, &obj, BufferFlags::SIMPLE)
+                    .map_err(|_| type_error())?;
+                if !buffer.desc.is_contiguous() {
+                    return Err(type_error());
+                }
+                let item_len = buffer.desc.len;
+                buffers.push((i, buffer));
+                item_len
+            };
+            objects.push(obj);
+            len = len.checked_add(item_len).ok_or_else(overflow)?;
+            if i != 0 {
+                len = len.checked_add(separator_len).ok_or_else(overflow)?;
+            }
+            if len > isize::MAX as usize {
+                return Err(overflow());
+            }
+            if self.len() != count {
+                return Err(changed());
+            }
+        }
+        let mut joined = Vec::new();
+        joined
+            .try_reserve_exact(len)
+            .map_err(|_| vm.new_memory_error(""))?;
+        // All Python callbacks have finished. Read the separator only now,
+        // so same-size mutations made by the iterator or exporters are visible.
+        let mut buffers_iter = buffers.iter().peekable();
+        for (i, obj) in objects.iter().enumerate() {
+            if i != 0 {
+                // Drop this borrow before acquiring an input buffer: it may
+                // refer to the same bytearray, with a writer waiting on it.
+                joined.extend_from_slice(&separator());
+            }
+            if buffers_iter.peek().is_some_and(|(index, _)| *index == i) {
+                let (_, buffer) = buffers_iter.next().unwrap();
+                joined.extend_from_slice(&buffer.as_contiguous().unwrap());
+            } else {
+                joined.extend_from_slice(obj.downcast_ref::<PyBytes>().unwrap().as_bytes());
+            }
+        }
+        Ok(joined)
+    }
+}
+
+/// "y*": any bytes-like object, and nothing else.
 impl<'a> TryFromBorrowedObject<'a> for PyBytesInner {
     fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
-        bytes_from_object(vm, obj).map(Self::from)
+        obj.try_bytes_like(vm, <[u8]>::to_vec).map(Self::from)
     }
 }
 
@@ -45,27 +189,32 @@ pub struct ByteInnerNewOptions {
     #[pyarg(any, optional)]
     pub source: OptionalArg<PyObjectRef>,
     #[pyarg(any, optional)]
-    pub encoding: OptionalArg<PyStrRef>,
+    pub encoding: OptionalArg<ArgNulFreeStr>,
     #[pyarg(any, optional)]
-    pub errors: OptionalArg<PyStrRef>,
+    pub errors: OptionalArg<ArgNulFreeStr>,
 }
 
 impl ByteInnerNewOptions {
     fn get_value_from_string(
         s: PyStrRef,
-        encoding: PyStrRef,
-        errors: OptionalArg<PyStrRef>,
+        encoding: ArgNulFreeStr,
+        errors: OptionalArg<ArgNulFreeStr>,
         vm: &VirtualMachine,
     ) -> PyResult<PyBytesInner> {
-        let bytes = pystr::encode_string(s, Some(encoding), errors.into_option(), vm)?;
+        let errors = errors.into_option().map(ArgNulFreeStr::into_utf8_ref);
+        let bytes = pystr::encode_string(s, Some(&encoding), errors, vm)?;
         Ok(bytes.as_bytes().to_vec().into())
     }
 
-    fn get_value_from_source(source: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
-        bytes_from_object(vm, &source).map(|x| x.into())
+    fn get_value_from_source(
+        source: &PyObject,
+        from_object: FromObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytesInner> {
+        from_object(vm, source).map(|x| x.into())
     }
 
-    fn get_value_from_size(size: PyIntRef, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
+    fn get_value_from_size(size: &Py<PyInt>, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
         let size = size
             .as_bigint()
             .to_isize()
@@ -75,34 +224,55 @@ impl ByteInnerNewOptions {
         } else {
             size as usize
         };
-        Ok(vec![0; size].into())
+        Ok(vm.new_zeroed_bytes(size)?.into())
     }
 
-    fn handle_object_fallback(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
+    fn handle_object_fallback(
+        obj: PyObjectRef,
+        from_object: FromObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytesInner> {
         match_class!(match obj {
             i @ PyInt => {
-                Self::get_value_from_size(i, vm)
+                Self::get_value_from_size(&i, vm)
             }
-            _s @ PyStr => Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned())),
             obj => {
-                Self::get_value_from_source(obj, vm)
+                Self::get_value_from_source(&obj, from_object, vm)
             }
         })
     }
 
-    pub fn get_bytearray_inner(self, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
-        match (self.source, self.encoding, self.errors) {
+    /// `from_object` is how a source that is neither a size nor a string is
+    /// read: `bytes()` and `bytearray()` differ in whether they ask it how long
+    /// it is.
+    pub fn get_inner(self, from_object: FromObject, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
+        self.get_inner_with_zero_count(from_object, vm)
+            .map(|(inner, _)| inner)
+    }
+
+    pub(crate) fn get_inner_with_zero_count(
+        self,
+        from_object: FromObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<(PyBytesInner, bool)> {
+        let mut zero_count = false;
+        let inner = match (self.source, self.encoding, self.errors) {
             (OptionalArg::Present(obj), OptionalArg::Missing, OptionalArg::Missing) => {
-                // Try __index__ first to handle int-like objects that might raise custom exceptions
+                if obj.fast_isinstance(vm.ctx.types.str_type) {
+                    return Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned()));
+                }
+                // Try __index__ to handle int-like objects that might raise custom exceptions
                 if let Some(index_result) = obj.try_index_opt(vm) {
                     match index_result {
-                        Ok(index) => Self::get_value_from_size(index, vm),
+                        Ok(index) => Self::get_value_from_size(&index, vm).inspect(|inner| {
+                            zero_count = inner.elements.is_empty();
+                        }),
                         Err(e) => {
                             // Only propagate non-TypeError exceptions
                             // TypeError means the object doesn't support __index__, so fall back
                             if e.fast_isinstance(vm.ctx.exceptions.type_error) {
                                 // Fall back to treating as buffer-like object
-                                Self::handle_object_fallback(obj, vm)
+                                Self::handle_object_fallback(obj, from_object, vm)
                             } else {
                                 // Propagate other exceptions (e.g., ZeroDivisionError)
                                 Err(e)
@@ -110,7 +280,7 @@ impl ByteInnerNewOptions {
                         }
                     }
                 } else {
-                    Self::handle_object_fallback(obj, vm)
+                    Self::handle_object_fallback(obj, from_object, vm)
                 }
             }
             (OptionalArg::Present(obj), OptionalArg::Present(encoding), errors) => {
@@ -132,31 +302,117 @@ impl ByteInnerNewOptions {
             (OptionalArg::Present(_), OptionalArg::Missing, OptionalArg::Present(_)) => {
                 Err(vm.new_type_error(STRING_WITHOUT_ENCODING.to_owned()))
             }
+        }?;
+        Ok((inner, zero_count))
+    }
+}
+
+/// What is searched for: a bytes-like object, or a single byte given as an
+/// integer. parse_args_finds_byte
+pub enum ByteInnerSub {
+    Buffer(PyBytesInner),
+    Byte(PyIntRef),
+}
+
+impl TryFromObject for ByteInnerSub {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        if obj.check_buffer() {
+            return PyBytesInner::try_from_object(vm, obj).map(Self::Buffer);
+        }
+        match obj.try_index_opt(vm) {
+            Some(int) => int.map(Self::Byte),
+            None => Err(vm.new_type_error(format!(
+                "argument should be integer or bytes-like object, not '{}'",
+                obj.class().name()
+            ))),
+        }
+    }
+}
+
+impl ByteInnerSub {
+    /// The needle of a containment test, which is an integer if it is one at
+    /// all and a bytes-like object otherwise. bytes_contains
+    pub fn from_contains_arg(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        match obj.try_index_opt(vm) {
+            Some(int) => int.map(Self::Byte),
+            None => PyBytesInner::try_from_object(vm, obj).map(Self::Buffer),
+        }
+    }
+
+    pub(crate) fn into_vec(self, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        Ok(match self {
+            Self::Buffer(buffer) => buffer.elements,
+            Self::Byte(int) => vec![int.as_bigint().byte_or(vm)?],
+        })
+    }
+}
+
+// Tail matching and translation read bytes subclasses directly, but retain
+// other exporters until their operation has finished reading the buffer.
+pub(crate) enum ByteInnerBuffer<'a> {
+    Bytes(&'a PyBytes),
+    Buffer(ArgBytesLike),
+}
+
+impl<'a> TryFromBorrowedObject<'a> for ByteInnerBuffer<'a> {
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
+        match obj.downcast_ref::<PyBytes>() {
+            Some(bytes) => Ok(Self::Bytes(bytes)),
+            None => ArgBytesLike::try_from_borrowed_object(vm, obj).map(Self::Buffer),
+        }
+    }
+}
+
+impl ByteInnerBuffer<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Buffer(buffer) => buffer.len(),
+        }
+    }
+
+    pub(crate) fn with_ref<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Bytes(bytes) => f(bytes.as_bytes()),
+            Self::Buffer(buffer) => buffer.with_ref(f),
         }
     }
 }
 
 #[derive(FromArgs)]
+#[from_args(text_signature = "(sub[, start[, end]], /)")]
 pub struct ByteInnerFindOptions {
     #[pyarg(positional)]
-    sub: Either<PyBytesInner, PyIntRef>,
+    sub: PyObjectRef,
     #[pyarg(positional, default)]
-    start: Option<PyIntRef>,
+    start: Option<ArgIndex>,
     #[pyarg(positional, default)]
-    end: Option<PyIntRef>,
+    end: Option<ArgIndex>,
 }
 
 impl ByteInnerFindOptions {
+    pub(crate) fn parts(&self, len: usize) -> (&PyObject, core::ops::Range<usize>) {
+        let range = anystr::adjust_indices(
+            self.start.as_ref().map(AsRef::as_ref),
+            self.end.as_ref().map(AsRef::as_ref),
+            len,
+        );
+        (&self.sub, range)
+    }
+
     pub fn get_value(
         self,
         len: usize,
         vm: &VirtualMachine,
-    ) -> PyResult<(Vec<u8>, std::ops::Range<usize>)> {
-        let sub = match self.sub {
-            Either::A(v) => v.elements.to_vec(),
-            Either::B(int) => vec![int.as_bigint().byte_or(vm)?],
-        };
-        let range = anystr::adjust_indices(self.start, self.end, len);
+    ) -> PyResult<(Vec<u8>, core::ops::Range<usize>)> {
+        let range = anystr::adjust_indices(
+            self.start.as_ref().map(AsRef::as_ref),
+            self.end.as_ref().map(AsRef::as_ref),
+            len,
+        );
+        // The needle is converted after the slice indices, and only here, so
+        // that a caller can guard its buffer while the conversion runs Python.
+        let sub = ByteInnerSub::try_from_object(vm, self.sub)?.into_vec(vm)?;
         Ok((sub, range))
     }
 }
@@ -165,13 +421,14 @@ impl ByteInnerFindOptions {
 pub struct ByteInnerPaddingOptions {
     #[pyarg(positional)]
     width: isize,
-    #[pyarg(positional, optional)]
-    fillchar: OptionalArg<PyObjectRef>,
+    #[pyarg(positional, default = b" ")]
+    fillchar: PyObjectRef,
 }
 
 impl ByteInnerPaddingOptions {
-    fn get_value(self, fn_name: &str, vm: &VirtualMachine) -> PyResult<(isize, u8)> {
-        let fillchar = if let OptionalArg::Present(v) = self.fillchar {
+    pub(crate) fn get_value(self, fn_name: &str, vm: &VirtualMachine) -> PyResult<(isize, u8)> {
+        let fillchar = {
+            let v = self.fillchar;
             try_as_bytes(v.clone(), |bytes| bytes.iter().copied().exactly_one().ok())
                 .flatten()
                 .ok_or_else(|| {
@@ -181,8 +438,6 @@ impl ByteInnerPaddingOptions {
                         v.class().name()
                     ))
                 })?
-        } else {
-            b' ' // default is space
         };
 
         Ok((self.width, fillchar))
@@ -192,63 +447,129 @@ impl ByteInnerPaddingOptions {
 #[derive(FromArgs)]
 pub struct ByteInnerTranslateOptions {
     #[pyarg(positional)]
-    table: Option<PyObjectRef>,
-    #[pyarg(any, optional)]
-    delete: OptionalArg<PyObjectRef>,
+    pub(crate) table: Option<PyObjectRef>,
+    #[pyarg(any, default = b"")]
+    pub(crate) delete: PyObjectRef,
 }
 
-impl ByteInnerTranslateOptions {
-    pub fn get_value(self, vm: &VirtualMachine) -> PyResult<(Vec<u8>, Vec<u8>)> {
-        let table = self.table.map_or_else(
-            || Ok((0..=u8::MAX).collect::<Vec<u8>>()),
-            |v| {
-                let bytes = v
-                    .try_into_value::<PyBytesInner>(vm)
-                    .ok()
-                    .filter(|v| v.elements.len() == 256)
-                    .ok_or_else(|| {
-                        vm.new_value_error("translation table must be 256 characters long")
-                    })?;
-                Ok(bytes.elements.to_vec())
-            },
-        )?;
+// Keep this pure transformation separate from the different bytes/bytearray
+// buffer lifetimes. Like CPython's trans_table, -1 marks a deleted input byte.
+struct ByteTranslationTable([i16; 256]);
 
-        let delete = match self.delete {
-            OptionalArg::Present(byte) => {
-                let byte: PyBytesInner = byte.try_into_value(vm)?;
-                byte.elements
+impl ByteTranslationTable {
+    fn new(table: Option<&[u8]>) -> Self {
+        let mut result = Self([0; 256]);
+        if let Some(table) = table {
+            for (entry, &byte) in result.0.iter_mut().zip(table) {
+                *entry = i16::from(byte);
             }
-            _ => vec![],
-        };
+        } else {
+            for (i, entry) in result.0.iter_mut().enumerate() {
+                *entry = i as i16;
+            }
+        }
+        result
+    }
 
-        Ok((table, delete))
+    fn delete(&mut self, delete: &[u8]) {
+        for &byte in delete {
+            self.0[usize::from(byte)] = -1;
+        }
+    }
+
+    fn translate_into(&self, input: &[u8], output: &mut Vec<u8>) {
+        output.extend(
+            input
+                .iter()
+                .filter_map(|&byte| u8::try_from(self.0[usize::from(byte)]).ok()),
+        );
     }
 }
 
-pub type ByteInnerSplitOptions = anystr::SplitArgs<PyBytesInner>;
+pub(crate) type ByteInnerSplitOptions = anystr::SplitArgs<PyBytesInner>;
+
+fn bytearray_repr_char_len(ch: u8, quote: u8) -> usize {
+    if ch == quote {
+        return 2;
+    }
+    match ch {
+        b'\\' | b'\t' | b'\r' | b'\n' => 2,
+        0x20..=0x7e => 1,
+        _ => 4, // \xHH
+    }
+}
+
+fn write_bytearray_repr_char(ch: u8, quote: u8, buf: &mut String) {
+    if ch == quote {
+        buf.push('\\');
+        buf.push(ch as char);
+        return;
+    }
+    match ch {
+        b'\\' => buf.push_str(r#"\\"#),
+        b'\t' => buf.push_str(r#"\t"#),
+        b'\n' => buf.push_str(r#"\n"#),
+        b'\r' => buf.push_str(r#"\r"#),
+        0x20..=0x7e => buf.push(ch as char),
+        ch => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            buf.push_str(r#"\x"#);
+            buf.push(HEX[(ch >> 4) as usize] as char);
+            buf.push(HEX[(ch & 0x0f) as usize] as char);
+        }
+    }
+}
 
 impl PyBytesInner {
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.elements
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.elements.as_slice()
     }
 
     fn new_repr_overflow_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
         vm.new_overflow_error("bytes object is too large to make repr")
     }
 
+    pub(crate) fn warn_on_str(message: &'static str, vm: &VirtualMachine) -> PyResult<()> {
+        if vm.state.config.settings.bytes_warning > 0 {
+            crate::stdlib::_warnings::warn(
+                vm.ctx.exceptions.bytes_warning,
+                message.to_owned(),
+                1,
+                vm,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn repr_with_name(&self, class_name: &str, vm: &VirtualMachine) -> PyResult<String> {
-        const DECORATION_LEN: isize = 2 + 3; // 2 for (), 3 for b"" => bytearray(b"")
-        let escape = crate::literal::escape::AsciiEscape::new_repr(&self.elements);
-        let len = escape
-            .layout()
-            .len
-            .and_then(|len| (len as isize).checked_add(DECORATION_LEN + class_name.len() as isize))
-            .ok_or_else(|| Self::new_repr_overflow_error(vm))? as usize;
+        const DECORATION_LEN: usize = 2 + 3; // 2 for (), 3 for b"" => bytearray(b"")
+        let quote = if self.elements.contains(&b'\'') && !self.elements.contains(&b'"') {
+            '"'
+        } else {
+            '\''
+        };
+        let body_len = self
+            .elements
+            .iter()
+            .try_fold(0usize, |len, &ch| {
+                len.checked_add(bytearray_repr_char_len(ch, quote as u8))
+            })
+            .ok_or_else(|| Self::new_repr_overflow_error(vm))?;
+        let len = class_name
+            .len()
+            .checked_add(DECORATION_LEN)
+            .and_then(|len| len.checked_add(body_len))
+            .ok_or_else(|| Self::new_repr_overflow_error(vm))?;
         let mut buf = String::with_capacity(len);
         buf.push_str(class_name);
         buf.push('(');
-        escape.bytes_repr().write(&mut buf).unwrap();
+        buf.push('b');
+        buf.push(quote);
+        for &ch in &self.elements {
+            write_bytearray_repr_char(ch, quote as u8, &mut buf);
+        }
+        buf.push(quote);
         buf.push(')');
         debug_assert_eq!(buf.len(), len);
         Ok(buf)
@@ -281,46 +602,34 @@ impl PyBytesInner {
         self.elements.is_empty()
     }
 
-    pub fn cmp(
-        &self,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyComparisonValue {
-        // TODO: bytes can compare with any object implemented buffer protocol
-        // but not memoryview, and not equal if compare with unicode str(PyStr)
-        PyComparisonValue::from_option(
-            other
-                .try_bytes_like(vm, |other| op.eval_ord(self.elements.as_slice().cmp(other)))
-                .ok(),
-        )
+    pub fn cmp(&self, other: &[u8], op: PyComparisonOp) -> bool {
+        // Equality does not need the ordering, and answers two
+        // buffers of different length without reading either.
+        op.eval_eq(|| self.elements.as_slice() == other)
+            .unwrap_or_else(|| op.eval_ord(self.elements.as_slice().cmp(other)))
     }
 
-    pub fn hash(&self, vm: &VirtualMachine) -> hash::PyHash {
-        vm.state.hash_secret.hash_bytes(&self.elements)
+    pub fn hash(&self, _vm: &VirtualMachine) -> hash::PyHash {
+        crate::vm::hash_secret().hash_bytes(&self.elements)
     }
 
     pub fn add(&self, other: &[u8]) -> Vec<u8> {
         self.elements.py_add(other)
     }
 
-    pub fn contains(&self, needle: Either<Self, PyIntRef>, vm: &VirtualMachine) -> PyResult<bool> {
+    pub fn contains(&self, needle: ByteInnerSub, vm: &VirtualMachine) -> PyResult<bool> {
         Ok(match needle {
-            Either::A(byte) => self.elements.contains_str(byte.elements.as_slice()),
-            Either::B(int) => self.elements.contains(&int.as_bigint().byte_or(vm)?),
+            ByteInnerSub::Buffer(sub) => self.elements.contains_str(sub.elements.as_slice()),
+            ByteInnerSub::Byte(int) => self.elements.contains(&int.as_bigint().byte_or(vm)?),
         })
     }
 
     pub fn isalnum(&self) -> bool {
-        !self.elements.is_empty()
-            && self
-                .elements
-                .iter()
-                .all(|x| char::from(*x).is_alphanumeric())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphanumeric())
     }
 
     pub fn isalpha(&self) -> bool {
-        !self.elements.is_empty() && self.elements.iter().all(|x| char::from(*x).is_alphabetic())
+        !self.elements.is_empty() && self.elements.iter().all(|x| x.is_ascii_alphabetic())
     }
 
     pub fn isascii(&self) -> bool {
@@ -343,44 +652,40 @@ impl PyBytesInner {
         self.elements.py_isupper()
     }
 
+    // _Py_bytes_isspace
     pub fn isspace(&self) -> bool {
+        // is_ascii_whitespace excludes vertical tab, while Py_ISSPACE accepts it
         !self.elements.is_empty()
             && self
                 .elements
                 .iter()
-                .all(|x| char::from(*x).is_ascii_whitespace())
+                .all(|x| x.is_ascii_whitespace() || *x == b'\x0b')
     }
 
+    // _Py_bytes_istitle
     pub fn istitle(&self) -> bool {
-        if self.elements.is_empty() {
-            return false;
-        }
+        let mut cased = false;
+        let mut previous_is_cased = false;
 
-        let mut iter = self.elements.iter().peekable();
-        let mut prev_cased = false;
-
-        while let Some(c) = iter.next() {
-            let current = char::from(*c);
-            let next = if let Some(k) = iter.peek() {
-                char::from(**k)
-            } else if current.is_uppercase() {
-                return !prev_cased;
+        for byte in &self.elements {
+            if byte.is_ascii_uppercase() {
+                if previous_is_cased {
+                    return false;
+                }
+                previous_is_cased = true;
+                cased = true;
+            } else if byte.is_ascii_lowercase() {
+                if !previous_is_cased {
+                    return false;
+                }
+                previous_is_cased = true;
+                cased = true;
             } else {
-                return prev_cased;
-            };
-
-            let is_cased = current.to_uppercase().next().unwrap() != current
-                || current.to_lowercase().next().unwrap() != current;
-            if (is_cased && next.is_uppercase() && !prev_cased)
-                || (!is_cased && next.is_lowercase())
-            {
-                return false;
+                previous_is_cased = false;
             }
-
-            prev_cased = is_cased;
         }
 
-        true
+        cased
     }
 
     pub fn lower(&self) -> Vec<u8> {
@@ -395,40 +700,30 @@ impl PyBytesInner {
         let mut new: Vec<u8> = Vec::with_capacity(self.elements.len());
         if let Some((first, second)) = self.elements.split_first() {
             new.push(first.to_ascii_uppercase());
-            second.iter().for_each(|x| new.push(x.to_ascii_lowercase()));
-        }
-        new
-    }
-
-    pub fn swapcase(&self) -> Vec<u8> {
-        let mut new: Vec<u8> = Vec::with_capacity(self.elements.len());
-        for w in &self.elements {
-            match w {
-                b'A'..=b'Z' => new.push(w.to_ascii_lowercase()),
-                b'a'..=b'z' => new.push(w.to_ascii_uppercase()),
-                x => new.push(*x),
+            for x in second {
+                new.push(x.to_ascii_lowercase());
             }
         }
         new
     }
 
-    pub fn hex(
-        &self,
-        sep: OptionalArg<Either<PyStrRef, PyBytesRef>>,
-        bytes_per_sep: OptionalArg<isize>,
-        vm: &VirtualMachine,
-    ) -> PyResult<String> {
-        bytes_to_hex(self.elements.as_slice(), sep, bytes_per_sep, vm)
+    pub fn swapcase(&self) -> Vec<u8> {
+        swapcase_ascii(self.as_bytes())
+    }
+
+    pub fn hex(&self, sep: Option<u8>, bytes_per_sep: isize) -> String {
+        bytes_to_hex(self.elements.as_slice(), sep, bytes_per_sep)
     }
 
     pub fn fromhex(bytes: &[u8], vm: &VirtualMachine) -> PyResult<Vec<u8>> {
         let mut iter = bytes.iter().enumerate();
-        let mut bytes: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
-        let i = loop {
+        let mut result: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
+        // None means odd number of hex digits, Some(i) means invalid char at position i
+        let invalid_char: Option<usize> = loop {
             let (i, &b) = match iter.next() {
                 Some(val) => val,
                 None => {
-                    return Ok(bytes);
+                    return Ok(result);
                 }
             };
 
@@ -440,43 +735,75 @@ impl PyBytesInner {
                 b'0'..=b'9' => b - b'0',
                 b'a'..=b'f' => 10 + b - b'a',
                 b'A'..=b'F' => 10 + b - b'A',
-                _ => break i,
+                _ => break Some(i),
             };
 
             let (i, b) = match iter.next() {
                 Some(val) => val,
-                None => break i + 1,
+                None => break None, // odd number of hex digits
             };
 
             let bot = match b {
                 b'0'..=b'9' => b - b'0',
                 b'a'..=b'f' => 10 + b - b'a',
                 b'A'..=b'F' => 10 + b - b'A',
-                _ => break i,
+                _ => break Some(i),
             };
 
-            bytes.push((top << 4) + bot);
+            result.push((top << 4) + bot);
         };
 
-        Err(vm.new_value_error(format!(
-            "non-hexadecimal number found in fromhex() arg at position {i}"
-        )))
+        match invalid_char {
+            None => Err(vm.new_value_error(
+                "fromhex() arg must contain an even number of hexadecimal digits",
+            )),
+            Some(i) => Err(vm.new_value_error(format!(
+                "non-hexadecimal number found in fromhex() arg at position {i}"
+            ))),
+        }
+    }
+
+    /// Parse hex string from str or bytes-like object
+    pub fn fromhex_object(string: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        if let Some(s) = string.downcast_ref::<PyStr>() {
+            Self::fromhex(s.as_bytes(), vm)
+        } else if string.check_buffer() {
+            let buffer = PyBuffer::from_object(vm, string, BufferFlags::SIMPLE)?;
+            let borrowed = buffer
+                .as_contiguous()
+                .ok_or_else(|| vm.new_buffer_error("fromhex() requires a contiguous buffer"))?;
+            Self::fromhex(&borrowed, vm)
+        } else {
+            Err(vm.new_type_error(format!(
+                "fromhex() argument must be str or bytes-like, not {}",
+                string.class().name()
+            )))
+        }
     }
 
     #[inline]
     fn _pad(
         &self,
         options: ByteInnerPaddingOptions,
-        pad: fn(&[u8], usize, u8, usize) -> Vec<u8>,
+        pad: PadFn,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
         let (width, fillchar) = options.get_value("center", vm)?;
+        self.pad_with(width, fillchar, pad, vm)
+    }
+
+    pub(crate) fn pad_with(
+        &self,
+        width: isize,
+        fillchar: u8,
+        pad: PadFn,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
         let len = self.len();
-        Ok(if len as isize >= width {
-            Vec::from(&self.elements[..])
-        } else {
-            pad(&self.elements, width as usize, fillchar, len)
-        })
+        if len as isize >= width {
+            return Ok(Vec::from(&self.elements[..]));
+        }
+        pad(&self.elements, width as usize, fillchar, len).ok_or_else(|| vm.no_memory_error())
     }
 
     pub fn center(
@@ -510,11 +837,6 @@ impl PyBytesInner {
             .py_count(needle.as_slice(), range, |h, n| h.find_iter(n).count()))
     }
 
-    pub fn join(&self, iterable: ArgIterable<Self>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        let iter = iterable.iter(vm)?;
-        self.elements.py_join(iter)
-    }
-
     #[inline]
     pub fn find<F>(
         &self,
@@ -531,16 +853,12 @@ impl PyBytesInner {
 
     pub fn maketrans(from: Self, to: Self, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
         if from.len() != to.len() {
-            return Err(vm.new_value_error("the two maketrans arguments must have equal length"));
+            return Err(vm.new_value_error("maketrans arguments must have same length"));
         }
-        let mut res = vec![];
-
-        for i in 0..=u8::MAX {
-            res.push(if let Some(position) = from.elements.find_byte(i) {
-                to.elements[position]
-            } else {
-                i
-            });
+        let mut res: Vec<u8> = (0..=u8::MAX).collect();
+        // Later occurrences replace earlier mappings, including repeated keys.
+        for (&from, &to) in from.elements.iter().zip(&to.elements) {
+            res[usize::from(from)] = to;
         }
 
         Ok(res)
@@ -551,65 +869,112 @@ impl PyBytesInner {
         options: ByteInnerTranslateOptions,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
-        let (table, delete) = options.get_value(vm)?;
+        let table = options
+            .table
+            .as_ref()
+            .map(|obj| ByteInnerBuffer::try_from_borrowed_object(vm, obj))
+            .transpose()?;
+        if table.as_ref().is_some_and(|table| table.len() != 256) {
+            return Err(vm.new_value_error("translation table must be 256 characters long"));
+        }
+        // Acquire the deletion buffer while the table is still exported.
+        // Its callback may change the table, but cannot resize that storage.
+        let delete = ByteInnerBuffer::try_from_borrowed_object(vm, &options.delete)?;
+        let mut result = Vec::new();
+        if result.try_reserve_exact(self.len()).is_err() {
+            drop(delete);
+            drop(table);
+            return Err(vm.no_memory_error());
+        }
+        if let Some(table_view) = &table
+            && delete.len() == 0
+        {
+            table_view.with_ref(|table| {
+                result.extend(self.elements.iter().map(|&byte| table[usize::from(byte)]));
+            });
+            // The no-deletion fast path releases in the opposite order.
+            return Ok(result);
+        }
+        let mut translation = match &table {
+            Some(table) => table.with_ref(|table| ByteTranslationTable::new(Some(table))),
+            None => ByteTranslationTable::new(None),
+        };
+        // Releasing the table can mutate the deletion bytes, so read those
+        // only afterwards. No borrowed payload lock spans either callback.
+        drop(table);
+        delete.with_ref(|delete| translation.delete(delete));
+        drop(delete);
+        translation.translate_into(&self.elements, &mut result);
+        Ok(result)
+    }
 
+    pub(crate) fn translate_with(&self, table: &[u8], delete: &[u8]) -> Vec<u8> {
         let mut res = if delete.is_empty() {
             Vec::with_capacity(self.elements.len())
         } else {
             Vec::new()
         };
 
-        for i in &self.elements {
-            if !delete.contains(i) {
-                res.push(table[*i as usize]);
+        // Zero or one deletion byte does not need a separate lookup table.
+        if delete.len() <= 1 {
+            for &byte in &self.elements {
+                if !delete.contains(&byte) {
+                    res.push(table[usize::from(byte)]);
+                }
             }
+        } else {
+            let mut translation = ByteTranslationTable::new(Some(table));
+            translation.delete(delete);
+            translation.translate_into(&self.elements, &mut res);
         }
 
-        Ok(res)
+        res
     }
 
-    pub fn strip(&self, chars: OptionalOption<Self>) -> Vec<u8> {
-        self.elements
-            .py_strip(
-                chars,
-                |s, chars| s.trim_with(|c| chars.contains(&(c as u8))),
-                |s| s.trim(),
-            )
-            .to_vec()
-    }
-
-    pub fn lstrip(&self, chars: OptionalOption<Self>) -> &[u8] {
+    pub fn strip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_start_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_start(),
+            |s, chars| {
+                let strip = |b: u8| chars.contains(&b);
+                trim_end_bytes(trim_start_bytes(s, strip), strip)
+            },
+            |s| {
+                let s = trim_start_bytes(s, is_py_ascii_whitespace);
+                trim_end_bytes(s, is_py_ascii_whitespace)
+            },
         )
     }
 
-    pub fn rstrip(&self, chars: OptionalOption<Self>) -> &[u8] {
+    pub fn lstrip(&self, chars: Option<Self>) -> &[u8] {
         self.elements.py_strip(
             chars,
-            |s, chars| s.trim_end_with(|c| chars.contains(&(c as u8))),
-            |s| s.trim_end(),
+            |s, chars| trim_start_bytes(s, |b| chars.contains(&b)),
+            |s| trim_start_bytes(s, is_py_ascii_whitespace),
+        )
+    }
+
+    pub fn rstrip(&self, chars: Option<Self>) -> &[u8] {
+        self.elements.py_strip(
+            chars,
+            |s, chars| trim_end_bytes(s, |b| chars.contains(&b)),
+            |s| trim_end_bytes(s, is_py_ascii_whitespace),
         )
     }
 
     // new in Python 3.9
-    pub fn removeprefix(&self, prefix: Self) -> Vec<u8> {
+    pub fn removeprefix(&self, prefix: Self) -> &[u8] {
         self.elements
             .py_removeprefix(&prefix.elements, prefix.elements.len(), |s, p| {
                 s.starts_with(p)
             })
-            .to_vec()
     }
 
     // new in Python 3.9
-    pub fn removesuffix(&self, suffix: Self) -> Vec<u8> {
+    pub fn removesuffix(&self, suffix: Self) -> &[u8] {
         self.elements
             .py_removesuffix(&suffix.elements, suffix.elements.len(), |s, p| {
                 s.ends_with(p)
             })
-            .to_vec()
     }
 
     pub fn split<F>(
@@ -673,24 +1038,31 @@ impl PyBytesInner {
         )
     }
 
-    pub fn expandtabs(&self, options: anystr::ExpandTabsArgs) -> Vec<u8> {
+    pub fn expandtabs(
+        &self,
+        options: anystr::ExpandTabsArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
         let tabsize = options.tabsize();
         let mut counter: usize = 0;
-        let mut res = vec![];
-
-        if tabsize == 0 {
-            return self
-                .elements
-                .iter()
-                .copied()
-                .filter(|x| *x != b'\t')
-                .collect();
-        }
+        let capacity = anystr::checked_expandtabs_len(
+            self.len(),
+            self.elements.iter().copied().map(u32::from),
+            tabsize,
+        )
+        .ok_or_else(|| vm.new_overflow_error("result too long"))?;
+        let mut res = Vec::new();
+        res.try_reserve_exact(capacity)
+            .map_err(|_| vm.new_memory_error(""))?;
 
         for i in &self.elements {
             if *i == b'\t' {
-                let len = tabsize - counter % tabsize;
-                res.extend_from_slice(&vec![b' '; len]);
+                let len = if tabsize == 0 {
+                    0
+                } else {
+                    tabsize - counter % tabsize
+                };
+                res.resize(res.len() + len, b' ');
                 counter += len;
             } else {
                 res.push(*i);
@@ -702,7 +1074,7 @@ impl PyBytesInner {
             }
         }
 
-        res
+        Ok(res)
     }
 
     pub fn splitlines<FW, W>(&self, options: anystr::SplitLinesArgs, into_wrapper: FW) -> Vec<W>
@@ -712,16 +1084,25 @@ impl PyBytesInner {
         self.elements.py_bytes_splitlines(options, into_wrapper)
     }
 
-    pub fn zfill(&self, width: isize) -> Vec<u8> {
-        self.elements.py_zfill(width)
+    pub fn zfill(&self, width: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        self.elements
+            .py_zfill(width)
+            .ok_or_else(|| vm.no_memory_error())
     }
 
     // len(self)>=1, from="", len(to)>=1, max_count>=1
-    fn replace_interleave(&self, to: Self, max_count: Option<usize>) -> Vec<u8> {
+    fn replace_interleave(
+        &self,
+        to: Self,
+        max_count: Option<usize>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
         let place_count = self.elements.len() + 1;
-        let count = max_count.map_or(place_count, |v| std::cmp::min(v, place_count)) - 1;
-        let capacity = self.elements.len() + count * to.len();
-        let mut result = Vec::with_capacity(capacity);
+        let insertions = max_count.map_or(place_count, |v| core::cmp::min(v, place_count));
+        let capacity = anystr::checked_replace_len(self.len(), 0, to.len(), insertions)
+            .ok_or_else(|| vm.new_overflow_error("replace bytes is too long"))?;
+        let count = insertions - 1;
+        let mut result = replace_output(capacity, vm)?;
         let to_slice = to.elements.as_slice();
         result.extend_from_slice(to_slice);
         for c in &self.elements[..count] {
@@ -729,10 +1110,15 @@ impl PyBytesInner {
             result.extend_from_slice(to_slice);
         }
         result.extend_from_slice(&self.elements[count..]);
-        result
+        Ok(result)
     }
 
-    fn replace_delete(&self, from: Self, max_count: Option<usize>) -> Vec<u8> {
+    fn replace_delete(
+        &self,
+        from: Self,
+        max_count: Option<usize>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Cow<'_, [u8]>> {
         let count = count_substring(
             self.elements.as_slice(),
             from.elements.as_slice(),
@@ -740,13 +1126,13 @@ impl PyBytesInner {
         );
         if count == 0 {
             // no matches
-            return self.elements.clone();
+            return Ok(Cow::Borrowed(&self.elements));
         }
 
         let result_len = self.len() - (count * from.len());
         debug_assert!(self.len() >= count * from.len());
 
-        let mut result = Vec::with_capacity(result_len);
+        let mut result = replace_output(result_len, vm)?;
         let mut last_end = 0;
         let mut count = count;
         for offset in self.elements.find_iter(&from.elements) {
@@ -758,23 +1144,28 @@ impl PyBytesInner {
             }
         }
         result.extend_from_slice(&self.elements[last_end..]);
-        result
+        Ok(Cow::Owned(result))
     }
 
-    pub fn replace_in_place(&self, from: Self, to: Self, max_count: Option<usize>) -> Vec<u8> {
+    fn replace_in_place(
+        &self,
+        from: Self,
+        to: Self,
+        max_count: Option<usize>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Cow<'_, [u8]>> {
         let len = from.len();
         let mut iter = self.elements.find_iter(&from.elements);
 
         let mut new = if let Some(offset) = iter.next() {
-            let mut new = self.elements.clone();
+            let mut new = copy_replace_output(&self.elements, vm)?;
             new[offset..offset + len].clone_from_slice(to.elements.as_slice());
             if max_count == Some(1) {
-                return new;
-            } else {
-                new
+                return Ok(Cow::Owned(new));
             }
+            new
         } else {
-            return self.elements.clone();
+            return Ok(Cow::Borrowed(&self.elements));
         };
 
         let mut count = max_count.unwrap_or(usize::MAX) - 1;
@@ -785,7 +1176,7 @@ impl PyBytesInner {
                 break;
             }
         }
-        new
+        Ok(Cow::Owned(new))
     }
 
     fn replace_general(
@@ -794,7 +1185,7 @@ impl PyBytesInner {
         to: Self,
         max_count: Option<usize>,
         vm: &VirtualMachine,
-    ) -> PyResult<Vec<u8>> {
+    ) -> PyResult<Cow<'_, [u8]>> {
         let count = count_substring(
             self.elements.as_slice(),
             from.elements.as_slice(),
@@ -802,22 +1193,16 @@ impl PyBytesInner {
         );
         if count == 0 {
             // no matches, return unchanged
-            return Ok(self.elements.clone());
+            return Ok(Cow::Borrowed(&self.elements));
         }
 
         // Check for overflow
         //    result_len = self_len + count * (to_len-from_len)
         debug_assert!(count > 0);
-        if to.len() as isize - from.len() as isize
-            > (isize::MAX - self.elements.len() as isize) / count as isize
-        {
-            return Err(vm.new_overflow_error("replace bytes is too long"));
-        }
-        let result_len = (self.elements.len() as isize
-            + count as isize * (to.len() as isize - from.len() as isize))
-            as usize;
+        let result_len = anystr::checked_replace_len(self.len(), from.len(), to.len(), count)
+            .ok_or_else(|| vm.new_overflow_error("replace bytes is too long"))?;
 
-        let mut result = Vec::with_capacity(result_len);
+        let mut result = replace_output(result_len, vm)?;
         let mut last_end = 0;
         let mut count = count;
         for offset in self.elements.find_iter(&from.elements) {
@@ -830,114 +1215,148 @@ impl PyBytesInner {
             }
         }
         result.extend_from_slice(&self.elements[last_end..]);
-        Ok(result)
+        Ok(Cow::Owned(result))
     }
 
+    /// A borrowed result always denotes the entire unchanged input.
     pub fn replace(
         &self,
-        from: Self,
-        to: Self,
-        max_count: OptionalArg<isize>,
+        args: ByteInnerReplaceOptions,
         vm: &VirtualMachine,
-    ) -> PyResult<Vec<u8>> {
-        // stringlib_replace in CPython
-        let max_count = match max_count {
-            OptionalArg::Present(max_count) if max_count >= 0 => {
-                if max_count == 0 || (self.elements.is_empty() && !from.is_empty()) {
-                    // nothing to do; return the original bytes
-                    return Ok(self.elements.clone());
-                } else if self.elements.is_empty() && from.is_empty() {
-                    return Ok(to.elements);
-                }
-                Some(max_count as usize)
+    ) -> PyResult<Cow<'_, [u8]>> {
+        let ByteInnerReplaceOptions {
+            old: from,
+            new: to,
+            count: max_count,
+        } = args;
+        // stringlib_replace
+        let max_count = if max_count >= 0 {
+            if max_count == 0 || (self.elements.is_empty() && !from.is_empty()) {
+                // nothing to do; return the original bytes
+                return Ok(Cow::Borrowed(&self.elements));
+            } else if self.elements.is_empty() && from.is_empty() {
+                return Ok(Cow::Owned(to.elements));
             }
-            _ => None,
+            Some(max_count as usize)
+        } else {
+            None
         };
 
         // Handle zero-length special cases
         if from.elements.is_empty() {
             if to.elements.is_empty() {
                 // nothing to do; return the original bytes
-                return Ok(self.elements.clone());
+                return Ok(Cow::Borrowed(&self.elements));
             }
             // insert the 'to' bytes everywhere.
             //     >>> b"Python".replace(b"", b".")
             //     b'.P.y.t.h.o.n.'
-            return Ok(self.replace_interleave(to, max_count));
+            return self.replace_interleave(to, max_count, vm).map(Cow::Owned);
         }
 
         // Except for b"".replace(b"", b"A") == b"A" there is no way beyond this
         // point for an empty self bytes to generate a non-empty bytes
         // Special case so the remaining code always gets a non-empty bytes
         if self.elements.is_empty() {
-            return Ok(self.elements.clone());
+            return Ok(Cow::Borrowed(&self.elements));
         }
 
         if to.elements.is_empty() {
             // delete all occurrences of 'from' bytes
-            Ok(self.replace_delete(from, max_count))
+            self.replace_delete(from, max_count, vm)
         } else if from.len() == to.len() {
             // Handle special case where both bytes have the same length
-            Ok(self.replace_in_place(from, to, max_count))
+            self.replace_in_place(from, to, max_count, vm)
         } else {
             // Otherwise use the more generic algorithms
             self.replace_general(from, to, max_count, vm)
         }
     }
 
+    #[inline]
     pub fn title(&self) -> Vec<u8> {
-        let mut res = vec![];
-        let mut spaced = true;
-
-        for i in &self.elements {
-            match i {
-                b'A'..=b'Z' | b'a'..=b'z' => {
-                    if spaced {
-                        res.push(i.to_ascii_uppercase());
-                        spaced = false
-                    } else {
-                        res.push(i.to_ascii_lowercase());
-                    }
-                }
-                _ => {
-                    res.push(*i);
-                    spaced = true
-                }
-            }
-        }
-
-        res
+        title_ascii(self.as_bytes())
     }
 
     pub fn cformat(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        cformat_bytes(vm, self.elements.as_slice(), values)
+        cformat_bytes(vm, self.elements.as_slice(), &values)
     }
 
     pub fn mul(&self, n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
         self.elements.mul(vm, n)
     }
 
-    pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
-        self.elements.imul(vm, n)
+    pub(crate) fn mul_bytearray(&self, n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let len = self.elements.len();
+        // Bulk copying helps when many copies of a short seed are needed.
+        // Keep the existing path for other sizes and for immutable bytes.
+        if n < 16 || !(1..=64).contains(&len) {
+            return self.mul(n, vm);
+        }
+
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if len >= MAX_MEMORY_SIZE / n {
+            return Err(vm.no_memory_error());
+        }
+        let total = len * n;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| vm.no_memory_error())?;
+        bytes.extend_from_slice(&self.elements);
+        fill_repeated_prefix(&mut bytes, total);
+        Ok(bytes)
     }
 
-    pub fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        let buffer = PyBuffer::try_from_borrowed_object(vm, other)?;
-        let borrowed = buffer.as_contiguous();
-        if let Some(other) = borrowed {
-            let mut v = Vec::with_capacity(self.elements.len() + other.len());
-            v.extend_from_slice(&self.elements);
-            v.extend_from_slice(&other);
-            Ok(v)
-        } else {
-            let mut v = self.elements.clone();
-            buffer.append_to(&mut v);
-            Ok(v)
+    pub fn imul(&mut self, n: isize, vm: &VirtualMachine) -> PyResult<()> {
+        let bytes = &mut self.elements;
+        let len = bytes.len();
+        let n = vm.check_repeat_or_overflow_error(len, n)?;
+        if n == 0 {
+            bytes.clear();
+        } else if len != 0 && n > 1 {
+            let total = len * n;
+            bytes
+                .try_reserve_exact(total - len)
+                .map_err(|_| vm.no_memory_error())?;
+            fill_repeated_prefix(bytes, total);
         }
+        Ok(())
     }
 }
 
-pub fn try_as_bytes<F, R>(obj: PyObjectRef, f: F) -> Option<R>
+pub(crate) fn concat_buffers(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let concat_error = || {
+        vm.new_type_error(format!(
+            "can't concat {} to {}",
+            b.class().name(),
+            a.class().name()
+        ))
+    };
+    // Protect the left operand before the right buffer callback,
+    // without holding either operand's lock across Python calls.
+    let left = PyBuffer::from_object(vm, a, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let right = PyBuffer::from_object(vm, b, BufferFlags::SIMPLE).map_err(|_| concat_error())?;
+    let result = (|| {
+        let len = left
+            .desc
+            .len
+            .checked_add(right.desc.len)
+            .ok_or_else(|| vm.no_memory_error())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| vm.no_memory_error())?;
+        left.append_to(&mut bytes);
+        right.append_to(&mut bytes);
+        Ok(bytes)
+    })();
+    // Buffer release can run Python too; all slice guards are gone.
+    drop(left);
+    result
+}
+
+pub(crate) fn try_as_bytes<F, R>(obj: PyObjectRef, f: F) -> Option<R>
 where
     F: Fn(&[u8]) -> R,
 {
@@ -952,13 +1371,13 @@ where
 fn count_substring(haystack: &[u8], needle: &[u8], max_count: Option<usize>) -> usize {
     let substrings = haystack.find_iter(needle);
     if let Some(max_count) = max_count {
-        std::cmp::min(substrings.take(max_count).count(), max_count)
+        core::cmp::min(substrings.take(max_count).count(), max_count)
     } else {
         substrings.count()
     }
 }
 
-pub trait ByteOr: ToPrimitive {
+pub(crate) trait ByteOr: ToPrimitive {
     fn byte_or(&self, vm: &VirtualMachine) -> PyResult<u8> {
         match self.to_u8() {
             Some(value) => Ok(value),
@@ -988,22 +1407,24 @@ impl AnyStrContainer<[u8]> for Vec<u8> {
         Self::with_capacity(capacity)
     }
 
+    fn try_with_capacity(capacity: usize) -> Option<Self> {
+        let mut v = Self::new();
+        v.try_reserve_exact(capacity).ok()?;
+        Some(v)
+    }
+
     fn push_str(&mut self, other: &[u8]) {
         self.extend(other)
     }
 }
 
+/// A padding function from `AnyStr`, returning `None` for a width whose result
+/// cannot be allocated.
+type PadFn = fn(&[u8], usize, u8, usize) -> Option<Vec<u8>>;
+
 const ASCII_WHITESPACES: [u8; 6] = [0x20, 0x09, 0x0a, 0x0c, 0x0d, 0x0b];
 
 impl anystr::AnyChar for u8 {
-    fn is_lowercase(self) -> bool {
-        self.is_ascii_lowercase()
-    }
-
-    fn is_uppercase(self) -> bool {
-        self.is_ascii_uppercase()
-    }
-
     fn bytes_len(self) -> usize {
         1
     }
@@ -1025,11 +1446,11 @@ impl AnyStr for [u8] {
         self.iter().copied()
     }
 
-    fn get_bytes(&self, range: std::ops::Range<usize>) -> &Self {
+    fn get_bytes(&self, range: core::ops::Range<usize>) -> &Self {
         &self[range]
     }
 
-    fn get_chars(&self, range: std::ops::Range<usize>) -> &Self {
+    fn get_chars(&self, range: core::ops::Range<usize>) -> &Self {
         &self[range]
     }
 
@@ -1089,25 +1510,63 @@ impl AnyStr for [u8] {
 }
 
 #[derive(FromArgs)]
-pub struct DecodeArgs {
-    #[pyarg(any, default)]
-    encoding: Option<PyStrRef>,
-    #[pyarg(any, default)]
-    errors: Option<PyStrRef>,
+pub(crate) struct ByteInnerStripOptions {
+    #[pyarg(positional, optional)]
+    pub bytes: Option<PyBytesInner>,
 }
 
-pub fn bytes_decode(
+#[derive(FromArgs)]
+pub struct ByteInnerReplaceOptions {
+    #[pyarg(positional)]
+    old: PyBytesInner,
+    #[pyarg(positional)]
+    new: PyBytesInner,
+    #[pyarg(any, default = -1)]
+    count: isize,
+}
+
+pub(crate) fn bytes_decode(
     zelf: PyObjectRef,
-    args: DecodeArgs,
+    args: TextCodecArgs,
     vm: &VirtualMachine,
 ) -> PyResult<PyStrRef> {
-    let DecodeArgs { encoding, errors } = args;
-    let encoding = encoding
-        .as_ref()
-        .map_or(crate::codecs::DEFAULT_ENCODING, |s| s.as_str());
+    let (encoding, errors) = args.into_parts();
+    let encoding = encoding.as_deref().map_or(DEFAULT_ENCODING, |s| s.as_str());
     vm.state
         .codec_registry
-        .decode_text(zelf, encoding, errors, vm)
+        .decode_text_object(zelf, encoding, errors, vm)
+}
+
+#[derive(FromArgs)]
+pub(crate) struct ByteInnerHexOptions {
+    #[pyarg(any, optional)]
+    pub sep: OptionalArg<ArgBytesOrStr>,
+    #[pyarg(any, default = 1)]
+    pub bytes_per_sep: isize,
+}
+
+impl ByteInnerHexOptions {
+    /// The separator byte, and how many bytes go between two of them.
+    ///
+    /// Measuring the separator runs Python, so it happens here, before the
+    /// bytes to be written out are borrowed. _Py_strhex_impl
+    pub(crate) fn resolve(self, vm: &VirtualMachine) -> PyResult<(Option<u8>, isize)> {
+        let Self { sep, bytes_per_sep } = self;
+        let OptionalArg::Present(sep) = sep else {
+            return Ok((None, bytes_per_sep));
+        };
+
+        if sep.as_object().length(vm)? != 1 {
+            return Err(vm.new_value_error("sep must be length 1."));
+        }
+        // An object that claims a length it does not have separates with NUL,
+        // which is what reading past the end of its data gives.
+        let sep = sep.with_ref(|bytes| bytes.first().copied().unwrap_or(0));
+        if sep > 127 {
+            return Err(vm.new_value_error("sep must be ASCII."));
+        }
+        Ok((Some(sep), bytes_per_sep))
+    }
 }
 
 fn hex_impl_no_sep(bytes: &[u8]) -> String {
@@ -1120,7 +1579,7 @@ fn hex_impl(bytes: &[u8], sep: u8, bytes_per_sep: isize) -> String {
     let len = bytes.len();
 
     let buf = if bytes_per_sep < 0 {
-        let bytes_per_sep = std::cmp::min(len, (-bytes_per_sep) as usize);
+        let bytes_per_sep = core::cmp::min(len, bytes_per_sep.unsigned_abs());
         let chunks = (len - 1) / bytes_per_sep;
         let chunked = chunks * bytes_per_sep;
         let unchunked = len - chunked;
@@ -1139,7 +1598,7 @@ fn hex_impl(bytes: &[u8], sep: u8, bytes_per_sep: isize) -> String {
         hex::encode_to_slice(&bytes[chunked..], &mut buf[j..j + unchunked * 2]).unwrap();
         buf
     } else {
-        let bytes_per_sep = std::cmp::min(len, bytes_per_sep as usize);
+        let bytes_per_sep = core::cmp::min(len, bytes_per_sep as usize);
         let chunks = (len - 1) / bytes_per_sep;
         let chunked = chunks * bytes_per_sep;
         let unchunked = len - chunked;
@@ -1162,49 +1621,103 @@ fn hex_impl(bytes: &[u8], sep: u8, bytes_per_sep: isize) -> String {
     unsafe { String::from_utf8_unchecked(buf) }
 }
 
-pub fn bytes_to_hex(
-    bytes: &[u8],
-    sep: OptionalArg<Either<PyStrRef, PyBytesRef>>,
-    bytes_per_sep: OptionalArg<isize>,
-    vm: &VirtualMachine,
-) -> PyResult<String> {
-    if bytes.is_empty() {
-        return Ok("".to_owned());
-    }
-
-    if let OptionalArg::Present(sep) = sep {
-        let bytes_per_sep = bytes_per_sep.unwrap_or(1);
-        if bytes_per_sep == 0 {
-            return Ok(hex_impl_no_sep(bytes));
-        }
-
-        let s_guard;
-        let b_guard;
-        let sep = match &sep {
-            Either::A(s) => {
-                s_guard = s.as_str();
-                s_guard.as_bytes()
-            }
-            Either::B(bytes) => {
-                b_guard = bytes.as_bytes();
-                b_guard
-            }
-        };
-
-        if sep.len() != 1 {
-            return Err(vm.new_value_error("sep must be length 1."));
-        }
-        let sep = sep[0];
-        if sep > 127 {
-            return Err(vm.new_value_error("sep must be ASCII."));
-        }
-
-        Ok(hex_impl(bytes, sep, bytes_per_sep))
-    } else {
-        Ok(hex_impl_no_sep(bytes))
+pub(crate) fn bytes_to_hex(bytes: &[u8], sep: Option<u8>, bytes_per_sep: isize) -> String {
+    match sep {
+        Some(sep) if bytes_per_sep != 0 && !bytes.is_empty() => hex_impl(bytes, sep, bytes_per_sep),
+        _ => hex_impl_no_sep(bytes),
     }
 }
 
-pub const fn is_py_ascii_whitespace(b: u8) -> bool {
-    matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'\x0B')
+/// ASCII-only title casing.
+///
+/// This is purposely naive as is CPython's implementation.
+pub(crate) fn title_ascii(bytes: &[u8]) -> Vec<u8> {
+    let mut next_upper = true;
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        let b = if !b.is_ascii_alphabetic() {
+            next_upper = true;
+            b
+        } else if next_upper {
+            next_upper = false;
+            b.to_ascii_uppercase()
+        } else {
+            b.to_ascii_lowercase()
+        };
+        out.push(b);
+    }
+    out
+}
+
+pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
+        .collect()
+}
+
+fn trim_start_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let start = bytes.iter().position(|&b| !strip(b)).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn trim_end_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {
+    let end = bytes.iter().rposition(|&b| !strip(b)).map_or(0, |i| i + 1);
+    &bytes[..end]
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn fallible_out_of_place_bytearray_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 64, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                let bytes = PyBytesInner::from(seed.clone());
+                for n in [-1, 0, 1, 2, 7, 15, 16, 17, 64, 65, 257] {
+                    let repeated = bytes.mul_bytearray(n, vm).unwrap();
+                    assert_eq!(repeated, seed.repeat(n.max(0) as usize));
+                    assert_eq!(bytes.as_bytes(), seed);
+                }
+            }
+            let bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.mul_bytearray(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
+
+    #[test]
+    fn fallible_in_place_byte_repetition() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for len in [0, 1, 2, 3, 8, 65, 1024] {
+                let seed: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+                for n in [-1, 0, 1, 2, 3, 7, 16, 17, 64, 65] {
+                    let mut bytes = PyBytesInner::from(seed.clone());
+                    bytes.imul(n, vm).unwrap();
+                    assert_eq!(bytes.as_bytes(), seed.repeat(n.max(0) as usize));
+                }
+            }
+            let mut bytes = PyBytesInner::from(vec![1, 2]);
+            let err = bytes.imul(isize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+            assert_eq!(bytes.as_bytes(), [1, 2]);
+        });
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn replace_reservation_failure_returns_memory_error() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            // Vec rejects this capacity before asking the allocator for memory.
+            let err = replace_output(usize::MAX, vm).unwrap_err();
+            assert!(err.class().is(vm.ctx.exceptions.memory_error));
+        });
+    }
 }

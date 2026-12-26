@@ -1,7 +1,24 @@
 import pickle
+import struct
 import sys
 
 from testutils import assert_raises
+
+with assert_raises(MemoryError):
+    bytearray(b"ab").resize(sys.maxsize)
+
+# The backing bytes header also excludes lengths just below sys.maxsize.
+for size in (sys.maxsize - 4 * struct.calcsize("n"), sys.maxsize - 1):
+    original = bytearray(b"unchanged")
+    with assert_raises(MemoryError):
+        original.resize(size)
+    assert original == b"unchanged"
+
+    # An existing export is rejected before the allocation limit is checked.
+    with memoryview(original):
+        with assert_raises(BufferError):
+            original.resize(size)
+    assert original == b"unchanged"
 
 # new
 assert bytearray([1, 2, 3])
@@ -14,8 +31,38 @@ assert (
 )
 with assert_raises(TypeError):
     bytearray("bla")
+
+
+class IndexStr(str):
+    def __index__(self):
+        return 3
+
+
+with assert_raises(TypeError):
+    bytearray(IndexStr("bla"))
+assert bytearray(IndexStr("bla"), "utf-8") == b"bla"
 with assert_raises(TypeError):
     bytearray("bla", encoding=b"jilj")
+with assert_raises(ValueError):
+    bytearray("bla", "utf-8\x00")
+with assert_raises(ValueError):
+    bytearray("bla", "utf-8", "strict\x00")
+with assert_raises(ValueError):
+    bytearray(b"bla", "\x00", [])
+
+
+class IterList(list):
+    def __iter__(self):
+        return iter([65, 66])
+
+
+class IterTuple(tuple):
+    def __iter__(self):
+        return iter([67])
+
+
+assert bytearray(IterList([1, 2, 3])) == bytearray(b"AB")
+assert bytearray(IterTuple((9,))) == bytearray(b"C")
 
 assert bytearray(
     b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
@@ -109,9 +156,13 @@ assert d[8:1:-2] == bytearray(b"igec")
 
 assert bytearray(b"1a23").isalnum()
 assert not bytearray(b"1%a23").isalnum()
+assert not bytearray(b"\xea").isalnum()
+assert not bytearray(b"a\xb2").isalnum()
 
 assert bytearray(b"abc").isalpha()
 assert not bytearray(b"abc1").isalpha()
+assert not bytearray(b"\xb5").isalpha()
+assert not bytearray(b"a\xe9").isalpha()
 
 # travis doesn't like this
 # assert bytearray(b'xyz').isascii()
@@ -153,16 +204,41 @@ assert b"AaBbCc123'@/".swapcase() == b"aAbBcC123'@/"
 # # hex from hex
 assert bytearray([0, 1, 9, 23, 90, 234]).hex() == "000109175aea"
 
-bytearray.fromhex("62 6c7a 34350a ") == b"blz45\n"
+# fromhex with str
+assert bytearray.fromhex("62 6c7a 34350a ") == b"blz45\n"
+
+# fromhex with bytes
+assert bytearray.fromhex(b"62 6c7a 34350a ") == b"blz45\n"
+assert bytearray.fromhex(b"B9 01EF") == b"\xb9\x01\xef"
+
+# fromhex with bytearray (bytes-like object)
+assert bytearray.fromhex(bytearray(b"4142")) == b"AB"
+
+# fromhex with memoryview (bytes-like object)
+assert bytearray.fromhex(memoryview(b"4142")) == b"AB"
+
+# fromhex error: non-hexadecimal character
 try:
     bytearray.fromhex("62 a 21")
 except ValueError as e:
-    str(e) == "non-hexadecimal number found in fromhex() arg at position 4"
+    assert str(e) == "non-hexadecimal number found in fromhex() arg at position 4"
 try:
     bytearray.fromhex("6Z2")
 except ValueError as e:
-    str(e) == "non-hexadecimal number found in fromhex() arg at position 1"
+    assert str(e) == "non-hexadecimal number found in fromhex() arg at position 1"
+
+# fromhex error: odd number of hex digits
+try:
+    bytearray.fromhex("abc")
+except ValueError as e:
+    assert str(e) == "fromhex() arg must contain an even number of hexadecimal digits"
+
+# fromhex error: wrong type
 with assert_raises(TypeError):
+    bytearray.fromhex(123)
+
+# fromhex with bytes containing invalid hex raises ValueError
+with assert_raises(ValueError):
     bytearray.fromhex(b"hhjjk")
 # center
 assert [bytearray(b"koki").center(i, b"|") for i in range(3, 10)] == [
@@ -290,6 +366,29 @@ assert bytearray(b"abc").join((bytearray(b"123"), bytearray(b"xyz"))) == bytearr
     b"123abcxyz"
 )
 
+join_separator = bytearray(b",")
+
+
+def join_mutate_separator():
+    yield b"a"
+    join_separator[0] = ord(":")
+    yield b"b"
+
+
+assert join_separator.join(join_mutate_separator()) == b"a:b"
+
+
+def join_resize_separator():
+    yield b"a"
+    join_separator.extend(b"!")
+    yield b"b"
+
+
+with assert_raises(BufferError):
+    join_separator.join(join_resize_separator())
+join_separator.extend(b"!")
+assert join_separator == b":!"
+
 
 # endswith startswith
 assert bytearray(b"abcde").endswith(b"de")
@@ -367,12 +466,21 @@ assert bytearray(b"hjhtuyfjtyhuhjuyj").translate(None, delete=b"ht") == bytearra
 
 
 # strip lstrip rstrip
+b = bytearray(b"abc")
+assert b.lstrip() is not b
+assert b.rstrip() is not b
+assert type(B(b"abc").lstrip()) is bytearray
+assert type(B(b"abc").rstrip()) is bytearray
 assert bytearray(b" \n  spacious \n  ").strip() == bytearray(b"spacious")
 assert bytearray(b"www.example.com").strip(b"cmowz.") == bytearray(b"example")
 assert bytearray(b" \n  spacious   ").lstrip() == bytearray(b"spacious   ")
 assert bytearray(b"www.example.com").lstrip(b"cmowz.") == bytearray(b"example.com")
 assert bytearray(b"   spacious \n  ").rstrip() == bytearray(b"   spacious")
 assert bytearray(b"mississippi").rstrip(b"ipz") == bytearray(b"mississ")
+assert bytearray(b"\xc3a").strip(b"\xfd") == bytearray(b"\xc3a")
+assert bytearray(b"\xc3\xa9a").lstrip(b"\xc3") == bytearray(b"\xa9a")
+assert bytearray(b"a\xff").rstrip(b"\xfd") == bytearray(b"a\xff")
+assert bytearray(b"\xc2\xa0x\xc2\xa0").strip() == bytearray(b"\xc2\xa0x\xc2\xa0")
 
 
 # split
@@ -657,6 +765,9 @@ assert bytearray(b"ab c\n\nde fg\rkl\r\n").splitlines(keepends=True) == [
 ]
 assert bytearray(b"").splitlines() == []
 assert bytearray(b"One line\n").splitlines() == [b"One line"]
+assert bytearray(b"a\nb").splitlines(None) == [b"a", b"b"]
+assert bytearray(b"a\nb").splitlines("x") == [b"a\n", b"b"]
+assert bytearray(b"a\nb").splitlines(keepends=[]) == [b"a", b"b"]
 
 # zfill
 
@@ -681,6 +792,17 @@ assert bytearray(b"123456789123").replace(b"23", bytearray(b"")) == bytearray(
 a = bytearray(b"abcd")
 a.clear()
 assert len(a) == 0
+
+# Clearing an empty exported buffer is a no-op and keeps its export alive.
+empty = bytearray()
+with memoryview(empty) as view:
+    assert empty.clear() is None
+    assert bytes(view) == b""
+    assert empty.clear() is None
+    with assert_raises(BufferError):
+        empty.append(1)
+empty.append(1)
+assert empty == b"\x01"
 
 b = bytearray(b"test")
 assert len(b) == 4
@@ -857,3 +979,846 @@ for i in range(-1, 2, 1):
     assert_raises(
         IndexError, lambda: a[-sys.maxsize - i], _msg="bytearray index out of range"
     )
+
+# Repeating an empty bytearray by a huge count returns at once
+empty = bytearray()
+empty *= sys.maxsize
+assert empty == bytearray()
+
+
+def test_bytearray_exports():
+    """Resizing paths must respect outstanding bytearray exports."""
+
+    import io
+
+    from testutils import assert_raises
+
+    for args in ((), (b"abc",), (b"x",), (b"",), (object(),)):
+        value = bytearray(b"abc")
+        with memoryview(value) as view:
+            with assert_raises(BufferError):
+                value.__init__(*args)
+            assert value == b"abc"
+            assert view.tobytes() == b"abc"
+        value.__init__(b"released")
+        assert value == b"released"
+
+    value = bytearray(b"abc")
+    with assert_raises(TypeError):
+        value.__init__(object())
+    assert value == b""
+    value = bytearray(b"abc")
+    value.__init__(value)
+    assert value == b""
+
+    class ExportDuringInit:
+        def __init__(self, count, payload=b""):
+            self.count = count
+            self.payload = payload
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            value.extend(self.payload)
+            self.view = memoryview(value)
+            return self.count
+
+    value = bytearray(b"abc")
+    source = ExportDuringInit(2)
+    with assert_raises(BufferError):
+        value.__init__(source)
+    assert value == b""
+    assert source.view.tobytes() == b""
+    assert source.calls == 1
+    source.view.release()
+    value.extend(b"released")
+    assert value == b"released"
+
+    value = bytearray(b"abc")
+    source = ExportDuringInit(0)
+    value.__init__(source)
+    assert value == b""
+    assert source.view.tobytes() == b""
+    source.view.release()
+
+    value = bytearray(b"abc")
+    source = ExportDuringInit(0, b"xy")
+    value.__init__(source)
+    assert value == b"xy"
+    assert source.view.tobytes() == b"xy"
+    assert source.calls == 1
+    source.view.release()
+
+    class FailingIndex:
+        def __index__(self):
+            assert value == b""
+            raise ValueError("conversion failed")
+
+    value = bytearray(b"abc")
+    with assert_raises(ValueError):
+        value.__init__(FailingIndex())
+    assert value == b""
+
+    for key in (0, slice(0, 1)):
+        value = bytearray(b"abc")
+        with memoryview(value) as view:
+            with assert_raises(BufferError):
+                del value[key]
+            assert view.tobytes() == b"abc"
+        del value[key]
+        assert value == b"bc"
+
+    class Reader(io.RawIOBase):
+        def __init__(self, count, retain, payload=b"abcd"):
+            self.count = count
+            self.retain = retain
+            self.payload = payload
+
+        def readinto(self, buffer):
+            buffer[:] = self.payload
+            self.buffer = buffer
+            if self.retain:
+                self.view = memoryview(buffer)
+            return self.count
+
+    for count in (0, 2, 4):
+        reader = Reader(count, False)
+        assert reader.read(4) == b"abcd"[:count]
+        assert reader.buffer == b""
+
+        reader = Reader(count, True)
+        with assert_raises(BufferError):
+            reader.read(4)
+        assert reader.view.tobytes() == b"abcd"
+        reader.view.release()
+        reader.buffer.clear()
+
+    for count in (-1, 5):
+        reader = Reader(count, True)
+        with assert_raises(ValueError):
+            reader.read(4)
+        assert reader.view.tobytes() == b"abcd"
+        reader.view.release()
+
+    reader = Reader(None, True)
+    assert reader.read(4) is None
+    assert reader.view.tobytes() == b"abcd"
+    reader.view.release()
+
+    # The callback can shrink the temporary buffer, so slicing by the original
+    # requested size without checking the current buffer is not safe.
+    reader = Reader(2, False, b"xy")
+    assert reader.read(4) == b"xy"
+    assert reader.buffer == b""
+
+    reader = Reader(4, False, b"xy")
+    result = reader.read(4)
+    assert len(result) == 4
+    assert result[:2] == b"xy"
+    # The contents of the newly grown region are unspecified by CPython.
+    assert reader.buffer == b""
+
+
+test_bytearray_exports()
+
+
+def test_bytearray_threading():
+    """Acquiring a bytearray export must be atomic with respect to resizing."""
+
+    import threading
+
+    def exercise_exports():
+        payload = b"x" * 65536
+        value = bytearray(payload)
+        barrier = threading.Barrier(3, timeout=5)
+        errors = []
+
+        def worker(operation):
+            try:
+                for _ in range(256):
+                    barrier.wait()
+                    operation()
+                    barrier.wait()
+            except BaseException as exc:
+                errors.append(exc)
+                barrier.abort()
+
+        def resize():
+            try:
+                value.clear()
+                value.extend(payload)
+            except BufferError:
+                pass
+
+        def decode():
+            result = value.decode("ascii")
+            assert result in ("", "x" * len(payload))
+
+        def export():
+            with memoryview(value) as view:
+                size = len(view)
+                assert size in (0, len(payload))
+                # The acquired export keeps its original length and contents even
+                # if the resizing thread runs between these two reads.
+                assert view.tobytes() == payload[:size]
+                assert len(view) == size
+
+        threads = [
+            threading.Thread(target=worker, args=(operation,), daemon=True)
+            for operation in (resize, decode, export)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert not any(thread.is_alive() for thread in threads), "worker did not finish"
+        if errors:
+            raise errors[0]
+
+    exercise_exports()
+
+
+test_bytearray_threading()
+
+
+def test_bytearray_init_exports():
+    """Initializer storage and integer-deletion ordering with buffer exports."""
+
+    from testutils import assert_raises
+
+    class Zero:
+        def __init__(self, value):
+            self.value = value
+            self.observations = []
+
+        def __index__(self):
+            self.observations.append((len(self.value), self.value.__alloc__()))
+            return 0
+
+    # Final CPython rejects even an empty exported initializer before conversion.
+    for kind in ("missing", "integer", "callback"):
+        value = bytearray()
+        source = Zero(value)
+        with memoryview(value) as view:
+            with assert_raises(BufferError):
+                if kind == "missing":
+                    value.__init__()
+                elif kind == "integer":
+                    value.__init__(0)
+                else:
+                    value.__init__(source)
+            assert value == b""
+            assert view.tobytes() == b""
+            assert source.observations == []
+
+    # Clearing an initializer must release its old storage before callbacks and
+    # before the successful zero-count early return.
+    for kind in ("missing", "integer", "callback"):
+        value = bytearray(b"x" * 64)
+        source = Zero(value)
+        assert value.__alloc__() > 0
+        if kind == "missing":
+            value.__init__()
+        elif kind == "integer":
+            value.__init__(0)
+        else:
+            value.__init__(source)
+            assert source.observations == [(0, 0)]
+        assert value == b""
+        assert value.__alloc__() == 0
+
+    # An invalid integer index is rejected before checking whether resizing is
+    # blocked, and neither error path may alter the exported bytes.
+    for initial, indices in ((b"abc", (3, -4)), (b"", (0, -1))):
+        for index in indices:
+            value = bytearray(initial)
+            with memoryview(value) as view:
+                try:
+                    del value[index]
+                except IndexError as exc:
+                    assert str(exc) == "bytearray index out of range"
+                else:
+                    raise AssertionError("invalid index was accepted")
+                assert value == initial
+                assert view.tobytes() == initial
+
+    for index in (0, -1):
+        value = bytearray(b"abc")
+        with memoryview(value) as view:
+            with assert_raises(BufferError):
+                del value[index]
+            assert view.tobytes() == b"abc"
+        del value[index]
+        assert value == (b"bc" if index == 0 else b"ab")
+
+
+test_bytearray_init_exports()
+
+
+def test_bytearray_concat_exports():
+    import operator
+
+    from testutils import assert_raises
+
+    for concat in (operator.add, operator.concat, bytearray.__add__):
+        target = bytearray(b"a")
+        events = []
+
+        class ReentrantBuffer:
+            def __buffer__(self, flags):
+                events.append("acquire")
+                with assert_raises(BufferError):
+                    target.__init__(object())
+                with assert_raises(BufferError):
+                    target.append(120)
+                target[0] = ord("A")
+                return memoryview(b"b")
+
+            def __release_buffer__(self, view):
+                events.append("release")
+                # The left operand's export must already have been released.
+                target.append(99)
+
+        assert concat(target, ReentrantBuffer()) == bytearray(b"Ab")
+        assert events == ["acquire", "release"]
+        assert target == bytearray(b"Ac")
+        target.append(100)
+
+        class FailingBuffer:
+            def __buffer__(self, flags):
+                raise ValueError("buffer acquisition failed")
+
+        with assert_raises(TypeError) as error:
+            concat(target, FailingBuffer())
+        assert str(error.exception) == "can't concat FailingBuffer to bytearray"
+        target.append(101)
+
+        events = []
+
+        class Left(bytearray):
+            def __buffer__(self, flags):
+                events.append("left acquire")
+                return memoryview(b"L")
+
+            def __release_buffer__(self, view):
+                events.append("left release")
+
+        class Right:
+            def __buffer__(self, flags):
+                events.append("right acquire")
+                return memoryview(b"R")
+
+            def __release_buffer__(self, view):
+                events.append("right release")
+
+        assert concat(Left(b"ignored"), Right()) == bytearray(b"LR")
+        assert events == [
+            "left acquire",
+            "right acquire",
+            "left release",
+            "right release",
+        ]
+
+        events = []
+        with assert_raises(TypeError) as error:
+            concat(Left(), FailingBuffer())
+        assert str(error.exception) == "can't concat FailingBuffer to Left"
+        assert events == ["left acquire", "left release"]
+
+        class FailingLeft(bytearray):
+            def __buffer__(self, flags):
+                events.append("left acquire")
+                raise ValueError("left acquisition failed")
+
+        events = []
+        with assert_raises(TypeError) as error:
+            concat(FailingLeft(), Right())
+        assert str(error.exception) == "can't concat Right to FailingLeft"
+        assert events == ["left acquire"]
+
+
+test_bytearray_concat_exports()
+
+
+def test_bytearray_callback_exports():
+    import operator
+
+    from testutils import assert_raises
+
+    def check_comparison():
+        for compare, expected in (
+            (operator.eq, False),
+            (operator.ne, True),
+            (operator.lt, True),
+            (operator.le, True),
+            (operator.gt, False),
+            (operator.ge, False),
+        ):
+            target = bytearray(b"a")
+            events = []
+
+            class Other:
+                def __buffer__(self, flags):
+                    events.append("acquire")
+                    with assert_raises(BufferError):
+                        target.__init__(object())
+                    target[0] = ord("A")
+                    return memoryview(b"B")
+
+                def __release_buffer__(self, view):
+                    events.append("release")
+                    target[0] = ord("Z")
+                    target.append(99)
+
+            assert compare(target, Other()) is expected
+            assert target == b"Zc"
+            assert events == ["acquire", "release"]
+
+        events = []
+
+        class Left(bytearray):
+            def __buffer__(self, flags):
+                events.append("acquire")
+                return memoryview(b"L")
+
+            def __release_buffer__(self, view):
+                events.append("release")
+
+        left = Left(b"ignored")
+        assert left.__eq__(left) is True
+        assert events == ["acquire", "acquire", "release", "release"]
+        events.clear()
+        assert left.__eq__(object()) is NotImplemented
+        assert events == []
+
+        class Failing:
+            def __buffer__(self, flags):
+                raise ValueError("no buffer")
+
+        assert left.__eq__(Failing()) is NotImplemented
+        assert events == ["acquire", "release"]
+        left.append(0)
+
+    def check_search():
+        for method, expected in (
+            ("find", 0),
+            ("index", 0),
+            ("rfind", 2),
+            ("rindex", 2),
+            ("count", 2),
+        ):
+            target = bytearray(b"xxx")
+            events = []
+
+            class Needle:
+                def __buffer__(self, flags):
+                    events.append("acquire")
+                    with assert_raises(BufferError):
+                        target.__init__(object())
+                    target[:] = b"aba"
+                    return memoryview(b"a")
+
+                def __release_buffer__(self, view):
+                    events.append("release")
+                    with assert_raises(BufferError):
+                        target.append(0)
+                    target[:] = b"zzz"
+
+            assert getattr(target, method)(Needle()) == expected
+            assert target == b"zzz"
+            assert events == ["acquire", "release"]
+            target.append(0)
+
+            target = bytearray(b"xxx")
+
+            class IndexNeedle:
+                def __index__(self):
+                    with assert_raises(BufferError):
+                        target.__init__(object())
+                    target[:] = b"aba"
+                    return ord("a")
+
+            assert getattr(target, method)(IndexNeedle()) == expected
+
+        target = bytearray(b"ab")
+
+        class Start:
+            def __index__(self):
+                target.extend(b"ab")
+                return 1
+
+        assert target.count(ord("a"), Start()) == 1
+        assert target == b"abab"
+
+    def check_affixes():
+        for method in ("startswith", "endswith"):
+            target = bytearray(b"aaa")
+            events = []
+
+            class Affix:
+                def __init__(self, value, after):
+                    self.value = value
+                    self.after = after
+
+                def __buffer__(self, flags):
+                    events.append(self.value)
+                    with assert_raises(BufferError):
+                        target.__init__(object())
+                    target[0] = target[0]
+                    return memoryview(self.value)
+
+                def __release_buffer__(self, view):
+                    events.append("release")
+                    with assert_raises(BufferError):
+                        target.append(0)
+                    target[:] = self.after
+
+            class Unvisited:
+                def __buffer__(self, flags):
+                    raise AssertionError("tuple must short-circuit")
+
+            assert getattr(target, method)(
+                (Affix(b"x", b"yyy"), Affix(b"y", b"zzz"), Unvisited())
+            )
+            assert target == b"zzz"
+            assert events == [b"x", "release", b"y", "release"]
+            target.append(0)
+
+            target = bytearray(b"aaa")
+            events.clear()
+            assert getattr(target, method)(Affix(b"a", b"zzz"))
+            assert target == b"zzz"
+            assert events == [b"a", "release"]
+
+            events.clear()
+            assert not getattr(target, method)(Affix(b"z", b"aaa"), 100)
+            assert events == [b"z", "release"]
+            with assert_raises(TypeError):
+                getattr(target, method)((Affix(b"x", b"aaa"), object()))
+            target.append(0)
+
+            class BytesAffix(bytes):
+                def __buffer__(self, flags):
+                    raise AssertionError("bytes subclasses use their stored bytes")
+
+            assert getattr(bytearray(b"a"), method)(BytesAffix(b"a"))
+
+    def check_translate():
+        target = bytearray(b"x")
+        table = bytearray(range(256))
+        events = []
+
+        class Table:
+            def __buffer__(self, flags):
+                events.append("table acquire")
+                target.__init__(b"a")
+                return memoryview(table)
+
+            def __release_buffer__(self, view):
+                events.append("table release")
+                target.__init__(b"t")
+
+        class Delete:
+            def __buffer__(self, flags):
+                events.append("delete acquire")
+                with assert_raises(BufferError):
+                    table.append(0)
+                table[ord("a")] = ord("b")
+                target.__init__(b"aa")
+                return memoryview(b"")
+
+            def __release_buffer__(self, view):
+                events.append("delete release")
+                target.__init__(b"d")
+
+        assert target.translate(Table(), delete=Delete()) == b"bb"
+        assert target == b"d"
+        assert events == [
+            "table acquire",
+            "delete acquire",
+            "table release",
+            "delete release",
+        ]
+        table.append(0)
+        table.pop()
+        events.clear()
+
+        class BadDelete:
+            def __buffer__(self, flags):
+                events.append("delete failure")
+                with assert_raises(BufferError):
+                    table.append(0)
+                raise ValueError("bad delete")
+
+        with assert_raises(ValueError):
+            target.translate(Table(), delete=BadDelete())
+        assert events == ["table acquire", "delete failure", "table release"]
+        table.append(0)
+
+    def check_padding():
+        for method in ("center", "ljust", "rjust"):
+            target = bytearray(b"x")
+            assert getattr(target, method)(3, target) == b"xxx"
+
+            class Width:
+                def __index__(self):
+                    target.__init__(b"y")
+                    return 3
+
+            assert getattr(target, method)(Width(), target) == b"yyy"
+
+    check_comparison()
+    check_search()
+    check_affixes()
+    check_translate()
+    check_padding()
+
+
+test_bytearray_callback_exports()
+
+
+def test_bytearray_contains_builtin_and_callback_exports():
+    for value in (b"", b"a", b"ab\x00\xff", b"\x01"):
+        target = bytearray(value)
+        for needle in (
+            b"",
+            b"a",
+            b"ab",
+            b"z",
+            b"\x00",
+            b"\xff",
+            0,
+            97,
+            255,
+            False,
+            True,
+        ):
+            assert (needle in target) == (needle in value)
+        assert target in target
+
+    def must_raise_buffer_error(action):
+        try:
+            action()
+        except BufferError:
+            return
+        raise AssertionError("resize was not rejected")
+
+    target = bytearray(b"a")
+    view = memoryview(target)
+    try:
+        assert b"a" in target
+        assert 97 in target
+        must_raise_buffer_error(lambda: target.append(0))
+        target[:] = b"b"
+        assert b"b" in target
+        assert 98 in target
+    finally:
+        view.release()
+    target.append(0)
+    assert target == b"b\x00"
+
+    class IndexNeedle:
+        def __index__(self):
+            must_raise_buffer_error(lambda: target.append(0))
+            target[0] = 98
+            return 98
+
+    class BytesNeedle(bytes):
+        __index__ = IndexNeedle.__index__
+
+    for needle in (IndexNeedle(), BytesNeedle(b"\xdd")):
+        target[:] = b"a"
+        assert needle in target
+        assert target == b"b"
+        target.append(0)
+        assert target == b"b\x00"
+
+    for needle in (-1, 256):
+        with assert_raises(ValueError):
+            needle in target
+
+    events = [0, 0]
+
+    class BufferNeedle:
+        def __buffer__(self, flags):
+            must_raise_buffer_error(lambda: target.append(0))
+            target[0] = 98
+            events[0] += 1
+            return memoryview(b"b")
+
+        def __release_buffer__(self, view):
+            must_raise_buffer_error(lambda: target.append(0))
+            events[1] += 1
+
+    target[:] = b"a"
+    assert BufferNeedle() in target
+    assert events == [1, 1]
+    target.append(0)
+    assert target == b"b\x00"
+
+
+test_bytearray_contains_builtin_and_callback_exports()
+
+
+def test_bytearray_take_bytes_bounded():
+    for n, expected, remaining in (
+        (None, b"abcd", b""),
+        (0, b"", b"abcd"),
+        (1, b"a", b"bcd"),
+        (2, b"ab", b"cd"),
+        (4, b"abcd", b""),
+        (-1, b"abc", b"d"),
+        (-4, b"", b"abcd"),
+        (True, b"a", b"bcd"),
+    ):
+        target = bytearray(b"abcd")
+        result = target.take_bytes(n)
+        assert type(result) is bytes
+        assert result == expected
+        assert target == remaining
+        target[:] = b"z"
+        assert result == expected
+    target = bytearray(b"abc")
+    assert target.take_bytes() == b"abc"
+    assert target == b""
+    for n in (None, 0):
+        assert bytearray().take_bytes(n) == b""
+    for n in (5, -5, sys.maxsize + 1, -sys.maxsize - 2):
+        target = bytearray(b"abcd")
+        with assert_raises(IndexError):
+            target.take_bytes(n)
+        assert target == b"abcd"
+    for n in (1.0, "1", b"1", object()):
+        with assert_raises(TypeError):
+            bytearray(b"a").take_bytes(n)
+    with assert_raises(TypeError):
+        bytearray(b"a").take_bytes(n=1)
+    with assert_raises(TypeError):
+        bytearray(b"a").take_bytes(1, 2)
+    for content in (b"", b"abcd"):
+        target = bytearray(content)
+        view = memoryview(target)
+        try:
+            for n in (None, 0, len(content)):
+                with assert_raises(BufferError):
+                    target.take_bytes(n)
+                assert target == content
+            for n in (len(content) + 1, -len(content) - 1):
+                with assert_raises(IndexError):
+                    target.take_bytes(n)
+                assert target == content
+        finally:
+            view.release()
+        assert target.take_bytes() == content
+    target = bytearray(b"abcd")
+    parent = memoryview(target)
+    child = parent[1:3]
+    clone = memoryview(parent)
+    parent.release()
+    try:
+        with assert_raises(BufferError):
+            target.take_bytes(0)
+        child.release()
+        with assert_raises(BufferError):
+            target.take_bytes(1)
+    finally:
+        child.release()
+        clone.release()
+    assert target.take_bytes() == b"abcd"
+
+
+def test_bytearray_take_bytes_reentrant_bounded():
+    class Index:
+        def __init__(self, action, result):
+            self.action = action
+            self.result = result
+
+        def __index__(self):
+            self.action()
+            return self.result
+
+    for replacement, n, expected, remaining in (
+        (b"ab", 2, b"ab", b""),
+        (b"", 0, b"", b""),
+        (b"abcdef", 5, b"abcde", b"f"),
+        (b"ab", -1, b"a", b"b"),
+    ):
+        target = bytearray(b"abcd")
+        index = Index(lambda: target.__setitem__(slice(None), replacement), n)
+        assert target.take_bytes(index) == expected
+        assert target == remaining
+    target = bytearray(b"abcd")
+    with assert_raises(IndexError):
+        target.take_bytes(Index(target.clear, 1))
+    assert target == b""
+    for n, error in ((1, BufferError), (5, IndexError)):
+        target = bytearray(b"abcd")
+        views = []
+        try:
+            with assert_raises(error):
+                target.take_bytes(Index(lambda: views.append(memoryview(target)), n))
+            assert target == b"abcd"
+        finally:
+            for view in views:
+                view.release()
+    for n, error in ((2, None), (5, IndexError)):
+        target = bytearray(b"abcd")
+        view = memoryview(target)
+        try:
+            index = Index(view.release, n)
+            if error is None:
+                assert target.take_bytes(index) == b"ab"
+                assert target == b"cd"
+            else:
+                with assert_raises(error):
+                    target.take_bytes(index)
+                assert target == b"abcd"
+        finally:
+            view.release()
+    target = bytearray(b"abcd")
+    with assert_raises(TypeError):
+        target.take_bytes(Index(lambda: None, "wrong"))
+    assert target == b"abcd"
+
+    def raises():
+        raise ValueError("index callback")
+
+    with assert_raises(ValueError):
+        target.take_bytes(Index(raises, 1))
+    assert target == b"abcd"
+
+    class MembershipIndex:
+        def __index__(self):
+            with assert_raises(IndexError):
+                target.take_bytes(5)
+            with assert_raises(BufferError):
+                target.take_bytes(0)
+            return ord("a")
+
+    assert MembershipIndex() in target
+    assert target.take_bytes() == b"abcd"
+
+
+def test_bytearray_take_bytes_codec_callback_bounded():
+    import codecs
+
+    target = bytearray(b"\xff")
+    calls = []
+
+    def handler(error):
+        with assert_raises(IndexError):
+            target.take_bytes(2)
+        with assert_raises(BufferError):
+            target.take_bytes(0)
+        calls.append(error.start)
+        return ("?", error.end)
+
+    codecs.register_error("bytearray_take_bytes_bounded", handler)
+    assert target.decode("ascii", "bytearray_take_bytes_bounded") == "?"
+    assert calls == [0]
+    assert target.take_bytes() == b"\xff"
+
+
+test_bytearray_take_bytes_bounded()
+test_bytearray_take_bytes_reentrant_bounded()
+test_bytearray_take_bytes_codec_callback_bounded()

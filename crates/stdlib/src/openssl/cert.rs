@@ -2,7 +2,7 @@ pub(super) use ssl_cert::{PySSLCertificate, cert_to_certificate, cert_to_py, obj
 
 // Certificate type for SSL module
 
-#[pymodule(sub)]
+#[pymodule(sub, name = "_ssl")]
 pub(crate) mod ssl_cert {
     use crate::{
         common::{ascii, hash::PyHash},
@@ -10,8 +10,8 @@ pub(crate) mod ssl_cert {
             Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
             class_or_notimplemented,
             convert::{ToPyException, ToPyObject},
-            function::{FsPath, OptionalArg, PyComparisonValue},
-            types::{Comparable, Hashable, PyComparisonOp, Representable},
+            function::{FsPath, PyComparisonValue},
+            types::{Comparable, PyComparisonOp},
         },
     };
     use foreign_types_shared::ForeignTypeRef;
@@ -21,7 +21,8 @@ pub(crate) mod ssl_cert {
         x509::{self, X509, X509Ref},
     };
     use openssl_sys as sys;
-    use std::fmt;
+
+    use core::fmt;
 
     // Import constants and error converter from _ssl module
     use crate::openssl::_ssl::{ENCODING_DER, ENCODING_PEM, convert_openssl_error};
@@ -30,7 +31,7 @@ pub(crate) mod ssl_cert {
         let no_name = i32::from(no_name);
         let ptr = obj.as_ptr();
         let b = unsafe {
-            let buflen = sys::OBJ_obj2txt(std::ptr::null_mut(), 0, ptr, no_name);
+            let buflen = sys::OBJ_obj2txt(core::ptr::null_mut(), 0, ptr, no_name);
             assert!(buflen >= 0);
             if buflen == 0 {
                 return None;
@@ -38,7 +39,7 @@ pub(crate) mod ssl_cert {
             let buflen = buflen as usize;
             let mut buf = Vec::<u8>::with_capacity(buflen + 1);
             let ret = sys::OBJ_obj2txt(
-                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.as_mut_ptr() as *mut core::ffi::c_char,
                 buf.capacity() as _,
                 ptr,
                 no_name,
@@ -66,20 +67,46 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    #[pyclass(with(Comparable, Hashable, Representable))]
+    #[derive(FromArgs)]
+    struct CertificatePublicBytesArgs {
+        #[pyarg(any, default = ENCODING_PEM, py_default = "Encoding.PEM")]
+        format: i32,
+    }
+
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            // Use subject name hash as certificate hash
+            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
+            Ok(hash as PyHash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLCertificate>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+        }
+
+        #[pymethod]
         fn public_bytes(
-            &self,
-            format: OptionalArg<i32>,
+            zelf: &Py<Self>,
+            args: CertificatePublicBytesArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyObjectRef> {
-            let format = format.unwrap_or(ENCODING_PEM);
-
-            match format {
+            match args.format {
                 ENCODING_DER => {
                     // DER encoding
-                    let der = self
+                    let der = zelf
                         .cert
                         .to_der()
                         .map_err(|e| convert_openssl_error(vm, e))?;
@@ -87,7 +114,7 @@ pub(crate) mod ssl_cert {
                 }
                 ENCODING_PEM => {
                     // PEM encoding - returns string
-                    let pem = self
+                    let pem = zelf
                         .cert
                         .to_pem()
                         .map_err(|e| convert_openssl_error(vm, e))?;
@@ -100,8 +127,8 @@ pub(crate) mod ssl_cert {
         }
 
         #[pymethod]
-        fn get_info(&self, vm: &VirtualMachine) -> PyResult {
-            cert_to_dict(vm, &self.cert)
+        fn get_info(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
+            cert_to_dict(vm, &zelf.cert)
         }
     }
 
@@ -134,15 +161,7 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            // Use subject name hash as certificate hash
-            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
-            Ok(hash as PyHash)
-        }
-    }
-
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             // Build subject string like "CN=localhost, O=Python"
             let subject = zelf.cert.subject_name();
@@ -153,8 +172,10 @@ pub(crate) mod ssl_cert {
                     Ok(sn) => sn.to_string(),
                     Err(_) => obj2txt(entry.object(), true).unwrap_or_default(),
                 };
-                if let Ok(value) = entry.data().as_utf8() {
-                    parts.push(format!("{}={}", name, value));
+                if let Ok(value) = entry.data().to_string() {
+                    // Preserve this repr's pre-existing display of the C string.
+                    let value = value.split('\0').next().unwrap_or_default();
+                    parts.push(format!("{name}={value}"));
                 }
             }
             if parts.is_empty() {
@@ -172,7 +193,7 @@ pub(crate) mod ssl_cert {
                 let txt = obj2txt(entry.object(), false).to_pyobject(vm);
                 let asn1_str = entry.data();
                 let data_bytes = asn1_str.as_slice();
-                let data = match std::str::from_utf8(data_bytes) {
+                let data = match core::str::from_utf8(data_bytes) {
                     Ok(s) => vm.ctx.new_str(s.to_owned()),
                     Err(_) => vm
                         .ctx
@@ -234,8 +255,9 @@ pub(crate) mod ssl_cert {
                             format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
                         } else if ip.len() == 16 {
                             // IPv6 - format with all zeros visible (not compressed)
-                            let ip_addr =
-                                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ip[0..16]).unwrap());
+                            let ip_addr = core::net::Ipv6Addr::from(
+                                <[u8; 16]>::try_from(&ip[0..16]).unwrap(),
+                            );
                             let s = ip_addr.segments();
                             format!(
                                 "{:X}:{:X}:{:X}:{:X}:{:X}:{:X}:{:X}:{:X}",
@@ -359,7 +381,7 @@ pub(crate) mod ssl_cert {
     #[pyfunction]
     pub(crate) fn _test_decode_cert(path: FsPath, vm: &VirtualMachine) -> PyResult {
         let path = path.to_path_buf(vm)?;
-        let pem = std::fs::read(path).map_err(|e| e.to_pyexception(vm))?;
+        let pem = rustpython_host_env::fs::read(path).map_err(|e| e.to_pyexception(vm))?;
         let x509 = X509::from_pem(&pem).map_err(|e| convert_openssl_error(vm, e))?;
         cert_to_py(vm, &x509, false)
     }

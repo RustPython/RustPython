@@ -1,29 +1,72 @@
-use crate::{
-    Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
-    builtins::{PyIntRef, PyTuple},
-    convert::TryFromBorrowedObject,
-    function::OptionalOption,
-};
+use core::ops::Range;
+
 use num_traits::{cast::ToPrimitive, sign::Signed};
+use rustpython_unicode::case;
+
+use crate::{
+    AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+    builtins::{PyInt, PyTuple},
+    convert::TryFromBorrowedObject,
+    function::{ArgIndex, ArgIntoBool, PySsize},
+};
+
+pub(crate) fn checked_replace_len(
+    original: usize,
+    old: usize,
+    new: usize,
+    count: usize,
+) -> Option<usize> {
+    let result = if new >= old {
+        original.checked_add(count.checked_mul(new - old)?)?
+    } else {
+        original.checked_sub(count.checked_mul(old - new)?)?
+    };
+    isize::try_from(result).ok().map(|_| result)
+}
+
+pub(crate) fn checked_expandtabs_len(
+    original: usize,
+    chars: impl Iterator<Item = u32>,
+    tabsize: usize,
+) -> Option<usize> {
+    let mut result = original;
+    let mut column = 0;
+    for ch in chars {
+        if ch == u32::from(b'\t') {
+            let spaces = if tabsize == 0 {
+                0
+            } else {
+                tabsize - column % tabsize
+            };
+            result = checked_replace_len(result, 1, spaces, 1)?;
+            column += spaces;
+        } else if ch == u32::from(b'\r') || ch == u32::from(b'\n') {
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    Some(result)
+}
 
 #[derive(FromArgs)]
 pub struct SplitArgs<T: TryFromObject> {
-    #[pyarg(any, default)]
+    #[pyarg(any, optional)]
     sep: Option<T>,
     #[pyarg(any, default = -1)]
-    maxsplit: isize,
+    maxsplit: PySsize,
 }
 
 #[derive(FromArgs)]
 pub struct SplitLinesArgs {
-    #[pyarg(any, default = false)]
-    pub keepends: bool,
+    #[pyarg(any, default = ArgIntoBool::FALSE)]
+    pub keepends: ArgIntoBool,
 }
 
 #[derive(FromArgs)]
 pub struct ExpandTabsArgs {
     #[pyarg(any, default = 8)]
-    tabsize: isize,
+    tabsize: i32,
 }
 
 impl ExpandTabsArgs {
@@ -33,45 +76,78 @@ impl ExpandTabsArgs {
 }
 
 #[derive(FromArgs)]
-pub struct StartsEndsWithArgs {
+#[from_args(text_signature = "(prefix[, start[, end]], /)")]
+pub(crate) struct StartsEndsWithArgs {
     #[pyarg(positional)]
     affix: PyObjectRef,
     #[pyarg(positional, default)]
-    start: Option<PyIntRef>,
+    start: Option<ArgIndex>,
     #[pyarg(positional, default)]
-    end: Option<PyIntRef>,
+    end: Option<ArgIndex>,
+}
+
+#[derive(FromArgs)]
+#[from_args(text_signature = "(suffix[, start[, end]], /)")]
+pub(crate) struct EndsWithArgs {
+    #[pyarg(flatten)]
+    pub(crate) inner: StartsEndsWithArgs,
 }
 
 impl StartsEndsWithArgs {
-    pub fn get_value(self, len: usize) -> (PyObjectRef, Option<std::ops::Range<usize>>) {
+    pub(crate) fn parts(&self, len: usize) -> (&PyObject, Option<Range<usize>>) {
         let range = if self.start.is_some() || self.end.is_some() {
-            Some(adjust_indices(self.start, self.end, len))
+            Some(adjust_indices(
+                self.start.as_ref().map(AsRef::as_ref),
+                self.end.as_ref().map(AsRef::as_ref),
+                len,
+            ))
         } else {
             None
         };
-        (self.affix, range)
+        (&self.affix, range)
     }
 
-    #[inline]
-    pub fn prepare<S, F>(self, s: &S, len: usize, substr: F) -> Option<(PyObjectRef, &S)>
+    pub(crate) fn matches<'a, T, F>(
+        &'a self,
+        len: usize,
+        func_name: &str,
+        py_type_name: &str,
+        predicate: F,
+        vm: &VirtualMachine,
+    ) -> PyResult<bool>
     where
-        S: ?Sized + AnyStr,
-        F: Fn(&S, std::ops::Range<usize>) -> &S,
+        T: TryFromBorrowedObject<'a>,
+        F: Fn(T, Option<Range<usize>>) -> bool,
     {
-        let (affix, range) = self.get_value(len);
-        let substr = if let Some(range) = range {
-            if !range.is_normal() {
-                return None;
-            }
-            substr(s, range)
-        } else {
-            s
-        };
-        Some((affix, substr))
+        let (affix, range) = self.parts(len);
+        // Validate each affix even when the requested range cannot match. A
+        // tuple is still short-circuited after its first successful match.
+        single_or_tuple_any(
+            affix,
+            &|item| Ok(predicate(item, range.clone())),
+            &|obj, in_tuple| {
+                let name = obj.class().slot_name();
+                if py_type_name == "str" {
+                    let name = &name[..name.floor_char_boundary(100)];
+                    Some(if in_tuple {
+                        format!("tuple for {func_name} must only contain str, not {name}")
+                    } else {
+                        format!("{func_name} first arg must be str or a tuple of str, not {name}")
+                    })
+                } else if in_tuple {
+                    None
+                } else {
+                    Some(format!(
+                        "{func_name} first arg must be bytes or a tuple of bytes, not {name}"
+                    ))
+                }
+            },
+            vm,
+        )
     }
 }
 
-fn saturate_to_isize(py_int: PyIntRef) -> isize {
+fn saturate_to_isize(py_int: &Py<PyInt>) -> isize {
     let big = py_int.as_bigint();
     big.to_isize().unwrap_or_else(|| {
         if big.is_negative() {
@@ -83,11 +159,11 @@ fn saturate_to_isize(py_int: PyIntRef) -> isize {
 }
 
 // help get optional string indices
-pub fn adjust_indices(
-    start: Option<PyIntRef>,
-    end: Option<PyIntRef>,
+pub(crate) fn adjust_indices(
+    start: Option<&Py<PyInt>>,
+    end: Option<&Py<PyInt>>,
     len: usize,
-) -> std::ops::Range<usize> {
+) -> Range<usize> {
     let mut start = start.map_or(0, saturate_to_isize);
     let mut end = end.map_or(len as isize, saturate_to_isize);
     if end > len as isize {
@@ -107,46 +183,53 @@ pub fn adjust_indices(
     start as usize..end as usize
 }
 
-pub trait StringRange {
+pub(crate) trait StringRange {
     fn is_normal(&self) -> bool;
 }
 
-impl StringRange for std::ops::Range<usize> {
+impl StringRange for Range<usize> {
     fn is_normal(&self) -> bool {
         self.start <= self.end
     }
 }
 
-pub trait AnyStrWrapper<S: AnyStr + ?Sized> {
+pub(crate) trait AnyStrWrapper<S: AnyStr + ?Sized> {
     fn as_ref(&self) -> Option<&S>;
     fn is_empty(&self) -> bool;
 }
 
-pub trait AnyStrContainer<S>
+pub(crate) trait AnyStrContainer<S>
 where
     S: ?Sized,
 {
     fn new() -> Self;
     fn with_capacity(capacity: usize) -> Self;
+    /// `with_capacity`, reporting a capacity that cannot be allocated instead
+    /// of aborting the process on it.
+    fn try_with_capacity(capacity: usize) -> Option<Self>
+    where
+        Self: Sized;
     fn push_str(&mut self, s: &S);
 }
 
-pub trait AnyChar: Copy {
-    fn is_lowercase(self) -> bool;
-    fn is_uppercase(self) -> bool;
+pub(crate) trait AnyChar: Copy {
     fn bytes_len(self) -> usize;
 }
 
-pub trait AnyStr {
+pub(crate) trait AnyStr {
     type Char: AnyChar;
     type Container: AnyStrContainer<Self> + Extend<Self::Char>;
 
     fn to_container(&self) -> Self::Container;
     fn as_bytes(&self) -> &[u8];
     fn elements(&self) -> impl Iterator<Item = Self::Char>;
-    fn get_bytes(&self, range: std::ops::Range<usize>) -> &Self;
-    // FIXME: get_chars is expensive for str
-    fn get_chars(&self, range: std::ops::Range<usize>) -> &Self;
+    fn get_bytes(&self, range: Range<usize>) -> &Self;
+    /// The characters in `range`, which for a `str` payload means walking to
+    /// both bounds -- the payload does not carry the string's character index.
+    /// `PyStr` therefore converts its own ranges and does not reach the search
+    /// helpers below through this; what remains are the byte strings, where a
+    /// character range is already a byte range.
+    fn get_chars(&self, range: Range<usize>) -> &Self;
     fn bytes_len(&self) -> usize;
     // NOTE: str::chars().count() consumes the O(n) time. But pystr::char_len does cache.
     //       So using chars_len directly is too expensive and the below method shouldn't be implemented.
@@ -185,7 +268,9 @@ pub trait AnyStr {
             if args.maxsplit < 0 {
                 split(self, pattern, vm)
             } else {
-                splitn(self, pattern, (args.maxsplit + 1) as usize, vm)
+                // Widen before adding: `isize::MAX + 1` overflows, and `sys.maxsize`
+                // is a legitimate maxsplit.
+                splitn(self, pattern, args.maxsplit as usize + 1, vm)
             }
         } else {
             split_whitespace(self, args.maxsplit, vm)
@@ -200,38 +285,9 @@ pub trait AnyStr {
         F: Fn(&Self) -> PyObjectRef;
 
     #[inline]
-    fn py_starts_ends_with<'a, T, F>(
-        &self,
-        affix: &'a PyObject,
-        func_name: &str,
-        py_type_name: &str,
-        func: F,
-        vm: &VirtualMachine,
-    ) -> PyResult<bool>
-    where
-        T: TryFromBorrowedObject<'a>,
-        F: Fn(&Self, T) -> bool,
-    {
-        single_or_tuple_any(
-            affix,
-            &|s: T| Ok(func(self, s)),
-            &|o| {
-                format!(
-                    "{} first arg must be {} or a tuple of {}, not {}",
-                    func_name,
-                    py_type_name,
-                    py_type_name,
-                    o.class(),
-                )
-            },
-            vm,
-        )
-    }
-
-    #[inline]
     fn py_strip<'a, S, FC, FD>(
         &'a self,
-        chars: OptionalOption<S>,
+        chars: Option<S>,
         func_chars: FC,
         func_default: FD,
     ) -> &'a Self
@@ -240,7 +296,6 @@ pub trait AnyStr {
         FC: Fn(&'a Self, &Self) -> &'a Self,
         FD: Fn(&'a Self) -> &'a Self,
     {
-        let chars = chars.flatten();
         match chars {
             Some(chars) => {
                 if let Some(chars) = chars.as_ref() {
@@ -254,7 +309,7 @@ pub trait AnyStr {
     }
 
     #[inline]
-    fn py_find<F>(&self, needle: &Self, range: std::ops::Range<usize>, find: F) -> Option<usize>
+    fn py_find<F>(&self, needle: &Self, range: Range<usize>, find: F) -> Option<usize>
     where
         F: Fn(&Self, &Self) -> Option<usize>,
     {
@@ -268,7 +323,7 @@ pub trait AnyStr {
     }
 
     #[inline]
-    fn py_count<F>(&self, needle: &Self, range: std::ops::Range<usize>, count: F) -> usize
+    fn py_count<F>(&self, needle: &Self, range: Range<usize>, count: F) -> usize
     where
         F: Fn(&Self, &Self) -> usize,
     {
@@ -279,45 +334,30 @@ pub trait AnyStr {
         }
     }
 
-    fn py_pad(&self, left: usize, right: usize, fillchar: Self::Char) -> Self::Container {
-        let mut u = Self::Container::with_capacity(
-            (left + right) * fillchar.bytes_len() + self.bytes_len(),
-        );
-        u.extend(std::iter::repeat_n(fillchar, left));
+    fn py_pad(&self, left: usize, right: usize, fillchar: Self::Char) -> Option<Self::Container> {
+        let capacity = left
+            .checked_add(right)?
+            .checked_mul(fillchar.bytes_len())?
+            .checked_add(self.bytes_len())?;
+        let mut u = Self::Container::try_with_capacity(capacity)?;
+        u.extend(core::iter::repeat_n(fillchar, left));
         u.push_str(self);
-        u.extend(std::iter::repeat_n(fillchar, right));
-        u
+        u.extend(core::iter::repeat_n(fillchar, right));
+        Some(u)
     }
 
-    fn py_center(&self, width: usize, fillchar: Self::Char, len: usize) -> Self::Container {
+    fn py_center(&self, width: usize, fillchar: Self::Char, len: usize) -> Option<Self::Container> {
         let marg = width - len;
         let left = marg / 2 + (marg & width & 1);
         self.py_pad(left, marg - left, fillchar)
     }
 
-    fn py_ljust(&self, width: usize, fillchar: Self::Char, len: usize) -> Self::Container {
+    fn py_ljust(&self, width: usize, fillchar: Self::Char, len: usize) -> Option<Self::Container> {
         self.py_pad(0, width - len, fillchar)
     }
 
-    fn py_rjust(&self, width: usize, fillchar: Self::Char, len: usize) -> Self::Container {
+    fn py_rjust(&self, width: usize, fillchar: Self::Char, len: usize) -> Option<Self::Container> {
         self.py_pad(width - len, 0, fillchar)
-    }
-
-    fn py_join(
-        &self,
-        mut iter: impl std::iter::Iterator<Item = PyResult<impl AnyStrWrapper<Self> + TryFromObject>>,
-    ) -> PyResult<Self::Container> {
-        let mut joined = if let Some(elem) = iter.next() {
-            elem?.as_ref().unwrap().to_container()
-        } else {
-            return Ok(Self::Container::new());
-        };
-        for elem in iter {
-            let elem = elem?;
-            joined.push_str(self);
-            joined.push_str(elem.as_ref().unwrap());
-        }
-        Ok(joined)
     }
 
     fn py_partition<'a, F, S>(
@@ -328,7 +368,7 @@ pub trait AnyStr {
     ) -> PyResult<(Self::Container, bool, Self::Container)>
     where
         F: Fn() -> S,
-        S: std::iter::Iterator<Item = &'a Self>,
+        S: core::iter::Iterator<Item = &'a Self>,
     {
         if sub.is_empty() {
             return Err(vm.new_value_error("empty separator"));
@@ -373,7 +413,7 @@ pub trait AnyStr {
     where
         FW: Fn(&Self) -> W,
     {
-        let keep = options.keepends as usize;
+        let keep = options.keepends.into_bool() as usize;
         let mut elements = Vec::new();
         let mut last_i = 0;
         let mut enumerated = self.as_bytes().iter().enumerate().peekable();
@@ -396,39 +436,71 @@ pub trait AnyStr {
         elements
     }
 
-    fn py_zfill(&self, width: isize) -> Vec<u8> {
+    fn py_zfill(&self, width: isize) -> Option<Vec<u8>> {
         let width = width.to_usize().unwrap_or(0);
+        let char_len = self.elements().count();
+        let width = self
+            .bytes_len()
+            .saturating_add(width.saturating_sub(char_len));
         rustpython_common::str::zfill(self.as_bytes(), width)
     }
 
-    // Unified form of CPython functions:
-    //  _Py_bytes_islower
-    //  unicode_islower_impl
+    // _Py_bytes_islower
     fn py_islower(&self) -> bool {
         let mut lower = false;
-        for c in self.elements() {
-            if c.is_uppercase() {
+        for byte in self
+            .as_bytes()
+            .iter()
+            .copied()
+            .filter(u8::is_ascii_alphabetic)
+        {
+            if byte.is_ascii_uppercase() {
                 return false;
-            } else if !lower && c.is_lowercase() {
-                lower = true
             }
+            lower = true;
         }
+
         lower
     }
 
-    // Unified form of CPython functions:
-    //   Py_bytes_isupper
-    //  unicode_isupper_impl
+    // Py_bytes_isupper
     fn py_isupper(&self) -> bool {
         let mut upper = false;
-        for c in self.elements() {
-            if c.is_lowercase() {
+        for byte in self
+            .as_bytes()
+            .iter()
+            .copied()
+            .filter(u8::is_ascii_alphabetic)
+        {
+            if byte.is_ascii_lowercase() {
                 return false;
-            } else if !upper && c.is_uppercase() {
-                upper = true
+            }
+            upper = true;
+        }
+
+        upper
+    }
+
+    // Unified form of CPython functions:
+    //  unicode_isupper_impl
+    //  unicode_islower_impl
+    fn is_cased(&self, valid: fn(char) -> bool, invalid: fn(char) -> bool) -> bool {
+        let mut all_cased = false;
+        for c in self
+            .as_bytes()
+            .utf8_chunks()
+            .flat_map(|c| c.valid().chars())
+        {
+            if invalid(c) || case::is_titlecase(c) {
+                return false;
+            }
+
+            if !all_cased && valid(c) {
+                all_cased = true;
             }
         }
-        upper
+
+        all_cased
     }
 }
 
@@ -436,7 +508,7 @@ pub trait AnyStr {
 /// test that any of the values contained within the tuples satisfies the predicate. Type parameter
 /// T specifies the type that is expected, if the input value is not of that type or a tuple of
 /// values of that type, then a TypeError is raised.
-pub fn single_or_tuple_any<'a, T, F, M>(
+pub(crate) fn single_or_tuple_any<'a, T, F, M>(
     obj: &'a PyObject,
     predicate: &F,
     message: &M,
@@ -445,20 +517,64 @@ pub fn single_or_tuple_any<'a, T, F, M>(
 where
     T: TryFromBorrowedObject<'a>,
     F: Fn(T) -> PyResult<bool>,
-    M: Fn(&PyObject) -> String,
+    M: Fn(&PyObject, bool) -> Option<String>,
 {
-    match obj.try_to_value::<T>(vm) {
-        Ok(single) => (predicate)(single),
-        Err(_) => {
-            let tuple: &Py<PyTuple> = obj
-                .try_to_value(vm)
-                .map_err(|_| vm.new_type_error((message)(obj)))?;
-            for obj in tuple {
-                if single_or_tuple_any(obj, predicate, message, vm)? {
-                    return Ok(true);
-                }
+    let convert = |item: &'a PyObject, in_tuple| {
+        item.try_to_value::<T>(vm).map_err(|exc| {
+            if exc.fast_isinstance(vm.ctx.exceptions.type_error)
+                && let Some(message) = message(item, in_tuple)
+            {
+                vm.new_type_error(message)
+            } else {
+                exc
             }
-            Ok(false)
+        })
+    };
+    // _Py_bytes_tailmatch: a tuple is taken apart before anything is converted, and
+    // each item is converted on its own terms, so a tuple of tuples is not an affix.
+    if let Some(tuple) = obj.downcast_ref::<PyTuple>() {
+        for item in tuple {
+            if (predicate)(convert(item, true)?)? {
+                return Ok(true);
+            }
         }
+        return Ok(false);
+    }
+
+    // Only the argument simply being the wrong kind of object is reported as such;
+    // whatever the conversion itself raised belongs to the caller.
+    let single = convert(obj, false)?;
+    (predicate)(single)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_expandtabs_len, checked_replace_len};
+
+    #[test]
+    fn replacement_length_checks_signed_and_unsigned_overflow() {
+        let max = isize::MAX as usize;
+        assert_eq!(checked_replace_len(4, 0, 1, 5), Some(9));
+        assert_eq!(checked_replace_len(6, 1, 0, 4), Some(2));
+        assert_eq!(checked_replace_len(max, 0, 1, 0), Some(max));
+        assert_eq!(checked_replace_len(max, 0, 1, 1), None);
+        assert_eq!(checked_replace_len(1, 0, 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn expanded_tabs_check_the_complete_output_before_allocating() {
+        let max = isize::MAX as usize;
+        assert_eq!(
+            checked_expandtabs_len(1, "\t".chars().map(u32::from), max),
+            Some(max)
+        );
+        assert_eq!(
+            checked_expandtabs_len(3, "\t\n\t".chars().map(u32::from), max),
+            None
+        );
+        assert_eq!(
+            checked_expandtabs_len(3, "a\tb".chars().map(u32::from), 0),
+            Some(2)
+        );
     }
 }

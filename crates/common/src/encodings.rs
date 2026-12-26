@@ -1,9 +1,20 @@
-use std::ops::{self, Range};
+use core::ops::{self, Range};
 
 use num_traits::ToPrimitive;
 
 use crate::str::StrKind;
 use crate::wtf8::{CodePoint, Wtf8, Wtf8Buf};
+
+#[cfg(feature = "cjk-codecs")]
+pub mod cjk;
+mod wide;
+pub use wide::ByteOrder;
+pub mod escape;
+pub mod raw_unicode_escape;
+pub mod unicode_escape;
+pub mod utf16;
+pub mod utf32;
+pub mod utf7;
 
 pub trait StrBuffer: AsRef<Wtf8> {
     fn is_compatible_with(&self, kind: StrKind) -> bool {
@@ -60,6 +71,9 @@ pub trait DecodeContext: CodecContext {
     fn advance(&mut self, by: usize);
 
     fn restart_from(&mut self, pos: usize) -> Result<(), Self::Error>;
+
+    /// Load the Unicode name database when a `\N` escape is reached.
+    fn load_unicode_names(&self) -> Result<(), Self::Error>;
 
     fn error_decoding(&self, byte_range: Range<usize>, reason: Option<&str>) -> Self::Error;
 
@@ -241,7 +255,7 @@ where
         let replace = ctx.handle_error(errors, range.clone(), Some(err_reason))?;
         match replace {
             EncodeReplace::Str(s) => {
-                if s.is_compatible_with(target_kind) {
+                if s.is_compatible_with(StrKind::Ascii) {
                     out.extend_from_slice(s.as_ref().as_bytes());
                 } else {
                     return Err(ctx.error_encoding(range, Some(err_reason)));
@@ -260,8 +274,9 @@ pub mod errors {
     use crate::str::UnicodeEscapeCodepoint;
 
     use super::*;
-    use std::fmt::Write;
+    use core::fmt::Write;
 
+    #[derive(Clone, Copy)]
     pub struct Strict;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for Strict {
@@ -286,6 +301,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct Ignore;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for Ignore {
@@ -310,6 +326,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct Replace;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for Replace {
@@ -338,6 +355,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct XmlCharRefReplace;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for XmlCharRefReplace {
@@ -358,6 +376,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct BackslashReplace;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for BackslashReplace {
@@ -394,6 +413,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct NameReplace;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for NameReplace {
@@ -408,7 +428,7 @@ pub mod errors {
             let mut out = String::with_capacity(num_chars * 4);
             for c in err_str.code_points() {
                 let c_u32 = c.to_u32();
-                if let Some(c_name) = c.to_char().and_then(unicode_names2::name) {
+                if let Some(c_name) = rustpython_unicode::data::name_for_namereplace(c_u32) {
                     write!(out, "\\N{{{c_name}}}").unwrap();
                 } else if c_u32 >= 0x10000 {
                     write!(out, "\\U{c_u32:08x}").unwrap();
@@ -422,6 +442,7 @@ pub mod errors {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub struct SurrogateEscape;
 
     impl<Ctx: EncodeContext> EncodeErrorHandler<Ctx> for SurrogateEscape {
@@ -434,13 +455,22 @@ pub mod errors {
             let err_str = &ctx.full_data()[range.start.bytes..range.end.bytes];
             let num_chars = range.end.chars - range.start.chars;
             let mut out = Vec::with_capacity(num_chars);
+            let mut pos = range.start;
             for ch in err_str.code_points() {
-                let ch = ch.to_u32();
-                if !(0xdc80..=0xdcff).contains(&ch) {
-                    // Not a UTF-8b surrogate, fail with original exception
-                    return Err(ctx.error_encoding(range, reason));
+                let ch_u32 = ch.to_u32();
+                if !(0xdc80..=0xdcff).contains(&ch_u32) {
+                    if out.is_empty() {
+                        // Can't handle even the first character
+                        return Err(ctx.error_encoding(range, reason));
+                    }
+                    // Return partial result, restart from this character
+                    return Ok((EncodeReplace::Bytes(ctx.bytes(out)), pos));
                 }
-                out.push((ch - 0xdc00) as u8);
+                out.push((ch_u32 - 0xdc00) as u8);
+                pos += StrSize {
+                    bytes: ch.len_wtf8(),
+                    chars: 1,
+                };
             }
             Ok((EncodeReplace::Bytes(ctx.bytes(out)), range.end))
         }
@@ -590,8 +620,8 @@ pub mod latin_1 {
         _errors: &E,
     ) -> Result<(Wtf8Buf, usize), Ctx::Error> {
         let out: String = ctx.remaining_data().iter().map(|c| *c as char).collect();
-        let out_len = out.len();
-        Ok((out.into(), out_len))
+        let consumed = ctx.full_data().len();
+        Ok((out.into(), consumed))
     }
 }
 

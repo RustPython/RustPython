@@ -1,4 +1,11 @@
+import _hashlib
+import _md5
+import _sha1
+import array
 import hashlib
+import sys
+
+from testutils import assert_raises
 
 # print(hashlib.md5)
 h = hashlib.md5()
@@ -48,3 +55,57 @@ print(h.hexdigest())
 assert (
     h.hexdigest() == "25738bfe4cc104131e1b45bece4dfd4e7e1d6f0dffda1211e996e9d5d3b66e81"
 )
+
+# OpenSSL's names for the BLAKE2 functions
+for openssl_name, name in (("blake2b512", "blake2b"), ("blake2s256", "blake2s")):
+    h = _hashlib.new(openssl_name, b"a")
+    assert h.name == name
+    assert h.digest() == hashlib.new(name, b"a").digest()
+    assert _hashlib.hmac_new(b"key", b"a", openssl_name).name == f"hmac-{name}"
+    assert hashlib.pbkdf2_hmac(openssl_name, b"password", b"salt", 1)
+
+# The single-algorithm modules set up their own types rather than relying on
+# hashlib having done it.
+
+assert _md5.md5(b"").hexdigest() == "d41d8cd98f00b204e9800998ecf8427e"
+assert _sha1.sha1(b"").hexdigest() == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+# a derived key wider than a C int does not fit, and never gets allocated.
+# Which OverflowError comes out depends on the width of a C long: where it is
+# narrower than the length asked for, converting the argument fails first.
+with assert_raises(OverflowError):
+    hashlib.pbkdf2_hmac("sha256", b"password", b"salt", 1, 2**62)
+
+
+# Invalid names use the native constructor's bounded type diagnostic.
+for value, name in (
+    (None, "None"),
+    (42, "int"),
+    (b"sha256", "bytes"),
+    (array.array("b"), "array.array"),
+    (type("x" * 60, (), {})(), "x" * 50),
+    (type("€" * 17, (), {})(), "€" * 16),
+):
+    with assert_raises(TypeError) as caught:
+        _hashlib.new(value)
+    assert str(caught.exception) == f"new() argument 'name' must be str, not {name}"
+
+# The built-in modules must work when _hashlib cannot be imported.
+if sys.platform not in ("wasi", "emscripten"):
+    import subprocess
+
+    code = """
+import sys
+sys.modules["_hashlib"] = None
+import hashlib
+for name in ("md5", "sha1", "sha3_256"):
+    getattr(hashlib, name)(b"a").hexdigest()
+hashlib.shake_128(b"a").hexdigest(4)
+if sys.implementation.name == "rustpython":
+    import _sha256
+    import _sha512
+
+    _sha256.sha256(b"a").hexdigest()
+    _sha512.sha512(b"a").hexdigest()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

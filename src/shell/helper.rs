@@ -1,14 +1,14 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use rustpython_vm::{
-    AsObject, PyResult, TryFromObject, VirtualMachine,
-    builtins::{PyDictRef, PyStrRef},
+    AsObject, PyRef, PyResult, TryFromObject, VirtualMachine,
+    builtins::{PyAnyDict, PyStrRef},
     function::ArgIterable,
     identifier,
 };
 
-pub struct ShellHelper<'vm> {
+pub(super) struct ShellHelper<'vm> {
     vm: &'vm VirtualMachine,
-    globals: PyDictRef,
+    globals: PyRef<PyAnyDict>,
 }
 
 fn reverse_string(s: &mut String) {
@@ -54,7 +54,7 @@ fn split_idents_on_dot(line: &str) -> Option<(usize, Vec<String>)> {
 }
 
 impl<'vm> ShellHelper<'vm> {
-    pub const fn new(vm: &'vm VirtualMachine, globals: PyDictRef) -> Self {
+    pub(super) const fn new(vm: &'vm VirtualMachine, globals: PyRef<PyAnyDict>) -> Self {
         ShellHelper { vm, globals }
     }
 
@@ -108,7 +108,7 @@ impl<'vm> ShellHelper<'vm> {
             .filter(|res| {
                 res.as_ref()
                     .ok()
-                    .is_none_or(|s| s.as_str().starts_with(word_start))
+                    .is_none_or(|s| s.as_bytes().starts_with(word_start.as_bytes()))
             })
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
@@ -120,7 +120,7 @@ impl<'vm> ShellHelper<'vm> {
             // only the completions that don't start with a '_'
             let no_underscore = all_completions
                 .iter()
-                .filter(|&s| !s.as_str().starts_with('_'))
+                .filter(|&s| !s.as_bytes().starts_with(b"_"))
                 .cloned()
                 .collect::<Vec<_>>();
 
@@ -134,23 +134,23 @@ impl<'vm> ShellHelper<'vm> {
         };
 
         // sort the completions alphabetically
-        completions.sort_by(|a, b| std::cmp::Ord::cmp(a.as_str(), b.as_str()));
+        completions.sort_by(|a, b| a.as_wtf8().cmp(b.as_wtf8()));
 
         Some((
             startpos,
             completions
                 .into_iter()
-                .map(|s| s.as_str().to_owned())
+                .map(|s| s.expect_str().to_owned())
                 .collect(),
         ))
     }
 }
 
-cfg_if::cfg_if! {
-    if #[cfg(not(target_arch = "wasm32"))] {
+cfg_select! {
+    not(target_arch = "wasm32") => {
         use rustyline::{
-            completion::Completer, highlight::Highlighter, hint::Hinter, validate::Validator, Context,
-            Helper,
+            Context, Helper, completion::Completer, highlight::Highlighter, hint::Hinter,
+            validate::Validator,
         };
         impl Completer for ShellHelper<'_> {
             type Candidate = String;
@@ -159,7 +159,7 @@ cfg_if::cfg_if! {
                 &self,
                 line: &str,
                 pos: usize,
-                _ctx: &Context,
+                _ctx: &Context<'_>,
             ) -> rustyline::Result<(usize, Vec<String>)> {
                 Ok(self
                     .complete_opt(&line[0..pos])
@@ -176,4 +176,5 @@ cfg_if::cfg_if! {
         impl Validator for ShellHelper<'_> {}
         impl Helper for ShellHelper<'_> {}
     }
+    _ => {}
 }

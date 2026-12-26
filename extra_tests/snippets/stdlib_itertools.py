@@ -1,5 +1,5 @@
 import itertools
-import pickle
+import sys
 
 from testutils import assert_raises
 
@@ -87,6 +87,27 @@ assert next(c) == -19
 c = itertools.count(5, 0)
 assert next(c) == 5
 assert next(c) == 5
+
+c = itertools.count(True)
+assert repr(c) == "count(1)"
+assert type(next(c)) is int
+
+c = itertools.count(True, 2)
+assert repr(c) == "count(True, 2)"
+assert next(c) is True
+
+
+class RaisingAdd(int):
+    def __add__(self, other):
+        raise RuntimeError
+
+    def __radd__(self, other):
+        raise RuntimeError
+
+
+c = itertools.count(RaisingAdd(0), RaisingAdd(1))
+assert next(c) == 0
+assert next(c) == 1
 
 # itertools.count TODOs: kwargs and floats
 
@@ -181,10 +202,6 @@ with assert_raises(TypeError):
 
 
 # itertools.takewhile tests
-def underten(x):
-    return x < 10
-
-
 from itertools import takewhile as tw
 
 t = tw(lambda n: n < 5, [1, 2, 5, 1, 3])
@@ -226,70 +243,6 @@ with assert_raises(StopIteration):
 with assert_raises(StopIteration):
     next(t)
 
-it = tw(underten, [1, 3, 5, 20, 2, 4, 6, 8])
-assert (
-    pickle.dumps(it, 0)
-    == b"citertools\ntakewhile\np0\n(c__main__\nunderten\np1\nc__builtin__\niter\np2\n((lp3\nI1\naI3\naI5\naI20\naI2\naI4\naI6\naI8\natp4\nRp5\nI0\nbtp6\nRp7\nI0\nb."
-)
-assert (
-    pickle.dumps(it, 1)
-    == b"citertools\ntakewhile\nq\x00(c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02(]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08etq\x04Rq\x05K\x00btq\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 2)
-    == b"\x80\x02citertools\ntakewhile\nq\x00c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x00b\x86q\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 3)
-    == b"\x80\x03citertools\ntakewhile\nq\x00c__main__\nunderten\nq\x01cbuiltins\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x00b\x86q\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 4)
-    == b"\x80\x04\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\ttakewhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x00b\x86\x94R\x94K\x00b."
-)
-assert (
-    pickle.dumps(it, 5)
-    == b"\x80\x05\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\ttakewhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x00b\x86\x94R\x94K\x00b."
-)
-next(it)
-next(it)
-next(it)
-try:
-    next(it)
-except StopIteration:
-    pass
-assert (
-    pickle.dumps(it, 0)
-    == b"citertools\ntakewhile\np0\n(c__main__\nunderten\np1\nc__builtin__\niter\np2\n((lp3\nI1\naI3\naI5\naI20\naI2\naI4\naI6\naI8\natp4\nRp5\nI4\nbtp6\nRp7\nI1\nb."
-)
-assert (
-    pickle.dumps(it, 1)
-    == b"citertools\ntakewhile\nq\x00(c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02(]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08etq\x04Rq\x05K\x04btq\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 2)
-    == b"\x80\x02citertools\ntakewhile\nq\x00c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x04b\x86q\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 3)
-    == b"\x80\x03citertools\ntakewhile\nq\x00c__main__\nunderten\nq\x01cbuiltins\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x04b\x86q\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 4)
-    == b"\x80\x04\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\ttakewhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x04b\x86\x94R\x94K\x01b."
-)
-assert (
-    pickle.dumps(it, 5)
-    == b"\x80\x05\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\ttakewhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x04b\x86\x94R\x94K\x01b."
-)
-for proto in range(pickle.HIGHEST_PROTOCOL + 1):
-    try:
-        next(pickle.loads(pickle.dumps(it, proto)))
-        assert False
-    except StopIteration:
-        pass
-
-
 # itertools.islice tests
 
 
@@ -297,40 +250,28 @@ def assert_matches_seq(it, seq):
     assert list(it) == list(seq)
 
 
-def test_islice_pickle(it):
-    for p in range(pickle.HIGHEST_PROTOCOL + 1):
-        it == pickle.loads(pickle.dumps(it, p))
-
-
 i = itertools.islice
 
 it = i([1, 2, 3, 4, 5], 3)
 assert_matches_seq(it, [1, 2, 3])
-test_islice_pickle(it)
 
 it = i([0.5, 1, 1.5, 2, 2.5, 3, 4, 5], 1, 6, 2)
 assert_matches_seq(it, [1, 2, 3])
-test_islice_pickle(it)
 
 it = i([1, 2], None)
 assert_matches_seq(it, [1, 2])
-test_islice_pickle(it)
 
 it = i([1, 2, 3], None, None, None)
 assert_matches_seq(it, [1, 2, 3])
-test_islice_pickle(it)
 
 it = i([1, 2, 3], 1, None, None)
 assert_matches_seq(it, [2, 3])
-test_islice_pickle(it)
 
 it = i([1, 2, 3], None, 2, None)
 assert_matches_seq(it, [1, 2])
-test_islice_pickle(it)
 
 it = i([1, 2, 3], None, None, 3)
 assert_matches_seq(it, [1])
-test_islice_pickle(it)
 
 # itertools.filterfalse
 it = itertools.filterfalse(lambda x: x % 2, range(10))
@@ -358,59 +299,6 @@ assert 4 == next(it)
 assert 1 == next(it)
 with assert_raises(StopIteration):
     next(it)
-
-it = itertools.dropwhile(underten, [1, 3, 5, 20, 2, 4, 6, 8])
-assert (
-    pickle.dumps(it, 0)
-    == b"citertools\ndropwhile\np0\n(c__main__\nunderten\np1\nc__builtin__\niter\np2\n((lp3\nI1\naI3\naI5\naI20\naI2\naI4\naI6\naI8\natp4\nRp5\nI0\nbtp6\nRp7\nI0\nb."
-)
-assert (
-    pickle.dumps(it, 1)
-    == b"citertools\ndropwhile\nq\x00(c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02(]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08etq\x04Rq\x05K\x00btq\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 2)
-    == b"\x80\x02citertools\ndropwhile\nq\x00c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x00b\x86q\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 3)
-    == b"\x80\x03citertools\ndropwhile\nq\x00c__main__\nunderten\nq\x01cbuiltins\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x00b\x86q\x06Rq\x07K\x00b."
-)
-assert (
-    pickle.dumps(it, 4)
-    == b"\x80\x04\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\tdropwhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x00b\x86\x94R\x94K\x00b."
-)
-assert (
-    pickle.dumps(it, 5)
-    == b"\x80\x05\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\tdropwhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x00b\x86\x94R\x94K\x00b."
-)
-next(it)
-assert (
-    pickle.dumps(it, 0)
-    == b"citertools\ndropwhile\np0\n(c__main__\nunderten\np1\nc__builtin__\niter\np2\n((lp3\nI1\naI3\naI5\naI20\naI2\naI4\naI6\naI8\natp4\nRp5\nI4\nbtp6\nRp7\nI1\nb."
-)
-assert (
-    pickle.dumps(it, 1)
-    == b"citertools\ndropwhile\nq\x00(c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02(]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08etq\x04Rq\x05K\x04btq\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 2)
-    == b"\x80\x02citertools\ndropwhile\nq\x00c__main__\nunderten\nq\x01c__builtin__\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x04b\x86q\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 3)
-    == b"\x80\x03citertools\ndropwhile\nq\x00c__main__\nunderten\nq\x01cbuiltins\niter\nq\x02]q\x03(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85q\x04Rq\x05K\x04b\x86q\x06Rq\x07K\x01b."
-)
-assert (
-    pickle.dumps(it, 4)
-    == b"\x80\x04\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\tdropwhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x04b\x86\x94R\x94K\x01b."
-)
-assert (
-    pickle.dumps(it, 5)
-    == b"\x80\x05\x95i\x00\x00\x00\x00\x00\x00\x00\x8c\titertools\x94\x8c\tdropwhile\x94\x93\x94\x8c\x08__main__\x94\x8c\x08underten\x94\x93\x94\x8c\x08builtins\x94\x8c\x04iter\x94\x93\x94]\x94(K\x01K\x03K\x05K\x14K\x02K\x04K\x06K\x08e\x85\x94R\x94K\x04b\x86\x94R\x94K\x01b."
-)
-for proto in range(pickle.HIGHEST_PROTOCOL + 1):
-    assert next(pickle.loads(pickle.dumps(it, proto))) == 2
 
 
 # itertools.accumulate
@@ -501,7 +389,54 @@ t = itertools.tee([1, 2, 3])
 assert list(t[0]) == [1, 2, 3]
 assert list(t[0]) == []
 
+
+class NoneIter:
+    def __iter__(self):
+        return None
+
+
+with assert_raises(ValueError):
+    itertools.tee(NoneIter(), -1)
+assert itertools.tee(NoneIter(), 0) == ()
+
+
+class BadIterator:
+    def __iter__(self):
+        return None
+
+    def __next__(self):
+        return None
+
+
+class BadIterable:
+    def __iter__(self):
+        return BadIterator()
+
+
+with assert_raises(TypeError):
+    itertools.tee(BadIterable())
+
+
+class CopyRaisingIterator:
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        raise StopIteration
+
+    def __copy__(self):
+        raise RuntimeError
+
+
+t0, t1 = itertools.tee(CopyRaisingIterator())
+assert list(t0) == list(t1) == []
+
 # itertools.product
+
+product_source = iter([1])
+assert list(itertools.product(product_source, repeat=0)) == [()]
+assert next(product_source) == 1
+
 it = itertools.product([1, 2], [3, 4])
 assert (1, 3) == next(it)
 assert (1, 4) == next(it)
@@ -658,3 +593,312 @@ assert next(it) == (1, 3)
 assert next(it) == (2, None)
 with assert_raises(StopIteration):
     next(it)
+
+# r is an arbitrary Python int: one too large for an index must raise
+# OverflowError, and a representable one that cannot be allocated must raise
+# MemoryError.
+for factory in (
+    itertools.combinations,
+    itertools.combinations_with_replacement,
+    itertools.permutations,
+):
+    with assert_raises(OverflowError):
+        factory(range(5), 2**64)
+
+with assert_raises(MemoryError if sys.maxsize >= 2**44 else OverflowError):
+    itertools.combinations(range(5), 2**44)
+with assert_raises(MemoryError if sys.maxsize >= 2**44 else OverflowError):
+    itertools.combinations_with_replacement(range(5), 2**44)
+
+# repeat is an arbitrary Python int: a negative one is refused, and one whose
+# pool cannot be allocated must raise rather than take the process down.
+with assert_raises(ValueError):
+    itertools.product([1], repeat=-1)
+with assert_raises(OverflowError):
+    itertools.product([1, 2], repeat=2**60)
+
+
+# The pools are filled by their own count, so a repeat with nothing to repeat
+# answers at once instead of counting up to it.
+assert list(itertools.product(repeat=min(2**62, sys.maxsize))) == [()]
+assert list(itertools.product(repeat=0)) == [()]
+
+
+# The count is settled before the arguments are read, so a repeat too large to
+# serve does not run their code first.
+ran = []
+
+
+class Watched:
+    def __iter__(self):
+        ran.append(True)
+        return iter([1])
+
+
+with assert_raises(OverflowError):
+    itertools.product(Watched(), repeat=2**62)
+assert ran == []
+
+
+# compress consumes data, then the selector, then tests the selector's truth.
+def check_compress_consumption():
+    events = []
+
+    def tracked(name, values):
+        for value in values:
+            events.append(name)
+            yield value
+        events.append(name + " exhausted")
+
+    class Selector:
+        def __init__(self, value):
+            self.value = value
+
+        def __bool__(self):
+            events.append("bool")
+            return self.value
+
+    assert list(
+        itertools.compress(
+            tracked("data", [1, 2]),
+            tracked("selectors", [Selector(False), Selector(True), Selector(True)]),
+        )
+    ) == [2]
+    assert events == [
+        "data",
+        "selectors",
+        "bool",
+        "data",
+        "selectors",
+        "bool",
+        "data exhausted",
+    ], events
+
+    events.clear()
+    data = tracked("data", [1, 2, 3])
+    assert list(itertools.compress(data, tracked("selectors", [True]))) == [1]
+    assert events == ["data", "selectors", "data", "selectors exhausted"], events
+    assert next(data) == 3
+
+    events.clear()
+    assert (
+        list(itertools.compress(tracked("data", []), tracked("selectors", [True])))
+        == []
+    )
+    assert events == ["data exhausted"], events
+
+    def failing(name):
+        events.append(name)
+        raise ValueError(name)
+        yield
+
+    events.clear()
+    with assert_raises(ValueError) as caught:
+        next(itertools.compress(failing("data"), tracked("selectors", [True])))
+    assert str(caught.exception) == "data"
+    assert events == ["data"], events
+
+    events.clear()
+    with assert_raises(ValueError) as caught:
+        next(itertools.compress(tracked("data", [1]), failing("selectors")))
+    assert str(caught.exception) == "selectors"
+    assert events == ["data", "selectors"], events
+
+    class BadSelector:
+        def __bool__(self):
+            events.append("bool")
+            raise ValueError("truth")
+
+    events.clear()
+    with assert_raises(ValueError) as caught:
+        next(itertools.compress(tracked("data", [1]), [BadSelector()]))
+    assert str(caught.exception) == "truth"
+    assert events == ["data", "bool"], events
+
+
+check_compress_consumption()
+
+
+# These public iterator types also support Python subclasses.
+for base, args in (
+    (itertools.count, ()),
+    (itertools.groupby, ([1],)),
+    (itertools.accumulate, ([1],)),
+    (itertools.product, ([1],)),
+    (itertools.combinations, ([1], 1)),
+    (itertools.combinations_with_replacement, ([1], 1)),
+    (itertools.permutations, ([1],)),
+    (itertools.zip_longest, ([1],)),
+    (itertools.pairwise, ([1, 2],)),
+):
+
+    class Subclass(base):
+        pass
+
+    instance = Subclass(*args)
+    assert type(instance) is Subclass
+    next(instance)
+
+
+class PairwiseWithLabel(itertools.pairwise):
+    def __init__(self, iterable, *, label):
+        self.label = label
+
+
+pairs = PairwiseWithLabel([1, 2], label="pairs")
+assert pairs.label == "pairs"
+assert next(pairs) == (1, 2)
+
+
+# Consumed tee values must not remain alive for the lifetime of the iterators.
+import weakref
+
+
+class TeeItem:
+    pass
+
+
+tee_left, tee_right = itertools.tee(TeeItem() for _ in range(200))
+tee_first = next(tee_left)
+tee_ref = weakref.ref(tee_first)
+del tee_first
+next(tee_right)
+for _ in range(199):
+    next(tee_left)
+    next(tee_right)
+assert tee_ref() is None
+
+
+def check_positional_constructor_binding():
+    events = []
+
+    class Source:
+        def __iter__(self):
+            events.append("iter")
+            return iter(())
+
+    for base, prefix in (
+        (itertools.cycle, ()),
+        (itertools.starmap, (None,)),
+        (itertools.takewhile, (None,)),
+        (itertools.dropwhile, (None,)),
+        (itertools.filterfalse, (None,)),
+        (itertools.pairwise, ()),
+    ):
+        for constructor, leading in ((base, ()), (base.__new__, (base,))):
+            events.clear()
+            with assert_raises(TypeError):
+                constructor(*leading, *prefix, Source(), unexpected=True)
+            assert events == [], (base, events)
+
+            with assert_raises(TypeError):
+                constructor(*leading, *prefix, Source(), None)
+            assert events == [], (base, events)
+
+            constructor(*leading, *prefix, Source())
+            assert events == ["iter"], (base, events)
+
+        class Subclass(base):
+            def __init__(self, *args, label):
+                events.append(label)
+
+        events.clear()
+        Subclass(*prefix, Source(), label="init")
+        assert events == ["iter", "init"], (base, events)
+
+
+check_positional_constructor_binding()
+
+
+def check_tee_source_lifetime():
+    for construct, leading in (
+        (itertools._tee, ()),
+        (itertools._tee.__new__, (itertools._tee,)),
+    ):
+        original = itertools._tee(range(3))
+        events = []
+
+        class Source:
+            def __iter__(self):
+                return original
+
+            def __del__(self):
+                events.append(next(original))
+
+        copied = construct(*leading, Source())
+        assert events == [0], events
+        assert next(copied) == 0
+        assert next(original) == 1
+
+
+check_tee_source_lifetime()
+
+
+# Source finalizers can reenter after the iterator has published terminal/replay
+# state. No state lock may remain held when the finalizer runs.
+def check_cycle_source_finalizer():
+    events = []
+
+    class Source:
+        def __init__(self):
+            self.items = iter((1, 2))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.items)
+
+        def __del__(self):
+            events.append(next(cycled))
+
+    source = Source()
+    source_ref = weakref.ref(source)
+    cycled = itertools.cycle(source)
+    del source
+    assert next(cycled) == 1
+    assert next(cycled) == 2
+    assert next(cycled) == 1
+    assert source_ref() is None
+    assert events == [1]
+    # The outer call retains its own replay index across finalizer reentry.
+    assert next(cycled) == 2
+
+
+check_cycle_source_finalizer()
+
+
+def check_pairwise_source_finalizer(count):
+    events = []
+
+    class Item:
+        def __del__(self):
+            events.append(("item", next(pairs, None)))
+
+    items = iter([Item()] if count else [])
+
+    class Source:
+        # A native next avoids a Python traceback retaining self at exhaustion.
+        __next__ = staticmethod(items.__next__)
+
+        def __iter__(self):
+            return self
+
+        def __del__(self):
+            events.append(("source", next(pairs, None)))
+
+    source = Source()
+    source_ref = weakref.ref(source)
+    pairs = itertools.pairwise(source)
+    del source
+    assert next(pairs, None) is None
+    assert source_ref() is None
+    expected = [("source", None)]
+    if count:
+        expected.append(("item", None))
+    assert events == expected
+    assert next(pairs, None) is None
+
+
+check_pairwise_source_finalizer(0)
+check_pairwise_source_finalizer(1)

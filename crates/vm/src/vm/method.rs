@@ -3,14 +3,14 @@
 
 use super::VirtualMachine;
 use crate::{
-    builtins::{PyBaseObject, PyStr, PyStrInterned},
-    function::IntoFuncArgs,
+    builtins::{PyBaseObject, PyStr, PyStrInterned, descriptor::PyMethodDescriptor},
+    function::{IntoFuncArgs, PyMethodFlags},
     object::{AsObject, Py, PyObject, PyObjectRef, PyResult},
-    types::PyTypeFlags,
+    types::{GetattroFunc, PyTypeFlags, fn_addr},
 };
 
 #[derive(Debug)]
-pub enum PyMethod {
+pub(crate) enum PyMethod {
     Function {
         target: PyObjectRef,
         func: PyObjectRef,
@@ -19,10 +19,10 @@ pub enum PyMethod {
 }
 
 impl PyMethod {
-    pub fn get(obj: PyObjectRef, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<Self> {
+    pub(crate) fn get(obj: PyObjectRef, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<Self> {
         let cls = obj.class();
-        let getattro = cls.mro_find_map(|cls| cls.slots.getattro.load()).unwrap();
-        if getattro as usize != PyBaseObject::getattro as usize {
+        let getattro = cls.slots.getattro.load().unwrap();
+        if fn_addr(getattro) != fn_addr(PyBaseObject::getattro as GetattroFunc) {
             return obj.get_attr(name, vm).map(Self::Attribute);
         }
 
@@ -38,17 +38,22 @@ impl PyMethod {
                     .flags
                     .has_feature(PyTypeFlags::METHOD_DESCRIPTOR)
                 {
-                    is_method = true;
-                    None
-                } else {
-                    let descr_get = descr_cls.mro_find_map(|cls| cls.slots.descr_get.load());
-                    if let Some(descr_get) = descr_get
-                        && descr_cls
-                            .mro_find_map(|cls| cls.slots.descr_set.load())
-                            .is_some()
+                    // For classmethods, we need descr_get to convert instance to class
+                    if let Some(method_descr) = descr.downcast_ref::<PyMethodDescriptor>()
+                        && method_descr.method.flags.contains(PyMethodFlags::CLASS)
                     {
-                        let cls = cls.to_owned().into();
-                        return descr_get(descr, Some(obj), Some(cls), vm).map(Self::Attribute);
+                        descr_cls.slots.descr_get.load()
+                    } else {
+                        is_method = true;
+                        None
+                    }
+                } else {
+                    let descr_get = descr_cls.slots.descr_get.load();
+                    if let Some(descr_get) = descr_get
+                        && descr_cls.slots.descr_set.load().is_some()
+                    {
+                        return descr_get(descr.as_object(), Some(&obj), Some(cls.as_object()), vm)
+                            .map(Self::Attribute);
                     }
                     descr_get
                 };
@@ -70,8 +75,8 @@ impl PyMethod {
                     func: attr,
                 }),
                 Some(descr_get) => {
-                    let cls = cls.to_owned().into();
-                    descr_get(attr, Some(obj), Some(cls), vm).map(Self::Attribute)
+                    descr_get(attr.as_object(), Some(&obj), Some(cls.as_object()), vm)
+                        .map(Self::Attribute)
                 }
                 None => Ok(Self::Attribute(attr)),
             }
@@ -87,9 +92,24 @@ impl PyMethod {
         name: &'static PyStrInterned,
         vm: &VirtualMachine,
     ) -> PyResult<Option<Self>> {
+        Self::get_special_ex::<DIRECT>(obj, name, vm, false)
+    }
+
+    /// lookup_method_ex.
+    ///
+    /// `raise_attribute_error` is CPython's same-named argument: when false
+    /// (`lookup_maybe_method`), AttributeError from `tp_descr_get` is cleared
+    /// and the lookup reports a miss. When true (`lookup_method`), that error
+    /// is kept.
+    pub(crate) fn get_special_ex<const DIRECT: bool>(
+        obj: &PyObject,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+        raise_attribute_error: bool,
+    ) -> PyResult<Option<Self>> {
         let obj_cls = obj.class();
         let attr = if DIRECT {
-            obj_cls.get_direct_attr(name)
+            obj_cls.get_direct_attr(name, vm)
         } else {
             obj_cls.get_attr(name)
         };
@@ -110,16 +130,27 @@ impl PyMethod {
                 func,
             }
         } else {
-            let obj_cls = obj_cls.to_owned().into();
-            let attr = vm
-                .call_get_descriptor_specific(&func, Some(obj.to_owned()), Some(obj_cls))
-                .unwrap_or(Ok(func))?;
+            let attr = match vm.call_get_descriptor_specific(
+                &func,
+                Some(obj),
+                Some(obj_cls.as_object()),
+            ) {
+                Some(Ok(attr)) => attr,
+                Some(Err(e))
+                    if !raise_attribute_error
+                        && e.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
+                {
+                    return Ok(None);
+                }
+                Some(Err(e)) => return Err(e),
+                None => func,
+            };
             Self::Attribute(attr)
         };
         Ok(Some(meth))
     }
 
-    pub fn invoke(self, args: impl IntoFuncArgs, vm: &VirtualMachine) -> PyResult {
+    pub(crate) fn invoke(self, args: impl IntoFuncArgs, vm: &VirtualMachine) -> PyResult {
         let (func, args) = match self {
             Self::Function { target, func } => (func, args.into_method_args(target, vm)),
             Self::Attribute(func) => (func, args.into_args(vm)),
@@ -128,7 +159,7 @@ impl PyMethod {
     }
 
     #[allow(dead_code)]
-    pub fn invoke_ref(&self, args: impl IntoFuncArgs, vm: &VirtualMachine) -> PyResult {
+    pub(crate) fn invoke_ref(&self, args: impl IntoFuncArgs, vm: &VirtualMachine) -> PyResult {
         let (func, args) = match self {
             Self::Function { target, func } => (func, args.into_method_args(target.clone(), vm)),
             Self::Attribute(func) => (func, args.into_args(vm)),

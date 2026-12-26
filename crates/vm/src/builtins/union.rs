@@ -1,24 +1,30 @@
-use super::{genericalias, type_};
+use super::{dict::contextualize_hash_error, genericalias};
+use crate::common::lock::{LazyLock, PyMutex};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     atomic_func,
-    builtins::{PyFrozenSet, PyGenericAlias, PyStr, PyTuple, PyTupleRef, PyType},
+    builtins::{PyFrozenSet, PySet, PyStr, PyTuple, PyTupleRef, PyType},
     class::PyClassImpl,
-    common::hash,
-    convert::{ToPyObject, ToPyResult},
+    common::{hash, wtf8::Wtf8Buf},
+    convert::ToPyObject,
     function::PyComparisonValue,
     protocol::{PyMappingMethods, PyNumberMethods},
-    types::{AsMapping, AsNumber, Comparable, GetAttr, Hashable, PyComparisonOp, Representable},
+    stdlib::_typing::{TypeAliasType, call_typing_func_object, typing_type_repr},
+    types::{AsMapping, AsNumber, Comparable, GetAttr, PyComparisonOp},
 };
-use std::fmt;
-use std::sync::LazyLock;
+use alloc::fmt;
 
 const CLS_ATTRS: &[&str] = &["__module__"];
 
-#[pyclass(module = "types", name = "UnionType", traverse)]
+#[pyclass(module = "typing", name = "Union", traverse)]
 pub struct PyUnion {
+    #[pymember(name = "__args__")]
     args: PyTupleRef,
-    parameters: PyTupleRef,
+    /// Frozenset of args that were hashable at creation time
+    hashable_args: PyRef<PyFrozenSet>,
+    /// Tuple of initially unhashable args, or None if all args were hashable
+    unhashable_args: Option<PyTupleRef>,
+    parameters: PyMutex<Option<PyTupleRef>>,
 }
 
 impl fmt::Debug for PyUnion {
@@ -35,205 +41,319 @@ impl PyPayload for PyUnion {
 }
 
 impl PyUnion {
-    pub fn new(args: PyTupleRef, vm: &VirtualMachine) -> Self {
-        let parameters = make_parameters(&args, vm);
-        Self { args, parameters }
-    }
-
-    /// Direct access to args field, matching CPython's _Py_union_args
+    /// Direct access to args field (_Py_union_args)
     #[inline]
+    #[must_use]
     pub fn args(&self) -> &Py<PyTuple> {
         &self.args
     }
 
-    fn repr(&self, vm: &VirtualMachine) -> PyResult<String> {
-        fn repr_item(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<String> {
-            if obj.is(vm.ctx.types.none_type) {
-                return Ok("None".to_string());
+    fn repr(&self, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        let mut repr = Wtf8Buf::new();
+        for (i, arg) in self.args.as_slice().iter().enumerate() {
+            if i > 0 {
+                repr.push_str(" | ");
             }
-
-            if vm
-                .get_attribute_opt(obj.clone(), identifier!(vm, __origin__))?
-                .is_some()
-                && vm
-                    .get_attribute_opt(obj.clone(), identifier!(vm, __args__))?
-                    .is_some()
-            {
-                return Ok(obj.repr(vm)?.to_string());
-            }
-
-            match (
-                vm.get_attribute_opt(obj.clone(), identifier!(vm, __qualname__))?
-                    .and_then(|o| o.downcast_ref::<PyStr>().map(|n| n.to_string())),
-                vm.get_attribute_opt(obj.clone(), identifier!(vm, __module__))?
-                    .and_then(|o| o.downcast_ref::<PyStr>().map(|m| m.to_string())),
-            ) {
-                (None, _) | (_, None) => Ok(obj.repr(vm)?.to_string()),
-                (Some(qualname), Some(module)) => Ok(if module == "builtins" {
-                    qualname
-                } else {
-                    format!("{module}.{qualname}")
-                }),
-            }
+            typing_type_repr(&mut repr, arg, vm)?;
         }
+        Ok(repr)
+    }
+}
 
-        Ok(self
-            .args
-            .iter()
-            .map(|o| repr_item(o.clone(), vm))
-            .collect::<PyResult<Vec<_>>>()?
-            .join(" | "))
+impl PyUnion {
+    fn __or__(zelf: PyObjectRef, other: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        let mut builder = UnionBuilder::new(true);
+        builder.add(&zelf, vm)?;
+        builder.add(&other, vm)?;
+        builder.finish(vm)
     }
 }
 
 #[pyclass(
-    flags(BASETYPE),
-    with(Hashable, Comparable, AsMapping, AsNumber, Representable)
+    flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
+    with(Comparable, AsMapping, AsNumber)
 )]
-impl PyUnion {
-    #[pygetset]
-    fn __parameters__(&self) -> PyObjectRef {
-        self.parameters.clone().into()
+impl Py<PyUnion> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyUnion>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // If there are any unhashable args from creation time, the union is unhashable
+        if let Some(ref unhashable_args) = zelf.unhashable_args {
+            let n = unhashable_args.as_slice().len();
+            // Try to hash each previously unhashable arg to get an error
+            for arg in unhashable_args.as_slice() {
+                arg.hash(vm)?;
+            }
+            // All previously unhashable args somehow became hashable
+            // But still raise an error to maintain consistent hashing
+            return Err(vm.new_type_error(format!("union contains {n} unhashable elements")));
+        }
+
+        Ok(PyFrozenSet::hash_value(&zelf.hashable_args))
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyUnion>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyUnion::repr_wtf8(zelf, vm)?))
     }
 
     #[pygetset]
-    fn __args__(&self) -> PyObjectRef {
-        self.args.clone().into()
+    fn __name__(&self, vm: &VirtualMachine) -> PyObjectRef {
+        vm.ctx.new_str("Union").into()
+    }
+
+    #[pygetset]
+    fn __qualname__(&self, vm: &VirtualMachine) -> PyObjectRef {
+        vm.ctx.new_str("Union").into()
+    }
+
+    #[pygetset]
+    fn __origin__(&self, vm: &VirtualMachine) -> PyObjectRef {
+        vm.ctx.types.union_type.to_owned().into()
+    }
+
+    #[pygetset]
+    fn __parameters__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        genericalias::cached_parameters(&self.parameters, &self.args, vm)
     }
 
     #[pymethod]
     fn __instancecheck__(
-        zelf: PyRef<Self>,
+        zelf: PyRef<PyUnion>,
         obj: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<bool> {
         if zelf
             .args
+            .as_slice()
             .iter()
             .any(|x| x.class().is(vm.ctx.types.generic_alias_type))
         {
             Err(vm.new_type_error("isinstance() argument 2 cannot be a parameterized generic"))
         } else {
-            obj.is_instance(zelf.__args__().as_object(), vm)
+            obj.is_instance(zelf.args.as_object(), vm)
         }
     }
 
     #[pymethod]
     fn __subclasscheck__(
-        zelf: PyRef<Self>,
+        zelf: PyRef<PyUnion>,
         obj: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<bool> {
         if zelf
             .args
+            .as_slice()
             .iter()
             .any(|x| x.class().is(vm.ctx.types.generic_alias_type))
         {
             Err(vm.new_type_error("issubclass() argument 2 cannot be a parameterized generic"))
         } else {
-            obj.is_subclass(zelf.__args__().as_object(), vm)
+            obj.is_subclass(zelf.args.as_object(), vm)
         }
     }
 
-    #[pymethod(name = "__ror__")]
     #[pymethod]
-    fn __or__(zelf: PyObjectRef, other: PyObjectRef, vm: &VirtualMachine) -> PyObjectRef {
-        type_::or_(zelf, other, vm)
+    fn __mro_entries__(
+        zelf: PyRef<PyUnion>,
+        _object: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        let mut message = Wtf8Buf::from("Cannot subclass ");
+        message.push_wtf8(&zelf.repr(vm)?);
+        Err(vm.new_type_error(message))
     }
 
     #[pyclassmethod]
     fn __class_getitem__(
-        cls: crate::builtins::PyTypeRef,
-        args: PyObjectRef,
+        _cls: crate::builtins::PyTypeRef,
+        object: PyObjectRef,
         vm: &VirtualMachine,
-    ) -> PyGenericAlias {
-        PyGenericAlias::from_args(cls, args, vm)
+    ) -> PyResult {
+        let mut builder = UnionBuilder::new(true);
+        if let Some(tuple) = object.downcast_ref_if_exact::<PyTuple>(vm) {
+            builder.add_tuple(tuple, vm)?;
+        } else {
+            builder.add(&object, vm)?;
+        }
+        builder.finish(vm)
     }
 }
 
-pub fn is_unionable(obj: PyObjectRef, vm: &VirtualMachine) -> bool {
-    obj.class().is(vm.ctx.types.none_type)
+fn is_unionable(obj: &PyObject, vm: &VirtualMachine) -> bool {
+    let cls = obj.class();
+    vm.is_none(obj)
+        || cls.is(vm.ctx.types.sentinel_type)
         || obj.downcastable::<PyType>()
-        || obj.class().is(vm.ctx.types.generic_alias_type)
-        || obj.class().is(vm.ctx.types.union_type)
+        || cls.fast_issubclass(vm.ctx.types.generic_alias_type)
+        || cls.is(vm.ctx.types.union_type)
+        || obj.downcast_ref::<TypeAliasType>().is_some()
 }
 
-fn make_parameters(args: &Py<PyTuple>, vm: &VirtualMachine) -> PyTupleRef {
-    let parameters = genericalias::make_parameters(args, vm);
-    dedup_and_flatten_args(&parameters, vm)
+fn type_check(arg: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+    // Fast path to avoid calling into typing.py
+    if is_unionable(&arg, vm) {
+        return Ok(arg);
+    }
+    let message_str: PyObjectRef = vm
+        .ctx
+        .new_str("Union[arg, ...]: each arg must be a type.")
+        .into();
+    call_typing_func_object(vm, "_type_check", (arg, message_str))
 }
 
-fn flatten_args(args: &Py<PyTuple>, vm: &VirtualMachine) -> PyTupleRef {
-    let mut total_args = 0;
-    for arg in args {
-        if let Some(pyref) = arg.downcast_ref::<PyUnion>() {
-            total_args += pyref.args.len();
-        } else {
-            total_args += 1;
-        };
+pub(crate) fn or_op(zelf: PyObjectRef, other: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+    if !is_unionable(&zelf, vm) || !is_unionable(&other, vm) {
+        return Ok(vm.ctx.not_implemented());
     }
 
-    let mut flattened_args = Vec::with_capacity(total_args);
-    for arg in args {
-        if let Some(pyref) = arg.downcast_ref::<PyUnion>() {
-            flattened_args.extend(pyref.args.iter().cloned());
-        } else if vm.is_none(arg) {
-            flattened_args.push(vm.ctx.types.none_type.to_owned().into());
-        } else {
-            flattened_args.push(arg.clone());
-        };
-    }
-
-    PyTuple::new_ref(flattened_args, &vm.ctx)
+    // Type, GenericAlias, Sentinel and TypeAliasType have already checked both
+    // operands. Unlike Union.__or__, their slots do not recheck flattened args.
+    let mut builder = UnionBuilder::new(false);
+    builder.add(&zelf, vm)?;
+    builder.add(&other, vm)?;
+    builder.finish(vm)
 }
 
-fn dedup_and_flatten_args(args: &Py<PyTuple>, vm: &VirtualMachine) -> PyTupleRef {
-    let args = flatten_args(args, vm);
+fn contains_arg(args: &[PyObjectRef], needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+    for arg in args {
+        if vm.identical_or_equal(arg, needle)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
-    let mut new_args: Vec<PyObjectRef> = Vec::with_capacity(args.len());
-    for arg in &*args {
-        if !new_args.iter().any(|param| {
-            param
-                .rich_compare_bool(arg, PyComparisonOp::Eq, vm)
-                .expect("types are always comparable")
-        }) {
-            new_args.push(arg.clone());
+struct UnionBuilder {
+    args: Vec<PyObjectRef>,
+    hashable_args: PySet,
+    unhashable_args: Vec<PyObjectRef>,
+    is_checked: bool,
+}
+
+impl Drop for UnionBuilder {
+    fn drop(&mut self) {
+        // Match list cleanup order, keeping the cached set alive until all
+        // ordered args have been released and unhashable args alive until last.
+        for _arg in self.args.drain(..).rev() {}
+        drop(core::mem::take(&mut self.hashable_args));
+        for _arg in self.unhashable_args.drain(..).rev() {}
+    }
+}
+
+impl UnionBuilder {
+    fn new(is_checked: bool) -> Self {
+        Self {
+            args: Vec::new(),
+            hashable_args: PySet::default(),
+            unhashable_args: Vec::new(),
+            is_checked,
         }
     }
 
-    new_args.shrink_to_fit();
+    fn add_tuple(&mut self, args: &Py<PyTuple>, vm: &VirtualMachine) -> PyResult<()> {
+        for arg in args {
+            self.add(arg, vm)?;
+        }
+        Ok(())
+    }
 
-    PyTuple::new_ref(new_args, &vm.ctx)
+    fn add(&mut self, arg: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+        let arg = if vm.is_none(arg) {
+            vm.ctx.types.none_type.as_object()
+        } else if let Some(union) = arg.downcast_ref::<PyUnion>() {
+            return self.add_tuple(&union.args, vm);
+        } else {
+            arg
+        };
+
+        if self.is_checked {
+            // Keep the original input borrowed and the checked result owned
+            // until insertion finishes, including when checking replaces it.
+            let checked = type_check(arg.to_owned(), vm)?;
+            self.add_unchecked(&checked, vm)
+        } else {
+            self.add_unchecked(arg, vm)
+        }
+    }
+
+    fn add_unchecked(&mut self, arg: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+        // Only the initial hash failure classifies an argument as unhashable.
+        // Membership and insertion hash again, wrapping only exact TypeErrors
+        // from hashing. Errors from equality must propagate unchanged.
+        if arg.hash(vm).is_ok() {
+            let key_hash = || {
+                arg.hash(vm)
+                    .map_err(|exc| contextualize_hash_error(arg, "set", "element", exc, vm))
+            };
+            let hash = key_hash()?;
+            if self
+                .hashable_args
+                .inner
+                .contains_known_hash(arg, hash, vm)?
+            {
+                return Ok(());
+            }
+            let hash = key_hash()?;
+            self.hashable_args.inner.insert_known_hash(arg, hash, vm)?;
+        } else {
+            if contains_arg(&self.unhashable_args, arg, vm)? {
+                return Ok(());
+            }
+            self.unhashable_args.push(arg.to_owned());
+        }
+        self.args.push(arg.to_owned());
+        Ok(())
+    }
+
+    fn finish(mut self, vm: &VirtualMachine) -> PyResult {
+        match self.args.len() {
+            0 => Err(vm.new_type_error("Cannot take a Union of no types.")),
+            1 => Ok(self.args[0].clone()),
+            _ => {
+                // Keep even an empty hashable partition, and preserve its stored
+                // hashes without another round of user hash/equality callbacks.
+                let args = PyTuple::new_ref(core::mem::take(&mut self.args), &vm.ctx);
+                let hashable_args = core::mem::take(&mut self.hashable_args)
+                    .into_frozen()
+                    .into_ref(&vm.ctx);
+                let unhashable_args = (!self.unhashable_args.is_empty())
+                    .then(|| PyTuple::new_ref(core::mem::take(&mut self.unhashable_args), &vm.ctx));
+                Ok(PyUnion {
+                    args,
+                    hashable_args,
+                    unhashable_args,
+                    parameters: PyMutex::new(None),
+                }
+                .to_pyobject(vm))
+            }
+        }
+    }
 }
 
-pub fn make_union(args: &Py<PyTuple>, vm: &VirtualMachine) -> PyObjectRef {
-    let args = dedup_and_flatten_args(args, vm);
-    match args.len() {
-        1 => args[0].to_owned(),
-        _ => PyUnion::new(args, vm).to_pyobject(vm),
-    }
+pub fn make_union(args: &Py<PyTuple>, vm: &VirtualMachine) -> PyResult {
+    let mut builder = UnionBuilder::new(true);
+    builder.add_tuple(args, vm)?;
+    builder.finish(vm)
 }
 
 impl PyUnion {
-    fn getitem(zelf: PyRef<Self>, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        let new_args = genericalias::subs_parameters(
-            zelf.to_owned().into(),
-            zelf.args.clone(),
-            zelf.parameters.clone(),
-            needle,
-            vm,
-        )?;
-        let mut res;
-        if new_args.is_empty() {
-            res = make_union(&new_args, vm);
-        } else {
-            res = new_args[0].to_owned();
-            for arg in new_args.iter().skip(1) {
-                res = vm._or(&res, arg)?;
-            }
-        }
+    fn getitem(zelf: &Py<Self>, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        let parameters = genericalias::cached_parameters(&zelf.parameters, &zelf.args, vm)?;
+        let new_args =
+            genericalias::subs_parameters(zelf.as_object(), &zelf.args, &parameters, needle, vm)?;
 
-        Ok(res)
+        make_union(&new_args, vm)
     }
 }
 
@@ -242,7 +362,7 @@ impl AsMapping for PyUnion {
         static AS_MAPPING: LazyLock<PyMappingMethods> = LazyLock::new(|| PyMappingMethods {
             subscript: atomic_func!(|mapping, needle, vm| {
                 let zelf = PyUnion::mapping_downcast(mapping);
-                PyUnion::getitem(zelf.to_owned(), needle.to_owned(), vm)
+                PyUnion::getitem(zelf, needle.to_owned(), vm)
             }),
             ..PyMappingMethods::NOT_IMPLEMENTED
         });
@@ -253,7 +373,7 @@ impl AsMapping for PyUnion {
 impl AsNumber for PyUnion {
     fn as_number() -> &'static PyNumberMethods {
         static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-            or: Some(|a, b, vm| PyUnion::__or__(a.to_owned(), b.to_owned(), vm).to_pyresult(vm)),
+            or: Some(|a, b, vm| PyUnion::__or__(a.to_owned(), b.to_owned(), vm)),
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
@@ -269,24 +389,40 @@ impl Comparable for PyUnion {
     ) -> PyResult<PyComparisonValue> {
         op.eq_only(|| {
             let other = class_or_notimplemented!(Self, other);
-            let a = PyFrozenSet::from_iter(vm, zelf.args.into_iter().cloned())?;
-            let b = PyFrozenSet::from_iter(vm, other.args.into_iter().cloned())?;
-            Ok(PyComparisonValue::Implemented(
-                a.into_pyobject(vm).as_object().rich_compare_bool(
-                    b.into_pyobject(vm).as_object(),
-                    PyComparisonOp::Eq,
-                    vm,
-                )?,
-            ))
-        })
-    }
-}
 
-impl Hashable for PyUnion {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        let set = PyFrozenSet::from_iter(vm, zelf.args.into_iter().cloned())?;
-        PyFrozenSet::hash(&set.into_ref(&vm.ctx), vm)
+            // Creation-time partitions determine equality, even if a member's
+            // hashability has changed since either union was constructed.
+            if !zelf.hashable_args.as_object().rich_compare_bool(
+                other.hashable_args.as_object(),
+                PyComparisonOp::Eq,
+                vm,
+            )? {
+                return Ok(PyComparisonValue::Implemented(false));
+            }
+
+            match (&zelf.unhashable_args, &other.unhashable_args) {
+                (Some(a), Some(b)) => {
+                    if a.as_slice().len() != b.as_slice().len() {
+                        return Ok(PyComparisonValue::Implemented(false));
+                    }
+                    // Tuple containment compares the stored member to the
+                    // needle, with an identity shortcut, in both directions.
+                    for (needles, haystack) in [(a, b), (b, a)] {
+                        for arg in &**needles {
+                            if !contains_arg(haystack.as_slice(), arg, vm)? {
+                                return Ok(PyComparisonValue::Implemented(false));
+                            }
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Ok(PyComparisonValue::Implemented(false));
+                }
+            }
+
+            Ok(PyComparisonValue::Implemented(true))
+        })
     }
 }
 
@@ -301,14 +437,14 @@ impl GetAttr for PyUnion {
     }
 }
 
-impl Representable for PyUnion {
+impl PyUnion {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         zelf.repr(vm)
     }
 }
 
-pub fn init(context: &Context) {
+pub(crate) fn init(context: &'static Context) {
     let union_type = &context.types.union_type;
     PyUnion::extend_class(context, union_type);
 }

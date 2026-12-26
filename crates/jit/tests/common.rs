@@ -1,21 +1,26 @@
+use core::ops::ControlFlow;
 use rustpython_compiler_core::bytecode::{
-    CodeObject, ConstantData, Instruction, OpArg, OpArgState,
+    CodeObject, CommonConstant, ConstantData, Constants, Instruction, Names, OpArg, OpArgState,
 };
-use rustpython_jit::{CompiledCode, JitType};
+use rustpython_jit::{CompiledCode, JitCompileError, JitType};
+use rustpython_wtf8::{Wtf8, Wtf8Buf};
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 
 #[derive(Debug, Clone)]
-pub struct Function {
+pub(crate) struct Function {
     code: Box<CodeObject>,
-    annotations: HashMap<String, StackValue>,
+    annotations: HashMap<Wtf8Buf, StackValue>,
 }
 
 impl Function {
-    pub fn compile(self) -> CompiledCode {
+    pub(crate) fn compile(self) -> CompiledCode {
+        self.try_compile().expect("Compile failure")
+    }
+
+    pub(crate) fn try_compile(self) -> Result<CompiledCode, JitCompileError> {
         let mut arg_types = Vec::new();
         for arg in self.code.arg_names().args {
-            let arg_type = match self.annotations.get(arg) {
+            let arg_type = match self.annotations.get(AsRef::<Wtf8>::as_ref(arg.as_str())) {
                 Some(StackValue::String(annotation)) => match annotation.as_str() {
                     "int" => JitType::Int,
                     "float" => JitType::Float,
@@ -27,7 +32,7 @@ impl Function {
             arg_types.push(arg_type);
         }
 
-        let ret_type = match self.annotations.get("return") {
+        let ret_type = match self.annotations.get(AsRef::<Wtf8>::as_ref("return")) {
             Some(StackValue::String(annotation)) => match annotation.as_str() {
                 "int" => Some(JitType::Int),
                 "float" => Some(JitType::Float),
@@ -37,46 +42,154 @@ impl Function {
             _ => None,
         };
 
-        rustpython_jit::compile(&self.code, &arg_types, ret_type).expect("Compile failure")
+        rustpython_jit::compile(&self.code, &arg_types, ret_type)
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum StackValue {
     String(String),
     None,
-    Map(HashMap<String, StackValue>),
+    Map(HashMap<Wtf8Buf, Self>),
     Code(Box<CodeObject>),
     Function(Function),
+    Slice(Box<[Self; 3]>),
+    Frozenset(Vec<Self>),
 }
 
 impl From<ConstantData> for StackValue {
     fn from(value: ConstantData) -> Self {
         match value {
             ConstantData::Str { value } => {
-                StackValue::String(value.into_string().expect("surrogate in test code"))
+                Self::String(value.into_string().expect("surrogate in test code"))
             }
-            ConstantData::None => StackValue::None,
-            ConstantData::Code { code } => StackValue::Code(code),
+            ConstantData::None => Self::None,
+            ConstantData::Code { code } => Self::Code(code),
+            ConstantData::Slice { elements } => {
+                let [start, stop, step] = *elements;
+                Self::Slice(Box::new([start.into(), stop.into(), step.into()]))
+            }
+            ConstantData::Frozenset { elements } => {
+                Self::Frozenset(elements.into_iter().map(Into::into).collect())
+            }
             c => unimplemented!("constant {:?} isn't yet supported in py_function!", c),
         }
     }
 }
 
-pub struct StackMachine {
+/// Extract annotations from an annotate function's bytecode.
+/// The annotate function uses BUILD_MAP with key-value pairs loaded before it.
+/// Keys are parameter names (from LOAD_CONST), values are type names (from LOAD_NAME/LOAD_GLOBAL).
+fn extract_annotations_from_annotate_code(code: &CodeObject) -> HashMap<Wtf8Buf, StackValue> {
+    let mut annotations = HashMap::new();
+    let mut stack: Vec<(bool, usize)> = Vec::new(); // (is_const, index)
+    let mut op_arg_state = OpArgState::default();
+
+    for &word in code.instructions.iter() {
+        let (instruction, arg) = op_arg_state.get(word);
+
+        match instruction {
+            Instruction::LoadConst { consti } => {
+                stack.push((true, consti.get(arg).as_usize()));
+            }
+            Instruction::LoadName { namei } => {
+                stack.push((false, namei.get(arg).as_usize()));
+            }
+            Instruction::LoadGlobal { namei } => {
+                stack.push((false, namei.get(arg).name_idx().as_usize()));
+            }
+            Instruction::BuildMap { count } => {
+                let count = count.get(arg) as usize;
+                // Stack has key-value pairs in order: k1, v1, k2, v2, ...
+                // So we need count * 2 items from the stack
+                let start = stack.len().saturating_sub(count * 2);
+                let pairs: Vec<_> = stack.drain(start..).collect();
+
+                for chunk in pairs.chunks(2) {
+                    if chunk.len() == 2 {
+                        let (key_is_const, key_idx) = chunk[0];
+                        let (val_is_const, val_idx) = chunk[1];
+
+                        // Key should be a const string (parameter name)
+                        if key_is_const
+                            && let ConstantData::Str { value } =
+                                &code.constants[(key_idx as u32).into()]
+                        {
+                            let param_name = value;
+                            // Value can be a name (type ref) or a const string (forward ref)
+                            let type_name = if val_is_const {
+                                match code.constants.get(val_idx) {
+                                    Some(ConstantData::Str { value }) => {
+                                        value.as_str().map_or_else(
+                                            |_| value.to_string_lossy().into_owned(),
+                                            |s| s.to_owned(),
+                                        )
+                                    }
+                                    Some(other) => panic!(
+                                        "Unsupported annotation const for '{param_name:?}' at idx {val_idx}: {other:?}"
+                                    ),
+                                    None => panic!(
+                                        "Annotation const idx out of bounds for '{:?}': {} (len={})",
+                                        param_name,
+                                        val_idx,
+                                        code.constants.len()
+                                    ),
+                                }
+                            } else {
+                                match code.names.as_slice().get(val_idx) {
+                                    Some(name) => name.clone(),
+                                    None => panic!(
+                                        "Annotation name idx out of bounds for '{:?}': {} (len={})",
+                                        param_name,
+                                        val_idx,
+                                        code.names.len()
+                                    ),
+                                }
+                            };
+                            annotations.insert(param_name.clone(), StackValue::String(type_name));
+                        }
+                    }
+                }
+                // Return after processing BUILD_MAP - we got our annotations
+                return annotations;
+            }
+            Instruction::Resume { .. }
+            | Instruction::LoadFast { .. }
+            | Instruction::CompareOp { .. }
+            | Instruction::ExtendedArg
+            | Instruction::Cache
+            | Instruction::NotTaken => {
+                // Ignore these instructions for annotation extraction
+            }
+            Instruction::ReturnValue => {
+                // End of function - return what we have
+                return annotations;
+            }
+            _ => {
+                // For other instructions, clear the stack tracking as we don't understand the effect
+                stack.clear();
+            }
+        }
+    }
+
+    annotations
+}
+
+pub(crate) struct StackMachine {
     stack: Vec<StackValue>,
     locals: HashMap<String, StackValue>,
 }
 
 impl StackMachine {
-    pub fn new() -> StackMachine {
-        StackMachine {
+    pub(crate) fn new() -> Self {
+        Self {
             stack: Vec::new(),
             locals: HashMap::new(),
         }
     }
 
-    pub fn run(&mut self, code: CodeObject) {
+    pub(crate) fn run(&mut self, code: CodeObject) {
         let mut op_arg_state = OpArgState::default();
         let _ = code.instructions.iter().try_for_each(|&word| {
             let (instruction, arg) = op_arg_state.get(word);
@@ -88,33 +201,44 @@ impl StackMachine {
         &mut self,
         instruction: Instruction,
         arg: OpArg,
-        constants: &[ConstantData],
-        names: &[String],
+        constants: &Constants<ConstantData>,
+        names: &Names<String>,
     ) -> ControlFlow<()> {
         match instruction {
-            Instruction::LoadConst { idx } => {
-                let idx = idx.get(arg);
-                self.stack.push(constants[idx as usize].clone().into())
+            Instruction::Resume { .. } | Instruction::Cache | Instruction::NotTaken => {
+                // No-op for JIT tests
             }
-            Instruction::LoadNameAny(idx) => self
+            Instruction::LoadConst { consti } => {
+                self.stack.push(constants[consti.get(arg)].clone().into())
+            }
+            Instruction::LoadCommonConstant { idx } => {
+                self.stack.push(match idx.get(arg) {
+                    CommonConstant::None => StackValue::None,
+                    CommonConstant::EmptyStr => StackValue::String(String::new()),
+                    constant => unimplemented!(
+                        "common constant {constant:?} isn't yet supported in py_function!"
+                    ),
+                });
+            }
+            Instruction::LoadName { namei } => self
                 .stack
-                .push(StackValue::String(names[idx.get(arg) as usize].clone())),
-            Instruction::StoreLocal(idx) => {
-                let idx = idx.get(arg);
+                .push(StackValue::String(names[namei.get(arg)].clone())),
+            Instruction::StoreName { namei } => {
+                let idx = namei.get(arg);
                 self.locals
-                    .insert(names[idx as usize].clone(), self.stack.pop().unwrap());
+                    .insert(names[idx].clone(), self.stack.pop().unwrap());
             }
             Instruction::StoreAttr { .. } => {
                 // Do nothing except throw away the stack values
                 self.stack.pop().unwrap();
                 self.stack.pop().unwrap();
             }
-            Instruction::BuildMap { size, .. } => {
+            Instruction::BuildMap { count } => {
                 let mut map = HashMap::new();
-                for _ in 0..size.get(arg) {
+                for _ in 0..count.get(arg) {
                     let value = self.stack.pop().unwrap();
                     let name = if let Some(StackValue::String(name)) = self.stack.pop() {
-                        name
+                        Wtf8Buf::from(name)
                     } else {
                         unimplemented!("no string keys isn't yet supported in py_function!")
                     };
@@ -134,7 +258,7 @@ impl StackMachine {
                     annotations: HashMap::new(), // empty annotations, will be set later if needed
                 }));
             }
-            Instruction::SetFunctionAttribute { attr } => {
+            Instruction::SetFunctionAttribute { flag } => {
                 // Stack: [..., attr_value, func] -> [..., func]
                 let func = if let Some(StackValue::Function(func)) = self.stack.pop() {
                     func
@@ -143,31 +267,41 @@ impl StackMachine {
                 };
                 let attr_value = self.stack.pop().expect("Expected attribute value on stack");
 
-                // For now, we only handle ANNOTATIONS flag in JIT tests
-                if attr
-                    .get(arg)
-                    .contains(rustpython_compiler_core::bytecode::MakeFunctionFlags::ANNOTATIONS)
-                {
-                    if let StackValue::Map(annotations) = attr_value {
-                        // Update function's annotations
-                        let updated_func = Function {
-                            code: func.code,
-                            annotations,
-                        };
-                        self.stack.push(StackValue::Function(updated_func));
-                    } else {
-                        panic!("Expected annotations to be a map");
+                let flag_value = flag.get(arg);
+
+                match flag_value {
+                    rustpython_compiler_core::bytecode::MakeFunctionFlag::Annotate => {
+                        // Handle ANNOTATE flag (PEP 649 style - Python 3.14+)
+                        if let StackValue::Function(annotate_func) = attr_value {
+                            let annotate_code = &annotate_func.code;
+                            let annotations = extract_annotations_from_annotate_code(annotate_code);
+
+                            let updated_func = Function {
+                                code: func.code,
+                                annotations,
+                            };
+                            self.stack.push(StackValue::Function(updated_func));
+                        } else {
+                            panic!("Expected annotate function for ANNOTATE flag");
+                        }
                     }
-                } else {
-                    // For other attributes, just push the function back unchanged
-                    // (since JIT tests mainly care about type annotations)
-                    self.stack.push(StackValue::Function(func));
+                    rustpython_compiler_core::bytecode::MakeFunctionFlag::Annotations => {
+                        // Handle old ANNOTATIONS flag (Python 3.12 style)
+                        if let StackValue::Map(annotations) = attr_value {
+                            let updated_func = Function {
+                                code: func.code,
+                                annotations,
+                            };
+                            self.stack.push(StackValue::Function(updated_func));
+                        } else {
+                            panic!("Expected annotations to be a map");
+                        }
+                    }
+                    _ => {
+                        // For other attributes, just push the function back unchanged
+                        self.stack.push(StackValue::Function(func));
+                    }
                 }
-            }
-            Instruction::ReturnConst { idx } => {
-                let idx = idx.get(arg);
-                self.stack.push(constants[idx as usize].clone().into());
-                return ControlFlow::Break(());
             }
             Instruction::ReturnValue => return ControlFlow::Break(()),
             Instruction::ExtendedArg => {}
@@ -179,7 +313,7 @@ impl StackMachine {
         ControlFlow::Continue(())
     }
 
-    pub fn get_function(&self, name: &str) -> Function {
+    pub(crate) fn get_function(&self, name: &str) -> Function {
         if let Some(StackValue::Function(function)) = self.locals.get(name) {
             function.clone()
         } else {
@@ -188,7 +322,7 @@ impl StackMachine {
     }
 }
 
-macro_rules! jit_function {
+macro_rules! py_function {
     ($func_name:ident => $($t:tt)*) => {
         {
             let code = rustpython_derive::py_compile!(
@@ -198,8 +332,14 @@ macro_rules! jit_function {
             let code = code.decode(rustpython_compiler_core::bytecode::BasicBag);
             let mut machine = $crate::common::StackMachine::new();
             machine.run(code);
-            machine.get_function(stringify!($func_name)).compile()
+            machine.get_function(stringify!($func_name))
         }
+    };
+}
+
+macro_rules! jit_function {
+    ($func_name:ident => $($t:tt)*) => {
+        py_function!($func_name => $($t)*).compile()
     };
     ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> $ret_type:ty => $($t:tt)*) => {
         {

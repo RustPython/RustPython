@@ -1,128 +1,143 @@
-use rustpython_vm::{Interpreter, PyRef, Settings, VirtualMachine, builtins::PyModule};
+use rustpython_vm::InterpreterBuilder;
 
-pub type InitHook = Box<dyn FnOnce(&mut VirtualMachine)>;
-
-/// The convenient way to create [rustpython_vm::Interpreter] with stdlib and other stuffs.
-///
-/// Basic usage:
-/// ```
-/// let interpreter = rustpython::InterpreterConfig::new()
-///     .init_stdlib()
-///     .interpreter();
-/// ```
-///
-/// To override [rustpython_vm::Settings]:
-/// ```
-/// use rustpython_vm::Settings;
-/// // Override your settings here.
-/// let mut settings = Settings::default();
-/// settings.debug = 1;
-/// // You may want to add paths to `rustpython_vm::Settings::path_list` to allow import python libraries.
-/// settings.path_list.push("Lib".to_owned());  // add standard library directory
-/// settings.path_list.push("".to_owned());  // add current working directory
-/// let interpreter = rustpython::InterpreterConfig::new()
-///     .settings(settings)
-///     .interpreter();
-/// ```
-///
-/// To add native modules:
-/// ```compile_fail
-/// let interpreter = rustpython::InterpreterConfig::new()
-///     .init_stdlib()
-///     .init_hook(Box::new(|vm| {
-///         vm.add_native_module(
-///             "your_module_name".to_owned(),
-///             Box::new(your_module::make_module),
-///         );
-///     }))
-///     .interpreter();
-/// ```
-#[derive(Default)]
-pub struct InterpreterConfig {
-    settings: Option<Settings>,
-    init_hooks: Vec<InitHook>,
-}
-
-impl InterpreterConfig {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn interpreter(self) -> Interpreter {
-        let settings = self.settings.unwrap_or_default();
-        Interpreter::with_init(settings, |vm| {
-            for hook in self.init_hooks {
-                hook(vm);
-            }
-        })
-    }
-
-    pub fn settings(mut self, settings: Settings) -> Self {
-        self.settings = Some(settings);
-        self
-    }
-    pub fn init_hook(mut self, hook: InitHook) -> Self {
-        self.init_hooks.push(hook);
-        self
-    }
-    pub fn add_native_module(
-        self,
-        name: String,
-        make_module: fn(&VirtualMachine) -> PyRef<PyModule>,
-    ) -> Self {
-        self.init_hook(Box::new(move |vm| {
-            vm.add_native_module(name, Box::new(make_module))
-        }))
-    }
+/// Extension trait for InterpreterBuilder to add rustpython-specific functionality.
+pub trait InterpreterBuilderExt {
+    /// Initialize the Python standard library.
+    ///
+    /// Requires the `stdlib` feature to be enabled.
     #[cfg(feature = "stdlib")]
-    pub fn init_stdlib(self) -> Self {
-        self.init_hook(Box::new(init_stdlib))
+    #[must_use]
+    fn init_stdlib(self) -> Self;
+}
+
+impl InterpreterBuilderExt for InterpreterBuilder {
+    #[cfg(feature = "stdlib")]
+    fn init_stdlib(self) -> Self {
+        let defs = rustpython_stdlib::stdlib_module_defs(&self.ctx);
+        let builder = self.add_native_modules(&defs);
+        #[cfg(all(feature = "ssl-rustls-aws-lc", not(target_arch = "wasm32")))]
+        let builder = builder.init_hook(install_default_tls_provider);
+
+        cfg_select! {
+            feature = "freeze-stdlib" => builder
+                .add_frozen_modules_with_resources(
+                    rustpython_pylib::FROZEN_STDLIB,
+                    rustpython_pylib::FROZEN_STDLIB_RESOURCES,
+                )
+                .expect("validated embedded standard-library resources")
+                .init_hook(set_frozen_stdlib_dir),
+            _ => builder.init_hook(setup_dynamic_stdlib),
+        }
     }
 }
 
-#[cfg(feature = "stdlib")]
-pub fn init_stdlib(vm: &mut VirtualMachine) {
-    vm.add_native_modules(rustpython_stdlib::get_module_inits());
+#[cfg(all(feature = "ssl-rustls-aws-lc", not(target_arch = "wasm32")))]
+fn install_default_tls_provider(_vm: &mut crate::VirtualMachine) {
+    use rustls::crypto::aws_lc_rs;
+    use rustpython_stdlib::ssl::providers::CryptoExt;
 
-    // if we're on freeze-stdlib, the core stdlib modules will be included anyway
-    #[cfg(feature = "freeze-stdlib")]
-    {
-        vm.add_frozen(rustpython_pylib::FROZEN_STDLIB);
+    #[cfg(feature = "ssl-rustls-aws-lc-fips")]
+    let (all_cipher_suites, all_kx_groups) = (None, None);
+    #[cfg(not(feature = "ssl-rustls-aws-lc-fips"))]
+    let (all_cipher_suites, all_kx_groups) = (
+        Some(aws_lc_rs::ALL_CIPHER_SUITES),
+        Some(aws_lc_rs::ALL_KX_GROUPS),
+    );
 
-        // FIXME: Remove this hack once sys._stdlib_dir is properly implemented or _frozen_importlib doesn't depend on it anymore.
-        assert!(vm.sys_module.get_attr("_stdlib_dir", vm).is_err());
-        vm.sys_module
-            .set_attr(
-                "_stdlib_dir",
-                vm.new_pyobj(rustpython_pylib::LIB_PATH.to_owned()),
-                vm,
-            )
-            .unwrap();
+    let ext = CryptoExt {
+        all_cipher_suites,
+        default_cipher_suites: Some(aws_lc_rs::DEFAULT_CIPHER_SUITES),
+        all_kx_groups,
+        any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
+        ticketer: aws_lc_rs::Ticketer::new,
+    };
+    let _ = CryptoExt::set_provider(aws_lc_rs::default_provider(), ext);
+}
+
+/// Set stdlib_dir for frozen standard library
+#[cfg(all(feature = "stdlib", feature = "freeze-stdlib"))]
+fn set_frozen_stdlib_dir(vm: &mut crate::VirtualMachine) {
+    use rustpython_vm::common::rc::PyRc;
+
+    if !vm.state.config.settings.use_frozen_modules {
+        setup_dynamic_stdlib(vm);
+        return;
     }
 
-    #[cfg(not(feature = "freeze-stdlib"))]
-    {
-        use rustpython_vm::common::rc::PyRc;
-
+    if use_build_stdlib(vm) {
         let state = PyRc::get_mut(&mut vm.state).unwrap();
+        state.config.paths.stdlib_dir =
+            Some(canonical_stdlib_path(rustpython_pylib::LIB_PATH.to_owned()));
+    }
+}
 
-        // Collect additional paths to add
-        let mut additional_paths = Vec::new();
+/// Setup dynamic standard library loading from filesystem
+#[cfg(feature = "stdlib")]
+fn setup_dynamic_stdlib(vm: &mut crate::VirtualMachine) {
+    use rustpython_vm::common::rc::PyRc;
 
-        // BUILDTIME_RUSTPYTHONPATH should be set when distributing
-        if let Some(paths) = option_env!("BUILDTIME_RUSTPYTHONPATH") {
-            additional_paths.extend(
-                crate::settings::split_paths(paths)
-                    .map(|path| path.into_os_string().into_string().unwrap()),
-            )
-        } else {
+    if !use_build_stdlib(vm) {
+        return;
+    }
+    let state = PyRc::get_mut(&mut vm.state).unwrap();
+    let paths: Vec<String> = collect_stdlib_paths()
+        .into_iter()
+        .map(canonical_stdlib_path)
+        .collect();
+
+    // Set stdlib_dir to the first stdlib path if available
+    if let Some(first_path) = paths.first() {
+        state.config.paths.stdlib_dir = Some(first_path.clone());
+    }
+
+    rustpython_vm::getpath::add_build_time_paths(
+        &state.config.settings,
+        &mut state.config.paths,
+        paths,
+    );
+}
+
+// Preserve a discovered library. Only an explicit nonempty prefix half of
+// PYTHONHOME forbids falling back to the build-tree pure-Python library.
+#[cfg(feature = "stdlib")]
+fn use_build_stdlib(vm: &crate::VirtualMachine) -> bool {
+    vm.state.config.settings.under_pth.is_none()
+        && vm.state.config.paths.stdlib_dir.is_none()
+        && vm.state.config.settings.home.as_deref().is_none_or(|home| {
+            let (prefix, _) = home
+                .split_once(if cfg!(windows) { ';' } else { ':' })
+                .unwrap_or((home, home));
+            prefix.is_empty()
+        })
+}
+
+/// Resolve the build-tree library link consistently for both backends.
+#[cfg(feature = "stdlib")]
+fn canonical_stdlib_path(path: String) -> String {
+    std::fs::canonicalize(&path)
+        .map(|canonical| {
+            let value = canonical.to_string_lossy();
+            #[cfg(windows)]
+            if let Some(stripped) = value.strip_prefix(r"\\?\") {
+                return stripped.to_owned();
+            }
+            value.into_owned()
+        })
+        .unwrap_or(path)
+}
+
+/// Collect standard library paths from build-time configuration
+#[cfg(feature = "stdlib")]
+fn collect_stdlib_paths() -> Vec<String> {
+    // BUILDTIME_RUSTPYTHONPATH should be set when distributing
+    if let Some(paths) = option_env!("BUILDTIME_RUSTPYTHONPATH") {
+        crate::settings::split_paths(paths)
+            .map(|path| path.into_os_string().into_string().unwrap())
+            .collect()
+    } else {
+        vec![
             #[cfg(feature = "rustpython-pylib")]
-            additional_paths.push(rustpython_pylib::LIB_PATH.to_owned())
-        }
-
-        // Add to both path_list (for compatibility) and module_search_paths (for sys.path)
-        // Insert at the beginning so stdlib comes before user paths
-        for path in additional_paths.into_iter().rev() {
-            state.config.paths.module_search_paths.insert(0, path);
-        }
+            rustpython_pylib::LIB_PATH.to_owned(),
+        ]
     }
 }

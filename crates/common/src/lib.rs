@@ -1,34 +1,38 @@
 //! A crate to hold types and functions common to all rustpython components.
 
-#![cfg_attr(all(target_os = "wasi", target_env = "p2"), feature(wasip2))]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![deny(clippy::disallowed_methods)]
 
-#[macro_use]
-mod macros;
-pub use macros::*;
+extern crate alloc;
 
 pub mod atomic;
+#[cfg(feature = "binascii")]
+pub mod binascii;
 pub mod borrow;
 pub mod boxvec;
 pub mod cformat;
-#[cfg(any(unix, windows, target_os = "wasi"))]
-pub mod crt_fd;
+#[cfg(any(feature = "bz2", feature = "lzma", feature = "zlib"))]
+pub mod compression;
 pub mod encodings;
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-pub mod fileutils;
 pub mod float_ops;
 pub mod format;
 pub mod hash;
+#[cfg(feature = "hashlib")]
+pub mod hashlib;
+#[cfg(feature = "inet")]
+pub mod inet;
 pub mod int;
+#[cfg(feature = "json")]
+pub mod json;
 pub mod linked_list;
 pub mod lock;
-pub mod os;
 pub mod rand;
 pub mod rc;
 pub mod refcount;
 pub mod static_cell;
 pub mod str;
-#[cfg(windows)]
-pub mod windows;
+pub mod vec;
+pub mod wtf8_index;
 
 pub use rustpython_wtf8 as wtf8;
 

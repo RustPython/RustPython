@@ -1,24 +1,70 @@
+use crate::common::lock::LazyLock;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine, atomic_func,
     builtins::{
-        PyBaseExceptionRef, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, type_::PointerSlot,
+        PyBaseExceptionRef, PyDict, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef,
     },
-    class::{PyClassImpl, StaticType},
-    function::{Either, PyComparisonValue},
+    class::{PyClassImpl, StaticType, class_attr_item_doc},
+    function::{
+        Either, FuncArgs, KwArgs, NameChanges, OptionalArg, PyComparisonValue, PyMethodDef,
+        PyMethodFlags,
+    },
     iter::PyExactSizeIterator,
     protocol::{PyMappingMethods, PySequenceMethods},
-    sliceable::{SequenceIndex, SliceableSequenceOp},
-    types::PyComparisonOp,
+    sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
+    types::{PyComparisonOp, PyTypeSlots},
     vm::Context,
 };
-use std::sync::LazyLock;
+
+const DEFAULT_STRUCTSEQ_REDUCE: PyMethodDef = PyMethodDef::new_method_const(
+    "__reduce__",
+    |zelf: PyRef<PyTuple>, vm: &VirtualMachine| -> PyTupleRef {
+        vm.new_tuple((
+            zelf.class().to_owned(),
+            (vm.ctx.new_tuple(zelf.as_slice().to_vec()),),
+        ))
+    },
+    PyMethodFlags::METHOD,
+    crate::function::ItemDoc::static_text("__reduce__($self, /)\n--\n\n"),
+);
+
+/// Text signature `(iterable=(), /)` shared by every struct sequence.
+pub const STRUCT_SEQUENCE_PARAMS: Option<&'static [crate::function::Param]> =
+    Some(&[crate::function::Param {
+        name: "iterable",
+        kind: crate::function::ParamKind::PositionalOnly,
+        default: Some(crate::function::DefaultRepr::Raw("()")),
+    }]);
+
+/// The arguments every struct sequence constructor takes.
+#[derive(FromArgs)]
+pub struct StructSequenceNewArgs {
+    #[pyarg(any)]
+    pub sequence: PyObjectRef,
+    #[pyarg(any, optional, py_default = "{}")]
+    pub dict: OptionalArg<PyObjectRef>,
+}
 
 /// Create a new struct sequence instance from a sequence.
 ///
+/// `dict` supplies the hidden fields — the ones past `n_sequence_fields`, named
+/// by `hidden_field_names` in order — that the sequence itself did not cover. It
+/// may not name a field the sequence already supplied, nor one that does not
+/// exist.
+///
 /// The class must have `n_sequence_fields` and `n_fields` attributes set
 /// (done automatically by `PyStructSequence::extend_pyclass`).
-pub fn struct_sequence_new(cls: PyTypeRef, seq: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+pub fn struct_sequence_new(
+    cls: PyTypeRef,
+    args: StructSequenceNewArgs,
+    hidden_field_names: &[&str],
+    vm: &VirtualMachine,
+) -> PyResult {
     // = structseq_new
+    let StructSequenceNewArgs {
+        sequence: seq,
+        dict,
+    } = args;
 
     #[cold]
     fn length_error(
@@ -52,6 +98,16 @@ pub fn struct_sequence_new(cls: PyTypeRef, seq: PyObjectRef, vm: &VirtualMachine
         .ok_or_else(|| vm.new_type_error("missing n_fields attribute"))?
         .try_into_value(vm)?;
 
+    let dict = match dict {
+        OptionalArg::Missing => None,
+        OptionalArg::Present(dict) => Some(dict.downcast::<PyDict>().map_err(|_| {
+            vm.new_type_error(format!(
+                "{}() takes a dict as second arg, if any",
+                cls.slot_name()
+            ))
+        })?),
+    };
+
     let seq: Vec<PyObjectRef> = seq.try_into_value(vm)?;
     let len = seq.len();
 
@@ -59,9 +115,29 @@ pub fn struct_sequence_new(cls: PyTypeRef, seq: PyObjectRef, vm: &VirtualMachine
         return Err(length_error(&cls.slot_name(), min_len, max_len, len, vm));
     }
 
-    // Copy items and pad with None
+    // Copy items and pad the hidden fields the sequence did not cover with None.
     let mut items = seq;
     items.resize_with(max_len, || vm.ctx.none());
+
+    // Fill those padded slots from `dict`. Every key has to land in one of them:
+    // a key naming a field the sequence already supplied, or no field at all,
+    // would otherwise be silently dropped.
+    if let Some(dict) = dict.filter(|dict| !dict.is_empty()) {
+        let mut found = 0;
+        let names = hidden_field_names.get(len - min_len..).unwrap_or(&[]);
+        for (item, name) in items[len..].iter_mut().zip(names) {
+            if let Some(value) = dict.get_item_opt(*name, vm)? {
+                *item = value;
+                found += 1;
+            }
+        }
+        if found != dict.__len__() {
+            return Err(vm.new_type_error(format!(
+                "{}() got duplicate or unexpected field name(s)",
+                cls.slot_name()
+            )));
+        }
+    }
 
     PyTuple::new_unchecked(items.into_boxed_slice())
         .into_ref_with_type(vm, cls)
@@ -84,19 +160,22 @@ static STRUCT_SEQUENCE_AS_SEQUENCE: LazyLock<PySequenceMethods> =
             // Convert to visible-only tuple, then use regular tuple concat
             let n_seq = get_visible_len(seq.obj, vm)?;
             let tuple = seq.obj.downcast_ref::<PyTuple>().unwrap();
-            let visible: Vec<_> = tuple.iter().take(n_seq).cloned().collect();
+            let visible: Vec<_> = tuple.as_slice().iter().take(n_seq).cloned().collect();
             let visible_tuple = PyTuple::new_ref(visible, &vm.ctx);
             // Use tuple's concat implementation
-            visible_tuple.as_object().to_sequence().concat(other, vm)
+            visible_tuple
+                .as_object()
+                .sequence_unchecked()
+                .concat(other, vm)
         }),
         repeat: atomic_func!(|seq, n, vm| {
             // Convert to visible-only tuple, then use regular tuple repeat
             let n_seq = get_visible_len(seq.obj, vm)?;
             let tuple = seq.obj.downcast_ref::<PyTuple>().unwrap();
-            let visible: Vec<_> = tuple.iter().take(n_seq).cloned().collect();
+            let visible: Vec<_> = tuple.as_slice().iter().take(n_seq).cloned().collect();
             let visible_tuple = PyTuple::new_ref(visible, &vm.ctx);
             // Use tuple's repeat implementation
-            visible_tuple.as_object().to_sequence().repeat(n, vm)
+            visible_tuple.as_object().sequence_unchecked().repeat(n, vm)
         }),
         item: atomic_func!(|seq, i, vm| {
             let n_seq = get_visible_len(seq.obj, vm)?;
@@ -113,12 +192,12 @@ static STRUCT_SEQUENCE_AS_SEQUENCE: LazyLock<PySequenceMethods> =
             if idx >= n_seq {
                 return Err(vm.new_index_error("tuple index out of range"));
             }
-            Ok(tuple[idx].clone())
+            Ok(tuple.as_slice()[idx].clone())
         }),
         contains: atomic_func!(|seq, needle, vm| {
             let n_seq = get_visible_len(seq.obj, vm)?;
             let tuple = seq.obj.downcast_ref::<PyTuple>().unwrap();
-            for item in tuple.iter().take(n_seq) {
+            for item in tuple.as_slice().iter().take(n_seq) {
                 if item.rich_compare_bool(needle, PyComparisonOp::Eq, vm)? {
                     return Ok(true);
                 }
@@ -138,7 +217,7 @@ static STRUCT_SEQUENCE_AS_MAPPING: LazyLock<PyMappingMethods> =
             let tuple = mapping.obj.downcast_ref::<PyTuple>().unwrap();
             let visible_elements = &tuple.as_slice()[..n_seq];
 
-            match SequenceIndex::try_from_borrowed_object(vm, needle, "tuple")? {
+            match SequenceIndex::try_from_borrowed_object::<NameTuple>(vm, needle)? {
                 SequenceIndex::Int(i) => visible_elements.getitem_by_index(vm, i),
                 SequenceIndex::Slice(slice) => visible_elements
                     .getitem_by_slice(vm, slice)
@@ -182,6 +261,24 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
     /// The Data struct that provides field definitions.
     type Data: PyStructSequenceData;
 
+    #[pyslot]
+    fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        struct_sequence_new(
+            cls,
+            args.bind_for(vm, Self::NAME)?,
+            Self::Data::OPTIONAL_FIELD_NAMES,
+            vm,
+        )
+    }
+
+    fn extend_slots(slots: &mut PyTypeSlots) {
+        slots.as_sequence.copy_from(&STRUCT_SEQUENCE_AS_SEQUENCE);
+        slots.as_mapping.copy_from(&STRUCT_SEQUENCE_AS_MAPPING);
+        slots.iter.store(Some(struct_sequence_iter));
+        slots.hash.store(Some(struct_sequence_hash));
+        slots.richcompare.store(Some(struct_sequence_richcompare));
+    }
+
     /// Convert a Data struct into a PyStructSequence instance.
     fn from_data(data: Self::Data, vm: &VirtualMachine) -> PyTupleRef {
         let tuple =
@@ -205,42 +302,89 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
         };
         let (body, suffix) =
             if let Some(_guard) = rustpython_vm::recursion::ReprGuard::enter(vm, zelf.as_ref()) {
-                if field_names.len() == 1 {
-                    let value = zelf.first().unwrap();
-                    let formatted = format_field((value, field_names[0]))?;
-                    (formatted, ",")
-                } else {
-                    let fields: PyResult<Vec<_>> = zelf
-                        .iter()
-                        .map(|value| value.as_ref())
-                        .zip(field_names.iter().copied())
-                        .map(format_field)
-                        .collect();
-                    (fields?.join(", "), "")
-                }
+                let fields: PyResult<Vec<_>> = zelf
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.as_ref())
+                    .zip(field_names.iter().copied())
+                    .map(format_field)
+                    .collect();
+                (fields?.join(", "), "")
             } else {
                 (String::new(), "...")
             };
-        let repr_str = format!("{}({}{})", Self::TP_NAME, body, suffix);
+        // Build qualified name: if MODULE_NAME is already in TP_NAME, use it directly.
+        // Otherwise, check __module__ attribute (set by #[pymodule] at runtime).
+        let type_name = if Self::MODULE_NAME.is_some() {
+            alloc::borrow::Cow::Borrowed(Self::TP_NAME)
+        } else {
+            let typ = zelf.class();
+            match typ.get_attr(identifier!(vm.ctx, __module__)) {
+                Some(module) if module.downcastable::<PyStr>() => {
+                    let module_str = module.downcast_ref::<PyStr>().unwrap();
+                    alloc::borrow::Cow::Owned(format!("{}.{}", module_str.as_wtf8(), Self::NAME))
+                }
+                _ => alloc::borrow::Cow::Borrowed(Self::TP_NAME),
+            }
+        };
+        let repr_str = format!("{type_name}({body}{suffix})");
         Ok(vm.ctx.new_str(repr_str))
     }
 
+    // Return a copy of the structure with new values for the specified fields.
     #[pymethod]
-    fn __repr__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        Self::slot_repr(&zelf, vm)
+    fn __replace__(
+        zelf: PyRef<PyTuple>,
+        changes: KwArgs<PyObjectRef, NameChanges>,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        if Self::Data::UNNAMED_FIELDS_LEN > 0 {
+            return Err(vm.new_type_error(format!(
+                "__replace__() is not supported for {} because it has unnamed field(s)",
+                zelf.class().slot_name()
+            )));
+        }
+
+        let n_fields =
+            Self::Data::REQUIRED_FIELD_NAMES.len() + Self::Data::OPTIONAL_FIELD_NAMES.len();
+        let mut items: Vec<PyObjectRef> = zelf.as_slice()[..n_fields].to_vec();
+
+        let mut kwargs = changes;
+
+        // Replace fields from kwargs
+        let all_field_names: Vec<&str> = Self::Data::REQUIRED_FIELD_NAMES
+            .iter()
+            .chain(Self::Data::OPTIONAL_FIELD_NAMES.iter())
+            .copied()
+            .collect();
+        for (i, &name) in all_field_names.iter().enumerate() {
+            if let Some(val) = kwargs.shift_remove(name) {
+                items[i] = val;
+            }
+        }
+
+        if !kwargs.is_empty() {
+            let names = vm.ctx.new_list(
+                kwargs
+                    .keys()
+                    .map(|k| vm.ctx.new_str(k.to_owned()).into())
+                    .collect(),
+            );
+            let names_repr = names.as_object().repr(vm)?;
+            return Err(vm.new_type_error(format!("Got unexpected field name(s): {names_repr}")));
+        }
+
+        PyTuple::new_unchecked(items.into_boxed_slice())
+            .into_ref_with_type(vm, zelf.class().to_owned())
+            .map(Into::into)
     }
 
     #[pymethod]
-    fn __reduce__(zelf: PyRef<PyTuple>, vm: &VirtualMachine) -> PyTupleRef {
-        vm.new_tuple((zelf.class().to_owned(), (vm.ctx.new_tuple(zelf.to_vec()),)))
-    }
-
-    #[pymethod]
-    fn __getitem__(zelf: PyRef<PyTuple>, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+    fn __getitem__(zelf: PyRef<PyTuple>, key: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         let n_seq = get_visible_len(zelf.as_ref(), vm)?;
         let visible_elements = &zelf.as_slice()[..n_seq];
 
-        match SequenceIndex::try_from_borrowed_object(vm, &needle, "tuple")? {
+        match SequenceIndex::try_from_borrowed_object::<NameTuple>(vm, &key)? {
             SequenceIndex::Int(i) => visible_elements.getitem_by_index(vm, i),
             SequenceIndex::Slice(slice) => visible_elements
                 .getitem_by_slice(vm, slice)
@@ -252,27 +396,24 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
     fn extend_pyclass(ctx: &Context, class: &'static Py<PyType>) {
         // Getters for named visible fields (indices 0 to REQUIRED_FIELD_NAMES.len() - 1)
         for (i, &name) in Self::Data::REQUIRED_FIELD_NAMES.iter().enumerate() {
-            // cast i to a u8 so there's less to store in the getter closure.
-            // Hopefully there's not struct sequences with >=256 elements :P
-            let i = i as u8;
             class.set_attr(
                 ctx.intern_str(name),
-                ctx.new_readonly_getset(name, class, move |zelf: &PyTuple| {
-                    zelf[i as usize].to_owned()
-                })
-                .into(),
+                ctx.new_readonly_tuple_member(name, class, i, class_attr_item_doc::<Self>(name))
+                    .into(),
             );
         }
 
         // Getters for hidden/skipped fields (indices after visible fields)
         let visible_count = Self::Data::REQUIRED_FIELD_NAMES.len() + Self::Data::UNNAMED_FIELDS_LEN;
         for (i, &name) in Self::Data::OPTIONAL_FIELD_NAMES.iter().enumerate() {
-            let idx = (visible_count + i) as u8;
             class.set_attr(
                 ctx.intern_str(name),
-                ctx.new_readonly_getset(name, class, move |zelf: &PyTuple| {
-                    zelf[idx as usize].to_owned()
-                })
+                ctx.new_readonly_tuple_member(
+                    name,
+                    class,
+                    visible_count + i,
+                    class_attr_item_doc::<Self>(name),
+                )
                 .into(),
             );
         }
@@ -305,25 +446,12 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
             ctx.new_int(n_unnamed_fields).into(),
         );
 
-        // Override as_sequence and as_mapping slots to use visible length
-        class.slots.as_sequence.store(Some(PointerSlot::from(
-            &*STRUCT_SEQUENCE_AS_SEQUENCE as &'static PySequenceMethods,
-        )));
-        class.slots.as_mapping.store(Some(PointerSlot::from(
-            &*STRUCT_SEQUENCE_AS_MAPPING as &'static PyMappingMethods,
-        )));
-
-        // Override iter slot to return only visible elements
-        class.slots.iter.store(Some(struct_sequence_iter));
-
-        // Override hash slot to hash only visible elements
-        class.slots.hash.store(Some(struct_sequence_hash));
-
-        // Override richcompare slot to compare only visible elements
-        class
-            .slots
-            .richcompare
-            .store(Some(struct_sequence_richcompare));
+        // An impl's own __reduce__ method replaces this default, because method
+        // definitions are installed after class extension.
+        class.set_attr(
+            ctx.intern_str("__reduce__"),
+            DEFAULT_STRUCTSEQ_REDUCE.to_proper_method(class, ctx),
+        );
     }
 }
 
@@ -333,7 +461,7 @@ fn struct_sequence_iter(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         .downcast_ref::<PyTuple>()
         .ok_or_else(|| vm.new_type_error("expected tuple"))?;
     let n_seq = get_visible_len(&zelf, vm)?;
-    let visible: Vec<_> = tuple.iter().take(n_seq).cloned().collect();
+    let visible: Vec<_> = tuple.as_slice().iter().take(n_seq).cloned().collect();
     let visible_tuple = PyTuple::new_ref(visible, &vm.ctx);
     visible_tuple
         .as_object()
@@ -352,7 +480,7 @@ fn struct_sequence_hash(
         .ok_or_else(|| vm.new_type_error("expected tuple"))?;
     let n_seq = get_visible_len(zelf, vm)?;
     // Create a visible-only tuple and hash it
-    let visible: Vec<_> = tuple.iter().take(n_seq).cloned().collect();
+    let visible: Vec<_> = tuple.as_slice().iter().take(n_seq).cloned().collect();
     let visible_tuple = PyTuple::new_ref(visible, &vm.ctx);
     visible_tuple.as_object().hash(vm)
 }
@@ -375,7 +503,7 @@ fn struct_sequence_richcompare(
 
     let zelf_len = get_visible_len(zelf, vm)?;
     // For other, try to get visible len; if it fails (not a struct sequence), use full length
-    let other_len = get_visible_len(other, vm).unwrap_or(other_tuple.len());
+    let other_len = get_visible_len(other, vm).unwrap_or(other_tuple.as_slice().len());
 
     let zelf_visible = &zelf_tuple.as_slice()[..zelf_len];
     let other_visible = &other_tuple.as_slice()[..other_len];
@@ -383,6 +511,6 @@ fn struct_sequence_richcompare(
     // Use the same comparison logic as regular tuples
     zelf_visible
         .iter()
-        .richcompare(other_visible.iter(), op, vm)
-        .map(|v| Either::B(PyComparisonValue::Implemented(v)))
+        .map(|o| &**o)
+        .richcompare(other_visible.iter().map(|o| &**o), op, vm)
 }

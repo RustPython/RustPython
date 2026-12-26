@@ -1,18 +1,17 @@
-use super::{PyDict, PyDictRef, PyGenericAlias, PyList, PyTuple, PyType, PyTypeRef};
+use super::{PyDict, PyDictRef, PyGenericAlias, PyList, PyStrRef, PyTuple, PyType, PyTypeRef};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     atomic_func,
-    class::PyClassImpl,
+    class::{PyClassImpl, StaticType},
+    common::{hash, lock::LazyLock},
     convert::ToPyObject,
-    function::{ArgMapping, OptionalArg, PyComparisonValue},
+    function::{ArgMapping, Either, OptionalArg, PyComparisonValue},
     object::{Traverse, TraverseFn},
-    protocol::{PyMapping, PyMappingMethods, PyNumberMethods, PySequenceMethods},
-    types::{
-        AsMapping, AsNumber, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp,
-        Representable,
-    },
+    protocol::{PyMappingMethods, PyNumberMethods, PySequenceMethods},
+    stdlib::PyOrderedDict,
+    types::{AsMapping, AsNumber, AsSequence, Constructor, Iterable, PyComparisonOp},
 };
-use std::sync::LazyLock;
+use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
 #[pyclass(module = false, name = "mappingproxy", traverse)]
 #[derive(Debug)]
@@ -58,18 +57,33 @@ impl From<PyDictRef> for PyMappingProxy {
     }
 }
 
-impl Constructor for PyMappingProxy {
-    type Args = PyObjectRef;
+#[derive(FromArgs)]
+pub struct MappingProxyArgs {
+    mapping: PyObjectRef,
+}
 
-    fn py_new(_cls: &Py<PyType>, mapping: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-        if let Some(methods) = PyMapping::find_methods(&mapping)
+impl Constructor for PyMappingProxy {
+    type Args = MappingProxyArgs;
+
+    fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        Self::from_object(args.mapping, vm)
+    }
+}
+
+impl PyMappingProxy {
+    pub(crate) fn from_any_dict(dict: PyRef<super::PyAnyDict>) -> Self {
+        Self {
+            mapping: MappingProxyInner::Mapping(ArgMapping::new(dict.into())),
+        }
+    }
+
+    pub fn from_object(mapping: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        if mapping.mapping_unchecked().check()
             && !mapping.downcastable::<PyList>()
             && !mapping.downcastable::<PyTuple>()
         {
             return Ok(Self {
-                mapping: MappingProxyInner::Mapping(ArgMapping::with_methods(mapping, unsafe {
-                    methods.borrow_static()
-                })),
+                mapping: MappingProxyInner::Mapping(ArgMapping::new(mapping)),
             });
         }
         Err(vm.new_type_error(format!(
@@ -77,25 +91,125 @@ impl Constructor for PyMappingProxy {
             mapping.class()
         )))
     }
+
+    fn get_inner(&self, key: &PyObject, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
+        match &self.mapping {
+            MappingProxyInner::Class(class) => Self::class_get(class, key, vm),
+            MappingProxyInner::Mapping(mapping) => mapping.mapping().subscript(key, vm).map(Some),
+        }
+    }
+
+    fn class_get(
+        class: &Py<PyType>,
+        key: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
+        // Non-string and string-subclass keys retain their hash and equality
+        // callbacks even when the namespace uses a native attributes map.
+        class.namespace(vm).get_item_opt(key, vm)
+    }
+
+    pub fn __getitem__(&self, key: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        self.get_inner(&key, vm)?
+            .ok_or_else(|| vm.new_key_error(key))
+    }
+
+    fn _contains(&self, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        self.to_object(vm)?.sequence_unchecked().contains(key, vm)
+    }
+
+    pub fn __contains__(&self, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        self._contains(key, vm)
+    }
+
+    fn to_object(&self, vm: &VirtualMachine) -> PyResult {
+        Ok(match &self.mapping {
+            MappingProxyInner::Mapping(d) => d.as_ref().to_owned(),
+            MappingProxyInner::Class(c) => c.namespace(vm).to_dict(vm)?.into(),
+        })
+    }
+
+    fn __len__(&self, vm: &VirtualMachine) -> PyResult<usize> {
+        let obj = self.to_object(vm)?;
+        obj.length(vm)
+    }
+
+    fn __ior__(&self, _args: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        Err(vm.new_type_error(format!(
+            "'|=' is not supported by {}; use '|' instead",
+            Self::class(&vm.ctx)
+        )))
+    }
+
+    pub fn copy(&self, vm: &VirtualMachine) -> PyResult {
+        let obj = self.to_object(vm)?;
+        vm.call_method(&obj, identifier!(vm, copy).as_str(), ())
+    }
 }
 
-#[pyclass(with(
-    AsMapping,
-    Iterable,
-    Constructor,
-    AsSequence,
-    Comparable,
-    AsNumber,
-    Representable
-))]
-impl PyMappingProxy {
-    fn get_inner(&self, key: PyObjectRef, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
-        match &self.mapping {
-            MappingProxyInner::Class(class) => Ok(key
-                .as_interned_str(vm)
-                .and_then(|key| class.attributes.read().get(key).cloned())),
-            MappingProxyInner::Mapping(mapping) => mapping.mapping().subscript(&*key, vm).map(Some),
+#[pyclass(
+    with(AsMapping, Iterable, Constructor, AsSequence, AsNumber),
+    flags(IMMUTABLETYPE)
+)]
+impl Py<PyMappingProxy> {
+    #[pymethod]
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // Delegate hash to the underlying mapping
+        let obj = zelf.to_object(vm)?;
+        obj.hash(vm)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMappingProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMappingProxy::repr_wtf8(zelf, vm)?))
+    }
+
+    #[pyslot]
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        let zelf = zelf.downcast_ref::<PyMappingProxy>().ok_or_else(|| {
+            vm.new_type_error(format!(
+                "unexpected payload for {}",
+                op.method_name(&vm.ctx).as_str()
+            ))
+        })?;
+        if !matches!(op, PyComparisonOp::Eq | PyComparisonOp::Ne) {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
         }
+        let mut obj = zelf.to_object(vm)?;
+        // Unknown comparison methods must not receive a mutable dictionary
+        // protected by the proxy, including a live class namespace.
+        if obj.class().is(vm.ctx.types.dict_type)
+            && !(other.class().is(vm.ctx.types.dict_type)
+                || other.class().is(vm.ctx.types.frozendict_type)
+                || other.class().is(vm.ctx.types.mappingproxy_type)
+                || (other.downcastable::<PyOrderedDict>()
+                    && other.class().is(PyOrderedDict::static_type())))
+        {
+            obj = obj
+                .downcast_ref::<PyDict>()
+                .unwrap()
+                .copy()
+                .into_pyobject(vm);
+        }
+        obj.rich_compare(other.to_owned(), op, vm).map(Either::A)
+    }
+
+    #[pymethod]
+    fn __str__(&self, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        self.to_object(vm)?.str(vm)
     }
 
     #[pymethod]
@@ -111,35 +225,6 @@ impl PyMappingProxy {
             "get",
             (key, default.unwrap_or_none(vm)),
         )?))
-    }
-
-    #[pymethod]
-    pub fn __getitem__(&self, key: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        self.get_inner(key.clone(), vm)?
-            .ok_or_else(|| vm.new_key_error(key))
-    }
-
-    fn _contains(&self, key: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
-        match &self.mapping {
-            MappingProxyInner::Class(class) => Ok(key
-                .as_interned_str(vm)
-                .is_some_and(|key| class.attributes.read().contains_key(key))),
-            MappingProxyInner::Mapping(mapping) => mapping.to_sequence().contains(key, vm),
-        }
-    }
-
-    #[pymethod]
-    pub fn __contains__(&self, key: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
-        self._contains(&key, vm)
-    }
-
-    fn to_object(&self, vm: &VirtualMachine) -> PyResult {
-        Ok(match &self.mapping {
-            MappingProxyInner::Mapping(d) => d.as_ref().to_owned(),
-            MappingProxyInner::Class(c) => {
-                PyDict::from_attributes(c.attributes.read().clone(), vm)?.to_pyobject(vm)
-            }
-        })
     }
 
     #[pymethod]
@@ -162,23 +247,16 @@ impl PyMappingProxy {
 
     #[pymethod]
     pub fn copy(&self, vm: &VirtualMachine) -> PyResult {
-        match &self.mapping {
-            MappingProxyInner::Mapping(d) => vm.call_method(d, identifier!(vm, copy).as_str(), ()),
-            MappingProxyInner::Class(c) => {
-                Ok(PyDict::from_attributes(c.attributes.read().clone(), vm)?.to_pyobject(vm))
-            }
-        }
+        self.payload.copy(vm)
     }
 
     #[pyclassmethod]
-    fn __class_getitem__(cls: PyTypeRef, args: PyObjectRef, vm: &VirtualMachine) -> PyGenericAlias {
+    fn __class_getitem__(
+        cls: PyTypeRef,
+        args: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyGenericAlias> {
         PyGenericAlias::from_args(cls, args, vm)
-    }
-
-    #[pymethod]
-    fn __len__(&self, vm: &VirtualMachine) -> PyResult<usize> {
-        let obj = self.to_object(vm)?;
-        obj.length(vm)
     }
 
     #[pymethod]
@@ -188,34 +266,6 @@ impl PyMappingProxy {
             identifier!(vm, __reversed__).as_str(),
             (),
         )
-    }
-
-    #[pymethod]
-    fn __ior__(&self, _args: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        Err(vm.new_type_error(format!(
-            r#""'|=' is not supported by {}; use '|' instead""#,
-            Self::class(&vm.ctx)
-        )))
-    }
-
-    #[pymethod(name = "__ror__")]
-    #[pymethod]
-    fn __or__(&self, args: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        vm._or(self.copy(vm)?.as_ref(), args.as_ref())
-    }
-}
-
-impl Comparable for PyMappingProxy {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        let obj = zelf.to_object(vm)?;
-        Ok(PyComparisonValue::Implemented(
-            obj.rich_compare_bool(other, op, vm)?,
-        ))
     }
 }
 
@@ -237,6 +287,7 @@ impl AsMapping for PyMappingProxy {
 impl AsSequence for PyMappingProxy {
     fn as_sequence() -> &'static PySequenceMethods {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
+            length: atomic_func!(|seq, vm| PyMappingProxy::sequence_downcast(seq).__len__(vm)),
             contains: atomic_func!(
                 |seq, target, vm| PyMappingProxy::sequence_downcast(seq)._contains(target, vm)
             ),
@@ -250,11 +301,18 @@ impl AsNumber for PyMappingProxy {
     fn as_number() -> &'static PyNumberMethods {
         static AS_NUMBER: PyNumberMethods = PyNumberMethods {
             or: Some(|a, b, vm| {
-                if let Some(a) = a.downcast_ref::<PyMappingProxy>() {
-                    a.__or__(b.to_pyobject(vm), vm)
-                } else {
-                    Ok(vm.ctx.not_implemented())
-                }
+                // Unwrap both proxies, preserving the underlying mappings'
+                // union methods and arbitrary return values. Keep both
+                // operands alive until dispatch has finished.
+                let a_obj = match a.downcast_ref::<PyMappingProxy>() {
+                    Some(mp) => mp.to_object(vm)?,
+                    None => a.to_pyobject(vm),
+                };
+                let b_obj = match b.downcast_ref::<PyMappingProxy>() {
+                    Some(mp) => mp.to_object(vm)?,
+                    None => b.to_pyobject(vm),
+                };
+                vm._or(a_obj.as_ref(), b_obj.as_ref())
             }),
             inplace_or: Some(|a, b, vm| {
                 if let Some(a) = a.downcast_ref::<PyMappingProxy>() {
@@ -277,14 +335,14 @@ impl Iterable for PyMappingProxy {
     }
 }
 
-impl Representable for PyMappingProxy {
+impl PyMappingProxy {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let obj = zelf.to_object(vm)?;
-        Ok(format!("mappingproxy({})", obj.repr(vm)?))
+        Ok(wtf8_concat!("mappingproxy(", obj.repr(vm)?.as_wtf8(), ')'))
     }
 }
 
-pub fn init(context: &Context) {
+pub(crate) fn init(context: &'static Context) {
     PyMappingProxy::extend_class(context, context.types.mappingproxy_type)
 }

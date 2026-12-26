@@ -1,5 +1,6 @@
 use crate::bytecode::*;
 use crate::marshal::{self, Read, ReadBorrowed, Write};
+use alloc::vec::Vec;
 
 /// A frozen module. Holds a frozen code object and whether it is part of a package
 #[derive(Copy, Clone)]
@@ -24,6 +25,8 @@ impl<B: AsRef<[u8]>> FrozenCodeObject<B> {
             .expect("deserialize frozen CodeObject failed");
         marshal::deserialize_code(&mut &decompressed[..], bag)
             .expect("deserializing frozen CodeObject failed")
+            .verify()
+            .expect("frozen CodeObject failed verification")
     }
 }
 

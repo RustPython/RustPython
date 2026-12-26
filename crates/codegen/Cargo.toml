@@ -8,28 +8,31 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["std"]
+std = ["thiserror/std"]
+
 [dependencies]
 rustpython-compiler-core = { workspace = true }
 rustpython-literal = {workspace = true }
+rustpython-unicode = { workspace = true }
 rustpython-wtf8 = { workspace = true }
 ruff_python_ast = { workspace = true }
 ruff_text_size = { workspace = true }
 
-ahash = { workspace = true }
 bitflags = { workspace = true }
 indexmap = { workspace = true }
-itertools = { workspace = true }
 log = { workspace = true }
 num-complex = { workspace = true }
+num-integer = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 memchr = { workspace = true }
-unicode_names2 = { workspace = true }
+rapidhash = { workspace = true }
 
 [dev-dependencies]
 ruff_python_parser = { workspace = true }
-insta = { workspace = true }
 
 [lints]
 workspace = true

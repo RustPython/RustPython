@@ -1,31 +1,97 @@
-use super::{PositionIterInternal, PyGenericAlias, PyStrRef, PyType, PyTypeRef};
-use crate::common::{
-    hash::{PyHash, PyUHash},
-    lock::PyMutex,
-};
+use super::native_iter::{NativeIterKind, NativeSequenceIter};
+use super::{PyGenericAlias, PyInt, PyList, PyStrRef, PyType, PyTypeRef, iter::builtins_iter};
+use crate::common::atomic::{Ordering, PyAtomic, Radium};
+use crate::common::lock::LazyLock;
+use crate::common::{hash, hash::PyHash, wtf8::wtf8_concat};
+use crate::object::{PyTypedRefTarget, Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
     atomic_func,
-    class::PyClassImpl,
+    class::{PyClassDef, PyClassImpl},
     convert::{ToPyObject, TransmuteFromObject},
-    function::{ArgSize, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
     iter::PyExactSizeIterator,
     protocol::{PyIterReturn, PyMappingMethods, PySequenceMethods},
     recursion::ReprGuard,
     sequence::{OptionalRangeArgs, SequenceExt},
-    sliceable::{SequenceIndex, SliceableSequenceOp},
+    sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
     types::{
-        AsMapping, AsSequence, Comparable, Constructor, Hashable, IterNext, Iterable,
-        PyComparisonOp, Representable, SelfIter,
+        AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp,
+        SelfIter,
     },
     utils::collection_repr,
     vm::VirtualMachine,
 };
-use std::{fmt, sync::LazyLock};
+use alloc::fmt;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 
-#[pyclass(module = false, name = "tuple", traverse)]
+#[pyclass(module = false, name = "tuple", traverse = "manual")]
+#[repr(C)]
 pub struct PyTuple<R = PyObjectRef> {
-    elements: Box<[R]>,
+    elements: TupleElements<R>,
+    hash: PyAtomic<PyHash>,
+}
+
+/// Tuple storage is immutable after publication, but marshal must publish a
+/// tuple in its reference table before recursively reading its children.
+/// This mirrors CPython's `PyTuple_New` followed by `PyTuple_SET_ITEM`.
+// Every allocation stores erased owners, including when borrowed through a
+// typed tuple view. The marker preserves the old storage's invariance and
+// ownership relationship to R.
+// Safe constructors and checked view conversions only admit R = PyRef<T>,
+// and establish each element's target invariant before publishing that view.
+#[repr(transparent)]
+struct TupleElements<R>(UnsafeCell<Box<[PyObjectRef]>>, PhantomData<UnsafeCell<R>>);
+
+unsafe impl<R: Send> Send for TupleElements<R> {}
+unsafe impl<R: Sync> Sync for TupleElements<R> {}
+
+impl<R> TupleElements<R> {
+    fn as_slice(&self) -> &[R] {
+        // SAFETY: all admitted R are transparent PyRef owners with the same
+        // size/alignment as PyObjectRef. Their element invariants were proven
+        // by construction or checked conversion. Published elements cannot be
+        // replaced, and the returned shared slice borrows this storage.
+        let elements = unsafe { &*self.0.get() };
+        unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
+    }
+}
+
+impl TupleElements<PyObjectRef> {
+    const fn new(elements: Box<[PyObjectRef]>) -> Self {
+        Self(UnsafeCell::new(elements), PhantomData)
+    }
+
+    fn get_mut(&mut self) -> &mut Box<[PyObjectRef]> {
+        self.0.get_mut()
+    }
+
+    /// # Safety
+    /// The tuple must still be in its private initialization phase, and each
+    /// placeholder index must be replaced at most once before it is observable.
+    unsafe fn set_initializing(&self, index: usize, value: PyObjectRef) {
+        unsafe { (*self.0.get())[index] = value };
+    }
+}
+
+impl<R> core::ops::Deref for TupleElements<R> {
+    type Target = [R];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a, R> IntoIterator for &'a TupleElements<R> {
+    type Item = &'a R;
+    type IntoIter = core::slice::Iter<'a, R>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 impl<R> fmt::Debug for PyTuple<R> {
@@ -35,10 +101,72 @@ impl<R> fmt::Debug for PyTuple<R> {
     }
 }
 
+// SAFETY: Traverse properly visits all owned PyObjectRefs
+// Note: Only impl for PyTuple<PyObjectRef> (the default)
+unsafe impl Traverse for PyTuple {
+    fn traverse(&self, traverse_fn: &mut TraverseFn<'_>) {
+        self.elements.as_slice().traverse(traverse_fn);
+    }
+
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        let elements = core::mem::take(self.elements.get_mut());
+        if out.is_empty() {
+            // Reuse the allocation so deallocation does not need more memory.
+            *out = elements.into_vec();
+        } else {
+            out.extend(elements.into_vec());
+        }
+    }
+}
+
+thread_local! {
+    // A single freelist for all tuple sizes: `Py<PyTuple>` is a
+    // fixed-size allocation (elements are a separate boxed slice that is
+    // dropped and replaced on reuse), so husks are interchangeable.
+    // freelist_push must not read the payload — it runs after tp_clear,
+    // which has already emptied `elements`.
+    static TUPLE_FREELIST: Cell<crate::object::FreeList<PyTuple>> =
+        const { Cell::new(crate::object::FreeList::new()) };
+}
+
 impl PyPayload for PyTuple {
+    const MAX_FREELIST: usize = 2000;
+    const HAS_FREELIST: bool = true;
+    const REVERSE_DEALLOC: bool = true;
+
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.tuple_type
+    }
+
+    #[inline]
+    unsafe fn freelist_push(obj: *mut PyObject) -> bool {
+        TUPLE_FREELIST
+            .try_with(|fl| {
+                let mut list = fl.take();
+                let stored = if list.len() < Self::MAX_FREELIST {
+                    list.push(obj);
+                    true
+                } else {
+                    false
+                };
+                fl.set(list);
+                stored
+            })
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    unsafe fn freelist_pop(_payload: &Self) -> Option<NonNull<PyObject>> {
+        TUPLE_FREELIST
+            .try_with(|fl| {
+                let mut list = fl.take();
+                let result = list.pop().map(|p| unsafe { NonNull::new_unchecked(p) });
+                fl.set(list);
+                result
+            })
+            .ok()
+            .flatten()
     }
 }
 
@@ -59,7 +187,7 @@ impl IntoPyTuple for Vec<PyObjectRef> {
 }
 
 pub trait FromPyTuple<'a>: Sized {
-    fn from_pytuple(tuple: &'a PyTuple, vm: &VirtualMachine) -> PyResult<Self>;
+    fn from_pytuple(tuple: &'a Py<PyTuple>, vm: &VirtualMachine) -> PyResult<Self>;
 }
 
 macro_rules! impl_from_into_pytuple {
@@ -75,7 +203,7 @@ macro_rules! impl_from_into_pytuple {
         // TODO: figure out a way to let PyObjectRef implement TryFromBorrowedObject, and
         //       have this be a TryFromBorrowedObject bound
         impl<'a, $($T: TryFromObject),*> FromPyTuple<'a> for ($($T,)*) {
-            fn from_pytuple(tuple: &'a PyTuple, vm: &VirtualMachine) -> PyResult<Self> {
+            fn from_pytuple(tuple: &'a Py<PyTuple>, vm: &VirtualMachine) -> PyResult<Self> {
                 #[allow(non_snake_case)]
                 let &[$(ref $T),+] = tuple.as_slice().try_into().map_err(|_| {
                     vm.new_type_error(format!("expected tuple with {} elements", impl_from_into_pytuple!(@count $($T)+)))
@@ -110,24 +238,38 @@ impl_from_into_pytuple!(A, B, C, D, E, F, G);
 pub type PyTupleRef = PyRef<PyTuple>;
 
 impl Constructor for PyTuple {
-    type Args = Vec<PyObjectRef>;
+    type Args = crate::function::PositionalIterable;
 
     fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let iterable: OptionalArg<PyObjectRef> = args.bind(vm)?;
+        let tuple_type = vm.ctx.types.tuple_type;
+        let uses_tuple_init = {
+            let cls_init = cls.slots.init.load().map(crate::types::fn_addr);
+            let tuple_init = tuple_type.slots.init.load().map(crate::types::fn_addr);
+            cls_init == tuple_init
+        };
+        let parsed: Self::Args = if cls.is(tuple_type) || uses_tuple_init {
+            args.bind_for(vm, Self::NAME)?
+        } else {
+            match args.args.as_slice() {
+                [] => Self::Args {
+                    iterable: OptionalArg::Missing,
+                },
+                [iterable] => Self::Args {
+                    iterable: OptionalArg::Present(iterable.clone()),
+                },
+                slice => {
+                    return Err(vm.new_arity_type_error(Self::NAME, 0..=1, slice.len()));
+                }
+            }
+        };
+        let iterable = parsed.iterable;
 
-        // Optimizations for exact tuple type
         if cls.is(vm.ctx.types.tuple_type) {
-            // Return exact tuple as-is
-            if let OptionalArg::Present(ref input) = iterable
-                && let Ok(tuple) = input.clone().downcast_exact::<PyTuple>(vm)
-            {
-                return Ok(tuple.into_pyref().into());
-            }
-
-            // Return empty tuple singleton
-            if iterable.is_missing() {
-                return Ok(vm.ctx.empty_tuple.clone().into());
-            }
+            let tuple = match iterable {
+                OptionalArg::Present(input) => Self::from_sequence(&input, vm)?,
+                OptionalArg::Missing => vm.ctx.empty_tuple.clone(),
+            };
+            return Ok(tuple.into());
         }
 
         let elements = if let OptionalArg::Present(iterable) = iterable {
@@ -136,19 +278,41 @@ impl Constructor for PyTuple {
             vec![]
         };
 
-        // Return empty tuple singleton for exact tuple types (when iterable was empty)
-        if elements.is_empty() && cls.is(vm.ctx.types.tuple_type) {
-            return Ok(vm.ctx.empty_tuple.clone().into());
-        }
-
-        let payload = Self::py_new(&cls, elements, vm)?;
+        let payload = Self::from_elements(elements);
         payload.into_ref_with_type(vm, cls).map(Into::into)
     }
 
-    fn py_new(_cls: &Py<PyType>, elements: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
-        Ok(Self {
-            elements: elements.into_boxed_slice(),
-        })
+    fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        let elements = if let OptionalArg::Present(iterable) = args.iterable {
+            iterable.try_to_value(vm)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self::from_elements(elements))
+    }
+}
+
+impl PyTuple {
+    /// Convert a sequence to an exact tuple without querying length hints.
+    pub(crate) fn from_sequence(value: &PyObject, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        if let Some(tuple) = value.downcast_ref_if_exact::<Self>(vm) {
+            return Ok(tuple.to_owned());
+        }
+        let elements = if let Some(list) = value.downcast_ref_if_exact::<PyList>(vm) {
+            list.borrow_vec().to_vec()
+        } else {
+            // Subclasses must use their iterator. Neither the iterable nor
+            // its iterator is asked for a length hint by PySequence_Tuple.
+            value.try_to_value(vm)?
+        };
+        Ok(Self::new_ref(elements, &vm.ctx))
+    }
+
+    fn from_elements(elements: Vec<PyObjectRef>) -> Self {
+        Self {
+            elements: TupleElements::new(elements.into_boxed_slice()),
+            hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+        }
     }
 }
 
@@ -158,7 +322,7 @@ impl<R> AsRef<[R]> for PyTuple<R> {
     }
 }
 
-impl<R> std::ops::Deref for PyTuple<R> {
+impl<R> core::ops::Deref for PyTuple<R> {
     type Target = [R];
 
     fn deref(&self) -> &[R] {
@@ -166,42 +330,28 @@ impl<R> std::ops::Deref for PyTuple<R> {
     }
 }
 
-impl<'a, R> std::iter::IntoIterator for &'a PyTuple<R> {
+impl<'a, R> core::iter::IntoIterator for &'a PyTuple<R> {
     type Item = &'a R;
-    type IntoIter = std::slice::Iter<'a, R>;
+    type IntoIter = core::slice::Iter<'a, R>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.as_slice().iter()
     }
 }
 
-impl<'a, R> std::iter::IntoIterator for &'a Py<PyTuple<R>> {
+impl<'a, R> core::iter::IntoIterator for &'a Py<PyTuple<R>> {
     type Item = &'a R;
-    type IntoIter = std::slice::Iter<'a, R>;
+    type IntoIter = core::slice::Iter<'a, R>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.as_slice().iter()
     }
 }
 
 impl<R> PyTuple<R> {
-    pub const fn as_slice(&self) -> &[R] {
+    #[must_use]
+    pub fn as_slice(&self) -> &[R] {
         &self.elements
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.elements.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.elements.is_empty()
-    }
-
-    #[inline]
-    pub fn iter(&self) -> std::slice::Iter<'_, R> {
-        self.elements.iter()
     }
 }
 
@@ -212,19 +362,52 @@ impl PyTuple<PyObjectRef> {
             ctx.empty_tuple.clone()
         } else {
             let elements = elements.into_boxed_slice();
-            PyRef::new_ref(Self { elements }, ctx.types.tuple_type.to_owned(), None)
+            let payload = Self {
+                elements: TupleElements::new(elements),
+                hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+            };
+            // SAFETY: tuple_type is the class of PyTuple. It has no `__dict__`,
+            // so this skips the check in into_ref.
+            unsafe { PyRef::new_ref(payload, ctx.types.tuple_type.to_owned(), None) }
         }
     }
 
     /// Creating a new tuple with given boxed slice.
     /// NOTE: for usual case, you probably want to use PyTuple::new_ref.
     /// Calling this function implies trying micro optimization for non-zero-sized tuple.
+    #[must_use]
     pub const fn new_unchecked(elements: Box<[PyObjectRef]>) -> Self {
-        Self { elements }
+        Self {
+            elements: TupleElements::new(elements),
+            hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+        }
+    }
+
+    /// Track a tuple before replacing any of its initialized elements.
+    ///
+    /// # Safety
+    /// The caller must have exclusive mutation access: the tuple is still
+    /// private initialization storage, or ownership guarantees no concurrent
+    /// mutation, and must have entered the current interpreter. This must
+    /// precede publishing any new element reference. Never call this on the
+    /// shared empty tuple, or concurrently with another tracking operation.
+    pub unsafe fn ensure_tracked_for_mutation(zelf: &Py<Self>) {
+        if !zelf.as_object().is_gc_tracked() {
+            // SAFETY: the caller owns mutation access and holds the live,
+            // currently untracked tuple throughout registration.
+            unsafe { crate::gc_state::track_object(NonNull::from(zelf.as_object())) };
+        }
+    }
+
+    /// # Safety
+    /// This tuple must be a marshal placeholder which has not escaped the
+    /// decoder, and `index` must not have been replaced previously.
+    pub(crate) unsafe fn set_marshal_item(&self, index: usize, value: PyObjectRef) {
+        unsafe { self.elements.set_initializing(index, value) };
     }
 
     fn repeat(zelf: PyRef<Self>, value: isize, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-        Ok(if zelf.elements.is_empty() || value == 0 {
+        Ok(if zelf.as_slice().is_empty() || value == 0 {
             vm.ctx.empty_tuple.clone()
         } else if value == 1 && zelf.class().is(vm.ctx.types.tuple_type) {
             // Special case: when some `tuple` is multiplied by `1`,
@@ -233,10 +416,55 @@ impl PyTuple<PyObjectRef> {
             // This only works for `tuple` itself, not its subclasses.
             zelf
         } else {
-            let v = zelf.elements.mul(vm, value)?;
+            let v = zelf.as_slice().mul(vm, value)?;
             let elements = v.into_boxed_slice();
-            Self { elements }.into_ref(&vm.ctx)
+            Self {
+                elements: TupleElements::new(elements),
+                hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+            }
+            .into_ref(&vm.ctx)
         })
+    }
+}
+
+impl<R> Py<PyTuple<R>> {
+    #[inline]
+    pub fn as_slice(&self) -> &[R] {
+        self.payload.as_slice()
+    }
+}
+
+impl Py<PyTuple> {
+    fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
+        match SequenceIndex::try_from_borrowed_object::<NameTuple>(vm, needle)? {
+            SequenceIndex::Int(i) => {
+                let index = self
+                    .elements
+                    .wrap_index(i)
+                    .ok_or_else(|| vm.new_index_error("tuple index out of range"))?;
+                Ok(self.elements[index].clone())
+            }
+            SequenceIndex::Slice(slice) => {
+                let len = self.as_slice().len();
+                let (range, step, slice_len) = slice.adjust_indices(len);
+                if slice_len != 0
+                    && range.start == 0
+                    && step == 1
+                    && slice_len == len
+                    && self.class().is(vm.ctx.types.tuple_type)
+                {
+                    Ok(self.to_owned().into())
+                } else {
+                    self.elements
+                        .getitem_by_slice(vm, slice)
+                        .map(|x| vm.ctx.new_tuple(x).into())
+                }
+            }
+        }
+    }
+
+    fn __getitem__(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
+        self._getitem(needle, vm)
     }
 
     pub fn extract_tuple<'a, T: FromPyTuple<'a>>(&'a self, vm: &VirtualMachine) -> PyResult<T> {
@@ -245,110 +473,84 @@ impl PyTuple<PyObjectRef> {
 }
 
 impl<T> PyTuple<PyRef<T>> {
+    /// Build a tuple that no interpreter tracks, for the `bases` of a static type.
+    pub(crate) fn new_ref_typed_untracked(
+        elements: Vec<PyRef<T>>,
+        tuple_type: PyTypeRef,
+    ) -> PyRef<Self> {
+        // SAFETY: PyRef<T> has the same layout as PyObjectRef.
+        unsafe {
+            let mut elements = ManuallyDrop::new(elements);
+            // Preserve the buffer, length and capacity without assuming Vec's
+            // field order. Each transparent owner transfers its one reference.
+            let elements = Vec::from_raw_parts(
+                elements.as_mut_ptr().cast::<PyObjectRef>(),
+                elements.len(),
+                elements.capacity(),
+            );
+            // The caller passes the class of PyTuple.
+            let tuple = PyRef::new_ref_untracked(
+                PyTuple::new_unchecked(elements.into_boxed_slice()),
+                tuple_type,
+                None,
+            );
+            core::mem::transmute::<PyRef<PyTuple>, PyRef<Self>>(tuple)
+        }
+    }
+
     pub fn new_ref_typed(elements: Vec<PyRef<T>>, ctx: &Context) -> PyRef<Self> {
         // SAFETY: PyRef<T> has the same layout as PyObjectRef
         unsafe {
-            let elements: Vec<PyObjectRef> =
-                std::mem::transmute::<Vec<PyRef<T>>, Vec<PyObjectRef>>(elements);
+            let mut elements = ManuallyDrop::new(elements);
+            // Preserve the buffer, length and capacity without assuming Vec's
+            // field order. Each transparent owner transfers its one reference.
+            let elements = Vec::from_raw_parts(
+                elements.as_mut_ptr().cast::<PyObjectRef>(),
+                elements.len(),
+                elements.capacity(),
+            );
             let tuple = PyTuple::<PyObjectRef>::new_ref(elements, ctx);
-            std::mem::transmute::<PyRef<PyTuple>, PyRef<Self>>(tuple)
+            core::mem::transmute::<PyRef<PyTuple>, PyRef<Self>>(tuple)
         }
     }
 }
 
-#[pyclass(
-    flags(BASETYPE, SEQUENCE, _MATCH_SELF),
-    with(
-        AsMapping,
-        AsSequence,
-        Hashable,
-        Comparable,
-        Iterable,
-        Constructor,
-        Representable
-    )
-)]
 impl PyTuple {
-    #[pymethod]
     fn __add__(
         zelf: PyRef<Self>,
         other: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyArithmeticValue<PyRef<Self>> {
         let added = other.downcast::<Self>().map(|other| {
-            if other.elements.is_empty() && zelf.class().is(vm.ctx.types.tuple_type) {
+            if other.as_slice().is_empty() && zelf.class().is(vm.ctx.types.tuple_type) {
                 zelf
-            } else if zelf.elements.is_empty() && other.class().is(vm.ctx.types.tuple_type) {
+            } else if zelf.as_slice().is_empty() && other.class().is(vm.ctx.types.tuple_type) {
                 other
             } else {
                 let elements = zelf
+                    .as_slice()
                     .iter()
                     .chain(other.as_slice())
                     .cloned()
                     .collect::<Box<[_]>>();
-                Self { elements }.into_ref(&vm.ctx)
+                Self {
+                    elements: TupleElements::new(elements),
+                    hash: PyAtomic::<PyHash>::new(hash::SENTINEL),
+                }
+                .into_ref(&vm.ctx)
             }
         });
         PyArithmeticValue::from_option(added.ok())
     }
 
-    #[pymethod]
-    const fn __bool__(&self) -> bool {
-        !self.elements.is_empty()
-    }
-
-    #[pymethod]
-    fn count(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult<usize> {
-        let mut count: usize = 0;
-        for element in self {
-            if vm.identical_or_equal(element, &needle)? {
-                count += 1;
-            }
-        }
-        Ok(count)
-    }
-
     #[inline]
-    #[pymethod]
-    pub const fn __len__(&self) -> usize {
-        self.elements.len()
+    #[must_use]
+    pub fn __len__(&self) -> usize {
+        self.as_slice().len()
     }
 
-    #[pymethod(name = "__rmul__")]
-    #[pymethod]
-    fn __mul__(zelf: PyRef<Self>, value: ArgSize, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-        Self::repeat(zelf, value.into(), vm)
-    }
-
-    fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
-        match SequenceIndex::try_from_borrowed_object(vm, needle, "tuple")? {
-            SequenceIndex::Int(i) => self.elements.getitem_by_index(vm, i),
-            SequenceIndex::Slice(slice) => self
-                .elements
-                .getitem_by_slice(vm, slice)
-                .map(|x| vm.ctx.new_tuple(x).into()),
-        }
-    }
-
-    #[pymethod]
-    fn __getitem__(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        self._getitem(&needle, vm)
-    }
-
-    #[pymethod]
-    fn index(
-        &self,
-        needle: PyObjectRef,
-        range: OptionalRangeArgs,
-        vm: &VirtualMachine,
-    ) -> PyResult<usize> {
-        let (start, stop) = range.saturate(self.len(), vm)?;
-        for (index, element) in self.elements.iter().enumerate().take(stop).skip(start) {
-            if vm.identical_or_equal(element, &needle)? {
-                return Ok(index);
-            }
-        }
-        Err(vm.new_value_error("tuple.index(x): x not in tuple"))
+    fn __mul__(zelf: PyRef<Self>, value: PySsize, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        Self::repeat(zelf, value, vm)
     }
 
     fn _contains(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
@@ -360,34 +562,103 @@ impl PyTuple {
         Ok(false)
     }
 
+    fn __contains__(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        self._contains(needle, vm)
+    }
+}
+
+#[pyclass(
+    itemsize = core::mem::size_of::<crate::PyObjectRef>(),
+    flags(BASETYPE, SEQUENCE, _MATCH_SELF, TUPLE_SUBCLASS),
+    with(AsMapping, AsSequence, Comparable, Iterable, Constructor )
+)]
+impl Py<PyTuple> {
     #[pymethod]
-    fn __contains__(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
-        self._contains(&needle, vm)
+    #[inline]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = Radium::load(&zelf.hash, Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let hash = tuple_hash(zelf.as_slice(), vm)?;
+        Radium::store(&zelf.hash, hash, Ordering::Relaxed);
+        Ok(hash)
     }
 
     #[pymethod]
-    fn __getnewargs__(zelf: PyRef<Self>, vm: &VirtualMachine) -> (PyTupleRef,) {
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        PyTuple::repr(zelf, vm)
+    }
+
+    #[pymethod]
+    fn count(&self, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<usize> {
+        let mut count: usize = 0;
+        for element in self {
+            if vm.identical_or_equal(element, &value)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    #[pymethod]
+    fn index(
+        &self,
+        value: PyObjectRef,
+        range: OptionalRangeArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<usize> {
+        let bounds = range.index_range(|| self.as_slice().len(), vm)?;
+        for (index, element) in self
+            .as_slice()
+            .iter()
+            .enumerate()
+            .take(bounds.end)
+            .skip(bounds.start)
+        {
+            if vm.identical_or_equal(element, &value)? {
+                return Ok(index);
+            }
+        }
+        Err(vm.new_value_error("tuple.index(x): x not in tuple"))
+    }
+
+    #[pymethod]
+    fn __getnewargs__(zelf: PyRef<PyTuple>, vm: &VirtualMachine) -> (PyTupleRef,) {
         // the arguments to pass to tuple() is just one tuple - so we'll be doing tuple(tup), which
         // should just return tup, or tuple_subclass(tup), which'll copy/validate (e.g. for a
         // structseq)
         let tup_arg = if zelf.class().is(vm.ctx.types.tuple_type) {
             zelf
         } else {
-            Self::new_ref(zelf.elements.clone().into_vec(), &vm.ctx)
+            PyTuple::new_ref(zelf.as_slice().to_vec(), &vm.ctx)
         };
         (tup_arg,)
     }
 
     #[pyclassmethod]
-    fn __class_getitem__(cls: PyTypeRef, args: PyObjectRef, vm: &VirtualMachine) -> PyGenericAlias {
-        PyGenericAlias::from_args(cls, args, vm)
+    fn __class_getitem__(
+        cls: PyTypeRef,
+        object: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyGenericAlias> {
+        PyGenericAlias::from_args(cls, object, vm)
     }
 }
 
 impl AsMapping for PyTuple {
     fn as_mapping() -> &'static PyMappingMethods {
         static AS_MAPPING: LazyLock<PyMappingMethods> = LazyLock::new(|| PyMappingMethods {
-            length: atomic_func!(|mapping, _vm| Ok(PyTuple::mapping_downcast(mapping).len())),
+            length: atomic_func!(|mapping, _vm| {
+                Ok(PyTuple::mapping_downcast(mapping).as_slice().len())
+            }),
             subscript: atomic_func!(
                 |mapping, needle, vm| PyTuple::mapping_downcast(mapping)._getitem(needle, vm)
             ),
@@ -400,7 +671,7 @@ impl AsMapping for PyTuple {
 impl AsSequence for PyTuple {
     fn as_sequence() -> &'static PySequenceMethods {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
-            length: atomic_func!(|seq, _vm| Ok(PyTuple::sequence_downcast(seq).__len__())),
+            length: atomic_func!(|seq, _vm| Ok(PyTuple::sequence_downcast(seq).as_slice().len())),
             concat: atomic_func!(|seq, other, vm| {
                 let zelf = PyTuple::sequence_downcast(seq);
                 match PyTuple::__add__(zelf.to_owned(), other.to_owned(), vm) {
@@ -417,11 +688,11 @@ impl AsSequence for PyTuple {
             }),
             item: atomic_func!(|seq, i, vm| {
                 let zelf = PyTuple::sequence_downcast(seq);
-                zelf.elements.getitem_by_index(vm, i)
+                zelf.as_slice().getitem_by_index(vm, i)
             }),
             contains: atomic_func!(|seq, needle, vm| {
                 let zelf = PyTuple::sequence_downcast(seq);
-                zelf._contains(needle, vm)
+                zelf.payload._contains(needle, vm)
             }),
             ..PySequenceMethods::NOT_IMPLEMENTED
         });
@@ -429,49 +700,68 @@ impl AsSequence for PyTuple {
     }
 }
 
-impl Hashable for PyTuple {
-    #[inline]
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        tuple_hash(zelf.as_slice(), vm)
+impl Iterable for PyTuple {
+    fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
+        Ok(PyTupleIterator {
+            internal: NativeSequenceIter::new(zelf, NativeIterKind::Sequence, 0),
+        }
+        .into_pyobject(vm))
     }
 }
 
 impl Comparable for PyTuple {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        let (Some(zelf), Some(other)) = (zelf.downcast_ref::<Self>(), other.downcast_ref::<Self>())
+        else {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        };
+        if let Some(equal) = op.identical_optimization(zelf, other) {
+            return Ok(Either::B(equal.into()));
+        }
+        zelf.as_slice().iter().map(|o| &**o).richcompare(
+            other.as_slice().iter().map(|o| &**o),
+            op,
+            vm,
+        )
+    }
+
     fn cmp(
         zelf: &Py<Self>,
         other: &PyObject,
         op: PyComparisonOp,
         vm: &VirtualMachine,
     ) -> PyResult<PyComparisonValue> {
-        if let Some(res) = op.identical_optimization(zelf, other) {
-            return Ok(res.into());
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
         }
-        let other = class_or_notimplemented!(Self, other);
-        zelf.iter()
-            .richcompare(other.iter(), op, vm)
-            .map(PyComparisonValue::Implemented)
     }
 }
 
-impl Iterable for PyTuple {
-    fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
-        Ok(PyTupleIterator {
-            internal: PyMutex::new(PositionIterInternal::new(zelf, 0)),
-        }
-        .into_pyobject(vm))
-    }
-}
-
-impl Representable for PyTuple {
+impl PyTuple {
     #[inline]
     fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        let s = if zelf.is_empty() {
+        let s = if zelf.as_slice().is_empty() {
             vm.ctx.intern_str("()").to_owned()
         } else if let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) {
-            let s = if zelf.len() == 1 {
-                format!("({},)", zelf.elements[0].repr(vm)?)
+            let s = if zelf.as_slice().len() == 1 {
+                wtf8_concat!("(", zelf.as_slice()[0].repr(vm)?.as_wtf8(), ",)")
             } else {
-                collection_repr(None, "(", ")", zelf.elements.iter(), vm)?
+                collection_repr(
+                    None,
+                    "(",
+                    ")",
+                    "()",
+                    zelf.as_slice().iter().map(|o| &**o),
+                    vm,
+                )?
             };
             vm.ctx.new_str(s)
         } else {
@@ -479,42 +769,45 @@ impl Representable for PyTuple {
         };
         Ok(s)
     }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
-    }
 }
 
 impl PyRef<PyTuple<PyObjectRef>> {
-    pub fn try_into_typed<T: PyPayload>(
+    pub fn try_into_typed<T: PyTypedRefTarget>(
         self,
         vm: &VirtualMachine,
-    ) -> PyResult<PyRef<PyTuple<PyRef<T>>>> {
+    ) -> PyResult<PyRef<PyTuple<PyRef<T>>>>
+    where
+        PyRef<T>: TransmuteFromObject,
+    {
         // Check that all elements are of the correct type
         for elem in self.as_slice() {
             <PyRef<T> as TransmuteFromObject>::check(vm, elem)?;
         }
-        // SAFETY: We just verified all elements are of type T
-        Ok(unsafe { std::mem::transmute::<Self, PyRef<PyTuple<PyRef<T>>>>(self) })
+        // SAFETY: every element satisfies T's view invariant. C-layout
+        // tuple payloads retain the same erased storage and hash for every marker;
+        // this transfers the owner without changing its allocation or count.
+        Ok(unsafe { core::mem::transmute::<Self, PyRef<PyTuple<PyRef<T>>>>(self) })
     }
 }
 
-impl<T: PyPayload> PyRef<PyTuple<PyRef<T>>> {
+impl<T: PyTypedRefTarget> PyRef<PyTuple<PyRef<T>>> {
+    #[must_use]
     pub fn into_untyped(self) -> PyRef<PyTuple> {
-        // SAFETY: PyTuple<PyRef<T>> has the same layout as PyTuple
-        unsafe { std::mem::transmute::<Self, PyRef<PyTuple>>(self) }
+        // SAFETY: C-layout tuple payloads have identical erased storage and hash;
+        // forgetting the element guarantee does not change the allocation.
+        unsafe { core::mem::transmute::<Self, PyRef<PyTuple>>(self) }
     }
 }
 
-impl<T: PyPayload> Py<PyTuple<PyRef<T>>> {
+impl<T: PyTypedRefTarget> Py<PyTuple<PyRef<T>>> {
     pub fn as_untyped(&self) -> &Py<PyTuple> {
-        // SAFETY: PyTuple<PyRef<T>> has the same layout as PyTuple
-        unsafe { std::mem::transmute::<&Self, &Py<PyTuple>>(self) }
+        // SAFETY: C-layout tuple payloads have identical erased storage and hash;
+        // forgetting the element guarantee does not change the allocation.
+        unsafe { core::mem::transmute::<&Self, &Py<PyTuple>>(self) }
     }
 }
 
-impl<T: PyPayload> From<PyRef<PyTuple<PyRef<T>>>> for PyTupleRef {
+impl<T: PyTypedRefTarget> From<PyRef<PyTuple<PyRef<T>>>> for PyTupleRef {
     #[inline]
     fn from(tup: PyRef<PyTuple<PyRef<T>>>) -> Self {
         tup.into_untyped()
@@ -524,7 +817,7 @@ impl<T: PyPayload> From<PyRef<PyTuple<PyRef<T>>>> for PyTupleRef {
 #[pyclass(module = false, name = "tuple_iterator", traverse)]
 #[derive(Debug)]
 pub(crate) struct PyTupleIterator {
-    internal: PyMutex<PositionIterInternal<PyTupleRef>>,
+    internal: NativeSequenceIter<PyTupleRef>,
 }
 
 impl PyPayload for PyTupleIterator {
@@ -534,76 +827,86 @@ impl PyPayload for PyTupleIterator {
 }
 
 #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
-impl PyTupleIterator {
+impl Py<PyTupleIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        self.internal.lock().length_hint(|obj| obj.len())
+        self.internal.length_hint(|obj| obj.as_slice().len())
     }
 
     #[pymethod]
-    fn __setstate__(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    fn __setstate__(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         self.internal
-            .lock()
-            .set_state(state, |obj, pos| pos.min(obj.len()), vm)
+            .set_state(&object, |obj| obj.as_slice().len(), vm)
     }
 
     #[pymethod]
-    fn __reduce__(&self, vm: &VirtualMachine) -> PyTupleRef {
+    fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        let func = builtins_iter(vm)?;
+        Ok(self.internal.reduce(
+            func,
+            |x| x.into(),
+            |vm| vm.ctx.empty_tuple.clone().into(),
+            vm,
+        ))
+    }
+}
+
+impl PyTupleIterator {
+    /// Fast path for FOR_ITER specialization.
+    pub(crate) fn fast_next(&self) -> Option<PyObjectRef> {
         self.internal
-            .lock()
-            .builtins_iter_reduce(|x| x.clone().into(), vm)
+            .next(|tuple, pos| tuple.as_slice().get(pos).cloned())
     }
 }
 
 impl SelfIter for PyTupleIterator {}
 impl IterNext for PyTupleIterator {
     fn next(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        zelf.internal.lock().next(|tuple, pos| {
-            Ok(PyIterReturn::from_result(
-                tuple.get(pos).cloned().ok_or(None),
-            ))
-        })
+        Ok(PyIterReturn::from_result(zelf.fast_next().ok_or(None)))
     }
 }
 
-pub(crate) fn init(context: &Context) {
+fn vectorcall_tuple(
+    zelf_obj: &PyObject,
+    args: Vec<PyObjectRef>,
+    nargs: usize,
+    kwnames: Option<&[PyObjectRef]>,
+    vm: &VirtualMachine,
+) -> PyResult {
+    let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
+    // Use the type's own slot_new rather than calling PyTuple::slot_new directly,
+    // so Rust-level subclasses (e.g. struct sequences) get their custom slot_new called.
+    (zelf.slots.new.load().unwrap())(zelf.to_owned(), func_args, vm)
+}
+
+pub(crate) fn init(context: &'static Context) {
     PyTuple::extend_class(context, context.types.tuple_type);
     PyTupleIterator::extend_class(context, context.types.tuple_iterator_type);
+    context
+        .types
+        .tuple_type
+        .slots
+        .constructor_vectorcall
+        .store(Some(vectorcall_tuple));
 }
 
 pub(super) fn tuple_hash(elements: &[PyObjectRef], vm: &VirtualMachine) -> PyResult<PyHash> {
-    #[cfg(target_pointer_width = "64")]
-    const PRIME1: PyUHash = 11400714785074694791;
-    #[cfg(target_pointer_width = "64")]
-    const PRIME2: PyUHash = 14029467366897019727;
-    #[cfg(target_pointer_width = "64")]
-    const PRIME5: PyUHash = 2870177450012600261;
-    #[cfg(target_pointer_width = "64")]
-    const ROTATE: u32 = 31;
+    hash::hash_tuple(elements.iter().map(|val| element_hash(val, vm)))
+}
 
-    #[cfg(target_pointer_width = "32")]
-    const PRIME1: PyUHash = 2654435761;
-    #[cfg(target_pointer_width = "32")]
-    const PRIME2: PyUHash = 2246822519;
-    #[cfg(target_pointer_width = "32")]
-    const PRIME5: PyUHash = 374761393;
-    #[cfg(target_pointer_width = "32")]
-    const ROTATE: u32 = 13;
-
-    let mut acc = PRIME5;
-    let len = elements.len() as PyUHash;
-
-    for val in elements {
-        let lane = val.hash(vm)? as PyUHash;
-        acc = acc.wrapping_add(lane.wrapping_mul(PRIME2));
-        acc = acc.rotate_left(ROTATE);
-        acc = acc.wrapping_mul(PRIME1);
+/// Hash a single tuple element, skipping the generic recursion guard for
+/// exact `int`s. `int.__hash__` is a leaf computation - it can't recurse or
+/// call back into arbitrary Python code - so `PyObject::hash`'s native-stack
+/// depth check is pure overhead here. This matters because tuples used as
+/// dict keys (e.g. state tuples in `pyperformance`'s `mdp` benchmark) are
+/// often deeply nested namedtuples whose leaves are plain ints.
+#[inline]
+fn element_hash(val: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+    if val.class().is(vm.ctx.types.int_type)
+        && let Some(i) = val.downcast_ref::<PyInt>()
+    {
+        return Ok(hash::hash_bigint(i.as_bigint()));
     }
-
-    acc = acc.wrapping_add(len ^ (PRIME5 ^ 3527539));
-
-    if acc as PyHash == -1 {
-        return Ok(1546275796);
-    }
-    Ok(acc as PyHash)
+    val.hash(vm)
 }

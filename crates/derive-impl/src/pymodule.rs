@@ -1,17 +1,104 @@
 use crate::error::Diagnostic;
+use crate::item::ItemLike;
+use crate::metadata::{AttributeDoc, NestedMeta};
 use crate::pystructseq::PyStructSequenceMeta;
 use crate::util::{
     ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner,
-    ErrorVec, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta, format_doc, iter_use_idents,
-    pyclass_ident_and_attrs, text_signature,
+    ErrorVec, FunctionItemMeta, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta,
+    flags_signature_doc_tokens, internal_doc_tokens, item_attr_name, iter_use_idents,
+    pyclass_ident_and_attrs,
 };
+use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
-use quote::{ToTokens, quote, quote_spanned};
-use rustpython_doc::DB;
-use std::{collections::HashSet, str::FromStr};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
+
+use std::collections::HashSet;
 use syn::{Attribute, Ident, Item, Result, parse_quote, spanned::Spanned};
-use syn_ext::ext::*;
-use syn_ext::types::PunctuatedNestedMeta;
+
+/// A `with(...)` item that may be gated by `#[cfg(...)]` attributes.
+pub struct WithItem {
+    pub cfg_attrs: Vec<Attribute>,
+    pub path: syn::Path,
+}
+
+impl syn::parse::Parse for WithItem {
+    fn parse(input: syn::parse::ParseStream<'_>) -> Result<Self> {
+        let cfg_attrs = Attribute::parse_outer(input)?;
+        for attr in &cfg_attrs {
+            if !attr.path().is_ident("cfg") {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "only #[cfg(...)] is supported in with()",
+                ));
+            }
+        }
+        let path = input.parse()?;
+        Ok(Self { cfg_attrs, path })
+    }
+}
+
+/// Parsed arguments for `#[pymodule(...)]`, supporting `#[cfg]` inside `with(...)`.
+pub struct PyModuleArgs {
+    pub metas: Vec<NestedMeta>,
+    pub with_items: Vec<WithItem>,
+}
+
+impl syn::parse::Parse for PyModuleArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> Result<Self> {
+        let mut metas = Vec::new();
+        let mut with_items = Vec::new();
+
+        while !input.is_empty() {
+            // Detect `with(...)` — an ident "with" followed by a paren group
+            if input.peek(Ident) && input.peek2(syn::token::Paren) {
+                let fork = input.fork();
+                let ident: Ident = fork.parse()?;
+                if ident == "with" {
+                    // Advance past "with"
+                    let _: Ident = input.parse()?;
+                    let content;
+                    syn::parenthesized!(content in input);
+                    let items =
+                        syn::punctuated::Punctuated::<WithItem, syn::Token![,]>::parse_terminated(
+                            &content,
+                        )?;
+                    with_items.extend(items);
+                    if !input.is_empty() {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                    continue;
+                }
+            }
+            metas.push(input.parse::<NestedMeta>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<syn::Token![,]>()?;
+        }
+
+        Ok(Self { metas, with_items })
+    }
+}
+
+/// Generate `#[cfg(not(...))]` attributes that negate the given `#[cfg(...)]` attributes.
+fn negate_cfg_attrs(cfg_attrs: &[Attribute]) -> Vec<Attribute> {
+    if cfg_attrs.is_empty() {
+        return vec![];
+    }
+    let predicates = cfg_attrs
+        .iter()
+        .map(|attr| match &attr.meta {
+            syn::Meta::List(list) => list.tokens.clone(),
+            _ => unreachable!("only #[cfg(...)] should be here"),
+        })
+        .collect::<Vec<_>>();
+    if predicates.len() == 1 {
+        let predicate = &predicates[0];
+        vec![parse_quote!(#[cfg(not(#predicate))])]
+    } else {
+        vec![parse_quote!(#[cfg(not(all(#(#predicates),*)))])]
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AttrName {
@@ -22,8 +109,8 @@ enum AttrName {
     StructSequence,
 }
 
-impl std::fmt::Display for AttrName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for AttrName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let s = match self {
             Self::Function => "pyfunction",
             Self::Attr => "pyattr",
@@ -38,7 +125,7 @@ impl std::fmt::Display for AttrName {
 impl FromStr for AttrName {
     type Err = String;
 
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
         Ok(match s {
             "pyfunction" => Self::Function,
             "pyattr" => Self::Attr,
@@ -55,32 +142,52 @@ impl FromStr for AttrName {
 #[derive(Default)]
 struct ModuleContext {
     name: String,
+    /// `#[pymodule(sub)]` is merged into its parent. Doc lookup uses `name`
+    /// only when the attribute sets `name`. Without `name`, the Rust module
+    /// name is not a Python module, so the doc DB is not consulted. A `///`
+    /// doc on an item still applies.
+    is_sub: bool,
+    /// `true` when `#[pymodule(name = "...")]` set the Python module name.
+    explicit_name: bool,
     function_items: FunctionNursery,
     attribute_items: ItemNursery,
-    has_extend_module: bool, // TODO: check if `fn extend_module` exists
+    has_module_exec: bool,
     errors: Vec<syn::Error>,
 }
 
-pub fn impl_pymodule(attr: PunctuatedNestedMeta, module_item: Item) -> Result<TokenStream> {
+pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<TokenStream> {
+    let PyModuleArgs { metas, with_items } = args;
     let (doc, mut module_item) = match module_item {
         Item::Mod(m) => (m.attrs.doc(), m),
         other => bail_span!(other, "#[pymodule] can only be on a full module"),
     };
     let fake_ident = Ident::new("pymodule", module_item.span());
     let module_meta =
-        ModuleItemMeta::from_nested(module_item.ident.clone(), fake_ident, attr.into_iter())?;
+        ModuleItemMeta::from_nested(module_item.ident.clone(), fake_ident, metas.into_iter())?;
 
     // generation resources
     let mut context = ModuleContext {
         name: module_meta.simple_name()?,
+        is_sub: module_meta.sub()?,
+        explicit_name: module_meta.optional_name().is_some(),
         ..Default::default()
     };
-    let items = module_item.items_mut().ok_or_else(|| {
-        module_meta.new_meta_error("requires actual module, not a module declaration")
-    })?;
+    let items = module_item
+        .content
+        .as_mut()
+        .map(|(_, items)| items)
+        .ok_or_else(|| {
+            module_meta.new_meta_error("requires actual module, not a module declaration")
+        })?;
 
     // collect to context
     for item in items.iter_mut() {
+        // Check if module_exec function is already defined
+        if let Item::Fn(func) = item
+            && func.sig.ident == "module_exec"
+        {
+            context.has_module_exec = true;
+        }
         if matches!(item, Item::Impl(_) | Item::Trait(_)) {
             // #[pyclass] implementations
             continue;
@@ -101,74 +208,166 @@ pub fn impl_pymodule(attr: PunctuatedNestedMeta, module_item: Item) -> Result<To
         context.errors.ok_or_push(r);
     }
 
+    // Detect nested #[pymodule] items (non-sub) and generate submodule init code
+    let mut submodule_inits: Vec<TokenStream> = Vec::new();
+    for item in items.iter() {
+        if let Item::Mod(item_mod) = item {
+            let r = (|| -> Result<()> {
+                let attr = match item_mod
+                    .attrs
+                    .iter()
+                    .find(|a| a.path().is_ident("pymodule"))
+                {
+                    Some(attr) => attr,
+                    None => return Ok(()),
+                };
+                let args_tokens = match &attr.meta {
+                    syn::Meta::Path(_) => TokenStream::new(),
+                    syn::Meta::List(list) => list.tokens.clone(),
+                    _ => return Ok(()),
+                };
+                let mod_args: PyModuleArgs = syn::parse2(args_tokens)?;
+                let fake_ident = Ident::new("pymodule", attr.span());
+                let mod_meta = ModuleItemMeta::from_nested(
+                    item_mod.ident.clone(),
+                    fake_ident,
+                    mod_args.metas.into_iter(),
+                )?;
+                if mod_meta.sub()? {
+                    return Ok(());
+                }
+                let py_name = mod_meta.simple_name()?;
+                let mod_ident = &item_mod.ident;
+                let cfgs: Vec<_> = item_mod
+                    .attrs
+                    .iter()
+                    .filter(|a| a.path().is_ident("cfg"))
+                    .cloned()
+                    .collect();
+                submodule_inits.push(quote! {
+                    #(#cfgs)*
+                    {
+                        let child_def = #mod_ident::module_def(ctx);
+                        let child = child_def.create_module(vm).expect("submodule create_module failed");
+                        child.__init_methods(vm).expect("submodule __init_methods failed");
+                        #mod_ident::module_exec(vm, &child).expect("submodule module_exec failed");
+                        let child: ::rustpython_vm::PyObjectRef = child.into();
+                        vm.__module_set_attr(module, ctx.intern_str(#py_name), child).expect("module set_attr submodule failed");
+                    }
+                });
+                Ok(())
+            })();
+            context.errors.ok_or_push(r);
+        }
+    }
+
     // append additional items
     let module_name = context.name.as_str();
     let function_items = context.function_items.validate()?;
     let attribute_items = context.attribute_items.validate()?;
-    let doc = doc.or_else(|| DB.get(module_name).copied().map(str::to_owned));
-    let doc = if let Some(doc) = doc {
-        quote!(Some(#doc))
+    let rust_doc = doc.filter(|doc| !doc.is_empty());
+    let db_doc = if rust_doc.is_some() || (context.is_sub && !context.explicit_name) {
+        None
     } else {
-        quote!(None)
+        rustpython_doc::get(module_name)
     };
+    let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc);
     let is_submodule = module_meta.sub()?;
-    let withs = module_meta.with()?;
     if !is_submodule {
         items.extend([
             parse_quote! {
                 pub(crate) const MODULE_NAME: &'static str = #module_name;
             },
             parse_quote! {
-                pub(crate) const DOC: Option<&'static str> = #doc;
+                pub(crate) const DOC: ::rustpython_vm::function::ItemDoc = #doc;
             },
             parse_quote! {
-                pub(crate) fn __module_def(
+                pub(crate) fn module_def(
                     ctx: &::rustpython_vm::Context,
                 ) -> &'static ::rustpython_vm::builtins::PyModuleDef {
                     DEF.get_or_init(|| {
                         let mut def = ::rustpython_vm::builtins::PyModuleDef {
                             name: ctx.intern_str(MODULE_NAME),
-                            doc: DOC.map(|doc| ctx.intern_str(doc)),
+                            doc: ::rustpython_vm::function::plain_doc(DOC).map(|doc| ctx.intern_str(doc)),
                             methods: METHOD_DEFS,
                             slots: Default::default(),
                         };
-                        def.slots.exec = Some(extend_module);
+                        def.slots.exec = Some(module_exec);
                         def
                     })
                 }
             },
-            parse_quote! {
-                #[allow(dead_code)]
-                pub(crate) fn make_module(
-                    vm: &::rustpython_vm::VirtualMachine
-                ) -> ::rustpython_vm::PyRef<::rustpython_vm::builtins::PyModule> {
-                    use ::rustpython_vm::PyPayload;
-                    let module = ::rustpython_vm::builtins::PyModule::from_def(__module_def(&vm.ctx)).into_ref(&vm.ctx);
-                    __init_dict(vm, &module);
-                    extend_module(vm, &module).unwrap();
-                    module
-                }
-            },
         ]);
     }
-    if !is_submodule && !context.has_extend_module {
+    if !is_submodule && !context.has_module_exec {
         items.push(parse_quote! {
-            pub(crate) fn extend_module(vm: &::rustpython_vm::VirtualMachine, module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>) -> ::rustpython_vm::PyResult<()> {
-                __extend_module(vm, module);
+            pub(crate) fn module_exec(vm: &::rustpython_vm::VirtualMachine, module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>) -> ::rustpython_vm::PyResult<()> {
+                __module_exec(vm, module);
                 Ok(())
             }
         });
     }
-    let method_defs = if withs.is_empty() {
+    // Split with_items into unconditional and cfg-gated groups
+    let (uncond_withs, cond_withs): (Vec<_>, Vec<_>) =
+        with_items.iter().partition(|w| w.cfg_attrs.is_empty());
+    let uncond_paths = uncond_withs.iter().map(|w| &w.path).collect::<Vec<_>>();
+
+    let method_defs = if with_items.is_empty() {
         quote!(#function_items)
     } else {
+        // For cfg-gated with items, generate conditional const declarations
+        // so the total array size adapts to the cfg at compile time
+        let cond_const_names = cond_withs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format_ident!("__WITH_METHODS_{}", i))
+            .collect::<Vec<_>>();
+
+        let cond_const_decls= cond_withs
+            .iter()
+            .zip(&cond_const_names)
+            .map(|(w, name)| {
+                let cfg_attrs = &w.cfg_attrs;
+                let neg_attrs = negate_cfg_attrs(&w.cfg_attrs);
+                let path = &w.path;
+                quote! {
+                    #(#cfg_attrs)*
+                    const #name: &'static [::rustpython_vm::function::PyMethodDef] = super::#path::METHOD_DEFS;
+                    #(#neg_attrs)*
+                    const #name: &'static [::rustpython_vm::function::PyMethodDef] = &[];
+                }
+            })
+            .collect::<Vec<_>>();
+
         quote!({
             const OWN_METHODS: &'static [::rustpython_vm::function::PyMethodDef] = &#function_items;
+            #(#cond_const_decls)*
             rustpython_vm::function::PyMethodDef::__const_concat_arrays::<
-                { OWN_METHODS.len() #(+ super::#withs::METHOD_DEFS.len())* },
-            >(&[#(super::#withs::METHOD_DEFS,)* OWN_METHODS])
+                { OWN_METHODS.len()
+                    #(+ super::#uncond_paths::METHOD_DEFS.len())*
+                    #(+ #cond_const_names.len())*
+                },
+            >(&[
+                #(super::#uncond_paths::METHOD_DEFS,)*
+                #(#cond_const_names,)*
+                OWN_METHODS
+            ])
         })
     };
+
+    // Generate __init_attributes calls, wrapping cfg-gated items
+    let init_with_calls = with_items
+        .iter()
+        .map(|w| {
+            let cfg_attrs = &w.cfg_attrs;
+            let path = &w.path;
+            quote! {
+                #(#cfg_attrs)*
+                super::#path::__init_attributes(vm, module);
+            }
+        })
+        .collect::<Vec<_>>();
+
     items.extend([
         parse_quote! {
             ::rustpython_vm::common::static_cell! {
@@ -183,19 +382,17 @@ pub fn impl_pymodule(attr: PunctuatedNestedMeta, module_item: Item) -> Result<To
                 vm: &::rustpython_vm::VirtualMachine,
                 module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>,
             ) {
-                #(
-                    super::#withs::__init_attributes(vm, module);
-                )*
+                #(#init_with_calls)*
                 let ctx = &vm.ctx;
                 #attribute_items
+                #(#submodule_inits)*
             }
         },
         parse_quote! {
-            pub(crate) fn __extend_module(
+            pub(crate) fn __module_exec(
                 vm: &::rustpython_vm::VirtualMachine,
                 module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>,
             ) {
-                module.__init_methods(vm).unwrap();
                 __init_attributes(vm, module);
             }
         },
@@ -203,8 +400,8 @@ pub fn impl_pymodule(attr: PunctuatedNestedMeta, module_item: Item) -> Result<To
             pub(crate) fn __init_dict(
                 vm: &::rustpython_vm::VirtualMachine,
                 module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>,
-            ) {
-                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module);
+            ) -> ::rustpython_vm::PyResult<()> {
+                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module)
             }
         },
     ]);
@@ -257,8 +454,7 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        if let Some(ident) = attr.get_ident() {
-            let attr_name = ident.to_string();
+        if let Some(attr_name) = item_attr_name(attr)? {
             if attr_name == "cfg" {
                 cfgs.push(attr.clone());
             } else if ALL_ALLOWED_NAMES.contains(&attr_name.as_str()) {
@@ -272,9 +468,7 @@ where
     let mut py_attrs = Vec::new();
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.get_ident() {
-            ident.to_string()
-        } else {
+        let Some(attr_name) = item_attr_name(attr)? else {
             continue;
         };
         if attr_name == "cfg" {
@@ -288,9 +482,8 @@ where
                     continue;
                 } else if closed {
                     bail_span!(attr, "Only one #[pyattr] annotated #[py*] item can exist")
-                } else {
-                    bail_span!(attr, "#[pymodule] doesn't accept #[{}]", wrong_name)
                 }
+                bail_span!(attr, "#[pymodule] doesn't accept #[{}]", wrong_name)
             }
         };
 
@@ -343,7 +536,9 @@ struct FunctionNurseryItem {
     py_names: Vec<String>,
     cfgs: Vec<Attribute>,
     ident: Ident,
-    doc: String,
+    /// One internal doc per [`py_names`](Self::py_names) entry.
+    docs: Vec<TokenStream>,
+    binds_module: bool,
 }
 
 impl FunctionNursery {
@@ -369,26 +564,26 @@ struct ValidatedFunctionNursery(FunctionNursery);
 impl ToTokens for ValidatedFunctionNursery {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let mut inner_tokens = TokenStream::new();
-        let flags = quote! { rustpython_vm::function::PyMethodFlags::empty() };
         for item in &self.0.items {
             let ident = &item.ident;
             let cfgs = &item.cfgs;
             let cfgs = quote!(#(#cfgs)*);
-            let py_names = &item.py_names;
-            let doc = &item.doc;
-            let doc = quote!(Some(#doc));
-
-            inner_tokens.extend(quote![
-                #(
+            let function = if item.binds_module {
+                quote!(rustpython_vm::function::ReceiverFunction(#ident))
+            } else {
+                quote!(#ident)
+            };
+            for (py_name, doc) in item.py_names.iter().zip(&item.docs) {
+                inner_tokens.extend(quote![
                     #cfgs
                     rustpython_vm::function::PyMethodDef::new_const(
-                        #py_names,
-                        #ident,
-                        #flags,
+                        #py_name,
+                        #function,
+                        rustpython_vm::function::PyMethodFlags::empty(),
                         #doc,
                     ),
-                )*
-            ]);
+                ]);
+            }
         }
         let array: TokenTree = Group::new(Delimiter::Bracket, inner_tokens).into();
         tokens.extend([array]);
@@ -459,8 +654,14 @@ struct ModuleItemArgs<'a> {
 }
 
 impl<'a> ModuleItemArgs<'a> {
-    fn module_name(&'a self) -> &'a str {
-        self.context.name.as_str()
+    /// Python module consulted in the doc DB. `None` for `#[pymodule(sub)]`
+    /// without `name`.
+    fn doc_module(&'a self) -> Option<&'a str> {
+        if self.context.is_sub && !self.context.explicit_name {
+            None
+        } else {
+            Some(self.context.name.as_str())
+        }
     }
 }
 
@@ -477,60 +678,85 @@ impl ModuleItem for FunctionItem {
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
-        let item_meta = SimpleItemMeta::from_attr(ident.clone(), &item_attr)?;
+        let item_meta = FunctionItemMeta::from_attr(ident.clone(), &item_attr)?;
 
         let py_name = item_meta.simple_name()?;
-        let sig_doc = text_signature(func.sig(), &py_name);
+        let mut flags_signatures = vec![item_meta.signature_from_flags()?];
+        let binds_module = crate::util::has_module_receiver(func.sig())?;
+        let mut text_signatures = vec![item_meta.text_signature(Some("$module"))?];
+        let mut py_names = vec![py_name];
+        for attr_index in self.py_attrs.iter().rev() {
+            let mut loop_unit = || {
+                let attr_attr = args.attrs.remove(*attr_index);
+                let item_meta = FunctionItemMeta::from_attr(ident.clone(), &attr_attr)?;
 
-        let module = args.module_name();
-        // TODO: doc must exist at least one of code or CPython
-        let doc = args.attrs.doc().or_else(|| {
-            DB.get(&format!("{module}.{py_name}"))
-                .copied()
-                .map(str::to_owned)
-        });
-        let doc = if let Some(doc) = doc {
-            format_doc(&sig_doc, &doc)
-        } else {
-            sig_doc
-        };
-
-        let py_names = {
-            if self.py_attrs.is_empty() {
-                vec![py_name]
-            } else {
-                let mut py_names = HashSet::new();
-                py_names.insert(py_name);
-                for attr_index in self.py_attrs.iter().rev() {
-                    let mut loop_unit = || {
-                        let attr_attr = args.attrs.remove(*attr_index);
-                        let item_meta = SimpleItemMeta::from_attr(ident.clone(), &attr_attr)?;
-
-                        let py_name = item_meta.simple_name()?;
-                        let inserted = py_names.insert(py_name.clone());
-                        if !inserted {
-                            return Err(self.new_syn_error(
-                                ident.span(),
-                                &format!(
-                                    "`{py_name}` is duplicated name for multiple py* attribute"
-                                ),
-                            ));
-                        }
-                        Ok(())
-                    };
-                    let r = loop_unit();
-                    args.context.errors.ok_or_push(r);
+                let py_name = item_meta.simple_name()?;
+                if py_names.iter().any(|name| name == &py_name) {
+                    return Err(self.new_syn_error(
+                        ident.span(),
+                        &format!("`{py_name}` is duplicated name for multiple py* attribute"),
+                    ));
                 }
-                let py_names: Vec<_> = py_names.into_iter().collect();
-                py_names
-            }
-        };
+                flags_signatures.push(item_meta.signature_from_flags()?);
+                text_signatures.push(item_meta.text_signature(Some("$module"))?);
+                py_names.push(py_name);
+                Ok(())
+            };
+            let r = loop_unit();
+            args.context.errors.ok_or_push(r);
+        }
+
+        let mut doc_signature = func.sig().clone();
+        if binds_module {
+            doc_signature.inputs = doc_signature.inputs.into_iter().skip(1).collect();
+        }
+        if flags_signatures
+            .iter()
+            .zip(&text_signatures)
+            .any(|(flags, text)| *flags && text.is_some())
+        {
+            return Err(self.new_syn_error(
+                ident.span(),
+                "text_signature and signature_from_flags are mutually exclusive",
+            ));
+        }
+        let module = args.doc_module();
+        let rust_doc = args.attrs.doc().filter(|doc| !doc.is_empty());
+        let docs = py_names
+            .iter()
+            .zip(flags_signatures)
+            .zip(text_signatures)
+            .map(|((py_name, from_flags), text_signature)| {
+                let db_doc = if rust_doc.is_some() {
+                    None
+                } else {
+                    module.and_then(|module| {
+                        rustpython_doc::get_qualified(module, py_name, None, false)
+                    })
+                };
+                let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc.clone());
+                if from_flags {
+                    flags_signature_doc_tokens(&doc_signature, py_name, doc)
+                } else {
+                    internal_doc_tokens(
+                        &doc_signature,
+                        py_name,
+                        None,
+                        doc,
+                        None,
+                        Some("$module"),
+                        text_signature.as_ref(),
+                    )
+                }
+            })
+            .collect();
 
         args.context.function_items.add_item(FunctionNurseryItem {
             ident: ident.to_owned(),
             py_names,
             cfgs: args.cfgs.to_vec(),
-            doc,
+            docs,
+            binds_module,
         });
         Ok(())
     }
@@ -557,10 +783,11 @@ impl ModuleItem for ClassItem {
             let is_use = matches!(&args.item, syn::Item::Use(_));
 
             let class_meta = ClassItemMeta::from_attr(ident.clone(), class_attr)?;
-            let module_name = args.context.name.clone();
-            let module_name = if let Some(class_module_name) = class_meta.module().ok().flatten() {
+            let explicit_module = class_meta.module().ok().flatten();
+            let module_name = if let Some(class_module_name) = explicit_module.clone() {
                 class_module_name
             } else {
+                let module_name = args.context.name.clone();
                 class_attr.fill_nested_meta("module", || {
                     parse_quote! {module = #module_name}
                 })?;
@@ -571,9 +798,42 @@ impl ModuleItem for ClassItem {
             } else {
                 class_meta.class_name()?
             };
+            // The class's own module first, then the module it is published on.
+            // A `sub` module without `name` has no Python module to consult.
+            let mut doc_modules = Vec::new();
+            if let Some(module) = explicit_module.as_deref() {
+                doc_modules.push(module);
+            }
+            if let Some(module) = args.doc_module()
+                && !doc_modules.contains(&module)
+            {
+                doc_modules.push(module);
+            }
+            let class_doc = doc_modules
+                .into_iter()
+                .find_map(|module| {
+                    rustpython_doc::get_qualified(module, &class_name, None, true)
+                        .filter(|doc| doc.len != 0)
+                })
+                .map(|doc| {
+                    let doc = crate::class_docs::item_doc_tokens(Some(doc), None);
+                    quote!(::rustpython_vm::class::assign_missing_doc(vm, &new_class, #doc);)
+                });
             let class_new = quote_spanned!(ident.span() =>
-                let new_class = <#ident as ::rustpython_vm::class::PyClassImpl>::make_class(ctx);
-                new_class.set_attr(rustpython_vm::identifier!(ctx, __module__), vm.new_pyobj(#module_name));
+                let new_class = <#ident as ::rustpython_vm::class::PyClassImpl>::make_static_type();
+                // Only set __module__ string if the class doesn't already have a
+                // getset descriptor for __module__ (which provides instance-level
+                // module resolution, e.g. TypeAliasType)
+                {
+                    let module_key = rustpython_vm::identifier!(ctx, __module__);
+                    let has_module_getset = new_class.namespace(vm)
+                        .get(module_key)
+                        .is_some_and(|v| v.downcastable::<rustpython_vm::builtins::PyGetSet>());
+                    if !has_module_getset {
+                        new_class.set_attr(module_key, vm.new_pyobj(#module_name));
+                    }
+                }
+                #class_doc
             );
             (class_name, class_new)
         };
@@ -622,7 +882,7 @@ impl ModuleItem for ClassItem {
                 #set_attr
             },
             0,
-        )?;
+        );
         Ok(())
     }
 }
@@ -645,13 +905,29 @@ impl ModuleItem for StructSequenceItem {
                 "#[pystruct_sequence] requires name parameter",
             )
         })?;
-        let module_name = meta.module()?.unwrap_or_else(|| args.context.name.clone());
+        let module_opt = meta.module()?;
+        let has_module = module_opt.is_some();
+        let module_name = module_opt.unwrap_or_else(|| args.context.name.clone());
+        if !has_module {
+            let structseq_attr = &mut args.attrs[self.inner.index];
+            structseq_attr.fill_nested_meta("module", || {
+                parse_quote! {module = #module_name}
+            })?;
+        }
         let no_attr = meta.no_attr()?;
 
         // Generate the class creation code
         let class_new = quote_spanned!(pytype_ident.span() =>
-            let new_class = <#pytype_ident as ::rustpython_vm::class::PyClassImpl>::make_class(ctx);
-            new_class.set_attr(rustpython_vm::identifier!(ctx, __module__), vm.new_pyobj(#module_name));
+            let new_class = <#pytype_ident as ::rustpython_vm::class::PyClassImpl>::make_static_type();
+            {
+                let module_key = rustpython_vm::identifier!(ctx, __module__);
+                let has_module_getset = new_class.namespace(vm)
+                    .get(module_key)
+                    .is_some_and(|v| v.downcastable::<rustpython_vm::builtins::PyGetSet>());
+                if !has_module_getset {
+                    new_class.set_attr(module_key, vm.new_pyobj(#module_name));
+                }
+            }
         );
 
         // Handle py_attrs for custom names, or use class_name as default
@@ -700,7 +976,7 @@ impl ModuleItem for StructSequenceItem {
                 #set_attr
             },
             0,
-        )?;
+        );
         Ok(())
     }
 }
@@ -713,7 +989,7 @@ impl ModuleItem for AttributeItem {
             Item::Fn(syn::ItemFn { sig, block, .. }) => {
                 let ident = &sig.ident;
                 // If `once` keyword is in #[pyattr],
-                // wrapping it with static_cell for preventing it from using it as function
+                // keep its result in a cell of the interpreter instead of calling it again
                 let attr_meta = AttrItemMeta::from_attr(ident.clone(), &attr)?;
                 if attr_meta.inner()._bool("once")? {
                     let stmts = &block.stmts;
@@ -723,16 +999,22 @@ impl ModuleItem for AttributeItem {
                         }
                         syn::ReturnType::Type(_, ty) => ty,
                     };
+                    let vm = match sig.inputs.first() {
+                        Some(syn::FnArg::Typed(syn::PatType { pat, .. })) => pat,
+                        _ => {
+                            return Err(self.new_syn_error(
+                                sig.ident.span(),
+                                "#[pyattr(once)] function must take the vm",
+                            ));
+                        }
+                    };
                     let stmt: syn::Stmt = parse_quote! {
                         {
-                            rustpython_common::static_cell! {
-                                static ERROR: #return_type;
-                            }
-                            ERROR
-                                .get_or_init(|| {
-                                    #(#stmts)*
-                                })
-                                .clone()
+                            static CELL: ::rustpython_vm::vm::InterpreterCell<#return_type> =
+                                ::rustpython_vm::vm::InterpreterCell::new();
+                            CELL.get_or_init(#vm, || {
+                                #(#stmts)*
+                            })
                         }
                     };
                     block.stmts = vec![stmt];
@@ -785,9 +1067,9 @@ impl ModuleItem for AttributeItem {
                         cfgs.clone(),
                         tokens,
                         1,
-                    )?;
+                    );
                     Ok(())
-                })?;
+                });
                 return Ok(());
             }
             other => {
@@ -843,8 +1125,67 @@ impl ModuleItem for AttributeItem {
 
         args.context
             .attribute_items
-            .add_item(ident, py_names, cfgs, tokens, 1)?;
+            .add_item(ident, py_names, cfgs, tokens, 1);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(module: Item) -> String {
+        impl_pymodule(parse_quote!(), module).unwrap().to_string()
+    }
+
+    #[test]
+    fn qualified_item_attr_is_rejected() {
+        for (item, message) in [
+            (
+                parse_quote!(
+                    #[vm::pyfunction]
+                    fn f() {}
+                ),
+                "use #[pyfunction] instead of #[vm::pyfunction]",
+            ),
+            (
+                parse_quote!(
+                    #[pyattr]
+                    #[vm::pyclass(name = "C")]
+                    struct C;
+                ),
+                "use #[pyclass] instead of #[vm::pyclass]",
+            ),
+            (
+                parse_quote!(
+                    #[::rustpython_vm::pymodule]
+                    mod child {}
+                ),
+                "use #[pymodule] instead of #[::rustpython_vm::pymodule]",
+            ),
+        ] {
+            let item: Item = item;
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains(message), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn unrelated_attr_path_is_skipped() {
+        let tokens = expand(parse_quote! {
+            mod example {
+                #[rustfmt::skip]
+                #[pyfunction]
+                fn f() {}
+
+                // The macro on an `impl` is expanded on its own.
+                #[vm::pyclass]
+                impl C {}
+            }
+        });
+        assert!(!tokens.contains("compile_error"), "{tokens}");
+        assert!(tokens.contains("PyMethodDef :: new_const"), "{tokens}");
     }
 }

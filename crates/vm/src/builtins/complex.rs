@@ -1,37 +1,82 @@
-use super::{PyStr, PyType, PyTypeRef, float};
+use super::{PyFloat, PyInt, PyStr, PyType, PyTypeRef, float};
 use crate::{
-    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-    builtins::PyStrRef,
-    class::PyClassImpl,
-    common::format::FormatSpec,
-    convert::{IntoPyException, ToPyObject, ToPyResult},
-    function::{
-        FuncArgs, OptionalArg, OptionalOption,
-        PyArithmeticValue::{self, *},
-        PyComparisonValue,
-    },
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
+    VirtualMachine,
+    builtins::PyUtf8StrRef,
+    class::{PyClassDef, PyClassImpl},
+    common::{float_ops, wtf8::Wtf8Buf},
+    convert::{ToPyObject, ToPyResult},
+    function::{ArgIntoComplex, ArgIntoFloat, FuncArgs, OptionalArg, PyComparisonValue},
     protocol::PyNumberMethods,
-    stdlib::warnings,
-    types::{AsNumber, Comparable, Constructor, Hashable, PyComparisonOp, Representable},
+    stdlib::_warnings,
+    types::{AsNumber, Callable, Comparable, Constructor, PyComparisonOp},
 };
+use core::cell::Cell;
+use core::num::Wrapping;
+use core::ptr::NonNull;
 use num_complex::Complex64;
 use num_traits::Zero;
 use rustpython_common::hash;
-use std::num::Wrapping;
+use rustpython_common::wtf8::wtf8_concat;
 
-/// Create a complex number from a real part and an optional imaginary part.
-///
-/// This is equivalent to (real + imag*1j) where imag defaults to 0.
 #[pyclass(module = false, name = "complex")]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct PyComplex {
+    #[pymember(name = "real", path = "re")]
+    #[pymember(name = "imag", path = "im")]
     value: Complex64,
 }
 
+impl Py<PyComplex> {
+    #[must_use]
+    #[inline]
+    pub const fn as_complex(&self) -> Complex64 {
+        self.payload.to_complex()
+    }
+}
+
+// spell-checker:ignore MAXFREELIST
+thread_local! {
+    static COMPLEX_FREELIST: Cell<crate::object::FreeList<PyComplex>> = const { Cell::new(crate::object::FreeList::new()) };
+}
+
 impl PyPayload for PyComplex {
+    const MAX_FREELIST: usize = 100;
+    const HAS_FREELIST: bool = true;
+
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.complex_type
+    }
+
+    #[inline]
+    unsafe fn freelist_push(obj: *mut PyObject) -> bool {
+        COMPLEX_FREELIST
+            .try_with(|fl| {
+                let mut list = fl.take();
+                let stored = if list.len() < Self::MAX_FREELIST {
+                    list.push(obj);
+                    true
+                } else {
+                    false
+                };
+                fl.set(list);
+                stored
+            })
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    unsafe fn freelist_pop(_payload: &Self) -> Option<NonNull<PyObject>> {
+        COMPLEX_FREELIST
+            .try_with(|fl| {
+                let mut list = fl.take();
+                let result = list.pop().map(|p| unsafe { NonNull::new_unchecked(p) });
+                fl.set(list);
+                result
+            })
+            .ok()
+            .flatten()
     }
 }
 
@@ -47,149 +92,211 @@ impl From<Complex64> for PyComplex {
     }
 }
 
-impl PyObjectRef {
-    /// Tries converting a python object into a complex, returns an option of whether the complex
-    /// and whether the  object was a complex originally or coerced into one
+impl PyObject {
+    /// Convert a constructor argument, preferring an overridden `__complex__`.
+    /// The flag records whether the result came from a complex value or method,
+    /// rather than a real-number conversion.
     pub fn try_complex(&self, vm: &VirtualMachine) -> PyResult<Option<(Complex64, bool)>> {
         if let Some(complex) = self.downcast_ref_if_exact::<PyComplex>(vm) {
-            return Ok(Some((complex.value, true)));
+            return Ok(Some((complex.as_complex(), true)));
         }
-        if let Some(method) = vm.get_method(self.clone(), identifier!(vm, __complex__)) {
-            let result = method?.call((), vm)?;
-
-            let ret_class = result.class().to_owned();
-            if let Some(ret) = result.downcast_ref::<PyComplex>() {
-                warnings::warn(
-                    vm.ctx.exceptions.deprecation_warning,
-                    format!(
-                        "__complex__ returned non-complex (type {ret_class}).  \
-                    The ability to return an instance of a strict subclass of complex \
-                    is deprecated, and may be removed in a future version of Python."
-                    ),
-                    1,
-                    vm,
-                )?;
-
-                return Ok(Some((ret.value, true)));
-            } else {
-                return match result.downcast_ref::<PyComplex>() {
-                    Some(complex_obj) => Ok(Some((complex_obj.value, true))),
-                    None => Err(vm.new_type_error(format!(
-                        "__complex__ returned non-complex (type '{}')",
-                        result.class().name()
-                    ))),
-                };
-            }
+        if let Some(value) = self.try_complex_special_method(vm)? {
+            return Ok(Some((value.as_complex(), true)));
         }
-        // `complex` does not have a `__complex__` by default, so subclasses might not either,
-        // use the actual stored value in this case
+        // A complex subtype whose special method is absent still has a value.
         if let Some(complex) = self.downcast_ref::<PyComplex>() {
-            return Ok(Some((complex.value, true)));
+            return Ok(Some((complex.as_complex(), true)));
         }
-        if let Some(float) = self.try_float_opt(vm) {
-            return Ok(Some((Complex64::new(float?.to_f64(), 0.0), false)));
+
+        // Unlike the two-component constructor, the single-argument form uses
+        // PyFloat_AsDouble: read float subclasses without invoking __float__.
+        if self.downcastable::<PyFloat>() || has_real_number_conversion(self) {
+            let real = self.try_to_value::<ArgIntoFloat>(vm)?.into_float();
+            return Ok(Some((Complex64::new(real, 0.0), false)));
         }
+
         Ok(None)
+    }
+
+    fn try_complex_special_method(
+        &self,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyRef<PyComplex>>> {
+        let Some(method) = vm.get_method(self.to_owned(), identifier!(vm, __complex__)) else {
+            return Ok(None);
+        };
+        let result = method?.call((), vm)?;
+        if let Some(complex) = result.downcast_ref_if_exact::<PyComplex>(vm) {
+            return Ok(Some(complex.to_owned()));
+        }
+
+        let message = wtf8_concat!(
+            self.class().fully_qualified_name(vm)?,
+            ".__complex__() must return a complex, not ",
+            result.class().fully_qualified_name(vm)?
+        );
+        let Some(complex) = result.downcast_ref::<PyComplex>() else {
+            return Err(vm.new_type_error(message));
+        };
+        _warnings::warn(
+            vm.ctx.exceptions.deprecation_warning,
+            wtf8_concat!(
+                message,
+                ".  The ability to return an instance of a strict subclass of complex is deprecated, and may be removed in a future version of Python."
+            ),
+            1,
+            vm,
+        )?;
+        Ok(Some(complex.to_owned()))
     }
 }
 
-pub fn init(context: &Context) {
+pub(crate) fn init(context: &'static Context) {
     PyComplex::extend_class(context, context.types.complex_type);
 }
 
 fn to_op_complex(value: &PyObject, vm: &VirtualMachine) -> PyResult<Option<Complex64>> {
     let r = if let Some(complex) = value.downcast_ref::<PyComplex>() {
-        Some(complex.value)
+        Some(complex.as_complex())
     } else {
         float::to_op_float(value, vm)?.map(|float| Complex64::new(float, 0.0))
     };
     Ok(r)
 }
 
+fn prod(a: Complex64, b: Complex64) -> Complex64 {
+    let (re, im) = rustpython_literal::complex::multiply((a.re, a.im), (b.re, b.im));
+    Complex64::new(re, im)
+}
+
+fn quot(a: Complex64, b: Complex64) -> Option<Complex64> {
+    rustpython_literal::complex::divide((a.re, a.im), (b.re, b.im))
+        .map(|(re, im)| Complex64::new(re, im))
+}
+
+fn rc_quot(a: f64, b: Complex64) -> Option<Complex64> {
+    rustpython_literal::complex::real_divide(a, (b.re, b.im)).map(|(re, im)| Complex64::new(re, im))
+}
+
 fn inner_div(v1: Complex64, v2: Complex64, vm: &VirtualMachine) -> PyResult<Complex64> {
-    if v2.is_zero() {
-        return Err(vm.new_zero_division_error("complex division by zero"));
-    }
-
-    Ok(v1.fdiv(v2))
+    quot(v1, v2).ok_or_else(|| vm.new_zero_division_error("division by zero"))
 }
 
-fn inner_pow(v1: Complex64, v2: Complex64, vm: &VirtualMachine) -> PyResult<Complex64> {
-    if v1.is_zero() {
-        return if v2.re < 0.0 || v2.im != 0.0 {
-            let msg = format!("{v1} cannot be raised to a negative or complex power");
-            Err(vm.new_zero_division_error(msg))
-        } else if v2.is_zero() {
-            Ok(Complex64::new(1.0, 0.0))
-        } else {
-            Ok(Complex64::new(0.0, 0.0))
-        };
+pub(crate) fn complex_pow(
+    v1: Complex64,
+    v2: Complex64,
+    vm: &VirtualMachine,
+) -> PyResult<Complex64> {
+    let Some((re, im)) = rustpython_literal::complex::power((v1.re, v1.im), (v2.re, v2.im)) else {
+        return Err(vm.new_zero_division_error("zero to a negative or complex power"));
+    };
+    if re.is_infinite() || im.is_infinite() {
+        return Err(vm.new_overflow_error("complex exponentiation"));
     }
-
-    let ans = powc(v1, v2);
-    if ans.is_infinite() && !(v1.is_infinite() || v2.is_infinite()) {
-        Err(vm.new_overflow_error("complex exponentiation overflow"))
-    } else {
-        Ok(ans)
-    }
+    Ok(Complex64::new(re, im))
 }
 
-// num-complex changed their powc() implementation in 0.4.4, making it incompatible
-// with what the regression tests expect. this is that old formula.
-fn powc(a: Complex64, exp: Complex64) -> Complex64 {
-    let (r, theta) = a.to_polar();
-    if r.is_zero() {
-        return Complex64::new(r, r);
+/// Whether underscore validation rejects the literal, including an embedded
+/// NUL when an underscore occurs before it.
+fn invalid_underscored_literal(bytes: &[u8]) -> bool {
+    // CPython only enters underscore validation if one occurs before a NUL.
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    if !bytes[..end].contains(&b'_') {
+        return false;
     }
-    Complex64::from_polar(
-        r.powf(exp.re) * (-exp.im * theta).exp(),
-        exp.re * theta + exp.im * r.ln(),
-    )
+    if end != bytes.len() {
+        return true;
+    }
+    let mut prev = b'\0';
+    for &byte in bytes {
+        if byte == b'_' {
+            if !prev.is_ascii_digit() {
+                return true;
+            }
+        } else if prev == b'_' && !byte.is_ascii_digit() {
+            return true;
+        }
+        prev = byte;
+    }
+    prev == b'_'
 }
 
 impl Constructor for PyComplex {
     type Args = ComplexArgs;
 
     fn slot_new(cls: PyTypeRef, func_args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        // Optimization: return exact complex as-is (only when imag is not provided)
-        if cls.is(vm.ctx.types.complex_type)
-            && func_args.args.len() == 1
-            && func_args.kwargs.is_empty()
-            && func_args.args[0].class().is(vm.ctx.types.complex_type)
-        {
-            return Ok(func_args.args[0].clone());
+        if func_args.kwargs.is_empty() && func_args.args.len() <= 1 {
+            let payload = if let Some(value) = func_args.args.first() {
+                if cls.is(vm.ctx.types.complex_type) && value.class().is(vm.ctx.types.complex_type)
+                {
+                    return Ok(value.clone());
+                }
+                Self::from_single_argument(value, vm)?
+            } else {
+                Self::from(Complex64::new(0.0, 0.0))
+            };
+            return payload.into_ref_with_type(vm, cls).map(Into::into);
         }
 
-        let args: Self::Args = func_args.bind(vm)?;
+        let args: Self::Args = func_args.bind_for(vm, Self::NAME)?;
         let payload = Self::py_new(&cls, args, vm)?;
         payload.into_ref_with_type(vm, cls).map(Into::into)
     }
 
     fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
         let imag_missing = args.imag.is_missing();
-        let (real, real_was_complex) = match args.real {
-            OptionalArg::Missing => (Complex64::new(0.0, 0.0), false),
-            OptionalArg::Present(val) => {
-                if let Some(c) = val.try_complex(vm)? {
-                    c
-                } else if let Some(s) = val.downcast_ref::<PyStr>() {
-                    if args.imag.is_present() {
-                        return Err(vm.new_type_error(
-                            "complex() can't take second arg if first is a string",
-                        ));
-                    }
-                    let (re, im) = s
-                        .to_str()
-                        .and_then(rustpython_literal::complex::parse_str)
-                        .ok_or_else(|| vm.new_value_error("complex() arg is a malformed string"))?;
-                    return Ok(Self::from(Complex64 { re, im }));
-                } else {
-                    return Err(vm.new_type_error(format!(
-                        "complex() first argument must be a string or a number, not '{}'",
-                        val.class().name()
-                    )));
-                }
+        let original_real = match args.real {
+            OptionalArg::Missing => vm.ctx.new_int(0).into(),
+            OptionalArg::Present(value) => value,
+        };
+        let converted_real = original_real.try_complex_special_method(vm)?;
+        if converted_real.is_none()
+            && original_real.downcast_ref::<Self>().is_none()
+            && !has_real_number_conversion(&original_real)
+        {
+            return Err(vm.new_type_error(wtf8_concat!(
+                "complex() argument 'real' must be a real number, not ",
+                original_real.class().fully_qualified_name(vm)?
+            )));
+        }
+        if let OptionalArg::Present(imag) = &args.imag
+            && imag.downcast_ref::<Self>().is_none()
+            && !has_real_number_conversion(imag)
+        {
+            return Err(vm.new_type_error(wtf8_concat!(
+                "complex() argument 'imag' must be a real number, not ",
+                imag.class().fully_qualified_name(vm)?
+            )));
+        }
+
+        let complex_real = converted_real
+            .as_ref()
+            .map(|value| value.as_complex())
+            .or_else(|| {
+                original_real
+                    .downcast_ref::<Self>()
+                    .map(|value| value.as_complex())
+            });
+        let real_was_complex = complex_real.is_some();
+        let real = if let Some(value) = complex_real {
+            drop(converted_real);
+            if !has_real_number_conversion(&original_real) {
+                _warnings::warn(
+                    vm.ctx.exceptions.deprecation_warning,
+                    wtf8_concat!(
+                        "complex() argument 'real' must be a real number, not ",
+                        original_real.class().fully_qualified_name(vm)?
+                    ),
+                    1,
+                    vm,
+                )?;
             }
+            value
+        } else {
+            Complex64::new(original_real.try_float(vm)?.to_f64(), 0.0)
         };
 
         let (imag, imag_was_complex) = match args.imag {
@@ -197,15 +304,19 @@ impl Constructor for PyComplex {
             // if an  imaginary argument is not passed in
             OptionalArg::Missing => (Complex64::new(real.im, 0.0), false),
             OptionalArg::Present(obj) => {
-                if let Some(c) = obj.try_complex(vm)? {
-                    c
-                } else if obj.class().fast_issubclass(vm.ctx.types.str_type) {
-                    return Err(vm.new_type_error("complex() second arg can't be a string"));
+                if let Some(value) = obj.downcast_ref::<Self>() {
+                    _warnings::warn(
+                        vm.ctx.exceptions.deprecation_warning,
+                        wtf8_concat!(
+                            "complex() argument 'imag' must be a real number, not ",
+                            obj.class().fully_qualified_name(vm)?
+                        ),
+                        1,
+                        vm,
+                    )?;
+                    (value.as_complex(), true)
                 } else {
-                    return Err(vm.new_type_error(format!(
-                        "complex() second argument must be a number, not '{}'",
-                        obj.class().name()
-                    )));
+                    (Complex64::new(obj.try_float(vm)?.to_f64(), 0.0), false)
                 }
             }
         };
@@ -226,16 +337,45 @@ impl Constructor for PyComplex {
     }
 }
 
+fn has_real_number_conversion(value: &PyObject) -> bool {
+    let number = &value.class().slots().as_number;
+    number.float.load().is_some() || number.index.load().is_some()
+}
+
 impl PyComplex {
+    fn from_single_argument(value: &PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        if let Some(string) = value.downcast_ref::<PyStr>() {
+            let literal = crate::protocol::numeric_literal_from_str(string);
+            if invalid_underscored_literal(literal.as_bytes()) {
+                let repr = value.repr(vm)?;
+                return Err(
+                    vm.new_value_error(format!("could not convert string to complex: {repr}"))
+                );
+            }
+            let (re, im) = rustpython_literal::complex::parse_str(&literal)
+                .ok_or_else(|| vm.new_value_error("complex() arg is a malformed string"))?;
+            return Ok(Self::from(Complex64 { re, im }));
+        }
+        match value.try_complex(vm)? {
+            Some((value, _)) => Ok(Self::from(value)),
+            None => Err(vm.new_type_error(wtf8_concat!(
+                "complex() argument must be a string or a number, not ",
+                value.class().fully_qualified_name(vm)?
+            ))),
+        }
+    }
+
     #[deprecated(note = "use PyComplex::from(...).into_ref() instead")]
     pub fn new_ref(value: Complex64, ctx: &Context) -> PyRef<Self> {
         Self::from(value).into_ref(ctx)
     }
 
+    #[must_use]
     pub const fn to_complex64(self) -> Complex64 {
         self.value
     }
 
+    #[must_use]
     pub const fn to_complex(&self) -> Complex64 {
         self.value
     }
@@ -251,210 +391,57 @@ impl PyComplex {
             Ok(vm.ctx.not_implemented())
         }
     }
-}
 
-#[pyclass(
-    flags(BASETYPE),
-    with(PyRef, Comparable, Hashable, Constructor, AsNumber, Representable)
-)]
-impl PyComplex {
-    #[pygetset]
-    const fn real(&self) -> f64 {
-        self.value.re
-    }
-
-    #[pygetset]
-    const fn imag(&self) -> f64 {
-        self.value.im
-    }
-
-    #[pymethod]
-    fn __abs__(&self, vm: &VirtualMachine) -> PyResult<f64> {
-        let Complex64 { im, re } = self.value;
-        let is_finite = im.is_finite() && re.is_finite();
-        let abs_result = re.hypot(im);
-        if is_finite && abs_result.is_infinite() {
-            Err(vm.new_overflow_error("absolute value too large"))
-        } else {
-            Ok(abs_result)
-        }
-    }
-
-    #[inline]
-    fn op<F>(
-        &self,
-        other: PyObjectRef,
-        op: F,
+    fn complex_real_binop<CCF, RCF, CRF, R>(
+        a: &PyObject,
+        b: &PyObject,
+        cc_op: CCF,
+        cr_op: CRF,
+        rc_op: RCF,
         vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>>
+    ) -> PyResult
     where
-        F: Fn(Complex64, Complex64) -> PyResult<Complex64>,
+        CCF: FnOnce(Complex64, Complex64) -> R,
+        CRF: FnOnce(Complex64, f64) -> R,
+        RCF: FnOnce(f64, Complex64) -> R,
+        R: ToPyResult,
     {
-        to_op_complex(&other, vm)?.map_or_else(
-            || Ok(NotImplemented),
-            |other| Ok(Implemented(op(self.value, other)?)),
-        )
-    }
+        let value = match (a.downcast_ref::<Self>(), b.downcast_ref::<Self>()) {
+            // complex + complex
+            (Some(a_complex), Some(b_complex)) => {
+                cc_op(a_complex.as_complex(), b_complex.as_complex())
+            }
+            (Some(a_complex), None) => {
+                let Some(b_real) = float::to_op_float(b, vm)? else {
+                    return Ok(vm.ctx.not_implemented());
+                };
 
-    #[pymethod(name = "__radd__")]
-    #[pymethod]
-    fn __add__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| Ok(a + b), vm)
-    }
+                // complex + real
+                cr_op(a_complex.as_complex(), b_real)
+            }
+            (None, Some(b_complex)) => {
+                let Some(a_real) = float::to_op_float(a, vm)? else {
+                    return Ok(vm.ctx.not_implemented());
+                };
 
-    #[pymethod]
-    fn __sub__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| Ok(a - b), vm)
-    }
-
-    #[pymethod]
-    fn __rsub__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| Ok(b - a), vm)
-    }
-
-    #[pymethod]
-    fn conjugate(&self) -> Complex64 {
-        self.value.conj()
-    }
-
-    #[pymethod(name = "__rmul__")]
-    #[pymethod]
-    fn __mul__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| Ok(a * b), vm)
-    }
-
-    #[pymethod]
-    fn __truediv__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| inner_div(a, b, vm), vm)
-    }
-
-    #[pymethod]
-    fn __rtruediv__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| inner_div(b, a, vm), vm)
-    }
-
-    #[pymethod]
-    const fn __pos__(&self) -> Complex64 {
-        self.value
-    }
-
-    #[pymethod]
-    fn __neg__(&self) -> Complex64 {
-        -self.value
-    }
-
-    #[pymethod]
-    fn __pow__(
-        &self,
-        other: PyObjectRef,
-        mod_val: OptionalOption<PyObjectRef>,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        if mod_val.flatten().is_some() {
-            Err(vm.new_value_error("complex modulo not allowed"))
-        } else {
-            self.op(other, |a, b| inner_pow(a, b, vm), vm)
-        }
-    }
-
-    #[pymethod]
-    fn __rpow__(
-        &self,
-        other: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyArithmeticValue<Complex64>> {
-        self.op(other, |a, b| inner_pow(b, a, vm), vm)
-    }
-
-    #[pymethod]
-    fn __bool__(&self) -> bool {
-        !Complex64::is_zero(&self.value)
-    }
-
-    #[pymethod]
-    const fn __getnewargs__(&self) -> (f64, f64) {
-        let Complex64 { re, im } = self.value;
-        (re, im)
-    }
-
-    #[pymethod]
-    fn __format__(&self, spec: PyStrRef, vm: &VirtualMachine) -> PyResult<String> {
-        FormatSpec::parse(spec.as_str())
-            .and_then(|format_spec| format_spec.format_complex(&self.value))
-            .map_err(|err| err.into_pyexception(vm))
+                // real + complex
+                rc_op(a_real, b_complex.as_complex())
+            }
+            (None, None) => return Ok(vm.ctx.not_implemented()),
+        };
+        value.to_pyresult(vm)
     }
 }
 
-#[pyclass]
-impl PyRef<PyComplex> {
+#[pyclass(flags(BASETYPE), with(PyRef, Comparable, Constructor, AsNumber))]
+impl Py<PyComplex> {
     #[pymethod]
-    fn __complex__(self, vm: &VirtualMachine) -> Self {
-        if self.is(vm.ctx.types.complex_type) {
-            self
-        } else {
-            PyComplex::from(self.value).into_ref(&vm.ctx)
-        }
-    }
-}
-
-impl Comparable for PyComplex {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            let result = if let Some(other) = other.downcast_ref::<Self>() {
-                if zelf.value.re.is_nan()
-                    && zelf.value.im.is_nan()
-                    && other.value.re.is_nan()
-                    && other.value.im.is_nan()
-                {
-                    true
-                } else {
-                    zelf.value == other.value
-                }
-            } else {
-                match float::to_op_float(other, vm) {
-                    Ok(Some(other)) => zelf.value == other.into(),
-                    Err(_) => false,
-                    Ok(None) => return Ok(PyComparisonValue::NotImplemented),
-                }
-            };
-            Ok(PyComparisonValue::Implemented(result))
-        })
-    }
-}
-
-impl Hashable for PyComplex {
     #[inline]
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<hash::PyHash> {
-        let value = zelf.value;
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<hash::PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyComplex>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let value = zelf.as_complex();
 
         let re_hash =
             hash::hash_float(value.re).unwrap_or_else(|| hash::hash_object_id(zelf.get_id()));
@@ -465,58 +452,221 @@ impl Hashable for PyComplex {
         let Wrapping(ret) = Wrapping(re_hash) + Wrapping(im_hash) * Wrapping(hash::IMAG);
         Ok(hash::fix_sentinel(ret))
     }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyComplex>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyComplex::repr_str(zelf, vm)))
+    }
+
+    #[pymethod]
+    fn conjugate(&self) -> Complex64 {
+        self.value.conj()
+    }
+
+    #[pymethod]
+    fn __getnewargs__(&self) -> (f64, f64) {
+        let Complex64 { re, im } = self.value;
+        (re, im)
+    }
+
+    #[pymethod]
+    fn __format__(
+        zelf: &Self,
+        format_spec: PyUtf8StrRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<Wtf8Buf> {
+        // Empty format spec: equivalent to str(self)
+        if format_spec.is_empty() {
+            return Ok(zelf.as_object().str(vm)?.as_wtf8().to_owned());
+        }
+        let spec = crate::format::parse_format_spec(zelf.as_object(), format_spec.as_str(), vm)?;
+        let result = if spec.has_locale_format() {
+            let locale = crate::format::get_locale_info();
+            spec.format_complex_locale(&zelf.as_complex(), &locale)
+        } else {
+            spec.format_complex(&zelf.as_complex())
+        };
+        result.map(Wtf8Buf::from_string).map_err(|err| {
+            crate::format::format_spec_error(err, zelf.as_object(), format_spec.as_str(), vm)
+        })
+    }
+
+    #[pyclassmethod]
+    fn from_number(cls: PyTypeRef, number: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        if number.class().is(vm.ctx.types.complex_type) && cls.is(vm.ctx.types.complex_type) {
+            return Ok(number);
+        }
+        let value = ArgIntoComplex::try_from_object(vm, number.clone())?.into_complex();
+        let result = vm.ctx.new_complex(value);
+        let result = if cls.is(vm.ctx.types.complex_type) {
+            Ok(result.into())
+        } else {
+            PyType::call(&cls, vec![result.into()].into(), vm)
+        };
+        drop(number);
+        result
+    }
+}
+
+#[pyclass]
+impl PyRef<PyComplex> {
+    #[pymethod]
+    fn __complex__(self, vm: &VirtualMachine) -> Self {
+        if self.class().is(vm.ctx.types.complex_type) {
+            self
+        } else {
+            PyComplex::from(self.as_complex()).into_ref(&vm.ctx)
+        }
+    }
+}
+
+impl Comparable for PyComplex {
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        _vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        op.eq_only(|| {
+            let value = zelf.as_complex();
+            let result = if let Some(other) = other.downcast_ref::<Self>() {
+                value == other.as_complex()
+            } else if let Some(other) = other.downcast_ref::<PyInt>() {
+                // Compare with the exact integer, as float does, instead of
+                // rounding the integer to the nearest float first.
+                value.im == 0.0 && float_ops::eq_int(value.re, other.as_bigint())
+            } else if let Some(other) = other.downcast_ref::<float::PyFloat>() {
+                value == other.to_f64().into()
+            } else {
+                return Ok(PyComparisonValue::NotImplemented);
+            };
+            Ok(PyComparisonValue::Implemented(result))
+        })
+    }
 }
 
 impl AsNumber for PyComplex {
     fn as_number() -> &'static PyNumberMethods {
         static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-            add: Some(|a, b, vm| PyComplex::number_op(a, b, |a, b, _vm| a + b, vm)),
-            subtract: Some(|a, b, vm| PyComplex::number_op(a, b, |a, b, _vm| a - b, vm)),
-            multiply: Some(|a, b, vm| PyComplex::number_op(a, b, |a, b, _vm| a * b, vm)),
+            add: Some(|a, b, vm| {
+                PyComplex::complex_real_binop(
+                    a,
+                    b,
+                    |a, b| a + b,
+                    |a_complex, b_real| Complex64::new(a_complex.re + b_real, a_complex.im),
+                    |a_real, b_complex| Complex64::new(a_real + b_complex.re, b_complex.im),
+                    vm,
+                )
+            }),
+            subtract: Some(|a, b, vm| {
+                PyComplex::complex_real_binop(
+                    a,
+                    b,
+                    |a, b| a - b,
+                    |a_complex, b_real| Complex64::new(a_complex.re - b_real, a_complex.im),
+                    |a_real, b_complex| Complex64::new(a_real - b_complex.re, -b_complex.im),
+                    vm,
+                )
+            }),
+            multiply: Some(|a, b, vm| {
+                PyComplex::complex_real_binop(
+                    a,
+                    b,
+                    prod,
+                    |a_complex, b_real| {
+                        Complex64::new(a_complex.re * b_real, a_complex.im * b_real)
+                    },
+                    |a_real, b_complex| {
+                        Complex64::new(a_real * b_complex.re, a_real * b_complex.im)
+                    },
+                    vm,
+                )
+            }),
             power: Some(|a, b, c, vm| {
-                if vm.is_none(c) {
-                    PyComplex::number_op(a, b, inner_pow, vm)
-                } else {
-                    Err(vm.new_value_error(String::from("complex modulo")))
-                }
+                PyComplex::number_op(
+                    a,
+                    b,
+                    |a, b, vm| {
+                        if vm.is_none(c) {
+                            complex_pow(a, b, vm)
+                        } else {
+                            Err(vm.new_value_error("complex modulo"))
+                        }
+                    },
+                    vm,
+                )
             }),
             negative: Some(|number, vm| {
-                let value = PyComplex::number_downcast(number).value;
+                let value = PyComplex::number_downcast(number).as_complex();
                 (-value).to_pyresult(vm)
             }),
             positive: Some(|number, vm| {
                 PyComplex::number_downcast_exact(number, vm).to_pyresult(vm)
             }),
             absolute: Some(|number, vm| {
-                let value = PyComplex::number_downcast(number).value;
-                value.norm().to_pyresult(vm)
+                let value = PyComplex::number_downcast(number).as_complex();
+                let result = value.norm();
+                // Check for overflow: hypot returns inf for finite inputs that overflow
+                if result.is_infinite() && value.re.is_finite() && value.im.is_finite() {
+                    return Err(vm.new_overflow_error("absolute value too large"));
+                }
+                result.to_pyresult(vm)
             }),
-            boolean: Some(|number, _vm| Ok(!PyComplex::number_downcast(number).value.is_zero())),
-            true_divide: Some(|a, b, vm| PyComplex::number_op(a, b, inner_div, vm)),
+            boolean: Some(|number, _vm| {
+                Ok(!PyComplex::number_downcast(number).as_complex().is_zero())
+            }),
+            true_divide: Some(|a, b, vm| {
+                PyComplex::complex_real_binop(
+                    a,
+                    b,
+                    |a, b| inner_div(a, b, vm),
+                    |a_complex, b_real| {
+                        if b_real == 0.0 {
+                            Err(vm.new_zero_division_error("division by zero"))
+                        } else {
+                            Ok(Complex64::new(a_complex.re / b_real, a_complex.im / b_real))
+                        }
+                    },
+                    |a_real, b_complex| {
+                        rc_quot(a_real, b_complex)
+                            .ok_or_else(|| vm.new_zero_division_error("division by zero"))
+                    },
+                    vm,
+                )
+            }),
             ..PyNumberMethods::NOT_IMPLEMENTED
         };
         &AS_NUMBER
     }
 
     fn clone_exact(zelf: &Py<Self>, vm: &VirtualMachine) -> PyRef<Self> {
-        vm.ctx.new_complex(zelf.value)
+        vm.ctx.new_complex(zelf.as_complex())
     }
 }
 
-impl Representable for PyComplex {
+impl PyComplex {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
         // TODO: when you fix this, move it to rustpython_common::complex::repr and update
         //       ast/src/unparse.rs + impl Display for Constant in ast/src/constant.rs
-        let Complex64 { re, im } = zelf.value;
-        Ok(rustpython_literal::complex::to_string(re, im))
+        let Complex64 { re, im } = zelf.as_complex();
+        rustpython_literal::complex::to_string(re, im)
     }
 }
 
 #[derive(FromArgs)]
 pub struct ComplexArgs {
-    #[pyarg(any, optional)]
+    // Component construction defaults the missing real part to 0.
+    #[pyarg(any, default, py_default = "0")]
     real: OptionalArg<PyObjectRef>,
-    #[pyarg(any, optional)]
+    // Missing imag retains the imaginary part of a converted real argument.
+    #[pyarg(any, default, py_default = "0")]
     imag: OptionalArg<PyObjectRef>,
 }

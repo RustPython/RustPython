@@ -1,55 +1,17 @@
 // spell-checker:ignore abday abmon yesexpr noexpr CRNCYSTR RADIXCHAR AMPM THOUSEP
 
-pub(crate) use _locale::make_module;
-
-#[cfg(windows)]
-#[repr(C)]
-struct lconv {
-    decimal_point: *mut libc::c_char,
-    thousands_sep: *mut libc::c_char,
-    grouping: *mut libc::c_char,
-    int_curr_symbol: *mut libc::c_char,
-    currency_symbol: *mut libc::c_char,
-    mon_decimal_point: *mut libc::c_char,
-    mon_thousands_sep: *mut libc::c_char,
-    mon_grouping: *mut libc::c_char,
-    positive_sign: *mut libc::c_char,
-    negative_sign: *mut libc::c_char,
-    int_frac_digits: libc::c_char,
-    frac_digits: libc::c_char,
-    p_cs_precedes: libc::c_char,
-    p_sep_by_space: libc::c_char,
-    n_cs_precedes: libc::c_char,
-    n_sep_by_space: libc::c_char,
-    p_sign_posn: libc::c_char,
-    n_sign_posn: libc::c_char,
-    int_p_cs_precedes: libc::c_char,
-    int_p_sep_by_space: libc::c_char,
-    int_n_cs_precedes: libc::c_char,
-    int_n_sep_by_space: libc::c_char,
-    int_p_sign_posn: libc::c_char,
-    int_n_sign_posn: libc::c_char,
-}
-
-#[cfg(windows)]
-unsafe extern "C" {
-    fn localeconv() -> *mut lconv;
-}
-
-#[cfg(unix)]
-use libc::localeconv;
+pub(crate) use _locale::module_def;
 
 #[pymodule]
 mod _locale {
+    use alloc::ffi::CString;
+    use rustpython_host_env::locale as host_locale;
+    #[cfg(target_os = "linux")]
+    use rustpython_vm::builtins::{PyStr, PyStrRef};
     use rustpython_vm::{
         PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyDictRef, PyIntRef, PyListRef, PyStrRef, PyTypeRef},
+        builtins::{PyDictRef, PyIntRef, PyListRef, PyTypeRef, PyUtf8StrRef},
         convert::ToPyException,
-        function::OptionalArg,
-    };
-    use std::{
-        ffi::{CStr, CString},
-        ptr,
     };
 
     #[cfg(all(
@@ -57,7 +19,7 @@ mod _locale {
         not(any(target_os = "ios", target_os = "android", target_os = "redox"))
     ))]
     #[pyattr]
-    use libc::{
+    use rustpython_host_env::locale::{
         ABDAY_1, ABDAY_2, ABDAY_3, ABDAY_4, ABDAY_5, ABDAY_6, ABDAY_7, ABMON_1, ABMON_2, ABMON_3,
         ABMON_4, ABMON_5, ABMON_6, ABMON_7, ABMON_8, ABMON_9, ABMON_10, ABMON_11, ABMON_12,
         ALT_DIGITS, AM_STR, CODESET, CRNCYSTR, D_FMT, D_T_FMT, DAY_1, DAY_2, DAY_3, DAY_4, DAY_5,
@@ -68,43 +30,46 @@ mod _locale {
 
     #[cfg(all(unix, not(any(target_os = "ios", target_os = "redox"))))]
     #[pyattr]
-    use libc::LC_MESSAGES;
+    use rustpython_host_env::locale::LC_MESSAGES;
 
     #[pyattr]
-    use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME};
+    use rustpython_host_env::locale::{
+        LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME,
+    };
 
     #[pyattr(name = "CHAR_MAX")]
     fn char_max(vm: &VirtualMachine) -> PyIntRef {
-        vm.ctx.new_int(libc::c_char::MAX)
+        vm.ctx.new_int(core::ffi::c_char::MAX)
     }
 
-    unsafe fn copy_grouping(group: *const libc::c_char, vm: &VirtualMachine) -> PyListRef {
+    fn copy_grouping(group: &[core::ffi::c_char], vm: &VirtualMachine) -> PyListRef {
         let mut group_vec: Vec<PyObjectRef> = Vec::new();
-        if group.is_null() {
-            return vm.ctx.new_list(group_vec);
-        }
-
-        unsafe {
-            let mut ptr = group;
-            while ![0, libc::c_char::MAX].contains(&*ptr) {
-                let val = vm.ctx.new_int(*ptr);
-                group_vec.push(val.into());
-                ptr = ptr.add(1);
-            }
+        for &value in group {
+            let val = vm.ctx.new_int(value);
+            group_vec.push(val.into());
         }
         // https://github.com/python/cpython/blob/677320348728ce058fa3579017e985af74a236d4/Modules/_localemodule.c#L80
-        if !group_vec.is_empty() {
+        if group.last().is_some_and(|&c| c != core::ffi::c_char::MAX) {
             group_vec.push(vm.ctx.new_int(0).into());
         }
         vm.ctx.new_list(group_vec)
     }
 
-    unsafe fn pystr_from_raw_cstr(vm: &VirtualMachine, raw_ptr: *const libc::c_char) -> PyResult {
-        let slice = unsafe { CStr::from_ptr(raw_ptr) };
-        let string = slice
-            .to_str()
-            .expect("localeconv always return decodable string");
-        Ok(vm.new_pyobj(string))
+    fn pystr_from_bytes(vm: &VirtualMachine, bytes: &[u8]) -> PyObjectRef {
+        // Fast path: ASCII/UTF-8
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            return vm.new_pyobj(s);
+        }
+
+        // On Windows, locale strings use the ANSI code page encoding
+        #[cfg(windows)]
+        {
+            if let Some(decoded) = host_locale::decode_ansi_bytes(bytes) {
+                return vm.new_pyobj(decoded);
+            }
+        }
+
+        vm.new_pyobj(String::from_utf8_lossy(bytes).into_owned())
     }
 
     #[pyattr(name = "Error", once)]
@@ -116,86 +81,139 @@ mod _locale {
         )
     }
 
+    #[cfg(windows)]
     #[pyfunction]
-    fn strcoll(string1: PyStrRef, string2: PyStrRef, vm: &VirtualMachine) -> PyResult {
-        let cstr1 = CString::new(string1.as_str()).map_err(|e| e.to_pyexception(vm))?;
-        let cstr2 = CString::new(string2.as_str()).map_err(|e| e.to_pyexception(vm))?;
-        Ok(vm.new_pyobj(unsafe { libc::strcoll(cstr1.as_ptr(), cstr2.as_ptr()) }))
+    fn strcoll(os1: PyUtf8StrRef, os2: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
+        if os1.as_str().contains('\0') || os2.as_str().contains('\0') {
+            return Err(vm.new_value_error("embedded null character"));
+        }
+        let w1: Vec<u16> = os1.as_str().encode_utf16().chain([0]).collect();
+        let w2: Vec<u16> = os2.as_str().encode_utf16().chain([0]).collect();
+        Ok(vm.new_pyobj(host_locale::wcscoll(&w1, &w2)))
     }
 
+    #[cfg(target_os = "linux")]
+    fn collation_string(
+        string: &PyStr,
+        vm: &VirtualMachine,
+    ) -> PyResult<host_locale::CollationString> {
+        host_locale::CollationString::new(string.as_wtf8())
+            .ok_or_else(|| vm.new_value_error("embedded null character"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[pyfunction]
+    fn strcoll(os1: PyStrRef, os2: PyStrRef, vm: &VirtualMachine) -> PyResult {
+        // Bind both strings before checking for NULs, as Argument Clinic does.
+        let first = collation_string(&os1, vm)?;
+        let second = collation_string(&os2, vm)?;
+        Ok(vm.new_pyobj(first.compare(&second)))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[pyfunction]
+    fn strcoll(os1: PyUtf8StrRef, os2: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
+        let cstr1 = CString::new(os1.as_str()).map_err(|e| e.to_pyexception(vm))?;
+        let cstr2 = CString::new(os2.as_str()).map_err(|e| e.to_pyexception(vm))?;
+        Ok(vm.new_pyobj(host_locale::strcoll(&cstr1, &cstr2)))
+    }
+
+    #[cfg(windows)]
+    #[pyfunction]
+    fn strxfrm(string: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
+        if string.as_str().contains('\0') {
+            return Err(vm.new_value_error("embedded null character"));
+        }
+        let wide: Vec<u16> = string.as_str().encode_utf16().chain([0]).collect();
+        let transformed = host_locale::wcsxfrm(&wide);
+        Ok(vm.new_pyobj(String::from_utf16_lossy(&transformed)))
+    }
+
+    #[cfg(target_os = "linux")]
     #[pyfunction]
     fn strxfrm(string: PyStrRef, vm: &VirtualMachine) -> PyResult {
+        let string = collation_string(&string, vm)?;
+        let key = string.transform().map_err(|err| match err {
+            host_locale::CollationTransformError::Memory => vm.new_memory_error(""),
+            host_locale::CollationTransformError::Os(err) => err.to_pyexception(vm),
+        })?;
+        Ok(vm.ctx.new_str(key).into())
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[pyfunction]
+    fn strxfrm(string: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
         // https://github.com/python/cpython/blob/eaae563b6878aa050b4ad406b67728b6b066220e/Modules/_localemodule.c#L390-L442
         let n1 = string.byte_len() + 1;
-        let mut buff = vec![0u8; n1];
-
         let cstr = CString::new(string.as_str()).map_err(|e| e.to_pyexception(vm))?;
-        let n2 = unsafe { libc::strxfrm(buff.as_mut_ptr() as _, cstr.as_ptr(), n1) };
-        buff = vec![0u8; n2 + 1];
-        unsafe {
-            libc::strxfrm(buff.as_mut_ptr() as _, cstr.as_ptr(), n2 + 1);
-        }
+        let buff = host_locale::strxfrm(&cstr, n1);
         Ok(vm.new_pyobj(String::from_utf8(buff).expect("strxfrm returned invalid utf-8 string")))
+    }
+
+    #[cfg(windows)]
+    #[pyfunction]
+    fn _getdefaultlocale(vm: &VirtualMachine) -> PyObjectRef {
+        let lcid = host_locale::user_default_lcid();
+        let language = host_locale::locale_info(lcid, host_locale::LOCALE_SISO639LANGNAME);
+        let territory = host_locale::locale_info(lcid, host_locale::LOCALE_SISO3166CTRYNAME);
+        let locale = match (language, territory) {
+            (Some(language), Some(territory)) => vm.new_pyobj(format!("{language}_{territory}")),
+            _ => vm.ctx.none(),
+        };
+        let encoding = vm.new_pyobj(format!("cp{}", host_locale::acp()));
+        vm.ctx.new_tuple(vec![locale, encoding]).into()
     }
 
     #[pyfunction]
     fn localeconv(vm: &VirtualMachine) -> PyResult<PyDictRef> {
         let result = vm.ctx.new_dict();
+        let lc = host_locale::localeconv_data();
 
-        unsafe {
-            macro_rules! set_string_field {
-                ($lc:expr, $field:ident) => {{
-                    result.set_item(
-                        stringify!($field),
-                        pystr_from_raw_cstr(vm, (*$lc).$field)?,
-                        vm,
-                    )?
-                }};
-            }
-
-            macro_rules! set_int_field {
-                ($lc:expr, $field:ident) => {{ result.set_item(stringify!($field), vm.new_pyobj((*$lc).$field), vm)? }};
-            }
-
-            macro_rules! set_group_field {
-                ($lc:expr, $field:ident) => {{
-                    result.set_item(
-                        stringify!($field),
-                        copy_grouping((*$lc).$field, vm).into(),
-                        vm,
-                    )?
-                }};
-            }
-
-            let lc = super::localeconv();
-            set_group_field!(lc, mon_grouping);
-            set_group_field!(lc, grouping);
-            set_int_field!(lc, int_frac_digits);
-            set_int_field!(lc, frac_digits);
-            set_int_field!(lc, p_cs_precedes);
-            set_int_field!(lc, p_sep_by_space);
-            set_int_field!(lc, n_cs_precedes);
-            set_int_field!(lc, p_sign_posn);
-            set_int_field!(lc, n_sign_posn);
-            set_string_field!(lc, decimal_point);
-            set_string_field!(lc, thousands_sep);
-            set_string_field!(lc, int_curr_symbol);
-            set_string_field!(lc, currency_symbol);
-            set_string_field!(lc, mon_decimal_point);
-            set_string_field!(lc, mon_thousands_sep);
-            set_int_field!(lc, n_sep_by_space);
-            set_string_field!(lc, positive_sign);
-            set_string_field!(lc, negative_sign);
+        macro_rules! set_string_field {
+            ($lc:expr, $field:ident) => {{ result.set_item(stringify!($field), pystr_from_bytes(vm, &$lc.$field), vm)? }};
         }
+
+        macro_rules! set_int_field {
+            ($lc:expr, $field:ident) => {{ result.set_item(stringify!($field), vm.new_pyobj($lc.$field), vm)? }};
+        }
+
+        macro_rules! set_group_field {
+            ($lc:expr, $field:ident) => {{
+                result.set_item(
+                    stringify!($field),
+                    copy_grouping(&$lc.$field, vm).into(),
+                    vm,
+                )?
+            }};
+        }
+
+        set_group_field!(lc, mon_grouping);
+        set_group_field!(lc, grouping);
+        set_int_field!(lc, int_frac_digits);
+        set_int_field!(lc, frac_digits);
+        set_int_field!(lc, p_cs_precedes);
+        set_int_field!(lc, p_sep_by_space);
+        set_int_field!(lc, n_cs_precedes);
+        set_int_field!(lc, p_sign_posn);
+        set_int_field!(lc, n_sign_posn);
+        set_string_field!(lc, decimal_point);
+        set_string_field!(lc, thousands_sep);
+        set_string_field!(lc, int_curr_symbol);
+        set_string_field!(lc, currency_symbol);
+        set_string_field!(lc, mon_decimal_point);
+        set_string_field!(lc, mon_thousands_sep);
+        set_int_field!(lc, n_sep_by_space);
+        set_string_field!(lc, positive_sign);
+        set_string_field!(lc, negative_sign);
         Ok(result)
     }
 
     #[derive(FromArgs)]
     struct LocaleArgs {
-        #[pyarg(any)]
+        #[pyarg(positional)]
         category: i32,
-        #[pyarg(any, optional)]
-        locale: OptionalArg<Option<PyStrRef>>,
+        #[pyarg(positional, optional)]
+        locale: Option<PyUtf8StrRef>,
     }
 
     /// Maximum code page encoding name length on Windows
@@ -207,9 +225,7 @@ mod _locale {
     fn check_locale_name(locale: &str) -> bool {
         if let Some(dot_pos) = locale.find('.') {
             let encoding_part = &locale[dot_pos + 1..];
-            // Find the end of encoding (could be followed by '@' modifier)
-            let encoding_len = encoding_part.find('@').unwrap_or(encoding_part.len());
-            encoding_len <= MAX_CP_LEN
+            encoding_part.len() <= MAX_CP_LEN
         } else {
             true
         }
@@ -230,36 +246,59 @@ mod _locale {
     fn setlocale(args: LocaleArgs, vm: &VirtualMachine) -> PyResult {
         let error = error(vm);
         if cfg!(windows) && (args.category < LC_ALL || args.category > LC_TIME) {
-            return Err(vm.new_exception_msg(error, String::from("unsupported locale setting")));
+            return Err(vm.new_exception_msg(error, "unsupported locale setting".into()));
         }
-        unsafe {
-            let result = match args.locale.flatten() {
-                None => libc::setlocale(args.category, ptr::null()),
-                Some(locale) => {
-                    // On Windows, validate encoding name length
-                    #[cfg(windows)]
-                    {
-                        let valid = if args.category == LC_ALL {
-                            check_locale_name_all(locale.as_str())
-                        } else {
-                            check_locale_name(locale.as_str())
-                        };
-                        if !valid {
-                            return Err(vm.new_exception_msg(
-                                error,
-                                String::from("unsupported locale setting"),
-                            ));
-                        }
+
+        let result = match args.locale {
+            None => host_locale::setlocale(args.category, None),
+            Some(locale) => {
+                let locale_str = locale.as_str();
+                #[cfg(windows)]
+                {
+                    let valid = if args.category == LC_ALL {
+                        check_locale_name_all(locale_str)
+                    } else {
+                        check_locale_name(locale_str)
+                    };
+                    if !valid {
+                        return Err(
+                            vm.new_exception_msg(error, "unsupported locale setting".into())
+                        );
                     }
-                    let c_locale: CString =
-                        CString::new(locale.as_str()).map_err(|e| e.to_pyexception(vm))?;
-                    libc::setlocale(args.category, c_locale.as_ptr())
                 }
-            };
-            if result.is_null() {
-                return Err(vm.new_exception_msg(error, String::from("unsupported locale setting")));
+                let c_locale: CString =
+                    CString::new(locale_str).map_err(|e| e.to_pyexception(vm))?;
+                host_locale::setlocale(args.category, Some(&c_locale))
             }
-            pystr_from_raw_cstr(vm, result)
+        };
+        let Some(result) = result else {
+            return Err(vm.new_exception_msg(error, "unsupported locale setting".into()));
+        };
+        Ok(pystr_from_bytes(vm, &result))
+    }
+
+    #[cfg(windows)]
+    #[pyfunction]
+    fn getencoding() -> String {
+        let acp = host_locale::acp();
+        format!("cp{acp}")
+    }
+
+    #[cfg(not(windows))]
+    #[pyfunction]
+    fn getencoding() -> String {
+        #[cfg(all(
+            unix,
+            not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+        ))]
+        {
+            if let Some(codeset) = host_locale::nl_langinfo_codeset()
+                && let Ok(s) = core::str::from_utf8(&codeset)
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
         }
+        "UTF-8".to_string()
     }
 }

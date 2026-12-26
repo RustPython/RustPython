@@ -1,16 +1,19 @@
 // spell-checker:ignore upgradably sharedly
+use core::{cell::Cell, num::NonZero};
 use lock_api::{
     GetThreadId, RawMutex, RawRwLock, RawRwLockDowngrade, RawRwLockRecursive, RawRwLockUpgrade,
     RawRwLockUpgradeDowngrade,
 };
-use std::{cell::Cell, num::NonZero};
 
 pub struct RawCellMutex {
     locked: Cell<bool>,
 }
 
 unsafe impl RawMutex for RawCellMutex {
-    #[allow(clippy::declare_interior_mutable_const)]
+    #[allow(
+        clippy::declare_interior_mutable_const,
+        reason = "const lock initializer intentionally uses interior mutability"
+    )]
     const INIT: Self = Self {
         locked: Cell::new(false),
     };
@@ -60,7 +63,10 @@ impl RawCellRwLock {
 }
 
 unsafe impl RawRwLock for RawCellRwLock {
-    #[allow(clippy::declare_interior_mutable_const)]
+    #[allow(
+        clippy::declare_interior_mutable_const,
+        reason = "const rwlock initializer intentionally uses interior mutability"
+    )]
     const INIT: Self = Self {
         state: Cell::new(0),
     };
@@ -89,7 +95,7 @@ unsafe impl RawRwLock for RawCellRwLock {
 
     #[inline]
     unsafe fn unlock_shared(&self) {
-        self.state.set(self.state.get() - ONE_READER)
+        self.state.update(|x| x - ONE_READER)
     }
 
     #[inline]
@@ -201,10 +207,14 @@ fn deadlock(lock_kind: &str, ty: &str) -> ! {
     panic!("deadlock: tried to {lock_kind}lock a Cell{ty} twice")
 }
 
+#[derive(Clone, Copy)]
 pub struct SingleThreadId(());
+
 unsafe impl GetThreadId for SingleThreadId {
     const INIT: Self = Self(());
+
     fn nonzero_thread_id(&self) -> NonZero<usize> {
-        NonZero::new(1).unwrap()
+        // Safety: This is constant.
+        unsafe { NonZero::new_unchecked(1) }
     }
 }

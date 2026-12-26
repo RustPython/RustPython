@@ -1,3 +1,20 @@
+/// Expands to the first group when this crate is built with its `doc` feature, else to the second.
+/// Derive output uses it so doc-dependent code follows `rustpython-vm`'s features, not the
+/// features of the crate the derive expands in.
+#[cfg(feature = "doc")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cfg_doc {
+    ({ $($doc:tt)* } else { $($no_doc:tt)* }) => { $($doc)* };
+}
+
+#[cfg(not(feature = "doc"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cfg_doc {
+    ({ $($doc:tt)* } else { $($no_doc:tt)* }) => { $($no_doc)* };
+}
+
 #[macro_export]
 macro_rules! extend_module {
     ( $vm:expr, $module:expr, { $($name:expr => $value:expr),* $(,)? }) => {{
@@ -10,13 +27,13 @@ macro_rules! extend_module {
 #[macro_export]
 macro_rules! py_class {
     ( $ctx:expr, $class_name:expr, $class_base:expr, { $($name:tt => $value:expr),* $(,)* }) => {
-        py_class!($ctx, $class_name, $class_base, $crate::types::PyTypeFlags::BASETYPE, { $($name => $value),* })
+        py_class!($ctx, $class_name, $class_base, $crate::types::PyTypeFlags::from_element($crate::types::PyTypeFlags::BASETYPE), { $($name => $value),* })
     };
     ( $ctx:expr, $class_name:expr, $class_base:expr, $flags:expr, { $($name:tt => $value:expr),* $(,)* }) => {
         {
             #[allow(unused_mut)]
             let mut slots = $crate::types::PyTypeSlots::heap_default();
-            slots.flags = $flags;
+            slots.flags = $crate::types::AtomicPyTypeFlags::from_plain($flags);
             $($crate::py_class!(@extract_slots($ctx, &mut slots, $name, $value));)*
             let py_class = $ctx.new_class(None, $class_name, $class_base, slots);
             $($crate::py_class!(@extract_attrs($ctx, &py_class, $name, $value));)*
@@ -63,13 +80,12 @@ macro_rules! py_namespace {
 ///
 /// # Examples
 ///
-/// ```
-/// use malachite_bigint::ToBigInt;
+/// ```rust
+/// use rustpython_bigint::ToBigInt;
 /// use num_traits::Zero;
 ///
-/// use rustpython_vm::match_class;
+/// use rustpython_vm::{PyPayload, match_class};
 /// use rustpython_vm::builtins::{PyFloat, PyInt};
-/// use rustpython_vm::{PyPayload};
 ///
 /// # rustpython_vm::Interpreter::without_stdlib(Default::default()).enter(|vm| {
 /// let obj = PyInt::from(0).into_pyobject(vm);
@@ -87,13 +103,12 @@ macro_rules! py_namespace {
 ///
 /// With a binding to the downcasted type:
 ///
-/// ```
-/// use malachite_bigint::ToBigInt;
+/// ```rust
+/// use rustpython_bigint::ToBigInt;
 /// use num_traits::Zero;
 ///
-/// use rustpython_vm::match_class;
+/// use rustpython_vm::{PyPayload, match_class};
 /// use rustpython_vm::builtins::{PyFloat, PyInt};
-/// use rustpython_vm::{ PyPayload};
 ///
 /// # rustpython_vm::Interpreter::without_stdlib(Default::default()).enter(|vm| {
 /// let obj = PyInt::from(0).into_pyobject(vm);
@@ -116,12 +131,12 @@ macro_rules! match_class {
 
     // The default arm, binding the original object to the specified identifier.
     (match ($obj:expr) { $binding:ident => $default:expr $(,)? }) => {{
-        #[allow(clippy::redundant_locals)]
+        #[allow(clippy::redundant_locals, reason = "macro arm intentionally binds expression once to a local")]
         let $binding = $obj;
         $default
     }};
     (match ($obj:expr) { ref $binding:ident => $default:expr $(,)? }) => {{
-        #[allow(clippy::redundant_locals)]
+        #[allow(clippy::redundant_locals, reason = "macro arm intentionally binds expression once to a local reference")]
         let $binding = &$obj;
         $default
     }};
@@ -146,8 +161,8 @@ macro_rules! match_class {
     };
     (match ($obj:expr) { ref $binding:ident @ $class:ty => $expr:expr, $($rest:tt)* }) => {
         match $obj.downcast_ref::<$class>() {
-            ::std::option::Option::Some($binding) => $expr,
-            ::std::option::Option::None => $crate::match_class!(match ($obj) { $($rest)* }),
+            core::option::Option::Some($binding) => $expr,
+            core::option::Option::None => $crate::match_class!(match ($obj) { $($rest)* }),
         }
     };
 
@@ -188,11 +203,11 @@ macro_rules! identifier(
 
 #[macro_export]
 macro_rules! identifier_utf8(
-    ($as_ctx:expr, $name:ident) => {
+    ($as_ctx:expr, $name:ident) => {{
         // Safety: All known identifiers are ascii strings.
-        #[allow(clippy::macro_metavars_in_unsafe)]
-        unsafe { $as_ctx.as_ref().names.$name.as_object().downcast_unchecked_ref::<$crate::builtins::PyUtf8Str>() }
-    };
+        let interned = $as_ctx.as_ref().names.$name;
+        unsafe { $crate::builtins::PyUtf8StrInterned::from_str_interned_unchecked(interned) }
+    }};
 );
 
 /// Super detailed logging. Might soon overflow your log buffers
@@ -233,6 +248,7 @@ macro_rules! named_function {
                 stringify!($func),
                 [<$module _ $func>],
                 ::rustpython_vm::function::PyMethodFlags::empty(),
+                ::rustpython_vm::function::ItemDoc::NONE,
             )
             .to_function()
             .with_module(ctx.intern_str(stringify!($module)).into())
@@ -243,18 +259,15 @@ macro_rules! named_function {
 
 // can't use PyThreadingConstraint for stuff like this since it's not an auto trait, and
 // therefore we can't add it ad-hoc to a trait object
-cfg_if::cfg_if! {
-    if #[cfg(feature = "threading")] {
-        macro_rules! py_dyn_fn {
-            (dyn Fn($($arg:ty),*$(,)*) -> $ret:ty) => {
+macro_rules! py_dyn_fn {
+    (dyn Fn($($arg:ty),*$(,)*) -> $ret:ty) => {
+        cfg_select! {
+            feature = "threading" => {
                 dyn Fn($($arg),*) -> $ret + Send + Sync + 'static
-            };
-        }
-    } else {
-        macro_rules! py_dyn_fn {
-            (dyn Fn($($arg:ty),*$(,)*) -> $ret:ty) => {
+            }
+            _ => {
                 dyn Fn($($arg),*) -> $ret + 'static
-            };
+            }
         }
-    }
+    };
 }

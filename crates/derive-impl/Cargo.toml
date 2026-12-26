@@ -14,13 +14,11 @@ rustpython-compiler-core = { workspace = true }
 rustpython-doc = { workspace = true }
 
 itertools = { workspace = true }
-syn = { workspace = true, features = ["full", "extra-traits"] }
+syn = { workspace = true, features = ["full", "extra-traits", "visit", "visit-mut"] }
 
-maplit = "1.0.2"
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
-syn-ext = { version = "0.5.0", features = ["full"] }
-textwrap = { version = "0.16.1", default-features = false }
+textwrap = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

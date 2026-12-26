@@ -1,5 +1,7 @@
 from io import StringIO
 
+from testutils import assert_raises
+
 
 def test_01():
     """
@@ -69,9 +71,64 @@ def test_05():
     assert f.readline() == ""
 
 
+def test_06():
+    f = StringIO(newline=None)
+    f.write("\r")
+    f.__init__("x\n", newline=None)
+    assert f.newlines == "\n"
+
+    f.close()
+    try:
+        f.newlines
+    except ValueError:
+        pass
+    else:
+        assert False
+
+
+def test_07():
+    """
+    Test that newline is validated before initial_value
+    """
+    assert_raises(ValueError, StringIO, True, "7")
+    with assert_raises(TypeError) as cm:
+        StringIO(True)
+    assert str(cm.exception) == "initial_value must be str or None, not bool"
+    assert StringIO(None, "\r").getvalue() == ""
+
+
+def test_uninitialized_stringio():
+    f = StringIO.__new__(StringIO)
+    with assert_raises(ValueError) as cm:
+        f.getvalue()
+    assert str(cm.exception) == "I/O operation on uninitialized object"
+    assert_raises(ValueError, getattr, f, "closed")
+    assert_raises(ValueError, getattr, f, "line_buffering")
+
+    assert f.flush() is None
+    f.close()
+    assert f.flush() is None
+    assert_raises(ValueError, getattr, f, "closed")
+    f.__init__("hi")
+    assert f.getvalue() == "hi"
+    assert f.line_buffering is False
+    f.close()
+    assert f.closed
+    assert f.flush() is None
+    assert_raises(ValueError, getattr, f, "line_buffering")
+
+    raw = StringIO.__new__(StringIO)
+    raw.__setstate__(("saved", None, 2, None))
+    assert raw.getvalue() == "saved"
+    assert raw.tell() == 2
+
+
 if __name__ == "__main__":
     test_01()
     test_02()
     test_03()
     test_04()
     test_05()
+    test_06()
+    test_07()
+    test_uninitialized_stringio()

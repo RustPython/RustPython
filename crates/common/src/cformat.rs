@@ -1,32 +1,34 @@
 //! Implementation of Printf-Style string formatting
 //! as per the [Python Docs](https://docs.python.org/3/library/stdtypes.html#printf-style-string-formatting).
+use alloc::fmt;
 use bitflags::bitflags;
-use itertools::Itertools;
-use malachite_bigint::{BigInt, Sign};
-use num_traits::Signed;
-use rustpython_literal::{float, format::Case};
-use std::{
-    cmp, fmt,
+use core::{
+    cmp,
     iter::{Enumerate, Peekable},
     str::FromStr,
 };
+use itertools::Itertools;
+use num_traits::Signed;
+use rustpython_bigint::{BigInt, Sign};
+use rustpython_literal::{float, format::Case};
 
 use crate::wtf8::{CodePoint, Wtf8, Wtf8Buf};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CFormatErrorType {
     UnmatchedKeyParentheses,
     MissingModuloSign,
     UnsupportedFormatChar(CodePoint),
-    IncompleteFormat,
-    IntTooBig,
+    StrayModulo,
+    WidthTooBig,
+    PrecisionTooBig,
     // Unimplemented,
 }
 
 // also contains how many chars the parsing function consumed
 pub type ParsingError = (CFormatErrorType, usize);
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CFormatError {
     pub typ: CFormatErrorType, // FIXME
     pub index: usize,
@@ -34,18 +36,18 @@ pub struct CFormatError {
 
 impl fmt::Display for CFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use CFormatErrorType::*;
         match self.typ {
-            UnmatchedKeyParentheses => write!(f, "incomplete format key"),
-            IncompleteFormat => write!(f, "incomplete format"),
-            UnsupportedFormatChar(c) => write!(
+            CFormatErrorType::UnmatchedKeyParentheses => write!(f, "incomplete format key"),
+            CFormatErrorType::StrayModulo => write!(f, "stray % at position {}", self.index),
+            CFormatErrorType::UnsupportedFormatChar(c) => write!(
                 f,
                 "unsupported format character '{}' ({:#x}) at index {}",
                 c,
                 c.to_u32(),
                 self.index
             ),
-            IntTooBig => write!(f, "width/precision too big"),
+            CFormatErrorType::WidthTooBig => write!(f, "width too big"),
+            CFormatErrorType::PrecisionTooBig => write!(f, "precision too big"),
             _ => write!(f, "unexpected error parsing format string"),
         }
     }
@@ -53,7 +55,13 @@ impl fmt::Display for CFormatError {
 
 pub type CFormatConversion = super::format::FormatConversion;
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CFormatContext {
+    Str,
+    Bytes,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum CNumberType {
     DecimalD = b'd',
@@ -64,7 +72,7 @@ pub enum CNumberType {
     HexUpper = b'X',
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum CFloatType {
     ExponentLower = b'e',
@@ -77,41 +85,49 @@ pub enum CFloatType {
 
 impl CFloatType {
     const fn case(self) -> Case {
-        use CFloatType::*;
-
         match self {
-            ExponentLower | PointDecimalLower | GeneralLower => Case::Lower,
-            ExponentUpper | PointDecimalUpper | GeneralUpper => Case::Upper,
+            Self::ExponentLower | Self::PointDecimalLower | Self::GeneralLower => Case::Lower,
+            Self::ExponentUpper | Self::PointDecimalUpper | Self::GeneralUpper => Case::Upper,
         }
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum CCharacterType {
     Character = b'c',
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CFormatType {
     Number(CNumberType),
     Float(CFloatType),
     Character(CCharacterType),
     String(CFormatConversion),
+    Bytes,
+    /// Parsed conversion that is not one of the supported specifiers.
+    /// The argument is still consumed, then formatting raises ValueError.
+    Unsupported {
+        ch: CodePoint,
+        index: usize,
+    },
 }
 
 impl CFormatType {
-    pub const fn to_char(self) -> char {
+    #[must_use]
+    pub fn to_char(self) -> char {
         match self {
             Self::Number(x) => x as u8 as char,
             Self::Float(x) => x as u8 as char,
             Self::Character(x) => x as u8 as char,
             Self::String(x) => x as u8 as char,
+            Self::Bytes => 'b',
+            Self::Unsupported { ch, .. } => ch.to_char_lossy(),
         }
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CFormatPrecision {
     Quantity(CFormatQuantity),
     Dot,
@@ -124,7 +140,7 @@ impl From<CFormatQuantity> for CFormatPrecision {
 }
 
 bitflags! {
-    #[derive(Copy, Clone, Debug, PartialEq)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct CConversionFlags: u32 {
         const ALTERNATE_FORM = 0b0000_0001;
         const ZERO_PAD = 0b0000_0010;
@@ -136,6 +152,7 @@ bitflags! {
 
 impl CConversionFlags {
     #[inline]
+    #[must_use]
     pub const fn sign_string(&self) -> &'static str {
         if self.contains(Self::SIGN_CHAR) {
             "+"
@@ -147,7 +164,7 @@ impl CConversionFlags {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CFormatQuantity {
     Amount(usize),
     FromValuesTuple,
@@ -157,16 +174,22 @@ pub trait FormatBuf:
     Extend<Self::Char> + Default + FromIterator<Self::Char> + From<String>
 {
     type Char: FormatChar;
+
     fn chars(&self) -> impl Iterator<Item = Self::Char>;
+
     fn len(&self) -> usize;
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    #[must_use]
     fn concat(self, other: Self) -> Self;
 }
 
 pub trait FormatChar: Copy + Into<CodePoint> + From<u8> {
     fn to_char_lossy(self) -> char;
+
     fn eq_char(self, c: char) -> bool;
 }
 
@@ -251,7 +274,7 @@ impl FormatChar for u8 {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CFormatSpec {
     pub flags: CConversionFlags,
     pub min_field_width: Option<CFormatQuantity>,
@@ -260,7 +283,7 @@ pub struct CFormatSpec {
     // chars_consumed: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CFormatSpecKeyed<T> {
     pub mapping_key: Option<T>,
     pub spec: CFormatSpec,
@@ -288,23 +311,24 @@ impl FromStr for CFormatSpecKeyed<String> {
             return Err((CFormatErrorType::MissingModuloSign, 1));
         }
 
-        Self::parse(&mut chars)
+        Self::parse(&mut chars, CFormatContext::Str)
     }
 }
 
 pub type ParseIter<I> = Peekable<Enumerate<I>>;
 
 impl<T: FormatBuf> CFormatSpecKeyed<T> {
-    pub fn parse<I>(iter: &mut ParseIter<I>) -> Result<Self, ParsingError>
+    pub fn parse<I>(iter: &mut ParseIter<I>, context: CFormatContext) -> Result<Self, ParsingError>
     where
         I: Iterator<Item = T::Char>,
     {
         let mapping_key = parse_spec_mapping_key(iter)?;
         let flags = parse_flags(iter);
-        let min_field_width = parse_quantity(iter)?;
+        let min_field_width =
+            parse_quantity(iter, isize::MAX as usize, CFormatErrorType::WidthTooBig)?;
         let precision = parse_precision(iter)?;
         consume_length(iter);
-        let format_type = parse_format_type(iter)?;
+        let format_type = parse_format_type(iter, context)?;
 
         let spec = CFormatSpec {
             flags,
@@ -407,16 +431,18 @@ impl CFormatSpec {
         )
     }
 
+    #[must_use]
     pub fn format_bytes(&self, bytes: &[u8]) -> Vec<u8> {
-        let bytes = if let Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision))) =
-            self.precision
-        {
-            &bytes[..cmp::min(bytes.len(), precision)]
-        } else {
-            bytes
+        let bytes = match self.precision {
+            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision))) => {
+                &bytes[..cmp::min(bytes.len(), precision)]
+            }
+            // A precision written as a bare dot truncates to nothing.
+            Some(CFormatPrecision::Dot) => &bytes[..0],
+            _ => bytes,
         };
         if let Some(CFormatQuantity::Amount(width)) = self.min_field_width {
-            let fill = cmp::max(0, width - bytes.len());
+            let fill = width.saturating_sub(bytes.len());
             let mut v = Vec::with_capacity(bytes.len() + fill);
             if self.flags.contains(CConversionFlags::LEFT_ADJUST) {
                 v.extend_from_slice(bytes);
@@ -431,17 +457,18 @@ impl CFormatSpec {
         }
     }
 
+    #[must_use]
     pub fn format_number(&self, num: &BigInt) -> String {
-        use CNumberType::*;
         let CFormatType::Number(format_type) = self.format_type else {
             unreachable!()
         };
+
         let magnitude = num.abs();
         let prefix = if self.flags.contains(CConversionFlags::ALTERNATE_FORM) {
             match format_type {
-                Octal => "0o",
-                HexLower => "0x",
-                HexUpper => "0X",
+                CNumberType::Octal => "0o",
+                CNumberType::HexLower => "0x",
+                CNumberType::HexUpper => "0X",
                 _ => "",
             }
         } else {
@@ -449,10 +476,12 @@ impl CFormatSpec {
         };
 
         let magnitude_string: String = match format_type {
-            DecimalD | DecimalI | DecimalU => magnitude.to_str_radix(10),
-            Octal => magnitude.to_str_radix(8),
-            HexLower => magnitude.to_str_radix(16),
-            HexUpper => {
+            CNumberType::DecimalD | CNumberType::DecimalI | CNumberType::DecimalU => {
+                magnitude.to_str_radix(10)
+            }
+            CNumberType::Octal => magnitude.to_str_radix(8),
+            CNumberType::HexLower => magnitude.to_str_radix(16),
+            CNumberType::HexUpper => {
                 let mut result = magnitude.to_str_radix(16);
                 result.make_ascii_uppercase();
                 result
@@ -491,6 +520,7 @@ impl CFormatSpec {
         }
     }
 
+    #[must_use]
     pub fn format_float(&self, num: f64) -> String {
         let sign_string = if num.is_sign_negative() && !num.is_nan() {
             "-"
@@ -560,7 +590,7 @@ impl CFormatSpec {
     }
 }
 
-fn parse_spec_mapping_key<T, I>(iter: &mut ParseIter<I>) -> Result<Option<T>, ParsingError>
+pub fn parse_spec_mapping_key<T, I>(iter: &mut ParseIter<I>) -> Result<Option<T>, ParsingError>
 where
     T: FormatBuf,
     I: Iterator<Item = T::Char>,
@@ -574,7 +604,7 @@ where
     Ok(None)
 }
 
-fn parse_flags<C, I>(iter: &mut ParseIter<I>) -> CConversionFlags
+pub fn parse_flags<C, I>(iter: &mut ParseIter<I>) -> CConversionFlags
 where
     C: FormatChar,
     I: Iterator<Item = C>,
@@ -596,7 +626,7 @@ where
     flags
 }
 
-fn consume_length<C, I>(iter: &mut ParseIter<I>)
+pub fn consume_length<C, I>(iter: &mut ParseIter<I>)
 where
     C: FormatChar,
     I: Iterator<Item = C>,
@@ -604,43 +634,51 @@ where
     iter.next_if(|(_, c)| matches!(c.to_char_lossy(), 'h' | 'l' | 'L'));
 }
 
-fn parse_format_type<C, I>(iter: &mut ParseIter<I>) -> Result<CFormatType, ParsingError>
+pub fn parse_format_type<C, I>(
+    iter: &mut ParseIter<I>,
+    context: CFormatContext,
+) -> Result<CFormatType, ParsingError>
 where
     C: FormatChar,
     I: Iterator<Item = C>,
 {
-    use CFloatType::*;
-    use CNumberType::*;
     let (index, c) = iter.next().ok_or_else(|| {
         (
-            CFormatErrorType::IncompleteFormat,
-            iter.peek().map(|x| x.0).unwrap_or(0),
+            CFormatErrorType::StrayModulo,
+            iter.peek().map_or(0, |x| x.0),
         )
     })?;
-    let format_type = match c.to_char_lossy() {
-        'd' => CFormatType::Number(DecimalD),
-        'i' => CFormatType::Number(DecimalI),
-        'u' => CFormatType::Number(DecimalU),
-        'o' => CFormatType::Number(Octal),
-        'x' => CFormatType::Number(HexLower),
-        'X' => CFormatType::Number(HexUpper),
-        'e' => CFormatType::Float(ExponentLower),
-        'E' => CFormatType::Float(ExponentUpper),
-        'f' => CFormatType::Float(PointDecimalLower),
-        'F' => CFormatType::Float(PointDecimalUpper),
-        'g' => CFormatType::Float(GeneralLower),
-        'G' => CFormatType::Float(GeneralUpper),
+
+    Ok(match c.to_char_lossy() {
+        'd' => CFormatType::Number(CNumberType::DecimalD),
+        'i' => CFormatType::Number(CNumberType::DecimalI),
+        'u' => CFormatType::Number(CNumberType::DecimalU),
+        'o' => CFormatType::Number(CNumberType::Octal),
+        'x' => CFormatType::Number(CNumberType::HexLower),
+        'X' => CFormatType::Number(CNumberType::HexUpper),
+        'e' => CFormatType::Float(CFloatType::ExponentLower),
+        'E' => CFormatType::Float(CFloatType::ExponentUpper),
+        'f' => CFormatType::Float(CFloatType::PointDecimalLower),
+        'F' => CFormatType::Float(CFloatType::PointDecimalUpper),
+        'g' => CFormatType::Float(CFloatType::GeneralLower),
+        'G' => CFormatType::Float(CFloatType::GeneralUpper),
         'c' => CFormatType::Character(CCharacterType::Character),
         'r' => CFormatType::String(CFormatConversion::Repr),
         's' => CFormatType::String(CFormatConversion::Str),
-        'b' => CFormatType::String(CFormatConversion::Bytes),
         'a' => CFormatType::String(CFormatConversion::Ascii),
-        _ => return Err((CFormatErrorType::UnsupportedFormatChar(c.into()), index)),
-    };
-    Ok(format_type)
+        'b' if context == CFormatContext::Bytes => CFormatType::Bytes,
+        _ => CFormatType::Unsupported {
+            ch: c.into(),
+            index,
+        },
+    })
 }
 
-fn parse_quantity<C, I>(iter: &mut ParseIter<I>) -> Result<Option<CFormatQuantity>, ParsingError>
+pub fn parse_quantity<C, I>(
+    iter: &mut ParseIter<I>,
+    max_value: usize,
+    too_big: CFormatErrorType,
+) -> Result<Option<CFormatQuantity>, ParsingError>
 where
     C: FormatChar,
     I: Iterator<Item = C>,
@@ -651,32 +689,35 @@ where
             return Ok(Some(CFormatQuantity::FromValuesTuple));
         }
         if let Some(i) = c.to_char_lossy().to_digit(10) {
-            let mut num = i as i32;
+            let mut num = i as usize;
             iter.next().unwrap();
             while let Some(&(index, c)) = iter.peek() {
                 if let Some(i) = c.to_char_lossy().to_digit(10) {
                     num = num
                         .checked_mul(10)
-                        .and_then(|num| num.checked_add(i as i32))
-                        .ok_or((CFormatErrorType::IntTooBig, index))?;
+                        .and_then(|num| num.checked_add(i as usize))
+                        .filter(|&num| num <= max_value)
+                        .ok_or((too_big, index))?;
                     iter.next().unwrap();
                 } else {
                     break;
                 }
             }
-            return Ok(Some(CFormatQuantity::Amount(num.unsigned_abs() as usize)));
+            return Ok(Some(CFormatQuantity::Amount(num)));
         }
     }
     Ok(None)
 }
 
-fn parse_precision<C, I>(iter: &mut ParseIter<I>) -> Result<Option<CFormatPrecision>, ParsingError>
+pub fn parse_precision<C, I>(
+    iter: &mut ParseIter<I>,
+) -> Result<Option<CFormatPrecision>, ParsingError>
 where
     C: FormatChar,
     I: Iterator<Item = C>,
 {
     if iter.next_if(|(_, c)| c.eq_char('.')).is_some() {
-        let quantity = parse_quantity(iter)?;
+        let quantity = parse_quantity(iter, i32::MAX as usize, CFormatErrorType::PrecisionTooBig)?;
         let precision = quantity.map_or(CFormatPrecision::Dot, CFormatPrecision::Quantity);
         return Ok(Some(precision));
     }
@@ -712,7 +753,7 @@ where
     Some(contained_text)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum CFormatPart<T> {
     Literal(T),
     Spec(CFormatSpecKeyed<T>),
@@ -733,12 +774,13 @@ impl<T> CFormatPart<T> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct CFormatStrOrBytes<S> {
     parts: Vec<(usize, CFormatPart<S>)>,
 }
 
 impl<S> CFormatStrOrBytes<S> {
+    #[must_use]
     pub fn check_specifiers(&self) -> Option<(usize, bool)> {
         let mut count = 0;
         let mut mapping_required = false;
@@ -766,7 +808,7 @@ impl<S> CFormatStrOrBytes<S> {
         self.parts.iter_mut()
     }
 
-    pub fn parse<I>(iter: &mut ParseIter<I>) -> Result<Self, CFormatError>
+    pub fn parse<I>(iter: &mut ParseIter<I>, context: CFormatContext) -> Result<Self, CFormatError>
     where
         S: FormatBuf,
         I: Iterator<Item = S::Char>,
@@ -781,26 +823,34 @@ impl<S> CFormatStrOrBytes<S> {
                         iter.next().unwrap();
                         literal.extend([second]);
                         continue;
-                    } else {
-                        if !literal.is_empty() {
-                            parts.push((
-                                part_index,
-                                CFormatPart::Literal(std::mem::take(&mut literal)),
-                            ));
-                        }
-                        let spec = CFormatSpecKeyed::parse(iter).map_err(|err| CFormatError {
-                            typ: err.0,
-                            index: err.1,
+                    }
+
+                    if !literal.is_empty() {
+                        parts.push((
+                            part_index,
+                            CFormatPart::Literal(core::mem::take(&mut literal)),
+                        ));
+                    }
+
+                    let spec =
+                        CFormatSpecKeyed::parse(iter, context).map_err(|(typ, err_index)| {
+                            // A stray % is reported at the position of the %.
+                            let index = if typ == CFormatErrorType::StrayModulo {
+                                index
+                            } else {
+                                err_index
+                            };
+                            CFormatError { typ, index }
                         })?;
-                        parts.push((index, CFormatPart::Spec(spec)));
-                        if let Some(&(index, _)) = iter.peek() {
-                            part_index = index;
-                        }
+
+                    parts.push((index, CFormatPart::Spec(spec)));
+                    if let Some(&(index, _)) = iter.peek() {
+                        part_index = index;
                     }
                 } else {
                     return Err(CFormatError {
-                        typ: CFormatErrorType::IncompleteFormat,
-                        index: index + 1,
+                        typ: CFormatErrorType::StrayModulo,
+                        index,
                     });
                 }
             } else {
@@ -816,7 +866,7 @@ impl<S> CFormatStrOrBytes<S> {
 
 impl<S> IntoIterator for CFormatStrOrBytes<S> {
     type Item = (usize, CFormatPart<S>);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
+    type IntoIter = alloc::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.parts.into_iter()
@@ -827,8 +877,8 @@ pub type CFormatBytes = CFormatStrOrBytes<Vec<u8>>;
 
 impl CFormatBytes {
     pub fn parse_from_bytes(bytes: &[u8]) -> Result<Self, CFormatError> {
-        let mut iter = bytes.iter().cloned().enumerate().peekable();
-        Self::parse(&mut iter)
+        let mut iter = bytes.iter().copied().enumerate().peekable();
+        Self::parse(&mut iter, CFormatContext::Bytes)
     }
 }
 
@@ -839,7 +889,7 @@ impl FromStr for CFormatString {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut iter = text.chars().enumerate().peekable();
-        Self::parse(&mut iter)
+        Self::parse(&mut iter, CFormatContext::Str)
     }
 }
 
@@ -848,7 +898,7 @@ pub type CFormatWtf8 = CFormatStrOrBytes<Wtf8Buf>;
 impl CFormatWtf8 {
     pub fn parse_from_wtf8(s: &Wtf8) -> Result<Self, CFormatError> {
         let mut iter = s.code_points().enumerate().peekable();
-        Self::parse(&mut iter)
+        Self::parse(&mut iter, CFormatContext::Str)
     }
 }
 
@@ -857,7 +907,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_fill_and_align() {
+    fn fill_and_align() {
         assert_eq!(
             "%10s"
                 .parse::<CFormatSpec>()
@@ -889,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_key() {
+    fn parse_key() {
         let expected = Ok(CFormatSpecKeyed {
             mapping_key: Some("amount".to_owned()),
             spec: CFormatSpec {
@@ -917,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_parse_key_fail() {
+    fn format_parse_key_fail() {
         assert_eq!(
             "%(aged".parse::<CFormatString>(),
             Err(CFormatError {
@@ -928,29 +978,68 @@ mod tests {
     }
 
     #[test]
-    fn test_format_parse_type_fail() {
-        assert_eq!(
-            "Hello %n".parse::<CFormatString>(),
-            Err(CFormatError {
-                typ: CFormatErrorType::UnsupportedFormatChar('n'.into()),
-                index: 7
-            })
+    fn format_parse_type_fail() {
+        let parsed = "Hello %n".parse::<CFormatString>().unwrap();
+        let spec = parsed.iter().find_map(|(_, part)| match part {
+            CFormatPart::Spec(spec) => Some(&spec.spec),
+            CFormatPart::Literal(_) => None,
+        });
+        assert!(
+            matches!(
+                spec.map(|s| &s.format_type),
+                Some(CFormatType::Unsupported { ch, index: 7 }) if *ch == 'n'
+            ),
+            "{spec:?}"
         );
     }
 
     #[test]
-    fn test_incomplete_format_fail() {
+    fn incomplete_format_fail() {
         assert_eq!(
             "Hello %".parse::<CFormatString>(),
             Err(CFormatError {
-                typ: CFormatErrorType::IncompleteFormat,
-                index: 7
+                typ: CFormatErrorType::StrayModulo,
+                index: 6
             })
         );
     }
 
     #[test]
-    fn test_parse_flags() {
+    fn width_and_precision_have_distinct_limits_and_errors() {
+        let precision = "%.2147483648f".parse::<CFormatSpec>().unwrap_err();
+        assert_eq!(precision.0, CFormatErrorType::PrecisionTooBig);
+        assert_eq!(
+            CFormatError {
+                typ: precision.0,
+                index: precision.1,
+            }
+            .to_string(),
+            "precision too big"
+        );
+
+        let oversized_width = format!("%{}f", isize::MAX as u128 + 1);
+        let width = oversized_width.parse::<CFormatSpec>().unwrap_err();
+        assert_eq!(width.0, CFormatErrorType::WidthTooBig);
+        assert_eq!(
+            CFormatError {
+                typ: width.0,
+                index: width.1,
+            }
+            .to_string(),
+            "width too big"
+        );
+
+        if usize::BITS > 32 {
+            let spec = "%2147483648f".parse::<CFormatSpec>().unwrap();
+            assert_eq!(
+                spec.min_field_width,
+                Some(CFormatQuantity::Amount(2_147_483_648))
+            );
+        }
+    }
+
+    #[test]
+    fn parse_flags() {
         let expected = Ok(CFormatSpec {
             format_type: CFormatType::Number(CNumberType::DecimalD),
             min_field_width: Some(CFormatQuantity::Amount(10)),
@@ -966,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_and_format_string() {
+    fn parse_and_format_string() {
         assert_eq!(
             "%5.4s"
                 .parse::<CFormatSpec>()
@@ -998,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_and_format_unicode_string() {
+    fn parse_and_format_unicode_string() {
         assert_eq!(
             "%.2s"
                 .parse::<CFormatSpec>()
@@ -1009,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_and_format_number() {
+    fn parse_and_format_number() {
         assert_eq!(
             "%5d"
                 .parse::<CFormatSpec>()
@@ -1083,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_and_format_float() {
+    fn parse_and_format_float() {
         assert_eq!(
             "%f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
             "1.234500"
@@ -1121,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_parse() {
+    fn format_parse() {
         let fmt = "Hello, my name is %s and I'm %d years old";
         let expected = Ok(CFormatString {
             parts: vec![

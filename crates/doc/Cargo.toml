@@ -1,5 +1,6 @@
 [package]
 name = "rustpython-doc"
+description = "Python __doc__ database for RustPython"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -7,11 +8,14 @@ rust-version.workspace = true
 repository.workspace = true
 license-file = "LICENSE"
 
-[dependencies]
-phf = { workspace = true }
-
 [lib]
 doctest = false # Crashes when true
+
+[build-dependencies]
+xz = { workspace = true }
+
+[dev-dependencies]
+xz = { workspace = true }
 
 [lints]
 workspace = true

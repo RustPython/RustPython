@@ -1,18 +1,44 @@
-use std::ops::Deref;
+use core::ops::Deref;
+use rustpython_common::wtf8::wtf8_concat;
 
 use crossbeam_utils::atomic::AtomicCell;
 
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromBorrowedObject,
-    VirtualMachine,
+    AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, TryFromBorrowedObject, VirtualMachine,
     builtins::{
         PyBaseExceptionRef, PyByteArray, PyBytes, PyComplex, PyFloat, PyInt, PyIntRef, PyStr, int,
     },
-    common::int::{BytesToIntError, bytes_to_int},
+    common::{
+        int::BytesToIntError,
+        str::{PyKindStr, transform_decimal_and_space_to_ascii},
+    },
     function::ArgBytesLike,
     object::{Traverse, TraverseFn},
-    stdlib::warnings,
+    stdlib::_warnings,
 };
+use alloc::borrow::Cow;
+
+/// Normalize a `str` for the byte-oriented numeric parsers: Unicode decimal digits
+/// and whitespace fold to their ASCII equivalents, the way CPython runs every
+/// numeric constructor's string argument through
+/// `_PyUnicode_TransformDecimalAndSpaceToASCII` first.
+///
+/// `int`, `float` and `complex` share this step and nothing else — only `int` takes
+/// a base, and only `int` and `float` accept bytes-like input, so each keeps its own
+/// entry point around this one.
+///
+/// Surrogates cannot form a valid literal. Normalize their valid prefix too,
+/// so underscore validation can still distinguish a malformed separator from
+/// another invalid character.
+pub fn numeric_literal_from_str(s: &Py<PyStr>) -> Cow<'_, str> {
+    match s.as_str_kind() {
+        PyKindStr::Ascii(s) => Cow::Borrowed(s.as_str()),
+        PyKindStr::Utf8(s) => transform_decimal_and_space_to_ascii(s),
+        PyKindStr::Wtf8(s) => {
+            Cow::Owned(transform_decimal_and_space_to_ascii(&s.to_string_lossy()).into_owned())
+        }
+    }
+}
 
 pub type PyNumberUnaryFunc<R = PyObjectRef> = fn(PyNumber<'_>, &VirtualMachine) -> PyResult<R>;
 pub type PyNumberBinaryFunc = fn(&PyObject, &PyObject, &VirtualMachine) -> PyResult;
@@ -20,8 +46,8 @@ pub type PyNumberTernaryFunc = fn(&PyObject, &PyObject, &PyObject, &VirtualMachi
 
 impl PyObject {
     #[inline]
-    pub const fn to_number(&self) -> PyNumber<'_> {
-        PyNumber(self)
+    pub const fn number(&self) -> PyNumber<'_> {
+        PyNumber { obj: self }
     }
 
     pub fn try_index_opt(&self, vm: &VirtualMachine) -> Option<PyResult<PyIntRef>> {
@@ -30,61 +56,50 @@ impl PyObject {
         } else if let Some(i) = self.downcast_ref::<PyInt>() {
             Some(Ok(vm.ctx.new_bigint(i.as_bigint())))
         } else {
-            self.to_number().index(vm)
+            self.number().index(vm).map(|result| {
+                let result = result?;
+                if result.class().is(vm.ctx.types.int_type) {
+                    Ok(result)
+                } else {
+                    Ok(vm.ctx.new_bigint(result.as_bigint()))
+                }
+            })
         }
     }
 
     #[inline]
     pub fn try_index(&self, vm: &VirtualMachine) -> PyResult<PyIntRef> {
         self.try_index_opt(vm).transpose()?.ok_or_else(|| {
+            let name = self.class().slot_name();
+            let name = &name[..name.floor_char_boundary(name.len().min(200))];
             vm.new_type_error(format!(
-                "'{}' object cannot be interpreted as an integer",
-                self.class()
+                "'{name}' object cannot be interpreted as an integer"
             ))
         })
     }
 
     pub fn try_int(&self, vm: &VirtualMachine) -> PyResult<PyIntRef> {
-        fn try_convert(obj: &PyObject, lit: &[u8], vm: &VirtualMachine) -> PyResult<PyIntRef> {
-            let base = 10;
-            let digit_limit = vm.state.int_max_str_digits.load();
-
-            let i = bytes_to_int(lit, base, digit_limit)
-                .map_err(|e| handle_bytes_to_int_err(e, obj, vm))?;
-            Ok(PyInt::from(i).into_ref(&vm.ctx))
-        }
-
         if let Some(i) = self.downcast_ref_if_exact::<PyInt>(vm) {
             Ok(i.to_owned())
-        } else if let Some(i) = self.to_number().int(vm).or_else(|| self.try_index_opt(vm)) {
+        } else if let Some(i) = self.number().int(vm).or_else(|| self.try_index_opt(vm)) {
             i
-        } else if let Ok(Some(f)) = vm.get_special_method(self, identifier!(vm, __trunc__)) {
-            warnings::warn(
-                vm.ctx.exceptions.deprecation_warning,
-                "The delegation of int() to __trunc__ is deprecated.".to_owned(),
-                1,
-                vm,
-            )?;
-            let ret = f.invoke((), vm)?;
-            ret.try_index(vm).map_err(|_| {
-                vm.new_type_error(format!(
-                    "__trunc__ returned non-Integral (type {})",
-                    ret.class()
-                ))
-            })
         } else if let Some(s) = self.downcast_ref::<PyStr>() {
-            try_convert(self, s.as_wtf8().trim().as_bytes(), vm)
+            int::from_str_literal(s, 10, vm).map(|value| vm.ctx.new_int(value))
         } else if let Some(bytes) = self.downcast_ref::<PyBytes>() {
-            try_convert(self, bytes, vm)
+            int::from_bytes_literal(bytes.as_bytes(), 10, vm).map(|value| vm.ctx.new_int(value))
         } else if let Some(bytearray) = self.downcast_ref::<PyByteArray>() {
-            try_convert(self, &bytearray.borrow_buf(), vm)
+            int::from_bytes_literal(&bytearray.borrow_buf(), 10, vm)
+                .map(|value| vm.ctx.new_int(value))
         } else if let Ok(buffer) = ArgBytesLike::try_from_borrowed_object(vm, self) {
-            // TODO: replace to PyBuffer
-            try_convert(self, &buffer.borrow_buf(), vm)
+            // Generic exporters are copied before parsing, as in PyNumber_Long.
+            // Do not call an exporter's repr while its buffer is borrowed.
+            let bytes = buffer.borrow_buf().to_vec();
+            int::from_bytes_literal(&bytes, 10, vm).map(|value| vm.ctx.new_int(value))
         } else {
+            let name = self.class().slot_name();
+            let name = &name[..name.floor_char_boundary(name.len().min(200))];
             Err(vm.new_type_error(format!(
-                "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-                self.class()
+                "int() argument must be a string, a bytes-like object or a real number, not '{name}'"
             )))
         }
     }
@@ -92,7 +107,7 @@ impl PyObject {
     pub fn try_float_opt(&self, vm: &VirtualMachine) -> Option<PyResult<PyRef<PyFloat>>> {
         if let Some(float) = self.downcast_ref_if_exact::<PyFloat>(vm) {
             Some(Ok(float.to_owned()))
-        } else if let Some(f) = self.to_number().float(vm) {
+        } else if let Some(f) = self.number().float(vm) {
             Some(f)
         } else {
             self.try_index_opt(vm)
@@ -103,7 +118,10 @@ impl PyObject {
     #[inline]
     pub fn try_float(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyFloat>> {
         self.try_float_opt(vm).ok_or_else(|| {
-            vm.new_type_error(format!("must be real number, not {}", self.class()))
+            vm.new_type_error(format!(
+                "must be real number, not {}",
+                self.class().slot_name()
+            ))
         })?
     }
 }
@@ -155,7 +173,8 @@ pub struct PyNumberMethods {
 }
 
 impl PyNumberMethods {
-    /// this is NOT a global variable
+    /// NOTE:
+    /// This is **NOT** a global variable. Use [`Self::not_implemented`] for a global variable.
     pub const NOT_IMPLEMENTED: Self = Self {
         add: None,
         subtract: None,
@@ -194,45 +213,97 @@ impl PyNumberMethods {
         inplace_matrix_multiply: None,
     };
 
-    pub fn not_implemented() -> &'static Self {
+    #[must_use]
+    pub const fn not_implemented() -> &'static Self {
         static GLOBAL_NOT_IMPLEMENTED: PyNumberMethods = PyNumberMethods::NOT_IMPLEMENTED;
         &GLOBAL_NOT_IMPLEMENTED
     }
 }
 
-#[derive(Copy, Clone)]
+/// Matches the NB_* constants ordering from opcode.h / BinaryOperator.
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum PyNumberBinaryOp {
     Add,
-    Subtract,
+    And,
+    FloorDivide,
+    Lshift,
+    MatrixMultiply,
     Multiply,
     Remainder,
-    Divmod,
-    Lshift,
-    Rshift,
-    And,
-    Xor,
     Or,
+    Rshift,
+    Subtract,
+    TrueDivide,
+    Xor,
     InplaceAdd,
-    InplaceSubtract,
+    InplaceAnd,
+    InplaceFloorDivide,
+    InplaceLshift,
+    InplaceMatrixMultiply,
     InplaceMultiply,
     InplaceRemainder,
-    InplaceLshift,
-    InplaceRshift,
-    InplaceAnd,
-    InplaceXor,
     InplaceOr,
-    FloorDivide,
-    TrueDivide,
-    InplaceFloorDivide,
+    InplaceRshift,
+    InplaceSubtract,
     InplaceTrueDivide,
-    MatrixMultiply,
-    InplaceMatrixMultiply,
+    InplaceXor,
+    Divmod,
 }
 
-#[derive(Copy, Clone)]
+impl PyNumberBinaryOp {
+    /// Returns `None` for in-place ops which don't have right-side variants.
+    pub fn right_method_name(
+        self,
+        vm: &VirtualMachine,
+    ) -> Option<&'static crate::builtins::PyStrInterned> {
+        Some(match self {
+            Self::Add => identifier!(vm, __radd__),
+            Self::Subtract => identifier!(vm, __rsub__),
+            Self::Multiply => identifier!(vm, __rmul__),
+            Self::Remainder => identifier!(vm, __rmod__),
+            Self::Divmod => identifier!(vm, __rdivmod__),
+            Self::Lshift => identifier!(vm, __rlshift__),
+            Self::Rshift => identifier!(vm, __rrshift__),
+            Self::And => identifier!(vm, __rand__),
+            Self::Xor => identifier!(vm, __rxor__),
+            Self::Or => identifier!(vm, __ror__),
+            Self::FloorDivide => identifier!(vm, __rfloordiv__),
+            Self::TrueDivide => identifier!(vm, __rtruediv__),
+            Self::MatrixMultiply => identifier!(vm, __rmatmul__),
+            // In-place ops don't have right-side variants
+            Self::InplaceAdd
+            | Self::InplaceSubtract
+            | Self::InplaceMultiply
+            | Self::InplaceRemainder
+            | Self::InplaceLshift
+            | Self::InplaceRshift
+            | Self::InplaceAnd
+            | Self::InplaceXor
+            | Self::InplaceOr
+            | Self::InplaceFloorDivide
+            | Self::InplaceTrueDivide
+            | Self::InplaceMatrixMultiply => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum PyNumberTernaryOp {
     Power,
     InplacePower,
+}
+
+impl PyNumberTernaryOp {
+    /// Returns `None` for in-place ops which don't have right-side variants.
+    pub fn right_method_name(
+        self,
+        vm: &VirtualMachine,
+    ) -> Option<&'static crate::builtins::PyStrInterned> {
+        Some(match self {
+            Self::Power => identifier!(vm, __rpow__),
+            Self::InplacePower => return None,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -256,6 +327,7 @@ pub struct PyNumberSlots {
     pub int: AtomicCell<Option<PyNumberUnaryFunc>>,
     pub float: AtomicCell<Option<PyNumberUnaryFunc>>,
 
+    // Right variants (internal - not exposed in SlotAccessor)
     pub right_add: AtomicCell<Option<PyNumberBinaryFunc>>,
     pub right_subtract: AtomicCell<Option<PyNumberBinaryFunc>>,
     pub right_multiply: AtomicCell<Option<PyNumberBinaryFunc>>,
@@ -295,8 +367,7 @@ pub struct PyNumberSlots {
 
 impl From<&PyNumberMethods> for PyNumberSlots {
     fn from(value: &PyNumberMethods) -> Self {
-        // right_* functions will use the same left function as PyNumberMethods
-        // allows both f(self, other) and f(other, self)
+        // right_* slots use the same function as left ops for native types
         Self {
             add: AtomicCell::new(value.add),
             subtract: AtomicCell::new(value.subtract),
@@ -352,79 +423,235 @@ impl From<&PyNumberMethods> for PyNumberSlots {
 }
 
 impl PyNumberSlots {
+    /// Copy from static [`PyNumberMethods`].
+    pub fn copy_from(&self, methods: &PyNumberMethods) {
+        if let Some(f) = methods.add {
+            self.add.store(Some(f));
+            self.right_add.store(Some(f));
+        }
+
+        if let Some(f) = methods.subtract {
+            self.subtract.store(Some(f));
+            self.right_subtract.store(Some(f));
+        }
+
+        if let Some(f) = methods.multiply {
+            self.multiply.store(Some(f));
+            self.right_multiply.store(Some(f));
+        }
+
+        if let Some(f) = methods.remainder {
+            self.remainder.store(Some(f));
+            self.right_remainder.store(Some(f));
+        }
+
+        if let Some(f) = methods.divmod {
+            self.divmod.store(Some(f));
+            self.right_divmod.store(Some(f));
+        }
+
+        if let Some(f) = methods.power {
+            self.power.store(Some(f));
+            self.right_power.store(Some(f));
+        }
+
+        if let Some(f) = methods.negative {
+            self.negative.store(Some(f));
+        }
+
+        if let Some(f) = methods.positive {
+            self.positive.store(Some(f));
+        }
+
+        if let Some(f) = methods.absolute {
+            self.absolute.store(Some(f));
+        }
+
+        if let Some(f) = methods.boolean {
+            self.boolean.store(Some(f));
+        }
+
+        if let Some(f) = methods.invert {
+            self.invert.store(Some(f));
+        }
+
+        if let Some(f) = methods.lshift {
+            self.lshift.store(Some(f));
+            self.right_lshift.store(Some(f));
+        }
+
+        if let Some(f) = methods.rshift {
+            self.rshift.store(Some(f));
+            self.right_rshift.store(Some(f));
+        }
+
+        if let Some(f) = methods.and {
+            self.and.store(Some(f));
+            self.right_and.store(Some(f));
+        }
+
+        if let Some(f) = methods.xor {
+            self.xor.store(Some(f));
+            self.right_xor.store(Some(f));
+        }
+
+        if let Some(f) = methods.or {
+            self.or.store(Some(f));
+            self.right_or.store(Some(f));
+        }
+
+        if let Some(f) = methods.int {
+            self.int.store(Some(f));
+        }
+
+        if let Some(f) = methods.float {
+            self.float.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_add {
+            self.inplace_add.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_subtract {
+            self.inplace_subtract.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_multiply {
+            self.inplace_multiply.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_remainder {
+            self.inplace_remainder.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_power {
+            self.inplace_power.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_lshift {
+            self.inplace_lshift.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_rshift {
+            self.inplace_rshift.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_and {
+            self.inplace_and.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_xor {
+            self.inplace_xor.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_or {
+            self.inplace_or.store(Some(f));
+        }
+
+        if let Some(f) = methods.floor_divide {
+            self.floor_divide.store(Some(f));
+            self.right_floor_divide.store(Some(f));
+        }
+
+        if let Some(f) = methods.true_divide {
+            self.true_divide.store(Some(f));
+            self.right_true_divide.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_floor_divide {
+            self.inplace_floor_divide.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_true_divide {
+            self.inplace_true_divide.store(Some(f));
+        }
+
+        if let Some(f) = methods.index {
+            self.index.store(Some(f));
+        }
+
+        if let Some(f) = methods.matrix_multiply {
+            self.matrix_multiply.store(Some(f));
+            self.right_matrix_multiply.store(Some(f));
+        }
+
+        if let Some(f) = methods.inplace_matrix_multiply {
+            self.inplace_matrix_multiply.store(Some(f));
+        }
+    }
+
     pub fn left_binary_op(&self, op_slot: PyNumberBinaryOp) -> Option<PyNumberBinaryFunc> {
-        use PyNumberBinaryOp::*;
         match op_slot {
-            Add => self.add.load(),
-            Subtract => self.subtract.load(),
-            Multiply => self.multiply.load(),
-            Remainder => self.remainder.load(),
-            Divmod => self.divmod.load(),
-            Lshift => self.lshift.load(),
-            Rshift => self.rshift.load(),
-            And => self.and.load(),
-            Xor => self.xor.load(),
-            Or => self.or.load(),
-            InplaceAdd => self.inplace_add.load(),
-            InplaceSubtract => self.inplace_subtract.load(),
-            InplaceMultiply => self.inplace_multiply.load(),
-            InplaceRemainder => self.inplace_remainder.load(),
-            InplaceLshift => self.inplace_lshift.load(),
-            InplaceRshift => self.inplace_rshift.load(),
-            InplaceAnd => self.inplace_and.load(),
-            InplaceXor => self.inplace_xor.load(),
-            InplaceOr => self.inplace_or.load(),
-            FloorDivide => self.floor_divide.load(),
-            TrueDivide => self.true_divide.load(),
-            InplaceFloorDivide => self.inplace_floor_divide.load(),
-            InplaceTrueDivide => self.inplace_true_divide.load(),
-            MatrixMultiply => self.matrix_multiply.load(),
-            InplaceMatrixMultiply => self.inplace_matrix_multiply.load(),
+            PyNumberBinaryOp::Add => self.add.load(),
+            PyNumberBinaryOp::Subtract => self.subtract.load(),
+            PyNumberBinaryOp::Multiply => self.multiply.load(),
+            PyNumberBinaryOp::Remainder => self.remainder.load(),
+            PyNumberBinaryOp::Divmod => self.divmod.load(),
+            PyNumberBinaryOp::Lshift => self.lshift.load(),
+            PyNumberBinaryOp::Rshift => self.rshift.load(),
+            PyNumberBinaryOp::And => self.and.load(),
+            PyNumberBinaryOp::Xor => self.xor.load(),
+            PyNumberBinaryOp::Or => self.or.load(),
+            PyNumberBinaryOp::InplaceAdd => self.inplace_add.load(),
+            PyNumberBinaryOp::InplaceSubtract => self.inplace_subtract.load(),
+            PyNumberBinaryOp::InplaceMultiply => self.inplace_multiply.load(),
+            PyNumberBinaryOp::InplaceRemainder => self.inplace_remainder.load(),
+            PyNumberBinaryOp::InplaceLshift => self.inplace_lshift.load(),
+            PyNumberBinaryOp::InplaceRshift => self.inplace_rshift.load(),
+            PyNumberBinaryOp::InplaceAnd => self.inplace_and.load(),
+            PyNumberBinaryOp::InplaceXor => self.inplace_xor.load(),
+            PyNumberBinaryOp::InplaceOr => self.inplace_or.load(),
+            PyNumberBinaryOp::FloorDivide => self.floor_divide.load(),
+            PyNumberBinaryOp::TrueDivide => self.true_divide.load(),
+            PyNumberBinaryOp::InplaceFloorDivide => self.inplace_floor_divide.load(),
+            PyNumberBinaryOp::InplaceTrueDivide => self.inplace_true_divide.load(),
+            PyNumberBinaryOp::MatrixMultiply => self.matrix_multiply.load(),
+            PyNumberBinaryOp::InplaceMatrixMultiply => self.inplace_matrix_multiply.load(),
         }
     }
 
     pub fn right_binary_op(&self, op_slot: PyNumberBinaryOp) -> Option<PyNumberBinaryFunc> {
-        use PyNumberBinaryOp::*;
         match op_slot {
-            Add => self.right_add.load(),
-            Subtract => self.right_subtract.load(),
-            Multiply => self.right_multiply.load(),
-            Remainder => self.right_remainder.load(),
-            Divmod => self.right_divmod.load(),
-            Lshift => self.right_lshift.load(),
-            Rshift => self.right_rshift.load(),
-            And => self.right_and.load(),
-            Xor => self.right_xor.load(),
-            Or => self.right_or.load(),
-            FloorDivide => self.right_floor_divide.load(),
-            TrueDivide => self.right_true_divide.load(),
-            MatrixMultiply => self.right_matrix_multiply.load(),
+            PyNumberBinaryOp::Add => self.right_add.load(),
+            PyNumberBinaryOp::Subtract => self.right_subtract.load(),
+            PyNumberBinaryOp::Multiply => self.right_multiply.load(),
+            PyNumberBinaryOp::Remainder => self.right_remainder.load(),
+            PyNumberBinaryOp::Divmod => self.right_divmod.load(),
+            PyNumberBinaryOp::Lshift => self.right_lshift.load(),
+            PyNumberBinaryOp::Rshift => self.right_rshift.load(),
+            PyNumberBinaryOp::And => self.right_and.load(),
+            PyNumberBinaryOp::Xor => self.right_xor.load(),
+            PyNumberBinaryOp::Or => self.right_or.load(),
+            PyNumberBinaryOp::FloorDivide => self.right_floor_divide.load(),
+            PyNumberBinaryOp::TrueDivide => self.right_true_divide.load(),
+            PyNumberBinaryOp::MatrixMultiply => self.right_matrix_multiply.load(),
             _ => None,
         }
     }
 
     pub fn left_ternary_op(&self, op_slot: PyNumberTernaryOp) -> Option<PyNumberTernaryFunc> {
-        use PyNumberTernaryOp::*;
         match op_slot {
-            Power => self.power.load(),
-            InplacePower => self.inplace_power.load(),
+            PyNumberTernaryOp::Power => self.power.load(),
+            PyNumberTernaryOp::InplacePower => self.inplace_power.load(),
         }
     }
 
     pub fn right_ternary_op(&self, op_slot: PyNumberTernaryOp) -> Option<PyNumberTernaryFunc> {
-        use PyNumberTernaryOp::*;
-        match op_slot {
-            Power => self.right_power.load(),
-            _ => None,
+        if op_slot == PyNumberTernaryOp::Power {
+            self.right_power.load()
+        } else {
+            None
         }
     }
 }
 #[derive(Copy, Clone)]
-pub struct PyNumber<'a>(&'a PyObject);
+pub struct PyNumber<'a> {
+    pub obj: &'a PyObject,
+}
 
 unsafe impl Traverse for PyNumber<'_> {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
-        self.0.traverse(tracer_fn)
+        self.obj.traverse(tracer_fn)
     }
 }
 
@@ -432,151 +659,92 @@ impl Deref for PyNumber<'_> {
     type Target = PyObject;
 
     fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl<'a> PyNumber<'a> {
-    pub(crate) const fn obj(self) -> &'a PyObject {
-        self.0
-    }
-
-    // PyNumber_Check
-    pub fn check(obj: &PyObject) -> bool {
-        let cls = &obj.class();
-        // TODO: when we finally have a proper slot inheritance, mro_find_map can be removed
-        //    methods.int.load().is_some()
-        //    || methods.index.load().is_some()
-        //    || methods.float.load().is_some()
-        //    || obj.downcastable::<PyComplex>()
-        let has_number = cls
-            .mro_find_map(|x| {
-                let methods = &x.slots.as_number;
-                if methods.int.load().is_some()
-                    || methods.index.load().is_some()
-                    || methods.float.load().is_some()
-                {
-                    Some(())
-                } else {
-                    None
-                }
-            })
-            .is_some();
-        has_number || obj.downcastable::<PyComplex>()
+        self.obj
     }
 }
 
 impl PyNumber<'_> {
     // PyIndex_Check
+    #[must_use]
     pub fn is_index(self) -> bool {
-        self.class()
-            .mro_find_map(|x| x.slots.as_number.index.load())
-            .is_some()
+        self.class().slots().as_number.index.load().is_some()
     }
 
     #[inline]
     pub fn int(self, vm: &VirtualMachine) -> Option<PyResult<PyIntRef>> {
-        self.class()
-            .mro_find_map(|x| x.slots.as_number.int.load())
-            .map(|f| {
-                let ret = f(self, vm)?;
-
-                if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
-                    return Ok(ret.to_owned());
-                }
-
-                let ret_class = ret.class().to_owned();
-                if let Some(ret) = ret.downcast_ref::<PyInt>() {
-                    warnings::warn(
-                        vm.ctx.exceptions.deprecation_warning,
-                        format!(
-                            "__int__ returned non-int (type {ret_class}).  \
-                    The ability to return an instance of a strict subclass of int \
-                    is deprecated, and may be removed in a future version of Python."
-                        ),
-                        1,
-                        vm,
-                    )?;
-
-                    Ok(ret.to_owned())
-                } else {
-                    Err(vm.new_type_error(format!(
-                        "{}.__int__ returned non-int(type {})",
-                        self.class(),
-                        ret_class
-                    )))
-                }
-            })
+        self.class().slots().as_number.int.load().map(|f| {
+            let ret = self.int_result(f(self, vm)?, "__int__", vm)?;
+            if ret.class().is(vm.ctx.types.int_type) {
+                Ok(ret)
+            } else {
+                Ok(vm.ctx.new_bigint(ret.as_bigint()))
+            }
+        })
     }
 
     #[inline]
     pub fn index(self, vm: &VirtualMachine) -> Option<PyResult<PyIntRef>> {
         self.class()
-            .mro_find_map(|x| x.slots.as_number.index.load())
-            .map(|f| {
-                let ret = f(self, vm)?;
+            .slots()
+            .as_number
+            .index
+            .load()
+            .map(|f| self.int_result(f(self, vm)?, "__index__", vm))
+    }
 
-                if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
-                    return Ok(ret.to_owned());
-                }
-
-                let ret_class = ret.class().to_owned();
-                if let Some(ret) = ret.downcast_ref::<PyInt>() {
-                    warnings::warn(
-                        vm.ctx.exceptions.deprecation_warning,
-                        format!(
-                            "__index__ returned non-int (type {ret_class}).  \
-                    The ability to return an instance of a strict subclass of int \
-                    is deprecated, and may be removed in a future version of Python."
-                        ),
-                        1,
-                        vm,
-                    )?;
-
-                    Ok(ret.to_owned())
-                } else {
-                    Err(vm.new_type_error(format!(
-                        "{}.__index__ returned non-int(type {})",
-                        self.class(),
-                        ret_class
-                    )))
-                }
-            })
+    fn int_result(self, ret: PyObjectRef, method: &str, vm: &VirtualMachine) -> PyResult<PyIntRef> {
+        if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
+            return Ok(ret.to_owned());
+        }
+        let message = wtf8_concat!(
+            self.class().fully_qualified_name(vm)?,
+            ".",
+            method,
+            "() must return an int, not ",
+            ret.class().fully_qualified_name(vm)?
+        );
+        let Ok(ret) = ret.downcast::<PyInt>() else {
+            return Err(vm.new_type_error(message));
+        };
+        let warning = wtf8_concat!(
+            message,
+            ".  The ability to return an instance of a strict subclass of int ",
+            "is deprecated, and may be removed in a future version of Python."
+        );
+        _warnings::warn(vm.ctx.exceptions.deprecation_warning, warning, 1, vm)?;
+        Ok(ret)
     }
 
     #[inline]
     pub fn float(self, vm: &VirtualMachine) -> Option<PyResult<PyRef<PyFloat>>> {
-        self.class()
-            .mro_find_map(|x| x.slots.as_number.float.load())
-            .map(|f| {
-                let ret = f(self, vm)?;
+        self.class().slots().as_number.float.load().map(|f| {
+            let ret = f(self, vm)?;
 
-                if let Some(ret) = ret.downcast_ref_if_exact::<PyFloat>(vm) {
-                    return Ok(ret.to_owned());
-                }
+            if let Some(ret) = ret.downcast_ref_if_exact::<PyFloat>(vm) {
+                return Ok(ret.to_owned());
+            }
 
-                let ret_class = ret.class().to_owned();
-                if let Some(ret) = ret.downcast_ref::<PyFloat>() {
-                    warnings::warn(
-                        vm.ctx.exceptions.deprecation_warning,
-                        format!(
-                            "__float__ returned non-float (type {ret_class}).  \
-                    The ability to return an instance of a strict subclass of float \
-                    is deprecated, and may be removed in a future version of Python."
-                        ),
-                        1,
-                        vm,
-                    )?;
+            let ret_class = ret.class().to_owned();
+            let message = wtf8_concat!(self.class().fully_qualified_name(vm)?, ".__float__() must return a float, not ", ret_class.fully_qualified_name(vm)?);
+            if let Some(ret) = ret.downcast_ref::<PyFloat>() {
+                let msg = wtf8_concat!(message, ".  The ability to return an instance of a strict subclass of float is deprecated, and may be removed in a future version of Python.");
+                _warnings::warn(vm.ctx.exceptions.deprecation_warning, msg, 1, vm)?;
 
-                    Ok(ret.to_owned())
-                } else {
-                    Err(vm.new_type_error(format!(
-                        "{}.__float__ returned non-float(type {})",
-                        self.class(),
-                        ret_class
-                    )))
-                }
-            })
+                Ok(ret.to_owned())
+            } else {
+                Err(vm.new_type_error(message))
+            }
+        })
+    }
+
+    // PyNumber_Check - slots are now inherited
+    #[must_use]
+    pub fn check(obj: &PyObject) -> bool {
+        let methods = &obj.class().slots().as_number;
+        let has_number = methods.int.load().is_some()
+            || methods.index.load().is_some()
+            || methods.float.load().is_some();
+        has_number || obj.downcastable::<PyComplex>()
     }
 }
 
@@ -586,18 +754,21 @@ pub fn handle_bytes_to_int_err(
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
     match e {
-        BytesToIntError::InvalidLiteral { base } => vm.new_value_error(format!(
-            "invalid literal for int() with base {base}: {}",
-            match obj.repr(vm) {
+        BytesToIntError::InvalidLiteral { base } => {
+            let v = match obj.repr(vm) {
                 Ok(v) => v,
                 Err(err) => return err,
-            },
-        )),
+            };
+            // %.200R is a code-point limit on the repr, not a UTF-8 byte limit.
+            let end = v.char_index_to_byte(200);
+            vm.new_value_error(wtf8_concat!(
+                format!("invalid literal for int() with base {base}: "),
+                &v.as_wtf8()[..end]
+            ))
+        }
         BytesToIntError::InvalidBase => {
             vm.new_value_error("int() base must be >= 2 and <= 36, or 0")
         }
-        BytesToIntError::DigitLimit { got, limit } => vm.new_value_error(format!(
-"Exceeds the limit ({limit} digits) for integer string conversion: value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
-                )),
+        BytesToIntError::DigitLimit { got, limit } => int::str_digit_limit_error(got, limit, vm),
     }
 }

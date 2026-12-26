@@ -1,0 +1,29 @@
+[package]
+name = "rustpython-capi"
+description = "Minimal CPython C-API compatibility exports for RustPython"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bitflags = { workspace = true }
+itertools = { workspace = true }
+libc = { workspace = true }
+rustpython-bigint = { workspace = true }
+num-complex = { workspace = true }
+rustpython-vm = { workspace = true, features = ["threading", "compiler", "importlib", "host_env"] }
+rustpython-stdlib = {workspace = true, features = ["threading"] }
+rustpython-pylib = { workspace = true }
+
+[dev-dependencies]
+static_assertions = { workspace = true }
+pyo3 = { workspace = true, features = ["auto-initialize", "abi3t"] }
+
+[lints]
+workspace = true

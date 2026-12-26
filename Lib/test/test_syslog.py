@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from textwrap import dedent
 
 # XXX(nnorwitz): This test sucks.  I don't know of a platform independent way
 # to verify that the messages were really logged.
@@ -15,8 +16,6 @@ class Test(unittest.TestCase):
     def tearDown(self):
         syslog.closelog()
 
-    # TODO: RUSTPYTHON
-    @unittest.expectedFailure
     def test_openlog(self):
         syslog.openlog('python')
         # Issue #6697.
@@ -43,8 +42,6 @@ class Test(unittest.TestCase):
         self.assertEqual(syslog.setlogmask(0), mask)
         self.assertEqual(syslog.setlogmask(oldmask), mask)
 
-    # TODO: RUSTPYTHON; AssertionError: 12 is not false
-    @unittest.expectedFailure
     def test_log_mask(self):
         mask = syslog.LOG_UPTO(syslog.LOG_WARNING)
         self.assertTrue(mask & syslog.LOG_MASK(syslog.LOG_WARNING))
@@ -81,6 +78,92 @@ class Test(unittest.TestCase):
                 stop = True
         finally:
             sys.setswitchinterval(orig_si)
+
+    def test_subinterpreter_syslog(self):
+        # syslog.syslog() is not allowed in subinterpreters, but only if
+        # syslog.openlog() hasn't been called in the main interpreter yet.
+        with self.subTest('before openlog()'):
+            code = dedent('''
+                import syslog
+                caught_error = False
+                try:
+                    syslog.syslog('foo')
+                except RuntimeError:
+                    caught_error = True
+                assert(caught_error)
+            ''')
+            res = support.run_in_subinterp(code)
+            self.assertEqual(res, 0)
+
+        syslog.openlog()
+        try:
+            with self.subTest('after openlog()'):
+                code = dedent('''
+                    import syslog
+                    syslog.syslog('foo')
+                ''')
+                res = support.run_in_subinterp(code)
+                self.assertEqual(res, 0)
+        finally:
+            syslog.closelog()
+
+    def test_subinterpreter_openlog(self):
+        try:
+            code = dedent('''
+                import syslog
+                caught_error = False
+                try:
+                    syslog.openlog()
+                except RuntimeError:
+                    caught_error = True
+
+                assert(caught_error)
+            ''')
+            res = support.run_in_subinterp(code)
+            self.assertEqual(res, 0)
+        finally:
+            syslog.closelog()
+
+    def test_subinterpreter_closelog(self):
+        syslog.openlog('python')
+        try:
+            code = dedent('''
+                import syslog
+                caught_error = False
+                try:
+                    syslog.closelog()
+                except RuntimeError:
+                    caught_error = True
+
+                assert(caught_error)
+            ''')
+            res = support.run_in_subinterp(code)
+            self.assertEqual(res, 0)
+        finally:
+            syslog.closelog()
+
+    @threading_helper.requires_working_threading()
+    def test_subinterpreter_concurrent_syslog(self):
+        # gh-158929: This used to crash.
+        from concurrent import interpreters
+
+        interp = interpreters.create()
+        try:
+            def in_interpreter():
+                import syslog
+
+                for _ in range(40000):
+                    try:
+                        syslog.syslog('my hovercraft is full of eels')
+                    except RuntimeError:
+                        pass
+            thread = interp.call_in_thread(in_interpreter)
+            for i in range(40000):
+                syslog.openlog(f"python{i}")
+                syslog.closelog()
+            thread.join()
+        finally:
+            interp.close()
 
 
 if __name__ == "__main__":

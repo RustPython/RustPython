@@ -23,3 +23,133 @@ class TestClass:
 
 
 TestClass()
+
+
+# A frame entered from a generator expression's eager iterator prefix sees
+# the creating function as its caller.
+iterator_frames = []
+
+
+class Iterable:
+    def __iter__(self):
+        iterator_frames.append((sys._getframe(), sys._getframe(1)))
+        return iter([7])
+
+
+def create():
+    return (value for value in Iterable())
+
+
+generator = create()
+frame, caller = iterator_frames[0]
+assert caller.f_code.co_name == "create"
+assert frame.f_back is caller
+assert generator.gi_frame.f_back is None
+assert list(generator) == [7]
+
+
+def walk_frame_names(fr):
+    names = []
+    while fr is not None:
+        names.append(fr.f_code.co_name)
+        fr = fr.f_back
+    return names
+
+
+def module_level_one():
+    return sys._getframe()
+
+
+def module_level_two():
+    return module_level_one()
+
+
+assert walk_frame_names(module_level_one()) == ["module_level_one", "<module>"]
+assert walk_frame_names(module_level_two()) == [
+    "module_level_one",
+    "module_level_two",
+    "<module>",
+]
+# Specialized CALL uses the trampoline; the module frame must still appear.
+assert walk_frame_names(module_level_one()) == ["module_level_one", "<module>"]
+assert walk_frame_names(module_level_two()) == [
+    "module_level_one",
+    "module_level_two",
+    "<module>",
+]
+
+_mod_fr = module_level_one()
+_mod_me = sys._getframe()
+assert _mod_fr.f_back is _mod_me
+assert _mod_fr.f_back.f_lineno == _mod_me.f_lineno
+_mod_x = 1
+assert _mod_fr.f_back.f_lineno == sys._getframe().f_lineno
+
+
+def identity_func_caller():
+    fr = module_level_one()
+    me = sys._getframe()
+    assert fr.f_back is me
+    assert fr.f_back.f_lineno == me.f_lineno
+    y = 1
+    assert fr.f_back.f_lineno == sys._getframe().f_lineno
+    fr.f_back.f_locals
+
+
+identity_func_caller()
+
+_ident_ns = {}
+exec(
+    """
+import sys
+def f():
+    return sys._getframe()
+fr = f()
+me = sys._getframe()
+same = fr.f_back is me
+lineno_eq = fr.f_back.f_lineno == me.f_lineno
+x = 1
+live_pair = fr.f_back.f_lineno, sys._getframe().f_lineno
+""",
+    _ident_ns,
+)
+assert _ident_ns["same"]
+assert _ident_ns["lineno_eq"]
+assert _ident_ns["live_pair"][0] == _ident_ns["live_pair"][1]
+
+exec_ns = {}
+exec(
+    "def f():\n"
+    "    return __import__('sys')._getframe()\n"
+    "def g():\n"
+    "    return f()\n"
+    "one = f()\n"
+    "two = g()\n",
+    exec_ns,
+)
+assert walk_frame_names(exec_ns["one"]) == ["f", "<module>", "<module>"]
+assert walk_frame_names(exec_ns["two"]) == ["f", "g", "<module>", "<module>"]
+
+eval_frame = eval("(lambda: __import__('sys')._getframe())()")
+assert walk_frame_names(eval_frame) == ["<lambda>", "<module>", "<module>"]
+
+import importlib.util
+import os
+import tempfile
+
+_src = "def f():\n    return __import__('sys')._getframe()\nfr = f()\n"
+_fd, _path = tempfile.mkstemp(suffix=".py")
+try:
+    os.write(_fd, _src.encode())
+    os.close(_fd)
+    _fd = None
+    _spec = importlib.util.spec_from_file_location("stdlib_sys_getframe_mod", _path)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    _import_names = walk_frame_names(_mod.fr)
+    assert _import_names[0] == "f"
+    assert _import_names[1] == "<module>"
+finally:
+    if _fd is not None:
+        os.close(_fd)
+    os.remove(_path)

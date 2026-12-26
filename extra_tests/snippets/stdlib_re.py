@@ -75,3 +75,82 @@ assert urlpattern.match(url).group(1) == "www.example.org:80"
 
 assert re.compile("(?:\w+(?:\s|/(?!>))*)*").match("a /bb />ccc").group() == "a /bb "
 assert re.compile("(?:(1)?)*").match("111").group() == "111"
+
+# Test of fix re.fullmatch POSSESSIVE_REPEAT, issue #7183
+assert re.fullmatch(r"([0-9]++(?:\.[0-9]+)*+)", "1.25.38")
+assert re.fullmatch(r"([0-9]++(?:\.[0-9]+)*+)", "1.25.38").group(0) == "1.25.38"
+
+# Combining characters; issue #7518
+assert not re.match(r"\w", "\u0345"), r"\w should not match U+0345 (category Mn)"
+
+
+def test_findall_group_that_did_not_participate():
+    # findall returns the matched text, not a match object, so a group that
+    # took no part in the match stands in as an empty value of the type the
+    # pattern works on. One group used to come back as None, and a bytes
+    # pattern used to mix str into its results.
+    assert re.findall(r"(a)?b", "b ab") == ["", "a"]
+    assert re.findall(r"(x)?", "a") == ["", ""]
+    assert re.findall(r"(a|b)?c", "c ac bc") == ["", "a", "b"]
+    assert re.findall(r"(?P<g>a)?b", "b ab") == ["", "a"]
+    assert re.compile(r"(a)?b").findall("b ab") == ["", "a"]
+
+    assert re.findall(rb"(a)?b", b"b ab") == [b"", b"a"]
+    assert re.findall(rb"(x)?", b"a") == [b"", b""]
+
+    # Two or more groups give a tuple per match, with the same stand-in.
+    assert re.findall(r"(a)|(b)", "ab") == [("a", ""), ("", "b")]
+    assert re.findall(rb"(a)|(b)", b"ab") == [(b"a", b""), (b"", b"b")]
+    assert re.findall(rb"(a)(b)?", b"a ab") == [(b"a", b""), (b"a", b"b")]
+
+    # The type is the pattern's, never the other one.
+    assert [type(x) for x in re.findall(r"(a)?b", "b ab")] == [str, str]
+    assert [type(x) for x in re.findall(rb"(a)?b", b"b ab")] == [bytes, bytes]
+    assert [type(y) for x in re.findall(rb"(a)|(b)", b"ab") for y in x] == [
+        bytes,
+        bytes,
+        bytes,
+        bytes,
+    ]
+
+    # A group that does participate, and no group at all, are unchanged.
+    assert re.findall(r"(a)", "aa") == ["a", "a"]
+    assert re.findall(r"a", "aa") == ["a", "a"]
+    assert re.findall(rb"a", b"aa") == [b"a", b"a"]
+
+    # A match object still reports None, which is where the difference lies.
+    assert re.match(r"(a)?b", "b").groups() == (None,)
+    assert re.match(r"(a)?b", "b").group(1) is None
+    assert [m.groups() for m in re.finditer(r"(a)?b", "b ab")] == [(None,), ("a",)]
+    assert re.split(r"(a)|(b)", "xaybz") == ["x", "a", None, "y", None, "b", "z"]
+
+
+test_findall_group_that_did_not_participate()
+
+
+def test_backtracking_restores_repeat_state():
+    # A {m,n} repeat that stopped at its maximum kept the extra count when the
+    # rest of the pattern failed and the matcher went back into the repeat.
+    assert re.match(r"(?:a*|b){2}x", "bbx").span() == (0, 3)
+    assert re.fullmatch(r"(?:b*|a){2}", "aa").span() == (0, 2)
+    assert re.fullmatch(r"(?:b*|a){1,2}", "aa").span() == (0, 2)
+
+    # A lazy repeat nested in another one.
+    assert re.fullmatch(r"(?:x(?:ab)*?){2,3}?", "xabxab").span() == (0, 6)
+
+    # A group set before a lookaround must be unset again when the matcher
+    # backtracks past it.
+    assert re.match(r"(a)?(?<!a)", "a").groups() == (None,)
+    assert re.match(r"(?:(a)(?!x)z|a)", "ax").groups() == (None,)
+    assert re.match(r"(?:(a)(?=xy|x)z|a)", "axy").groups() == (None,)
+    assert re.match(r"(?:(a)(?=x*y)z|a)", "axy").groups() == (None,)
+    assert re.match(r"(?:(a)(?=x*?y)z|a)", "axy").groups() == (None,)
+    assert re.match(r"(?:(a)(?=(?:xy)*?x)z|a)", "axy").groups() == (None,)
+
+    # The empty-match guard of a lazy repeat. Without it this one keeps
+    # backtracking until it runs out of memory.
+    assert re.match(r"(?:a*)+?b", "a") is None
+    assert re.match(r"(?:a*)+?b", "aab").span() == (0, 3)
+
+
+test_backtracking_restores_repeat_state()

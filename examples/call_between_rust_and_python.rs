@@ -1,17 +1,12 @@
+use rustpython::InterpreterBuilderExt;
 use rustpython::vm::{
-    PyObject, PyPayload, PyResult, TryFromBorrowedObject, VirtualMachine, pyclass, pymodule,
+    Py, PyObject, PyPayload, PyResult, TryFromBorrowedObject, VirtualMachine, pyclass, pymodule,
 };
 
 pub fn main() {
-    let interp = rustpython::InterpreterConfig::new()
-        .init_stdlib()
-        .init_hook(Box::new(|vm| {
-            vm.add_native_module(
-                "rust_py_module".to_owned(),
-                Box::new(rust_py_module::make_module),
-            );
-        }))
-        .interpreter();
+    let builder = rustpython::Interpreter::builder(Default::default());
+    let def = rust_py_module::module_def(&builder.ctx);
+    let interp = builder.init_stdlib().add_native_module(def).build();
 
     interp.enter(|vm| {
         vm.insert_sys_path(vm.new_pyobj("examples"))
@@ -39,7 +34,7 @@ mod rust_py_module {
         s: String,
         python_person: PythonPerson,
         _vm: &VirtualMachine,
-    ) -> PyResult<RustStruct> {
+    ) -> RustStruct {
         println!(
             "Calling standalone rust function from python passing args:
 num: {},
@@ -47,9 +42,9 @@ string: {},
 python_person.name: {}",
             num, s, python_person.name
         );
-        Ok(RustStruct {
+        RustStruct {
             numbers: NumVec(vec![1, 2, 3, 4]),
-        })
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -72,12 +67,12 @@ python_person.name: {}",
     #[pyclass]
     impl RustStruct {
         #[pygetset]
-        fn numbers(&self) -> NumVec {
-            self.numbers.clone()
+        fn numbers(zelf: &Py<Self>) -> NumVec {
+            zelf.numbers.clone()
         }
 
         #[pymethod]
-        fn print_in_rust_from_python(&self) {
+        fn print_in_rust_from_python(_zelf: &Py<Self>) {
             println!("Calling a rust method from python");
         }
     }

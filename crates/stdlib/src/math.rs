@@ -1,871 +1,498 @@
-pub(crate) use math::make_module;
+pub(crate) use _math_integer::module_def as integer_module_def;
+pub(crate) use math::module_def;
 
-use crate::{builtins::PyBaseExceptionRef, vm::VirtualMachine};
+use crate::vm::{VirtualMachine, builtins::PyBaseExceptionRef};
 
 #[pymodule]
 mod math {
     use crate::vm::{
-        PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
-        builtins::{PyFloat, PyInt, PyIntRef, PyStrInterned, try_bigint_to_f64, try_f64_to_bigint},
-        function::{ArgIndex, ArgIntoFloat, ArgIterable, Either, OptionalArg, PosArgs},
+        AsObject, Py, PyObject, PyObjectRef, PyResult, VirtualMachine,
+        builtins::{
+            PyFloat, PyInt, PyIntRef, PyModule, PyStrInterned, PyTuple, try_bigint_to_f64,
+            try_f64_to_bigint,
+        },
+        function::{ArgIndex, ArgIntoFloat, ArgIterable, NameCoordinates, OptionalArg, PosArgs},
         identifier,
     };
     use itertools::Itertools;
-    use malachite_bigint::BigInt;
-    use num_traits::{One, Signed, ToPrimitive, Zero};
-    use rustpython_common::{float_ops, int::true_div};
-    use std::cmp::Ordering;
+    use num_traits::{Signed, ToPrimitive};
+    use rustpython_bigint::BigInt;
+
+    use super::{float_repr, pymath_exception};
+
+    pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
+        __module_exec(vm, module);
+        let integer = vm.import("_math_integer", 0)?;
+        for name in super::INTEGER_FUNCTIONS {
+            module.set_attr(name, integer.get_attr(name, vm)?, vm)?;
+        }
+        vm.sys_module
+            .get_attr("modules", vm)?
+            .set_item("math.integer", integer.clone(), vm)?;
+        module.set_attr("integer", integer, vm)
+    }
 
     // Constants
     #[pyattr]
-    use std::f64::consts::{E as e, PI as pi, TAU as tau};
+    use core::f64::consts::{E as e, PI as pi, TAU as tau};
 
-    use super::pymath_error_to_exception;
     #[pyattr(name = "inf")]
     const INF: f64 = f64::INFINITY;
     #[pyattr(name = "nan")]
     const NAN: f64 = f64::NAN;
 
-    // Helper macro:
-    macro_rules! call_math_func {
-        ( $fun:ident, $name:ident, $vm:ident ) => {{
-            let value = *$name;
-            let result = value.$fun();
-            result_or_overflow(value, result, $vm)
-        }};
-    }
-
-    #[inline]
-    fn result_or_overflow(value: f64, result: f64, vm: &VirtualMachine) -> PyResult<f64> {
-        if !result.is_finite() && value.is_finite() {
-            // CPython doesn't return `inf` when called with finite
-            // values, it raises OverflowError instead.
-            Err(vm.new_overflow_error("math range error"))
-        } else {
-            Ok(result)
-        }
-    }
-
     // Number theory functions:
     #[pyfunction]
     fn fabs(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(abs, x, vm)
+        pymath::math::fabs(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn isfinite(x: ArgIntoFloat) -> bool {
-        x.is_finite()
+        pymath::math::isfinite(x.into_float())
     }
 
     #[pyfunction]
     fn isinf(x: ArgIntoFloat) -> bool {
-        x.is_infinite()
+        pymath::math::isinf(x.into_float())
     }
 
     #[pyfunction]
     fn isnan(x: ArgIntoFloat) -> bool {
-        x.is_nan()
+        pymath::math::isnan(x.into_float())
+    }
+
+    /// Return True if x is normal, and False otherwise.
+    #[pyfunction]
+    fn isnormal(x: ArgIntoFloat) -> bool {
+        pymath::math::isnormal(x.into_float())
+    }
+
+    /// Return True if x is subnormal, and False otherwise.
+    #[pyfunction]
+    fn issubnormal(x: ArgIntoFloat) -> bool {
+        pymath::math::issubnormal(x.into_float())
+    }
+
+    /// Return True if the sign of x is negative and False otherwise.
+    #[pyfunction]
+    fn signbit(x: ArgIntoFloat) -> bool {
+        pymath::math::signbit(x.into_float())
+    }
+
+    /// Return the larger of two floating-point arguments.
+    #[pyfunction]
+    fn fmax(x: ArgIntoFloat, y: ArgIntoFloat) -> f64 {
+        pymath::math::fmax(x.into_float(), y.into_float())
+    }
+
+    /// Return the smaller of two floating-point arguments.
+    #[pyfunction]
+    fn fmin(x: ArgIntoFloat, y: ArgIntoFloat) -> f64 {
+        pymath::math::fmin(x.into_float(), y.into_float())
     }
 
     #[derive(FromArgs)]
     struct IsCloseArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         a: ArgIntoFloat,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         b: ArgIntoFloat,
-        #[pyarg(named, optional)]
-        rel_tol: OptionalArg<ArgIntoFloat>,
-        #[pyarg(named, optional)]
-        abs_tol: OptionalArg<ArgIntoFloat>,
+        #[pyarg(named, default = 1e-09)]
+        rel_tol: ArgIntoFloat,
+        #[pyarg(named, default = 0.0)]
+        abs_tol: ArgIntoFloat,
     }
 
     #[pyfunction]
     fn isclose(args: IsCloseArgs, vm: &VirtualMachine) -> PyResult<bool> {
-        let a = *args.a;
-        let b = *args.b;
-        let rel_tol = args.rel_tol.map_or(1e-09, |value| value.into());
-        let abs_tol = args.abs_tol.map_or(0.0, |value| value.into());
+        let a = args.a.into_float();
+        let b = args.b.into_float();
+        let rel_tol = Some(args.rel_tol.into_float());
+        let abs_tol = Some(args.abs_tol.into_float());
 
-        if rel_tol < 0.0 || abs_tol < 0.0 {
-            return Err(vm.new_value_error("tolerances must be non-negative"));
-        }
-
-        if a == b {
-            /* short circuit exact equality -- needed to catch two infinities of
-               the same sign. And perhaps speeds things up a bit sometimes.
-            */
-            return Ok(true);
-        }
-
-        /* This catches the case of two infinities of opposite sign, or
-           one infinity and one finite number. Two infinities of opposite
-           sign would otherwise have an infinite relative tolerance.
-           Two infinities of the same sign are caught by the equality check
-           above.
-        */
-
-        if a.is_infinite() || b.is_infinite() {
-            return Ok(false);
-        }
-
-        let diff = (b - a).abs();
-
-        Ok((diff <= (rel_tol * b).abs()) || (diff <= (rel_tol * a).abs()) || (diff <= abs_tol))
+        pymath::math::isclose(a, b, rel_tol, abs_tol)
+            .map_err(|_| vm.new_value_error("tolerances must be non-negative"))
     }
 
     #[pyfunction]
-    fn copysign(x: ArgIntoFloat, y: ArgIntoFloat) -> f64 {
-        x.copysign(*y)
+    fn copysign(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::copysign(x.into_float(), y.into_float())
+            .map_err(|err| pymath_exception(err, vm))
     }
 
     // Power and logarithmic functions:
     #[pyfunction]
     fn exp(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(exp, x, vm)
+        pymath::math::exp(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn exp2(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(exp2, x, vm)
+        pymath::math::exp2(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn expm1(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(exp_m1, x, vm)
+        pymath::math::expm1(x.into_float()).map_err(|err| pymath_exception(err, vm))
+    }
+
+    fn logarithm(
+        x: &PyObject,
+        float_log: impl Fn(f64) -> Result<f64, pymath::Error>,
+        int_log: impl Fn(&BigInt) -> Result<f64, pymath::Error>,
+        vm: &VirtualMachine,
+    ) -> PyResult<f64> {
+        let integer_log = |i: &PyInt| {
+            int_log(i.as_bigint()).map_err(|err| match err {
+                pymath::Error::EDOM => vm.new_value_error("expected a positive input"),
+                _ => pymath_exception(err, vm),
+            })
+        };
+        if let Some(i) = x.downcast_ref::<PyInt>() {
+            return integer_log(i);
+        }
+        let val = match x.to_owned().try_into_value::<ArgIntoFloat>(vm) {
+            Ok(value) => value.into_float(),
+            Err(error) => {
+                if error.fast_isinstance(vm.ctx.exceptions.overflow_error)
+                    && let Some(index) = x.try_index_opt(vm)
+                {
+                    let index = index?;
+                    return integer_log(&index);
+                }
+                return Err(error);
+            }
+        };
+        float_log(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a positive input, got {}",
+                super::float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
-    fn log(x: PyObjectRef, base: OptionalArg<ArgIntoFloat>, vm: &VirtualMachine) -> PyResult<f64> {
-        let base = base.map(|b| *b).unwrap_or(std::f64::consts::E);
-        if base.is_sign_negative() {
-            return Err(vm.new_value_error("math domain error"));
+    fn log(x: PyObjectRef, base: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<f64> {
+        let natural_log = |x: &PyObject| {
+            logarithm(
+                x,
+                |value| pymath::math::log(value, None),
+                |value| pymath::math::log_bigint(value, None),
+                vm,
+            )
+        };
+        let numerator = natural_log(&x)?;
+        match base {
+            OptionalArg::Missing => Ok(numerator),
+            OptionalArg::Present(base) => {
+                let denominator = natural_log(&base)?;
+                if denominator == 0.0 {
+                    Err(vm.new_zero_division_error("division by zero"))
+                } else {
+                    Ok(numerator / denominator)
+                }
+            }
         }
-        log2(x, vm).map(|log_x| log_x / base.log2())
     }
 
     #[pyfunction]
     fn log1p(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        if x.is_nan() || x > -1.0_f64 {
-            Ok(x.ln_1p())
-        } else {
-            Err(vm.new_value_error("math domain error"))
-        }
-    }
-
-    /// Generates the base-2 logarithm of a BigInt `x`
-    fn int_log2(x: &BigInt) -> f64 {
-        // log2(x) = log2(2^n * 2^-n * x) = n + log2(x/2^n)
-        // If we set 2^n to be the greatest power of 2 below x, then x/2^n is in [1, 2), and can
-        // thus be converted into a float.
-        let n = x.bits() as u32 - 1;
-        let frac = true_div(x, &BigInt::from(2).pow(n));
-        f64::from(n) + frac.log2()
+        pymath::math::log1p(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn log2(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
-        match x.try_float(vm) {
-            Ok(x) => {
-                let x = x.to_f64();
-                if x.is_nan() || x > 0.0_f64 {
-                    Ok(x.log2())
-                } else {
-                    Err(vm.new_value_error("math domain error"))
-                }
-            }
-            Err(float_err) => {
-                if let Ok(x) = x.try_int(vm) {
-                    let x = x.as_bigint();
-                    if x.is_positive() {
-                        Ok(int_log2(x))
-                    } else {
-                        Err(vm.new_value_error("math domain error"))
-                    }
-                } else {
-                    // Return the float error, as it will be more intuitive to users
-                    Err(float_err)
-                }
-            }
-        }
+        logarithm(&x, pymath::math::log2, pymath::math::log2_bigint, vm)
     }
 
     #[pyfunction]
     fn log10(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
-        log2(x, vm).map(|log_x| log_x / 10f64.log2())
+        logarithm(&x, pymath::math::log10, pymath::math::log10_bigint, vm)
     }
 
     #[pyfunction]
     fn pow(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        let y = *y;
-
-        if x < 0.0 && x.is_finite() && y.fract() != 0.0 && y.is_finite()
-            || x == 0.0 && y < 0.0 && y != f64::NEG_INFINITY
-        {
-            return Err(vm.new_value_error("math domain error"));
-        }
-
-        let value = x.powf(y);
-
-        if x.is_finite() && y.is_finite() && value.is_infinite() {
-            return Err(vm.new_overflow_error("math range error"));
-        }
-
-        Ok(value)
+        pymath::math::pow(x.into_float(), y.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
-    fn sqrt(value: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let value = *value;
-        if value.is_nan() {
-            return Ok(value);
-        }
-        if value.is_sign_negative() {
-            if value.is_zero() {
-                return Ok(-0.0f64);
-            }
-            return Err(vm.new_value_error("math domain error"));
-        }
-        Ok(value.sqrt())
-    }
-
-    #[pyfunction]
-    fn isqrt(x: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
-        let value = x.as_bigint();
-
-        if value.is_negative() {
-            return Err(vm.new_value_error("isqrt() argument must be nonnegative"));
-        }
-        Ok(value.sqrt())
+    fn sqrt(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        let val = x.into_float();
+        pymath::math::sqrt(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a nonnegative input, got {}",
+                super::float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     // Trigonometric functions:
     #[pyfunction]
     fn acos(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        if x.is_nan() || (-1.0_f64..=1.0_f64).contains(&x) {
-            Ok(x.acos())
-        } else {
-            Err(vm.new_value_error("math domain error"))
-        }
+        let val = x.into_float();
+        pymath::math::acos(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a number in range from -1 up to 1, got {}",
+                float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn asin(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        if x.is_nan() || (-1.0_f64..=1.0_f64).contains(&x) {
-            Ok(x.asin())
-        } else {
-            Err(vm.new_value_error("math domain error"))
-        }
+        let val = x.into_float();
+        pymath::math::asin(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a number in range from -1 up to 1, got {}",
+                float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn atan(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(atan, x, vm)
+        pymath::math::atan(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
-    fn atan2(y: ArgIntoFloat, x: ArgIntoFloat) -> f64 {
-        y.atan2(*x)
+    fn atan2(y: ArgIntoFloat, x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::atan2(y.into_float(), x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn cos(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        if x.is_infinite() {
-            return Err(vm.new_value_error("math domain error"));
-        }
-        call_math_func!(cos, x, vm)
-    }
-
-    #[pyfunction]
-    fn hypot(coordinates: PosArgs<ArgIntoFloat>) -> f64 {
-        let mut coordinates = ArgIntoFloat::vec_into_f64(coordinates.into_vec());
-        let mut max = 0.0;
-        let mut has_nan = false;
-        for f in &mut coordinates {
-            *f = f.abs();
-            if f.is_nan() {
-                has_nan = true;
-            } else if *f > max {
-                max = *f
+        let val = x.into_float();
+        pymath::math::cos(val).map_err(|err| match err {
+            pymath::Error::EDOM => {
+                vm.new_value_error(format!("expected a finite input, got {}", float_repr(val)))
             }
-        }
-        // inf takes precedence over nan
-        if max.is_infinite() {
-            return max;
-        }
-        if has_nan {
-            return f64::NAN;
-        }
-        coordinates.sort_unstable_by(|x, y| x.total_cmp(y).reverse());
-        vector_norm(&coordinates)
-    }
-
-    /// Implementation of accurate hypotenuse algorithm from Borges 2019.
-    /// See https://arxiv.org/abs/1904.09481.
-    /// This assumes that its arguments are positive finite and have been scaled to avoid overflow
-    /// and underflow.
-    fn accurate_hypot(max: f64, min: f64) -> f64 {
-        if min <= max * (f64::EPSILON / 2.0).sqrt() {
-            return max;
-        }
-        let hypot = max.mul_add(max, min * min).sqrt();
-        let hypot_sq = hypot * hypot;
-        let max_sq = max * max;
-        let correction = (-min).mul_add(min, hypot_sq - max_sq) + hypot.mul_add(hypot, -hypot_sq)
-            - max.mul_add(max, -max_sq);
-        hypot - correction / (2.0 * hypot)
-    }
-
-    /// Calculates the norm of the vector given by `v`.
-    /// `v` is assumed to be a list of non-negative finite floats, sorted in descending order.
-    fn vector_norm(v: &[f64]) -> f64 {
-        // Drop zeros from the vector.
-        let zero_count = v.iter().rev().cloned().take_while(|x| *x == 0.0).count();
-        let v = &v[..v.len() - zero_count];
-        if v.is_empty() {
-            return 0.0;
-        }
-        if v.len() == 1 {
-            return v[0];
-        }
-        // Calculate scaling to avoid overflow / underflow.
-        let max = *v.first().unwrap();
-        let min = *v.last().unwrap();
-        let scale = if max > (f64::MAX / v.len() as f64).sqrt() {
-            max
-        } else if min < f64::MIN_POSITIVE.sqrt() {
-            // ^ This can be an `else if`, because if the max is near f64::MAX and the min is near
-            // f64::MIN_POSITIVE, then the min is relatively unimportant and will be effectively
-            // ignored.
-            min
-        } else {
-            1.0
-        };
-        let mut norm = v
-            .iter()
-            .copied()
-            .map(|x| x / scale)
-            .reduce(accurate_hypot)
-            .unwrap_or_default();
-        if v.len() > 2 {
-            // For larger lists of numbers, we can accumulate a rounding error, so a correction is
-            // needed, similar to that in `accurate_hypot()`.
-            // First, we estimate [sum of squares - norm^2], then we add the first-order
-            // approximation of the square root of that to `norm`.
-            let correction = v
-                .iter()
-                .copied()
-                .map(|x| (x / scale).powi(2))
-                .chain(std::iter::once(-norm * norm))
-                // Pairwise summation of floats gives less rounding error than a naive sum.
-                .tree_reduce(std::ops::Add::add)
-                .expect("expected at least 1 element");
-            norm = norm + correction / (2.0 * norm);
-        }
-        norm * scale
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
-    fn dist(p: Vec<ArgIntoFloat>, q: Vec<ArgIntoFloat>, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut max = 0.0;
-        let mut has_nan = false;
+    fn hypot(coordinates: PosArgs<ArgIntoFloat, NameCoordinates>) -> f64 {
+        let coords = ArgIntoFloat::vec_into_f64(coordinates.into_vec());
+        pymath::math::hypot(&coords)
+    }
 
-        let p = ArgIntoFloat::vec_into_f64(p);
-        let q = ArgIntoFloat::vec_into_f64(q);
-        let mut diffs = vec![];
-
+    #[pyfunction]
+    fn dist(p: PyObjectRef, q: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
+        // Snapshot both points before checking dimensions or converting coordinates.
+        // Tuple subclasses use their stored elements, just like PyTuple_Check.
+        let p = match p.downcast_ref::<PyTuple>() {
+            Some(tuple) => tuple.to_owned(),
+            None => p.sequence_unchecked().tuple(vm)?,
+        };
+        let q = match q.downcast_ref::<PyTuple>() {
+            Some(tuple) => tuple.to_owned(),
+            None => q.sequence_unchecked().tuple(vm)?,
+        };
         if p.len() != q.len() {
             return Err(vm.new_value_error("both points must have the same number of dimensions"));
         }
-
-        for i in 0..p.len() {
-            let px = p[i];
-            let qx = q[i];
-
-            let x = (px - qx).abs();
-            if x.is_nan() {
-                has_nan = true;
-            }
-
-            diffs.push(x);
-            if x > max {
-                max = x;
-            }
+        let mut differences = Vec::with_capacity(p.len());
+        for (p, q) in p.as_slice().iter().zip(q.as_slice()) {
+            let p: ArgIntoFloat = p.clone().try_into_value(vm)?;
+            let q: ArgIntoFloat = q.clone().try_into_value(vm)?;
+            differences.push(p.into_float() - q.into_float());
         }
-
-        if max.is_infinite() {
-            return Ok(max);
-        }
-        if has_nan {
-            return Ok(f64::NAN);
-        }
-        diffs.sort_unstable_by(|x, y| x.total_cmp(y).reverse());
-        Ok(vector_norm(&diffs))
+        Ok(pymath::math::hypot(&differences))
     }
 
     #[pyfunction]
     fn sin(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        if x.is_infinite() {
-            return Err(vm.new_value_error("math domain error"));
-        }
-        call_math_func!(sin, x, vm)
+        let val = x.into_float();
+        pymath::math::sin(val).map_err(|err| match err {
+            pymath::Error::EDOM => {
+                vm.new_value_error(format!("expected a finite input, got {}", float_repr(val)))
+            }
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn tan(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        if x.is_infinite() {
-            return Err(vm.new_value_error("math domain error"));
-        }
-        call_math_func!(tan, x, vm)
+        let val = x.into_float();
+        pymath::math::tan(val).map_err(|err| match err {
+            pymath::Error::EDOM => {
+                vm.new_value_error(format!("expected a finite input, got {}", float_repr(val)))
+            }
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn degrees(x: ArgIntoFloat) -> f64 {
-        *x * (180.0 / std::f64::consts::PI)
+        pymath::math::degrees(x.into_float())
     }
 
     #[pyfunction]
     fn radians(x: ArgIntoFloat) -> f64 {
-        *x * (std::f64::consts::PI / 180.0)
+        pymath::math::radians(x.into_float())
     }
 
     // Hyperbolic functions:
 
     #[pyfunction]
     fn acosh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        if x.is_sign_negative() || x.is_zero() {
-            Err(vm.new_value_error("math domain error"))
-        } else {
-            Ok(x.acosh())
-        }
+        pymath::math::acosh(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn asinh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(asinh, x, vm)
+        pymath::math::asinh(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn atanh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        if x >= 1.0_f64 || x <= -1.0_f64 {
-            Err(vm.new_value_error("math domain error"))
-        } else {
-            Ok(x.atanh())
-        }
+        let val = x.into_float();
+        pymath::math::atanh(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a number between -1 and 1, got {}",
+                super::float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn cosh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(cosh, x, vm)
+        pymath::math::cosh(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn sinh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(sinh, x, vm)
+        pymath::math::sinh(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn tanh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        call_math_func!(tanh, x, vm)
+        pymath::math::tanh(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     // Special functions:
     #[pyfunction]
-    fn erf(x: ArgIntoFloat) -> f64 {
-        pymath::erf(*x)
+    fn erf(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::erf(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
-    fn erfc(x: ArgIntoFloat) -> f64 {
-        pymath::erfc(*x)
+    fn erfc(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::erfc(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn gamma(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        pymath::gamma(*x).map_err(|err| pymath_error_to_exception(err, vm))
+        let val = x.into_float();
+        pymath::math::gamma(val).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error(format!(
+                "expected a noninteger or positive integer, got {}",
+                super::float_repr(val)
+            )),
+            _ => pymath_exception(err, vm),
+        })
     }
 
     #[pyfunction]
     fn lgamma(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        pymath::lgamma(*x).map_err(|err| pymath_error_to_exception(err, vm))
+        pymath::math::lgamma(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
-    fn try_magic_method(
-        func_name: &'static PyStrInterned,
+    fn round_to_int(
+        x: &PyObject,
+        method: &'static PyStrInterned,
+        round: fn(f64) -> f64,
         vm: &VirtualMachine,
-        value: &PyObject,
     ) -> PyResult {
-        let method = vm.get_method_or_type_error(value.to_owned(), func_name, || {
-            format!(
-                "type '{}' doesn't define '{}' method",
-                value.class().name(),
-                func_name.as_str(),
-            )
-        })?;
-        method.call((), vm)
+        // Exact floats skip special-method lookup. Other types may provide a
+        // result of any type, or fall back to the native float conversion.
+        let value = if let Some(float) = x.downcast_ref_if_exact::<PyFloat>(vm) {
+            float.to_f64()
+        } else {
+            if let Some(result) = vm.call_special_method_opt(x, method, ())? {
+                return Ok(result);
+            }
+            x.to_owned()
+                .try_into_value::<ArgIntoFloat>(vm)?
+                .into_float()
+        };
+        let value = try_f64_to_bigint(round(value), vm)?;
+        Ok(vm.ctx.new_int(value).into())
     }
 
     #[pyfunction]
     fn trunc(x: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        try_magic_method(identifier!(vm, __trunc__), vm, &x)
+        vm.call_special_method_opt(&x, identifier!(vm, __trunc__), ())?
+            .ok_or_else(|| {
+                let class = x.class();
+                let name = class.slot_name();
+                let name = &name[..name.floor_char_boundary(100)];
+                vm.new_type_error(format!("type {name} doesn't define __trunc__ method"))
+            })
     }
 
     #[pyfunction]
     fn ceil(x: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        let result_or_err = try_magic_method(identifier!(vm, __ceil__), vm, &x);
-        if result_or_err.is_err()
-            && let Some(v) = x.try_float_opt(vm)
-        {
-            let v = try_f64_to_bigint(v?.to_f64().ceil(), vm)?;
-            return Ok(vm.ctx.new_int(v).into());
-        }
-        result_or_err
+        round_to_int(&x, identifier!(vm, __ceil__), f64::ceil, vm)
     }
 
     #[pyfunction]
     fn floor(x: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        let result_or_err = try_magic_method(identifier!(vm, __floor__), vm, &x);
-        if result_or_err.is_err()
-            && let Some(v) = x.try_float_opt(vm)
-        {
-            let v = try_f64_to_bigint(v?.to_f64().floor(), vm)?;
-            return Ok(vm.ctx.new_int(v).into());
-        }
-        result_or_err
+        round_to_int(&x, identifier!(vm, __floor__), f64::floor, vm)
     }
 
     #[pyfunction]
     fn frexp(x: ArgIntoFloat) -> (f64, i32) {
-        let value = *x;
-        if value.is_finite() {
-            let (m, exp) = float_ops::decompose_float(value);
-            (m * value.signum(), exp)
-        } else {
-            (value, 0)
-        }
+        pymath::math::frexp(x.into_float())
     }
 
-    #[pyfunction]
-    fn ldexp(
-        x: Either<PyRef<PyFloat>, PyIntRef>,
+    #[derive(FromArgs)]
+    struct LdexpArgs {
+        #[pyarg(positional)]
+        x: ArgIntoFloat,
+        // Refuses anything that is not an `int`, including objects with `__index__`.
+        #[pyarg(positional, error_msg = "Expected an int as second argument to ldexp.")]
         i: PyIntRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<f64> {
-        let value = match x {
-            Either::A(f) => f.to_f64(),
-            Either::B(z) => try_bigint_to_f64(z.as_bigint(), vm)?,
-        };
-
-        if value == 0_f64 || !value.is_finite() {
-            // NaNs, zeros and infinities are returned unchanged
-            return Ok(value);
-        }
-
-        // Using IEEE 754 bit manipulation to handle large exponents correctly.
-        // Direct multiplication would overflow for large i values, especially when computing
-        // the largest finite float (i=1024, x<1.0). By directly modifying the exponent bits,
-        // we avoid intermediate overflow to infinity.
-
-        // Scale subnormals to normal range first, then adjust exponent.
-        let (mant, exp0) = if value.abs() < f64::MIN_POSITIVE {
-            let scaled = value * (1u64 << 54) as f64; // multiply by 2^54
-            let (mant_scaled, exp_scaled) = float_ops::decompose_float(scaled);
-            (mant_scaled, exp_scaled - 54) // adjust exponent back
-        } else {
-            float_ops::decompose_float(value)
-        };
-
-        let i_big = i.as_bigint();
-        let overflow_bound = BigInt::from(1024_i32 - exp0); // i > 1024 - exp0 => overflow
-        if i_big > &overflow_bound {
-            return Err(vm.new_overflow_error("math range error"));
-        }
-        if i_big == &overflow_bound && mant == 1.0 {
-            return Err(vm.new_overflow_error("math range error"));
-        }
-        let underflow_bound = BigInt::from(-1074_i32 - exp0); // i < -1074 - exp0 => 0.0 with sign
-        if i_big < &underflow_bound {
-            return Ok(0.0f64.copysign(value));
-        }
-
-        let i_small: i32 = i_big
-            .to_i32()
-            .expect("exponent within [-1074-exp0, 1024-exp0] must fit in i32");
-        let exp = exp0 + i_small;
-
-        const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
-        const FRAC_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
-        let sign_bit: u64 = if value.is_sign_negative() {
-            SIGN_MASK
-        } else {
-            0
-        };
-        let mant_bits = mant.to_bits() & FRAC_MASK;
-        if exp >= -1021 {
-            let e_bits = (1022_i32 + exp) as u64;
-            let result_bits = sign_bit | (e_bits << 52) | mant_bits;
-            return Ok(f64::from_bits(result_bits));
-        }
-
-        let full_mant: u64 = (1u64 << 52) | mant_bits;
-        let shift: u32 = (-exp - 1021) as u32;
-        let frac_shifted = full_mant >> shift;
-        let lost_bits = full_mant & ((1u64 << shift) - 1);
-
-        let half = 1u64 << (shift - 1);
-        let frac = if (lost_bits > half) || (lost_bits == half && (frac_shifted & 1) == 1) {
-            frac_shifted + 1
-        } else {
-            frac_shifted
-        };
-
-        let result_bits = if frac >= (1u64 << 52) {
-            sign_bit | (1u64 << 52)
-        } else {
-            sign_bit | frac
-        };
-        Ok(f64::from_bits(result_bits))
-    }
-
-    fn math_perf_arb_len_int_op<F>(args: PosArgs<ArgIndex>, op: F, default: BigInt) -> BigInt
-    where
-        F: Fn(&BigInt, &PyInt) -> BigInt,
-    {
-        let arg_vec = args.into_vec();
-
-        if arg_vec.is_empty() {
-            return default;
-        } else if arg_vec.len() == 1 {
-            return op(arg_vec[0].as_bigint(), &arg_vec[0]);
-        }
-
-        let mut res = arg_vec[0].as_bigint().clone();
-        for num in &arg_vec[1..] {
-            res = op(&res, num)
-        }
-        res
     }
 
     #[pyfunction]
-    fn gcd(args: PosArgs<ArgIndex>) -> BigInt {
-        use num_integer::Integer;
-        math_perf_arb_len_int_op(args, |x, y| x.gcd(y.as_bigint()), BigInt::zero())
+    fn ldexp(args: LdexpArgs, vm: &VirtualMachine) -> PyResult<f64> {
+        let LdexpArgs { x, i } = args;
+        pymath::math::ldexp_bigint(x.into_float(), i.as_bigint())
+            .map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
-    fn lcm(args: PosArgs<ArgIndex>) -> BigInt {
-        use num_integer::Integer;
-        math_perf_arb_len_int_op(args, |x, y| x.lcm(y.as_bigint()), BigInt::one())
+    fn cbrt(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::cbrt(x.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
-    fn cbrt(x: ArgIntoFloat) -> f64 {
-        x.cbrt()
-    }
-
-    #[pyfunction]
-    fn fsum(seq: ArgIterable<ArgIntoFloat>, vm: &VirtualMachine) -> PyResult<f64> {
-        let mut partials = Vec::with_capacity(32);
-        let mut special_sum = 0.0;
-        let mut inf_sum = 0.0;
-
-        for obj in seq.iter(vm)? {
-            let mut x = *obj?;
-
-            let xsave = x;
-            let mut i = 0;
-            // This inner loop applies `hi`/`lo` summation to each
-            // partial so that the list of partial sums remains exact.
-            for j in 0..partials.len() {
-                let mut y: f64 = partials[j];
-                if x.abs() < y.abs() {
-                    std::mem::swap(&mut x, &mut y);
-                }
-                // Rounded `x+y` is stored in `hi` with round-off stored in
-                // `lo`. Together `hi+lo` are exactly equal to `x+y`.
-                let hi = x + y;
-                let lo = y - (hi - x);
-                if lo != 0.0 {
-                    partials[i] = lo;
-                    i += 1;
-                }
-                x = hi;
-            }
-
-            partials.truncate(i);
-            if x != 0.0 {
-                if !x.is_finite() {
-                    // a non-finite x could arise either as
-                    // a result of intermediate overflow, or
-                    // as a result of a nan or inf in the
-                    // summands
-                    if xsave.is_finite() {
-                        return Err(vm.new_overflow_error("intermediate overflow in fsum"));
-                    }
-                    if xsave.is_infinite() {
-                        inf_sum += xsave;
-                    }
-                    special_sum += xsave;
-                    // reset partials
-                    partials.clear();
-                } else {
-                    partials.push(x);
-                }
-            }
-        }
-        if special_sum != 0.0 {
-            return if inf_sum.is_nan() {
-                Err(vm.new_value_error("-inf + inf in fsum"))
-            } else {
-                Ok(special_sum)
-            };
-        }
-
-        let mut n = partials.len();
-        if n > 0 {
-            n -= 1;
-            let mut hi = partials[n];
-
-            let mut lo = 0.0;
-            while n > 0 {
-                let x = hi;
-
-                n -= 1;
-                let y = partials[n];
-
-                hi = x + y;
-                lo = y - (hi - x);
-                if lo != 0.0 {
-                    break;
-                }
-            }
-            if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
-            {
-                let y = lo + lo;
-                let x = hi + y;
-
-                // Make half-even rounding work across multiple partials.
-                // Needed so that sum([1e-16, 1, 1e16]) will round-up the last
-                // digit to two instead of down to zero (the 1e-16 makes the 1
-                // slightly closer to two).  With a potential 1 ULP rounding
-                // error fixed-up, math.fsum() can guarantee commutativity.
-                if y == x - hi {
-                    hi = x;
-                }
-            }
-
-            Ok(hi)
-        } else {
-            Ok(0.0)
-        }
-    }
-
-    #[pyfunction]
-    fn factorial(x: PyIntRef, vm: &VirtualMachine) -> PyResult<BigInt> {
-        let value = x.as_bigint();
-        let one = BigInt::one();
-        if value.is_negative() {
-            return Err(vm.new_value_error("factorial() not defined for negative values"));
-        } else if *value <= one {
-            return Ok(one);
-        }
-        // start from 2, since we know that value > 1 and 1*2=2
-        let mut current = one + 1;
-        let mut product = BigInt::from(2u8);
-        while current < *value {
-            current += 1;
-            product *= &current;
-        }
-        Ok(product)
-    }
-
-    #[pyfunction]
-    fn perm(
-        n: ArgIndex,
-        k: OptionalArg<Option<ArgIndex>>,
-        vm: &VirtualMachine,
-    ) -> PyResult<BigInt> {
-        let n = n.as_bigint();
-        let k_ref;
-        let v = match k.flatten() {
-            Some(k) => {
-                k_ref = k;
-                k_ref.as_bigint()
-            }
-            None => n,
-        };
-
-        if n.is_negative() || v.is_negative() {
-            return Err(vm.new_value_error("perm() not defined for negative values"));
-        }
-        if v > n {
-            return Ok(BigInt::zero());
-        }
-        let mut result = BigInt::one();
-        let mut current = n.clone();
-        let tmp = n - v;
-        while current > tmp {
-            result *= &current;
-            current -= 1;
-        }
-        Ok(result)
-    }
-
-    #[pyfunction]
-    fn comb(n: ArgIndex, k: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
-        let mut k = k.as_bigint();
-        let n = n.as_bigint();
-        let one = BigInt::one();
-        let zero = BigInt::zero();
-
-        if n.is_negative() || k.is_negative() {
-            return Err(vm.new_value_error("comb() not defined for negative values"));
-        }
-
-        let temp = n - k;
-        if temp.is_negative() {
-            return Ok(zero);
-        }
-
-        if temp < *k {
-            k = &temp
-        }
-
-        if k.is_zero() {
-            return Ok(one);
-        }
-
-        let mut result = n.clone();
-        let mut factor = n.clone();
-        let mut current = one;
-        while current < *k {
-            factor -= 1;
-            current += 1;
-
-            result *= &factor;
-            result /= &current;
-        }
-
-        Ok(result)
+    fn fsum(seq: ArgIterable<ArgIntoFloat>, vm: &VirtualMachine) -> PyResult {
+        // Stream conversions so an intermediate overflow does not advance the
+        // Python iterator or invoke __float__ on any later summands.
+        let mut values = seq
+            .iter(vm)?
+            .map(|value| value.map(ArgIntoFloat::into_float));
+        values
+            .by_ref()
+            .process_results(|values| pymath::math::fsum(values))?
+            .map(|value| vm.ctx.new_float(value).into())
+            .map_err(|err| match err {
+                pymath::Error::ERANGE => vm.new_overflow_error("intermediate overflow in fsum"),
+                pymath::Error::EDOM => vm.new_value_error("-inf + inf in fsum"),
+            })
     }
 
     #[pyfunction]
     fn modf(x: ArgIntoFloat) -> (f64, f64) {
-        let x = *x;
-        if !x.is_finite() {
-            if x.is_infinite() {
-                return (0.0_f64.copysign(x), x);
-            } else if x.is_nan() {
-                return (x, x);
-            }
-        }
-
-        (x.fract(), x.trunc())
+        pymath::math::modf(x.into_float())
     }
 
     #[derive(FromArgs)]
@@ -874,148 +501,272 @@ mod math {
         x: ArgIntoFloat,
         #[pyarg(positional)]
         y: ArgIntoFloat,
+        // None means one step.
         #[pyarg(named, optional)]
-        steps: OptionalArg<ArgIndex>,
+        steps: Option<ArgIndex>,
     }
 
     #[pyfunction]
     fn nextafter(arg: NextAfterArgs, vm: &VirtualMachine) -> PyResult<f64> {
-        let steps: Option<i64> = arg
-            .steps
-            .map(|v| v.try_to_primitive(vm))
-            .transpose()?
-            .into_option();
-        match steps {
+        let x = arg.x.into_float();
+        let y = arg.y.into_float();
+
+        let steps = match arg.steps {
             Some(steps) => {
-                if steps < 0 {
+                let steps = steps.as_ref().as_bigint();
+                if steps.is_negative() {
                     return Err(vm.new_value_error("steps must be a non-negative integer"));
                 }
-                Ok(float_ops::nextafter_with_steps(
-                    *arg.x,
-                    *arg.y,
-                    steps as u64,
-                ))
+                // Every finite IEEE-754 path fits in u64 steps. Larger indices
+                // reach the destination, just like CPython's saturated count.
+                Some(steps.to_u64().unwrap_or(u64::MAX))
             }
-            None => Ok(float_ops::nextafter(*arg.x, *arg.y)),
-        }
+            None => None,
+        };
+        Ok(pymath::math::nextafter(x, y, steps))
     }
 
     #[pyfunction]
     fn ulp(x: ArgIntoFloat) -> f64 {
-        float_ops::ulp(*x)
+        pymath::math::ulp(x.into_float())
     }
 
-    fn fmod(x: f64, y: f64) -> f64 {
-        if y.is_infinite() && x.is_finite() {
-            return x;
-        }
-
-        x % y
-    }
-
-    #[pyfunction(name = "fmod")]
-    fn py_fmod(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        let y = *y;
-
-        let r = fmod(x, y);
-
-        if r.is_nan() && !x.is_nan() && !y.is_nan() {
-            return Err(vm.new_value_error("math domain error"));
-        }
-
-        Ok(r)
+    #[pyfunction]
+    fn fmod(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+        pymath::math::fmod(x.into_float(), y.into_float()).map_err(|err| pymath_exception(err, vm))
     }
 
     #[pyfunction]
     fn remainder(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        let x = *x;
-        let y = *y;
-
-        if x.is_finite() && y.is_finite() {
-            if y == 0.0 {
-                return Err(vm.new_value_error("math domain error"));
-            }
-
-            let abs_x = x.abs();
-            let abs_y = y.abs();
-            let modulus = abs_x % abs_y;
-
-            let c = abs_y - modulus;
-            let r = match modulus.partial_cmp(&c) {
-                Some(Ordering::Less) => modulus,
-                Some(Ordering::Greater) => -c,
-                _ => modulus - 2.0 * fmod(0.5 * (abs_x - modulus), abs_y),
-            };
-
-            return Ok(1.0_f64.copysign(x) * r);
-        }
-        if x.is_infinite() && !y.is_nan() {
-            return Err(vm.new_value_error("math domain error"));
-        }
-        if x.is_nan() || y.is_nan() {
-            return Ok(f64::NAN);
-        }
-        if y.is_infinite() {
-            Ok(x)
-        } else {
-            Err(vm.new_value_error("math domain error"))
-        }
+        pymath::math::remainder(x.into_float(), y.into_float())
+            .map_err(|err| pymath_exception(err, vm))
     }
 
     #[derive(FromArgs)]
     struct ProdArgs {
         #[pyarg(positional)]
         iterable: ArgIterable<PyObjectRef>,
-        #[pyarg(named, optional)]
+        // Missing means the integer 1.
+        #[pyarg(named, optional, py_default = "1")]
         start: OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
     fn prod(args: ProdArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-        let iter = args.iterable;
+        let mut items = args.iterable.iter(vm)?;
+        let mut result = match &args.start {
+            OptionalArg::Present(start) => start.clone(),
+            OptionalArg::Missing => vm.ctx.new_int(1).into(),
+        };
 
-        let mut result = args.start.unwrap_or_else(|| vm.new_pyobj(1));
+        // Only exact builtins may bypass Python's multiplication methods.
+        if result.class().is(vm.ctx.types.int_type)
+            && let Some(integer) = result.downcast_ref::<PyInt>()
+            && let Ok(mut total) = integer.as_bigint().try_into() as Result<i64, _>
+        {
+            loop {
+                let Some(item) = items.next() else {
+                    return Ok(vm.ctx.new_int(total).into());
+                };
+                let item = item?;
+                if item.class().is(vm.ctx.types.int_type)
+                    && let Some(integer) = item.downcast_ref::<PyInt>()
+                    && let Ok(value) = integer.as_bigint().try_into() as Result<i64, _>
+                    && let Some(product) = total.checked_mul(value)
+                {
+                    total = product;
+                    continue;
+                }
 
-        // TODO: CPython has optimized implementation for this
-        // refer: https://github.com/python/cpython/blob/main/Modules/mathmodule.c#L3093-L3193
-        for obj in iter.iter(vm)? {
-            let obj = obj?;
-            result = vm._mul(&result, &obj)?;
+                result = vm.ctx.new_int(total).into();
+                result = vm._mul(&result, &item)?;
+                break;
+            }
         }
 
+        // The integer fallback can return a float subclass. Do not enter this
+        // path on a payload downcast: its __mul__ must still be called.
+        if result.class().is(vm.ctx.types.float_type)
+            && let Some(float) = result.downcast_ref::<PyFloat>()
+        {
+            let mut total = float.to_f64();
+            loop {
+                let Some(item) = items.next() else {
+                    return Ok(vm.ctx.new_float(total).into());
+                };
+                let item = item?;
+                if item.class().is(vm.ctx.types.float_type)
+                    && let Some(float) = item.downcast_ref::<PyFloat>()
+                {
+                    total *= float.to_f64();
+                    continue;
+                }
+                if item.class().is(vm.ctx.types.int_type)
+                    && let Some(integer) = item.downcast_ref::<PyInt>()
+                    && let Ok(value) = integer.as_bigint().try_into() as Result<i64, _>
+                {
+                    total *= value as f64;
+                    continue;
+                }
+
+                result = vm.ctx.new_float(total).into();
+                result = vm._mul(&result, &item)?;
+                break;
+            }
+        }
+
+        // Once the specialized paths end, every remaining product uses the
+        // normal numeric protocol, even if a later result is a builtin again.
+        for item in items {
+            let item = item?;
+            result = vm._mul(&result, &item)?;
+        }
         Ok(result)
     }
 
     #[pyfunction]
-    fn sumprod(
-        p: ArgIterable<PyObjectRef>,
-        q: ArgIterable<PyObjectRef>,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyObjectRef> {
-        let mut p_iter = p.iter(vm)?;
-        let mut q_iter = q.iter(vm)?;
-        // We cannot just create a float because the iterator may contain
-        // anything as long as it supports __add__ and __mul__.
-        let mut result = vm.new_pyobj(0);
+    fn sumprod(p: PyObjectRef, q: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        use crate::vm::builtins::PyInt;
+
+        let mut p_iter = p.get_iter(vm)?.into_iter::<PyObjectRef>(vm);
+        let mut q_iter = q.get_iter(vm)?.into_iter::<PyObjectRef>(vm);
+
+        // Fast path state
+        let mut int_path_enabled = true;
+        let mut int_total: i64 = 0;
+        let mut int_total_in_use = false;
+        let mut flt_p_values: Vec<f64> = Vec::new();
+        let mut flt_q_values: Vec<f64> = Vec::new();
+
+        // Fallback accumulator for generic Python path
+        let mut obj_total: Option<PyObjectRef> = None;
+
         loop {
-            let m_p = p_iter.next();
-            let m_q = q_iter.next();
-            match (m_p, m_q) {
-                (Some(r_p), Some(r_q)) => {
-                    let p = r_p?;
-                    let q = r_q?;
-                    let tmp = vm._mul(&p, &q)?;
-                    result = vm._add(&result, &tmp)?;
+            // An exception from p must escape before q is advanced. Likewise,
+            // an exception from q takes precedence over a length mismatch.
+            let m_p = p_iter.next().transpose()?;
+            let m_q = q_iter.next().transpose()?;
+
+            let (p_i, q_i, finished) = match (m_p, m_q) {
+                (Some(p_i), Some(q_i)) => (Some(p_i), Some(q_i), false),
+                (None, None) => (None, None, true),
+                _ => return Err(vm.new_value_error("Inputs are not the same length")),
+            };
+
+            // Integer fast path (only for exact int types, not subclasses)
+            if int_path_enabled {
+                if !finished {
+                    let (p_i, q_i) = (p_i.as_ref().unwrap(), q_i.as_ref().unwrap());
+                    if p_i.class().is(vm.ctx.types.int_type)
+                        && q_i.class().is(vm.ctx.types.int_type)
+                        && let (Some(p_int), Some(q_int)) =
+                            (p_i.downcast_ref::<PyInt>(), q_i.downcast_ref::<PyInt>())
+                        && let (Ok(p_val), Ok(q_val)) = (
+                            p_int.as_bigint().try_into() as Result<i64, _>,
+                            q_int.as_bigint().try_into() as Result<i64, _>,
+                        )
+                        && let Some(prod) = p_val.checked_mul(q_val)
+                        && let Some(new_total) = int_total.checked_add(prod)
+                    {
+                        int_total = new_total;
+                        int_total_in_use = true;
+                        continue;
+                    }
                 }
-                (None, None) => break,
-                _ => {
-                    return Err(vm.new_value_error("Inputs are not the same length"));
+                // Finalize int path
+                int_path_enabled = false;
+                if int_total_in_use {
+                    let int_obj: PyObjectRef = vm.ctx.new_int(int_total).into();
+                    obj_total = Some(match obj_total {
+                        Some(total) => vm._add(&total, &int_obj)?,
+                        None => int_obj,
+                    });
+                    int_total = 0;
+                    int_total_in_use = false;
+                }
+            }
+
+            // Float fast path - only when at least one value is exact float type
+            // (not subclasses, to preserve custom __mul__/__add__ behavior)
+            {
+                if !finished {
+                    let (p_i, q_i) = (p_i.as_ref().unwrap(), q_i.as_ref().unwrap());
+
+                    let p_is_exact_float = p_i.class().is(vm.ctx.types.float_type);
+                    let q_is_exact_float = q_i.class().is(vm.ctx.types.float_type);
+                    // Boolean weights participate in the compensated float
+                    // path, but arbitrary integer subclasses must not.
+                    let p_is_exact_int = p_i.class().is(vm.ctx.types.int_type)
+                        || p_i.class().is(vm.ctx.types.bool_type);
+                    let q_is_exact_int = q_i.class().is(vm.ctx.types.int_type)
+                        || q_i.class().is(vm.ctx.types.bool_type);
+                    let p_is_exact_numeric = p_is_exact_float || p_is_exact_int;
+                    let q_is_exact_numeric = q_is_exact_float || q_is_exact_int;
+                    let has_exact_float = p_is_exact_float || q_is_exact_float;
+
+                    // Only use float path if at least one is exact float and both are exact int/float
+                    if has_exact_float && p_is_exact_numeric && q_is_exact_numeric {
+                        let p_flt = if let Some(f) = p_i.downcast_ref::<PyFloat>() {
+                            Some(f.to_f64())
+                        } else if let Some(i) = p_i.downcast_ref::<PyInt>() {
+                            // PyLong_AsDouble fails for integers too large for f64
+                            try_bigint_to_f64(i.as_bigint(), vm).ok()
+                        } else {
+                            None
+                        };
+
+                        let q_flt = if let Some(f) = q_i.downcast_ref::<PyFloat>() {
+                            Some(f.to_f64())
+                        } else if let Some(i) = q_i.downcast_ref::<PyInt>() {
+                            // PyLong_AsDouble fails for integers too large for f64
+                            try_bigint_to_f64(i.as_bigint(), vm).ok()
+                        } else {
+                            None
+                        };
+
+                        if let (Some(p_val), Some(q_val)) = (p_flt, q_flt) {
+                            flt_p_values.push(p_val);
+                            flt_q_values.push(q_val);
+                            continue;
+                        }
+                    }
+                }
+                // Finalize float path
+                if !flt_p_values.is_empty() {
+                    let flt_result = pymath::math::sumprod(&flt_p_values, &flt_q_values)
+                        .map_err(|err| pymath_exception(err, vm))?;
+                    let flt_obj: PyObjectRef = vm.ctx.new_float(flt_result).into();
+                    obj_total = Some(match obj_total {
+                        Some(total) => vm._add(&total, &flt_obj)?,
+                        None => flt_obj,
+                    });
+                    flt_p_values.clear();
+                    flt_q_values.clear();
+                }
+            }
+
+            if finished {
+                break;
+            }
+
+            // Generic Python path
+            let (mut p_i, mut q_i) = (p_i.unwrap(), q_i.unwrap());
+            let mut total = obj_total.unwrap_or_else(|| vm.ctx.new_int(0).into());
+            loop {
+                let prod = vm._mul(&p_i, &q_i)?;
+                total = vm._add(&total, &prod)?;
+
+                let next_p = p_iter.next().transpose()?;
+                let next_q = q_iter.next().transpose()?;
+                match (next_p, next_q) {
+                    (Some(next_p), Some(next_q)) => (p_i, q_i) = (next_p, next_q),
+                    (None, None) => return Ok(total),
+                    _ => return Err(vm.new_value_error("Inputs are not the same length")),
                 }
             }
         }
 
-        Ok(result)
+        Ok(obj_total.unwrap_or_else(|| vm.ctx.new_int(0).into()))
     }
 
     #[pyfunction]
@@ -1025,27 +776,224 @@ mod math {
         z: ArgIntoFloat,
         vm: &VirtualMachine,
     ) -> PyResult<f64> {
-        let result = (*x).mul_add(*y, *z);
-
-        if result.is_finite() {
-            return Ok(result);
-        }
-
-        if result.is_nan() {
-            if !x.is_nan() && !y.is_nan() && !z.is_nan() {
-                return Err(vm.new_value_error("invalid operation in fma"));
-            }
-        } else if x.is_finite() && y.is_finite() && z.is_finite() {
-            return Err(vm.new_overflow_error("overflow in fma"));
-        }
-
-        Ok(result)
+        pymath::math::fma(x.into_float(), y.into_float(), z.into_float()).map_err(|err| match err {
+            pymath::Error::EDOM => vm.new_value_error("invalid operation in fma"),
+            pymath::Error::ERANGE => vm.new_overflow_error("overflow in fma"),
+        })
     }
 }
 
-fn pymath_error_to_exception(err: pymath::Error, vm: &VirtualMachine) -> PyBaseExceptionRef {
+const INTEGER_FUNCTIONS: [&str; 6] = ["comb", "factorial", "gcd", "isqrt", "lcm", "perm"];
+
+#[pymodule(sub, name = "math")]
+mod integer_functions {
+    use crate::vm::{
+        PyResult, VirtualMachine,
+        function::{ArgIndex, NameIntegers, PosArgs},
+    };
+    use num_traits::{Signed, ToPrimitive};
+    use rustpython_bigint::BigInt;
+    // Integer functions:
+
+    #[pyfunction]
+    fn isqrt(n: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
+        let value = n.into_int_ref();
+        pymath::math::integer::isqrt(value.as_bigint())
+            .map_err(|_| vm.new_value_error("isqrt() argument must be nonnegative"))
+    }
+
+    #[pyfunction]
+    fn gcd(args: PosArgs<ArgIndex, NameIntegers>) -> BigInt {
+        let ints: Vec<_> = args
+            .into_vec()
+            .into_iter()
+            .map(|x| x.into_int_ref())
+            .collect();
+        let refs: Vec<_> = ints.iter().map(|x| x.as_bigint()).collect();
+        pymath::math::integer::gcd(&refs)
+    }
+
+    #[pyfunction]
+    fn lcm(args: PosArgs<ArgIndex, NameIntegers>) -> BigInt {
+        let ints: Vec<_> = args
+            .into_vec()
+            .into_iter()
+            .map(|x| x.into_int_ref())
+            .collect();
+        let refs: Vec<_> = ints.iter().map(|x| x.as_bigint()).collect();
+        pymath::math::integer::lcm(&refs)
+    }
+
+    #[pyfunction]
+    fn factorial(n: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
+        let n = n.into_int_ref();
+        // Check for negative before overflow - negative values are always invalid
+        if n.as_bigint().is_negative() {
+            return Err(vm.new_value_error("factorial() not defined for negative values"));
+        }
+        let n: i64 = n.try_to_primitive(vm).map_err(|_| {
+            vm.new_overflow_error("factorial() argument should not exceed 9223372036854775807")
+        })?;
+        pymath::math::integer::factorial(n)
+            .map(|r| r.into())
+            .map_err(|_| vm.new_value_error("factorial() not defined for negative values"))
+    }
+
+    #[derive(FromArgs)]
+    struct PermArgs {
+        #[pyarg(positional)]
+        n: ArgIndex,
+        #[pyarg(positional, optional)]
+        k: Option<ArgIndex>,
+    }
+
+    #[pyfunction]
+    fn perm(args: PermArgs, vm: &VirtualMachine) -> PyResult<BigInt> {
+        let Some(k) = args.k else {
+            return factorial(args.n, vm);
+        };
+        let n_int = args.n.into_int_ref();
+        let n_big = n_int.as_bigint();
+        let k_int = k.into_int_ref();
+        let k_big = k_int.as_bigint();
+
+        if n_big.is_negative() {
+            return Err(vm.new_value_error("n must be a non-negative integer"));
+        }
+        if k_big.is_negative() {
+            return Err(vm.new_value_error("k must be a non-negative integer"));
+        }
+        if k_big > n_big {
+            return Ok(BigInt::from(0u8));
+        }
+
+        let ki: u64 = match k_big.to_i64() {
+            Some(k) => k as u64,
+            None => {
+                return Err(vm.new_overflow_error(format!("k must not exceed {}", i64::MAX)));
+            }
+        };
+
+        // Fast path: n fits in i64
+        if let Some(ni) = n_big.to_i64()
+            && ni >= 0
+            && ki > 1
+        {
+            let result = pymath::math::integer::perm(ni, Some(ki as i64))
+                .map_err(|_| vm.new_value_error("perm() error"))?;
+            return Ok(result.into());
+        }
+
+        // BigInt path: use perm_bigint
+        let result = pymath::math::perm_bigint(n_big, ki);
+        Ok(result.into())
+    }
+
+    #[pyfunction]
+    fn comb(n: ArgIndex, k: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
+        let n_int = n.into_int_ref();
+        let n_big = n_int.as_bigint();
+        let k_int = k.into_int_ref();
+        let k_big = k_int.as_bigint();
+
+        if n_big.is_negative() {
+            return Err(vm.new_value_error("n must be a non-negative integer"));
+        }
+        if k_big.is_negative() {
+            return Err(vm.new_value_error("k must be a non-negative integer"));
+        }
+
+        // Fast path: n fits in i64
+        if let Some(ni) = n_big.to_i64()
+            && ni >= 0
+        {
+            // k overflow or k > n means result is 0
+            let ki = match k_big.to_i64() {
+                Some(k) if k >= 0 && k <= ni => k,
+                _ => return Ok(BigInt::from(0u8)),
+            };
+            // Apply symmetry: use min(k, n-k)
+            let ki = ki.min(ni - ki);
+            if ki > 1 {
+                let result = pymath::math::integer::comb(ni, ki)
+                    .map_err(|_| vm.new_value_error("comb() error"))?;
+                return Ok(result.into());
+            }
+            // ki <= 1 cases
+            if ki == 0 {
+                return Ok(BigInt::from(1u8));
+            }
+            return Ok(n_big.clone()); // ki == 1
+        }
+
+        // BigInt path: n doesn't fit in i64
+        // Apply symmetry: k = min(k, n - k)
+        let n_minus_k = n_big - k_big;
+        if n_minus_k.is_negative() {
+            return Ok(BigInt::from(0u8));
+        }
+        let effective_k = if &n_minus_k < k_big {
+            &n_minus_k
+        } else {
+            k_big
+        };
+
+        let ki: u64 = match effective_k.to_i64() {
+            Some(k) => k as u64,
+            None => {
+                return Err(
+                    vm.new_overflow_error(format!("min(n - k, k) must not exceed {}", i64::MAX))
+                );
+            }
+        };
+
+        let result = pymath::math::comb_bigint(n_big, ki);
+        Ok(result.into())
+    }
+}
+
+pub(crate) fn pymath_exception(err: pymath::Error, vm: &VirtualMachine) -> PyBaseExceptionRef {
     match err {
         pymath::Error::EDOM => vm.new_value_error("math domain error"),
         pymath::Error::ERANGE => vm.new_overflow_error("math range error"),
+    }
+}
+
+/// Format a float in Python style (ensures trailing .0 for integers).
+fn float_repr(value: f64) -> String {
+    if value.is_nan() {
+        "nan".to_owned()
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            "inf".to_owned()
+        } else {
+            "-inf".to_owned()
+        }
+    } else {
+        let s = format!("{value}");
+        // If no decimal point and not in scientific notation, add .0
+        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            format!("{s}.0")
+        } else {
+            s
+        }
+    }
+}
+
+/// This module provides access to integer related mathematical functions.
+#[pymodule(with(integer_functions))]
+mod _math_integer {
+    use crate::vm::{Py, PyResult, VirtualMachine, builtins::PyModule};
+
+    pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
+        __module_exec(vm, module);
+        let name = vm.ctx.new_str("math.integer");
+        module.set_attr("__name__", name.clone(), vm)?;
+        for function_name in super::INTEGER_FUNCTIONS {
+            module
+                .get_attr(function_name, vm)?
+                .set_attr("__module__", name.clone(), vm)?;
+        }
+        Ok(())
     }
 }

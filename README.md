@@ -2,11 +2,12 @@
 
 # [RustPython](https://rustpython.github.io/)
 
-A Python-3 (CPython >= 3.13.0) Interpreter written in Rust :snake: :scream:
+A Python-3 (CPython >= 3.15.0) Interpreter written in Rust :snake: :scream:
 :metal:.
 
 [![Build Status](https://github.com/RustPython/RustPython/workflows/CI/badge.svg)](https://github.com/RustPython/RustPython/actions?query=workflow%3ACI)
 [![codecov](https://codecov.io/gh/RustPython/RustPython/branch/main/graph/badge.svg)](https://codecov.io/gh/RustPython/RustPython)
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/RustPython/RustPython?utm_source=badge)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Contributors](https://img.shields.io/github/contributors/RustPython/RustPython.svg)](https://github.com/RustPython/RustPython/graphs/contributors)
 [![Discord Shield](https://discordapp.com/api/guilds/1043121930691149845/widget.png?style=shield)][discord]
@@ -19,7 +20,7 @@ A Python-3 (CPython >= 3.13.0) Interpreter written in Rust :snake: :scream:
 
 **Check out our [online demo](https://rustpython.github.io/demo/) running on WebAssembly.**
 
-RustPython requires Rust latest stable version (e.g 1.67.1 at February 7th 2023). If you don't
+RustPython requires Rust latest stable version (e.g 1.92.0 as of Jan 7 2026). If you don't
 currently have Rust installed on your system you can do so by following the instructions at [rustup.rs](https://rustup.rs/).
 
 To check the version of Rust you're currently running, use `rustc --version`. If you wish to update,
@@ -41,7 +42,7 @@ needed to prevent stack overflow on Windows):
 
 ```bash
 $ cd RustPython
-$ cargo run --release demo_closures.py
+$ cargo run --release -- -c 'print("Hello, RustPython!")'
 Hello, RustPython!
 ```
 
@@ -66,7 +67,25 @@ Welcome to the magnificent Rust Python interpreter
 >>>>>
 ```
 
-You can install pip by
+### venv
+
+Because RustPython currently doesn't provide a well-packaged installation, using venv helps to use pip easier.
+
+```sh
+$ rustpython -m venv <your_env_name>
+$ . <your_env_name>/bin/activate
+$ python # now `python` is the alias of the RustPython for the new env
+```
+
+### PIP
+
+If you'd like to make https requests, you can enable the `ssl` feature, which
+also lets you install the `pip` package manager. Note that on Windows, you may
+need to install OpenSSL, or you can enable the `ssl-openssl-vendor` feature instead,
+which compiles OpenSSL for you but requires a C compiler, perl, and `make`.
+OpenSSL version 3 is expected and tested in CI. Older versions may not work.
+
+Once you've installed rustpython with SSL support, you can install pip by
 running:
 
 ```bash
@@ -84,10 +103,14 @@ rustpython
 
 ### SSL provider
 
-For HTTPS requests, `ssl-rustls` feature is enabled by default. You can replace it with `ssl-openssl` feature if your environment requires OpenSSL.
-Note that to use OpenSSL on Windows, you may need to install OpenSSL, or you can enable the `ssl-vendor` feature instead,
+For HTTPS requests, `ssl-rustls-aws-lc` is enabled by default for the RustPython binary. Embedders can use `rustpython-stdlib`'s provider-agnostic `ssl-rustls` feature and install their own rustls crypto provider, or replace rustls with `ssl-openssl` if their environment requires OpenSSL.
+Note that to use OpenSSL on Windows, you may need to install OpenSSL, or you can enable the `ssl-openssl-vendor` feature instead,
 which compiles OpenSSL for you but requires a C compiler, perl, and `make`.
 OpenSSL version 3 is expected and tested in CI. Older versions may not work.
+
+### Big integer backends
+
+Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default; enabling both explicitly is an error.
 
 ### WASI
 
@@ -102,7 +125,7 @@ cargo build --target wasm32-wasip1 --no-default-features --features freeze-stdli
 Run by wasmer
 
 ```bash
-wasmer run --dir `pwd` -- target/wasm32-wasip1/release/rustpython.wasm `pwd`/extra_tests/snippets/stdlib_random.py
+wasmer run --volume `pwd` -- target/wasm32-wasip1/release/rustpython.wasm `pwd`/extra_tests/snippets/stdlib_random.py
 ```
 
 Run by wapm
@@ -126,7 +149,7 @@ cargo build --release --target wasm32-wasip1 --features="freeze-stdlib"
 
 ### JIT (Just in time) compiler
 
-RustPython has a **very** experimental JIT compiler that compile python functions into native code.
+RustPython has a **very** experimental JIT compiler that compiles python functions into native code.
 
 #### Building
 
@@ -146,6 +169,7 @@ To compile a function, call `__jit__()` on it.
 def foo():
     a = 5
     return 10 + a
+
 
 foo.__jit__()  # this will compile foo to native code and subsequent calls will execute that native code
 assert foo() == 15
@@ -182,7 +206,7 @@ make cool projects:
 - [pyckitup](https://github.com/pickitup247/pyckitup): a game engine written in
   rust.
 - [Robot Rumble](https://github.com/robot-rumble/logic/): an arena-based AI competition platform
-- [Ruff](https://github.com/charliermarsh/ruff/): an extremely fast Python linter, written in Rust
+- [Ruff](https://github.com/astral-sh/ruff/): an extremely fast Python linter, written in Rust
 
 ## Goals
 
@@ -211,24 +235,10 @@ For a high level overview of the components, see the [architecture](architecture
 
 ## Contributing
 
-Contributions are more than welcome, and in many cases we are happy to guide
-contributors through PRs or on Discord. Please refer to the
-[development guide](DEVELOPMENT.md) as well for tips on developments.
+Contributions are welcome and highly appreciated. To get started, check out the
+[**contributing guidelines**](CONTRIBUTING.md).
 
-With that in mind, please note this project is maintained by volunteers, some of
-the best ways to get started are below:
-
-Most tasks are listed in the
-[issue tracker](https://github.com/RustPython/RustPython/issues). Check issues
-labeled with [good first issue](https://github.com/RustPython/RustPython/issues?q=label%3A%22good+first+issue%22+is%3Aissue+is%3Aopen+) if you wish to start coding.
-
-To enhance CPython compatibility, try to increase unittest coverage by checking this article: [How to contribute to RustPython by CPython unittest](https://rustpython.github.io/guideline/2020/04/04/how-to-contribute-by-cpython-unittest.html)
-
-Another approach is to checkout the source code: builtin functions and object
-methods are often the simplest and easiest way to contribute.
-
-You can also simply run `python -I whats_left.py` to assist in finding any unimplemented
-method.
+You can also join us on [**Discord**](https://discord.gg/vru8NypEhv).
 
 ## Compiling to WebAssembly
 

@@ -1,4 +1,6 @@
+import io
 import types
+import warnings
 
 from testutils import assert_raises
 
@@ -71,6 +73,15 @@ assert type.__name__ == "type"
 assert isinstance(type.__doc__, str)
 assert object.__qualname__ == "object"
 assert int.__qualname__ == "int"
+
+with assert_raises(TypeError):
+    type.__module__ = "nope"
+
+with assert_raises(TypeError):
+    object.__module__ = "nope"
+
+with assert_raises(TypeError):
+    map.__module__ = "nope"
 
 
 class A(type):
@@ -229,6 +240,124 @@ class C(B, BB):
 
 
 assert C.mro() == [C, B, A, BB, AA, object]
+
+
+# Direct base order must also constrain ancestors shared with an earlier base.
+class D(B, AA, A):
+    pass
+
+
+assert D.mro() == [D, B, AA, A, object]
+
+
+class E(AA, A):
+    pass
+
+
+class F(D, E):
+    pass
+
+
+assert F.mro() == [F, D, B, E, AA, A, object]
+
+
+class TypeA:
+    def __init__(self):
+        self.a = 1
+
+
+class TypeB:
+    __slots__ = "b"
+
+    def __init__(self):
+        self.b = 2
+
+
+obj = TypeA()
+with assert_raises(TypeError) as cm:
+    obj.__class__ = TypeB
+assert "__class__ assignment: 'TypeB' object layout differs from 'TypeA'" in str(
+    cm.exception
+)
+
+
+# Test: same slot count but different slot names should fail
+class SlotX:
+    __slots__ = ("x",)
+
+
+class SlotY:
+    __slots__ = ("y",)
+
+
+slot_obj = SlotX()
+with assert_raises(TypeError) as cm:
+    slot_obj.__class__ = SlotY
+assert "__class__ assignment: 'SlotY' object layout differs from 'SlotX'" in str(
+    cm.exception
+)
+
+
+# Test: same slots should succeed
+class SlotA:
+    __slots__ = ("a",)
+
+
+class SlotA2:
+    __slots__ = ("a",)
+
+
+slot_a = SlotA()
+slot_a.__class__ = SlotA2  # Should work
+
+
+# Native types with different payloads are not interchangeable, even when they
+# have the same base and the same size.
+class NameErrorSubclass(NameError):
+    __slots__ = ()
+
+
+class StopIterationSubclass(StopIteration):
+    __slots__ = ()
+
+
+for old_class, new_class in (
+    (NameErrorSubclass, StopIterationSubclass),
+    (StopIterationSubclass, NameErrorSubclass),
+):
+    native_obj = old_class()
+    with assert_raises(TypeError) as cm:
+        native_obj.__class__ = new_class
+    assert (
+        f"__class__ assignment: '{new_class.__name__}' object layout differs "
+        f"from '{old_class.__name__}'" in str(cm.exception)
+    )
+    assert type(native_obj) is old_class
+
+
+# The same payload stays interchangeable.
+class NameErrorSubclass2(NameError):
+    __slots__ = ()
+
+
+native_obj = NameErrorSubclass(name="x")
+native_obj.__class__ = NameErrorSubclass2
+assert native_obj.name == "x"
+
+
+buffered_types = (io.BufferedReader, io.BufferedWriter, io.BufferedRandom)
+for old_base in buffered_types:
+    for new_base in buffered_types:
+        old_class = type("Old", (old_base,), {})
+        new_class = type("New", (new_base,), {})
+        native_obj = old_class.__new__(old_class)
+        if old_base is new_base:
+            native_obj.__class__ = new_class
+            assert type(native_obj) is new_class
+        else:
+            with assert_raises(TypeError):
+                native_obj.__class__ = new_class
+            assert type(native_obj) is old_class
 
 
 assert type(Exception.args).__name__ == "getset_descriptor"
@@ -525,6 +654,7 @@ assert ClassWithNew.__new__.__qualname__ == "ClassWithNew.__new__"
 assert ClassWithNew().__new__.__qualname__ == "ClassWithNew.__new__"
 assert ClassWithNew.__new__.__name__ == "__new__"
 assert ClassWithNew().__new__.__name__ == "__new__"
+assert isinstance(ClassWithNew.__dict__.get("__new__"), staticmethod)
 
 assert ClassWithNew.N.__new__.__qualname__ == "ClassWithNew.N.__new__"
 assert ClassWithNew().N.__new__.__qualname__ == "ClassWithNew.N.__new__"
@@ -534,6 +664,7 @@ assert ClassWithNew.N().__new__.__qualname__ == "ClassWithNew.N.__new__"
 assert ClassWithNew().N().__new__.__qualname__ == "ClassWithNew.N.__new__"
 assert ClassWithNew.N().__new__.__name__ == "__new__"
 assert ClassWithNew().N().__new__.__name__ == "__new__"
+assert isinstance(ClassWithNew.N.__dict__.get("__new__"), staticmethod)
 
 
 # Regression to:
@@ -592,7 +723,12 @@ assert repr(my_repr_func).startswith("<function my_repr_func at 0x")
 
 
 # https://github.com/RustPython/RustPython/issues/3100
+assert types.BuiltinMethodType is types.BuiltinFunctionType
 assert issubclass(types.BuiltinMethodType, types.BuiltinFunctionType)
+assert type(len) is types.BuiltinFunctionType
+assert type([].append) is types.BuiltinFunctionType
+assert type([].append).__name__ == "builtin_function_or_method"
+assert type(len).__name__ == "builtin_function_or_method"
 
 assert type.__dict__["__dict__"].__objclass__ is type
 assert (
@@ -626,3 +762,178 @@ def foo():
 
 code = compile(stmts, "<test>", "exec")
 assert code.co_names == ("blah", "foo")
+
+
+# A slot descriptor carries the layout it was defined for. Reached from another
+# class, it has to report that rather than read the slot at its own offset,
+# whether the access is fresh or has been seen often enough to be specialized.
+
+
+class WideSlots:
+    __slots__ = ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7")
+
+
+class NarrowSlots:
+    __slots__ = ("only",)
+
+
+class NoSlots:
+    __slots__ = ()
+
+
+NarrowSlots.borrowed = WideSlots.__dict__["s7"]
+NoSlots.borrowed = WideSlots.__dict__["s7"]
+
+for owner in (NarrowSlots(), NoSlots()):
+    for _ in range(1000):
+        with assert_raises(TypeError):
+            owner.borrowed
+        with assert_raises(TypeError):
+            owner.borrowed = 1
+        with assert_raises(TypeError):
+            del owner.borrowed
+
+
+# A str subclass names an attribute the same way a str does, and interning the
+# key is what makes it reachable at all.
+class StrKey(str):
+    pass
+
+
+subclass_key = type("SubclassKey", (), {StrKey("attr"): 7})
+assert subclass_key.attr == 7
+
+# A key that is not a string at all cannot become an attribute. CPython keeps it
+# in the class dict and warns once; the class is built either way.
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    non_string_key = type("NonStringKey", (), {"kept": 1, 2: 3, 4: 5})
+
+assert non_string_key.kept == 1
+assert [w.category for w in caught] == [RuntimeWarning], [w.category for w in caught]
+assert "NonStringKey" in str(caught[0].message), str(caught[0].message)
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error")
+    with assert_raises(RuntimeWarning):
+        type("NonStringKeyRaises", (), {6: 7})
+
+
+class Left:
+    __slots__ = ("left",)
+
+
+class Right:
+    __slots__ = ("right",)
+
+
+with assert_raises(TypeError):
+
+    class Conflict(Left, Right):
+        pass
+
+
+with assert_raises(TypeError):
+
+    class ReverseConflict(Right, Left):
+        pass
+
+
+class Empty:
+    __slots__ = ()
+
+
+class Compatible(Left, Empty):
+    pass
+
+
+value = Compatible()
+value.left = 42
+assert value.left == 42
+
+
+class FirstChild(Left):
+    __slots__ = ()
+
+
+class SecondChild(Left):
+    __slots__ = ()
+
+
+class Diamond(FirstChild, SecondChild):
+    pass
+
+
+value = Diamond()
+value.left = 43
+assert value.left == 43
+
+# Native static methods retain their descriptor in the class dictionary.
+native_static = str.__dict__["maketrans"]
+assert isinstance(native_static, staticmethod)
+assert native_static.__func__ is str.maketrans
+assert native_static.__wrapped__ is str.maketrans
+assert str.maketrans("a", "b") == {97: 98}
+assert "".maketrans("a", "b") == {97: 98}
+
+
+# Metaclasses inherit weakref storage from type without introducing a data
+# descriptor that would shadow their instances' own __weakref__ descriptor.
+def check_metaclass_weakref_descriptor():
+    import weakref
+
+    class Meta(type):
+        pass
+
+    class SubMeta(Meta):
+        pass
+
+    for metaclass in (Meta, SubMeta):
+        assert "__weakref__" not in metaclass.__dict__
+        assert not hasattr(metaclass, "__weakref__")
+
+        class Example(metaclass=metaclass):
+            pass
+
+        descriptor = Example.__dict__["__weakref__"]
+        assert Example.__weakref__ is descriptor
+        instance = Example()
+        assert instance.__weakref__ is None
+        ref = weakref.ref(instance)
+        assert instance.__weakref__ is ref
+        assert weakref.ref(Example)() is Example
+
+        class Slotted(metaclass=metaclass):
+            __slots__ = ()
+
+        assert not hasattr(Slotted, "__weakref__")
+        assert weakref.ref(Slotted)() is Slotted
+
+
+check_metaclass_weakref_descriptor()
+
+
+# A secondary base can supply weakref storage despite explicit empty slots.
+class WeakrefPrimary:
+    __slots__ = ("value",)
+
+
+class WeakrefSecondary:
+    __slots__ = ("__weakref__",)
+
+
+del WeakrefSecondary.__weakref__
+
+
+class WeakrefCombined(WeakrefPrimary, WeakrefSecondary):
+    __slots__ = ()
+
+
+assert WeakrefCombined.__base__ is WeakrefPrimary
+assert "__weakref__" in WeakrefCombined.__dict__
+assert WeakrefCombined().__weakref__ is None
+
+for variable_base in (tuple, int, bytes):
+    Combined = type("Combined", (variable_base, WeakrefSecondary), {"__slots__": ()})
+    assert "__weakref__" in Combined.__dict__
+    assert Combined().__weakref__ is None

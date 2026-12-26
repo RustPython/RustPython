@@ -1,9 +1,12 @@
 use super::argument::OptionalArg;
-use crate::{AsObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine, builtins::PyIntRef};
-use malachite_bigint::BigInt;
+use crate::{
+    Py, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, TryFromObject, VirtualMachine,
+    builtins::{PyComplex, PyFloat, PyInt, PyIntRef},
+};
+use core::{ffi::c_int, ops::Deref};
 use num_complex::Complex64;
-use num_traits::PrimInt;
-use std::ops::Deref;
+use num_traits::{PrimInt, ToPrimitive};
+use rustpython_bigint::BigInt;
 
 /// A Python complex-like object.
 ///
@@ -11,7 +14,7 @@ use std::ops::Deref;
 /// any object that can be transformed into a complex.
 ///
 /// If the object is not a Python complex object but has a `__complex__()`
-/// method, this method will first be called to convert the object into a float.
+/// method, this method will first be called to convert the object into a complex.
 /// If `__complex__()` is not defined then it falls back to `__float__()`. If
 /// `__float__()` is not defined it falls back to `__index__()`.
 #[derive(Debug, PartialEq)]
@@ -20,27 +23,37 @@ pub struct ArgIntoComplex {
     value: Complex64,
 }
 
+impl ArgIntoComplex {
+    #[inline]
+    #[must_use]
+    pub fn into_complex(self) -> Complex64 {
+        self.value
+    }
+}
+
 impl From<ArgIntoComplex> for Complex64 {
     fn from(arg: ArgIntoComplex) -> Self {
         arg.value
     }
 }
 
-impl Deref for ArgIntoComplex {
-    type Target = Complex64;
-
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
-impl TryFromObject for ArgIntoComplex {
+impl<'a> TryFromBorrowedObject<'a> for ArgIntoComplex {
     // Equivalent to PyComplex_AsCComplex
-    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-        // We do not care if it was already a complex.
-        let (value, _) = obj.try_complex(vm)?.ok_or_else(|| {
-            vm.new_type_error(format!("must be real number, not {}", obj.class().name()))
-        })?;
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
+        // Native scalar conversion reads complex subclasses directly. Only the
+        // complex constructor prefers their overridden __complex__ method.
+        let value = if let Some(complex) = obj.downcast_ref::<PyComplex>() {
+            complex.as_complex()
+        } else {
+            obj.try_complex(vm)?
+                .ok_or_else(|| {
+                    vm.new_type_error(format!(
+                        "must be real number, not {}",
+                        obj.class().slot_name()
+                    ))
+                })?
+                .0
+        };
         Ok(Self { value })
     }
 }
@@ -53,16 +66,23 @@ impl TryFromObject for ArgIntoComplex {
 /// If the object is not a Python floating point object but has a `__float__()`
 /// method, this method will first be called to convert the object into a float.
 /// If `__float__()` is not defined then it falls back to `__index__()`.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(transparent)]
 pub struct ArgIntoFloat {
     value: f64,
 }
 
 impl ArgIntoFloat {
+    #[inline]
+    #[must_use]
+    pub fn into_float(self) -> f64 {
+        self.value
+    }
+
+    #[must_use]
     pub fn vec_into_f64(v: Vec<Self>) -> Vec<f64> {
         // TODO: Vec::into_raw_parts once stabilized
-        let mut v = std::mem::ManuallyDrop::new(v);
+        let mut v = core::mem::ManuallyDrop::new(v);
         let (p, l, c) = (v.as_mut_ptr(), v.len(), v.capacity());
         // SAFETY: IntoPyFloat is repr(transparent) over f64
         unsafe { Vec::from_raw_parts(p.cast(), l, c) }
@@ -75,16 +95,15 @@ impl From<ArgIntoFloat> for f64 {
     }
 }
 
-impl Deref for ArgIntoFloat {
-    type Target = f64;
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
-impl TryFromObject for ArgIntoFloat {
+impl<'a> TryFromBorrowedObject<'a> for ArgIntoFloat {
     // Equivalent to PyFloat_AsDouble.
-    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
+        // A float subclass is read directly, without calling its __float__.
+        if let Some(float) = obj.downcast_ref::<PyFloat>() {
+            return Ok(Self {
+                value: float.to_f64(),
+            });
+        }
         let value = obj.try_float(vm)?.to_f64();
         Ok(Self { value })
     }
@@ -98,7 +117,7 @@ impl TryFromObject for ArgIntoFloat {
 /// By default an object is considered true unless its class defines either a
 /// `__bool__()` method that returns False or a `__len__()` method that returns
 /// zero, when called with the object.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArgIntoBool {
     value: bool,
 }
@@ -106,6 +125,17 @@ pub struct ArgIntoBool {
 impl ArgIntoBool {
     pub const TRUE: Self = Self { value: true };
     pub const FALSE: Self = Self { value: false };
+
+    #[inline]
+    #[must_use]
+    pub fn into_bool(self) -> bool {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn py_default(&self) -> super::DefaultRepr {
+        super::DefaultRepr::Bool(self.value)
+    }
 }
 
 impl From<ArgIntoBool> for bool {
@@ -114,15 +144,8 @@ impl From<ArgIntoBool> for bool {
     }
 }
 
-impl Deref for ArgIntoBool {
-    type Target = bool;
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
-impl TryFromObject for ArgIntoBool {
-    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+impl<'a> TryFromBorrowedObject<'a> for ArgIntoBool {
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
         Ok(Self {
             value: obj.try_to_bool(vm)?,
         })
@@ -136,41 +159,158 @@ pub struct ArgIndex {
     value: PyIntRef,
 }
 
+impl ArgIndex {
+    #[inline]
+    #[must_use]
+    pub fn into_int_ref(self) -> PyIntRef {
+        self.value
+    }
+
+    /// Mask a Clinic unsigned bitfield, warning if neither signed nor unsigned
+    /// storage of the requested width can represent the original integer.
+    pub fn as_unsigned_bitfield<const BITS: u32>(&self, vm: &VirtualMachine) -> PyResult<u64> {
+        const { assert!(BITS > 0 && BITS <= 64) };
+        let minimum = -(1_i128 << (BITS - 1));
+        let maximum = (1_i128 << BITS) - 1;
+        let fits = self
+            .value
+            .as_bigint()
+            .to_i128()
+            .is_some_and(|value| (minimum..=maximum).contains(&value));
+        if !fits {
+            crate::warn::warn(
+                vm.ctx.new_str("integer value out of range").into(),
+                Some(vm.ctx.exceptions.deprecation_warning.to_owned()),
+                1,
+                None,
+                vm,
+            )?;
+        }
+        Ok(self.value.as_u64_mask() & (u64::MAX >> (64 - BITS)))
+    }
+}
+
+impl AsRef<Py<PyInt>> for ArgIndex {
+    fn as_ref(&self) -> &Py<PyInt> {
+        &self.value
+    }
+}
+
 impl From<ArgIndex> for PyIntRef {
     fn from(arg: ArgIndex) -> Self {
         arg.value
     }
 }
 
-impl Deref for ArgIndex {
-    type Target = PyIntRef;
-
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
-impl TryFromObject for ArgIndex {
-    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+impl<'a> TryFromBorrowedObject<'a> for ArgIndex {
+    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
         Ok(Self {
             value: obj.try_index(vm)?,
         })
     }
 }
 
+/// An index argument converted with CPython's `PyLong_AsInt` semantics.
+///
+/// Conversion errors raised by `__index__` are preserved. Only an integer
+/// outside the C `int` range gets the C integer overflow diagnostic.
 #[derive(Debug, Copy, Clone)]
 #[repr(transparent)]
-pub struct ArgPrimitiveIndex<T> {
+pub struct ArgCInt {
+    pub value: c_int,
+}
+
+impl ArgCInt {
+    #[inline]
+    #[must_use]
+    pub fn into_primitive(self) -> c_int {
+        self.value
+    }
+}
+
+impl From<c_int> for ArgCInt {
+    fn from(value: c_int) -> Self {
+        Self { value }
+    }
+}
+
+impl TryFromObject for ArgCInt {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        let value = c_int::try_from(obj.try_index(vm)?.as_bigint())
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C int"))?;
+        Ok(Self { value })
+    }
+}
+
+/// A signed size or index argument (`Py_ssize_t`).
+pub type PySsize = isize;
+/// An unsigned size argument (`size_t`).
+pub type PySize = usize;
+
+// PyLong_AsSsize_t differs from index conversion: only actual ints (including
+// subclasses) are accepted, and overflow has a size-specific diagnostic.
+pub(crate) fn int_as_ssize(obj: &PyObject, vm: &VirtualMachine) -> PyResult<PySsize> {
+    let int = obj
+        .downcast_ref::<PyInt>()
+        .ok_or_else(|| vm.new_type_error("an integer is required"))?;
+    int.as_ssize_t(vm)
+}
+
+/// Clinic's slice_index(accept={int}): __index__ is accepted and overflow
+/// saturates, but None is not an omitted bound. _PyEval_SliceIndexNotNone.
+#[derive(Debug, Default)]
+pub struct ArgSliceIndex {
+    pub value: isize,
+    // Keep a temporary bound alive through the call, without cloning it.
+    // Its finalizer can mutate or release the sequence being searched.
+    _source: Option<PyObjectRef>,
+}
+
+impl ArgSliceIndex {
+    pub const MAX: Self = Self {
+        value: isize::MAX,
+        _source: None,
+    };
+}
+
+impl TryFromObject for ArgSliceIndex {
+    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+        let value = crate::sliceable::to_saturated_index(
+            vm,
+            &obj,
+            "slice indices must be integers or have an __index__ method",
+        )?;
+        Ok(Self {
+            value,
+            _source: Some(obj),
+        })
+    }
+}
+
+/// An `int` (or subclass, including `bool`) converted to a Rust primitive.
+///
+/// Unlike the primitive `TryFromObject` impls, this never calls `__index__`.
+#[derive(Debug, Copy, Clone)]
+#[repr(transparent)]
+pub struct ArgStrictInt<T> {
     pub value: T,
 }
 
-impl<T> OptionalArg<ArgPrimitiveIndex<T>> {
+impl<T> ArgStrictInt<T> {
+    #[inline]
+    #[must_use]
+    pub fn into_primitive(self) -> T {
+        self.value
+    }
+}
+
+impl<T> OptionalArg<ArgStrictInt<T>> {
     pub fn into_primitive(self) -> OptionalArg<T> {
         self.map(|x| x.value)
     }
 }
 
-impl<T> Deref for ArgPrimitiveIndex<T> {
+impl<T> Deref for ArgStrictInt<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -178,21 +318,13 @@ impl<T> Deref for ArgPrimitiveIndex<T> {
     }
 }
 
-impl<T> TryFromObject for ArgPrimitiveIndex<T>
+impl<T> TryFromObject for ArgStrictInt<T>
 where
     T: PrimInt + for<'a> TryFrom<&'a BigInt>,
 {
     fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-        Ok(Self {
-            value: obj.try_index(vm)?.try_to_primitive(vm)?,
-        })
-    }
-}
-
-pub type ArgSize = ArgPrimitiveIndex<isize>;
-
-impl From<ArgSize> for isize {
-    fn from(arg: ArgSize) -> Self {
-        arg.value
+        // Same check the primitive conversions used before they grew `__index__`.
+        let value = obj.try_value_with(|int: &Py<PyInt>| int.try_to_primitive(vm), vm)?;
+        Ok(Self { value })
     }
 }

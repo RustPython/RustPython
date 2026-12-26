@@ -1,35 +1,27 @@
-use rustpython_common::wtf8::Wtf8;
+use rustpython_common::wtf8::{Wtf8, Wtf8Buf};
 
 use crate::{
-    PyObjectRef, PyResult, VirtualMachine,
+    PyObject, PyObjectRef, PyResult, VirtualMachine,
     builtins::{PyStr, PyUtf8Str},
     convert::{ToPyException, ToPyObject},
-    exceptions::cstring_error,
 };
 
-pub fn hash_iter<'a, I: IntoIterator<Item = &'a PyObjectRef>>(
+pub fn hash_iter<'a, I: IntoIterator<Item = &'a PyObject>>(
     iter: I,
     vm: &VirtualMachine,
 ) -> PyResult<rustpython_common::hash::PyHash> {
-    vm.state.hash_secret.hash_iter(iter, |obj| obj.hash(vm))
+    crate::vm::hash_secret().hash_iter(iter, |obj| obj.hash(vm))
 }
 
-impl ToPyObject for std::convert::Infallible {
+impl ToPyObject for core::convert::Infallible {
     fn to_pyobject(self, _vm: &VirtualMachine) -> PyObjectRef {
         match self {}
     }
 }
 
 pub trait ToCString: AsRef<Wtf8> {
-    fn to_cstring(&self, vm: &VirtualMachine) -> PyResult<std::ffi::CString> {
-        std::ffi::CString::new(self.as_ref().as_bytes()).map_err(|err| err.to_pyexception(vm))
-    }
-    fn ensure_no_nul(&self, vm: &VirtualMachine) -> PyResult<()> {
-        if self.as_ref().as_bytes().contains(&b'\0') {
-            Err(cstring_error(vm))
-        } else {
-            Ok(())
-        }
+    fn to_cstring(&self, vm: &VirtualMachine) -> PyResult<alloc::ffi::CString> {
+        alloc::ffi::CString::new(self.as_ref().as_bytes()).map_err(|err| err.to_pyexception(vm))
     }
 }
 
@@ -41,35 +33,34 @@ pub(crate) fn collection_repr<'a, I>(
     class_name: Option<&str>,
     prefix: &str,
     suffix: &str,
+    empty: &str,
     iter: I,
     vm: &VirtualMachine,
-) -> PyResult<String>
+) -> PyResult<Wtf8Buf>
 where
-    I: std::iter::Iterator<Item = &'a PyObjectRef>,
+    I: core::iter::Iterator<Item = &'a PyObject>,
 {
-    let mut repr = String::new();
+    let mut repr = Wtf8Buf::new();
     if let Some(name) = class_name {
         repr.push_str(name);
-        repr.push('(');
+        repr.push_char('(');
     }
     repr.push_str(prefix);
     {
         let mut parts_iter = iter.map(|o| o.repr(vm));
-        repr.push_str(
-            parts_iter
-                .next()
-                .transpose()?
-                .expect("this is not called for empty collection")
-                .as_str(),
-        );
+        let Some(first) = parts_iter.next().transpose()? else {
+            return Ok(Wtf8Buf::from(empty));
+        };
+        repr.push_wtf8(first.as_wtf8());
+        drop(first);
         for part in parts_iter {
             repr.push_str(", ");
-            repr.push_str(part?.as_str());
+            repr.push_wtf8(part?.as_wtf8());
         }
     }
     repr.push_str(suffix);
     if class_name.is_some() {
-        repr.push(')');
+        repr.push_char(')');
     }
 
     Ok(repr)

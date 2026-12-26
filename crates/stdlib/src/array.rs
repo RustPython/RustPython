@@ -1,36 +1,9 @@
 // spell-checker:ignore typecode tofile tolist fromfile
 
-use rustpython_vm::{PyRef, VirtualMachine, builtins::PyModule};
-
-pub(crate) fn make_module(vm: &VirtualMachine) -> PyRef<PyModule> {
-    let module = array::make_module(vm);
-
-    let array = module
-        .get_attr("array", vm)
-        .expect("Expect array has array type.");
-
-    let collections_abc = vm
-        .import("collections.abc", 0)
-        .expect("Expect collections exist.");
-    let abc = collections_abc
-        .get_attr("abc", vm)
-        .expect("Expect collections has abc submodule.");
-    let mutable_sequence = abc
-        .get_attr("MutableSequence", vm)
-        .expect("Expect collections.abc has MutableSequence type.");
-
-    let register = &mutable_sequence
-        .get_attr("register", vm)
-        .expect("Expect collections.abc.MutableSequence has register method.");
-    register
-        .call((array,), vm)
-        .expect("Expect collections.abc.MutableSequence.register(array.array) not fail.");
-
-    module
-}
+pub(crate) use array::module_def;
 
 #[pymodule(name = "array")]
-mod array {
+pub mod array {
     use crate::{
         common::{
             atomic::{self, AtomicUsize},
@@ -44,74 +17,82 @@ mod array {
             AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
             atomic_func,
             builtins::{
-                PositionIterInternal, PyByteArray, PyBytes, PyBytesRef, PyDictRef, PyFloat,
-                PyGenericAlias, PyInt, PyList, PyListRef, PyStr, PyStrRef, PyTupleRef, PyType,
-                PyTypeRef,
+                PositionIterInternal, PyByteArray, PyBytes, PyDictRef, PyFloat, PyGenericAlias,
+                PyInt, PyListRef, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef, PyUtf8StrRef,
+                builtins_iter, locked_next,
             },
             class_or_notimplemented,
-            convert::{ToPyObject, ToPyResult, TryFromBorrowedObject, TryFromObject},
+            convert::{ToPyObject, ToPyResult, TryFromObject},
             function::{
-                ArgBytesLike, ArgIntoFloat, ArgIterable, KwArgs, OptionalArg, PyComparisonValue,
+                ArgBytesLike, ArgCInt, ArgIndex, ArgIntoComplex, ArgIntoFloat, ArgIterable,
+                ArgNulFreeStr, KwArgs, OptionalArg, PyComparisonValue,
             },
             protocol::{
-                BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn,
-                PyMappingMethods, PySequenceMethods,
+                BufferDescriptor, BufferFlags, BufferMethods, BufferResizeGuard, PyBuffer,
+                PyIterReturn, PyMappingMethods, PySequenceMethods,
             },
-            sequence::{OptionalRangeArgs, SequenceExt, SequenceMutExt},
+            sequence::{SequenceExt, SequenceMutExt},
             sliceable::{
-                SaturatedSlice, SequenceIndex, SequenceIndexOp, SliceableSequenceMutOp,
+                NameArray, SaturatedSlice, SequenceIndex, SequenceIndexOp, SliceableSequenceMutOp,
                 SliceableSequenceOp,
             },
+            stdlib::_warnings,
             types::{
                 AsBuffer, AsMapping, AsSequence, Comparable, Constructor, IterNext, Iterable,
-                PyComparisonOp, Representable, SelfIter,
+                PyComparisonOp, SelfIter,
             },
         },
     };
+    use alloc::fmt;
+    use core::cmp::Ordering;
+    use half::f16;
     use itertools::Itertools;
-    use num_traits::ToPrimitive;
+    use num_complex::{Complex32, Complex64};
+    use num_traits::Signed;
     use rustpython_common::wtf8::{CodePoint, Wtf8, Wtf8Buf};
-    use std::{cmp::Ordering, fmt, os::raw};
-
+    use std::os::raw;
     macro_rules! def_array_enum {
-        ($(($n:ident, $t:ty, $c:literal, $scode:literal)),*$(,)?) => {
+        ($(($n:ident, $t:ty, $c:literal)),*$(,)?) => {
             #[derive(Debug, Clone)]
             pub enum ArrayContentType {
                 $($n(Vec<$t>),)*
             }
 
+            /// One item, already converted to the array's element type.
+            enum ArrayItem {
+                $($n($t),)*
+            }
+
             impl ArrayContentType {
-                fn from_char(c: char) -> Result<Self, String> {
+                fn typecodes(vm: &VirtualMachine) -> PyTupleRef {
+                    vm.ctx.new_tuple(vec![$(vm.ctx.new_str($c).into(),)*])
+                }
+
+                fn from_typecode(c: &str) -> Result<Self, String> {
                     match c {
                         $($c => Ok(ArrayContentType::$n(Vec::new())),)*
                         _ => Err(
-                            "bad typecode (must be b, B, u, h, H, i, I, l, L, q, Q, f or d)".into()
+                            "bad typecode (must be b, B, u, w, h, H, i, I, l, L, q, Q, e, f, d, Zf or Zd)".into()
                         ),
                     }
                 }
 
-                const fn typecode(&self) -> char {
+                const fn typecode(&self) -> &'static str {
                     match self {
                         $(ArrayContentType::$n(_) => $c,)*
                     }
                 }
 
-                const fn typecode_str(&self) -> &'static str {
-                    match self {
-                        $(ArrayContentType::$n(_) => $scode,)*
-                    }
-                }
-
-                const fn itemsize_of_typecode(c: char) -> Option<usize> {
+                fn itemsize_of_typecode(c: &str) -> Option<usize> {
                     match c {
-                        $($c => Some(std::mem::size_of::<$t>()),)*
+                        $($c => Some(core::mem::size_of::<$t>()),)*
                         _ => None,
                     }
                 }
 
                 const fn itemsize(&self) -> usize {
                     match self {
-                        $(ArrayContentType::$n(_) => std::mem::size_of::<$t>(),)*
+                        $(ArrayContentType::$n(_) => core::mem::size_of::<$t>(),)*
                     }
                 }
 
@@ -154,94 +135,112 @@ mod array {
                     }
                 }
 
-                fn insert(
-                    &mut self,
-                    i: isize,
-                    obj: PyObjectRef,
-                    vm: &VirtualMachine
-                ) -> PyResult<()> {
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            let val = <$t>::try_into_from_object(vm, obj)?;
-                            v.insert(i.saturated_at(v.len()), val);
-                        })*
+                fn push_item(&mut self, item: ArrayItem) {
+                    match (self, item) {
+                        $((Self::$n(v), ArrayItem::$n(value)) => v.push(value),)*
+                        _ => unreachable!("item was converted for this array"),
                     }
+                }
+
+                fn insert_item(&mut self, i: isize, item: ArrayItem) {
+                    match (self, item) {
+                        $((Self::$n(v), ArrayItem::$n(value)) => {
+                            v.insert(i.saturated_at(v.len()), value);
+                        })*
+                        _ => unreachable!("item was converted for this array"),
+                    }
+                }
+
+                fn search_item(
+                    typecode: &str,
+                    needle: &PyObject,
+                    vm: &VirtualMachine,
+                ) -> Option<Option<ArrayItem>> {
+                    match typecode {
+                        $($c => <$t>::exact_search_item(needle, vm)
+                            .map(|value| value.map(ArrayItem::$n)),)*
+                        _ => unreachable!("array has a typecode"),
+                    }
+                }
+
+                fn count_item(&self, item: &ArrayItem, vm: &VirtualMachine) -> PyResult<usize> {
+                    match (self, item) {
+                        $((Self::$n(v), ArrayItem::$n(value)) => {
+                            <$t>::validate_slice(v, vm)?;
+                            Ok(v.iter().filter(|element| *element == value).count())
+                        })*
+                        _ => unreachable!("item was converted for this array"),
+                    }
+                }
+
+                fn find_item(
+                    &self,
+                    item: &ArrayItem,
+                    start: usize,
+                    stop: usize,
+                    vm: &VirtualMachine,
+                ) -> PyResult<Option<usize>> {
+                    match (self, item) {
+                        $((Self::$n(v), ArrayItem::$n(value)) => {
+                            let end = stop.min(v.len());
+                            let start = start.min(end);
+                            let items = &v[start..end];
+                            let index = items.iter().position(|element| element == value);
+                            // An invalid character after an early match is not visited.
+                            let visited = index.map_or(items.len(), |index| index + 1);
+                            <$t>::validate_slice(&items[..visited], vm)?;
+                            Ok(index.map(|index| start + index))
+                        })*
+                        _ => unreachable!("item was converted for this array"),
+                    }
+                }
+
+                fn clear(&mut self) -> PyResult<()>{
+                    match self {
+                        $(ArrayContentType::$n(v) => v.clear(),)*
+                    };
                     Ok(())
                 }
 
-                fn count(&self, obj: PyObjectRef, vm: &VirtualMachine) -> usize {
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            if let Ok(val) = <$t>::try_into_from_object(vm, obj) {
-                                v.iter().filter(|&&a| a == val).count()
-                            } else {
-                                0
-                            }
-                        })*
-                    }
-                }
-
-                fn remove(&mut self, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<()>{
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            if let Ok(val) = <$t>::try_into_from_object(vm, obj) {
-                                if let Some(pos) = v.iter().position(|&a| a == val) {
-                                    v.remove(pos);
-                                    return Ok(());
-                                }
-                            }
-                            Err(vm.new_value_error("array.remove(x): x not in array".to_owned()))
-                        })*
-                    }
-                }
-
                 fn frombytes_move(&mut self, b: Vec<u8>) {
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            if v.is_empty() {
-                                // safe because every configuration of bytes for the types we
-                                // support are valid
-                                let b = std::mem::ManuallyDrop::new(b);
-                                let ptr = b.as_ptr() as *mut $t;
-                                let len = b.len() / std::mem::size_of::<$t>();
-                                let capacity = b.capacity() / std::mem::size_of::<$t>();
-                                *v = unsafe { Vec::from_raw_parts(ptr, len, capacity) };
-                            } else {
-                                self.frombytes(&b);
-                            }
-                        })*
-                    }
+                    self.frombytes(&b);
                 }
 
                 fn frombytes(&mut self, b: &[u8]) {
                     match self {
                         $(ArrayContentType::$n(v) => {
-                            // safe because every configuration of bytes for the types we
-                            // support are valid
-                            if b.len() > 0 {
-                                let ptr = b.as_ptr() as *const $t;
-                                let ptr_len = b.len() / std::mem::size_of::<$t>();
-                                let slice = unsafe { std::slice::from_raw_parts(ptr, ptr_len) };
-                                v.extend_from_slice(slice);
+                            for chunk in b.chunks_exact(core::mem::size_of::<$t>()) {
+                                // All bit patterns are valid elements. Byte buffers need
+                                // not have the alignment of the array's element type.
+                                v.push(unsafe { chunk.as_ptr().cast::<$t>().read_unaligned() });
                             }
                         })*
                     }
                 }
 
-                fn fromlist(&mut self, list: &PyList, vm: &VirtualMachine) -> PyResult<()> {
+                // The caller must rule out conversion callbacks before taking locks.
+                fn extend_builtin_list(&mut self, list: &[PyObjectRef], vm: &VirtualMachine) -> PyResult<()> {
                     match self {
                         $(ArrayContentType::$n(v) => {
                             // convert list before modify self
-                            let mut list: Vec<$t> = list
-                                .borrow_vec()
-                                .iter()
-                                .cloned()
+                            let mut items: Vec<$t> = list.iter().cloned()
                                 .map(|value| <$t>::try_into_from_object(vm, value))
                                 .try_collect()?;
-                            v.append(&mut list);
-                            Ok(())
+                            v.append(&mut items);
                         })*
                     }
+                    Ok(())
+                }
+
+                fn resize(&mut self, len: usize, vm: &VirtualMachine) -> PyResult<()> {
+                    match self {
+                        $(ArrayContentType::$n(v) => {
+                            v.try_reserve(len.saturating_sub(v.len()))
+                                .map_err(|_| vm.no_memory_error())?;
+                            v.resize(len, <$t>::default());
+                        })*
+                    }
+                    Ok(())
                 }
 
                 fn get_bytes(&self) -> &[u8] {
@@ -249,8 +248,8 @@ mod array {
                         $(ArrayContentType::$n(v) => {
                             // safe because we're just reading memory as bytes
                             let ptr = v.as_ptr() as *const u8;
-                            let ptr_len = v.len() * std::mem::size_of::<$t>();
-                            unsafe { std::slice::from_raw_parts(ptr, ptr_len) }
+                            let ptr_len = v.len() * core::mem::size_of::<$t>();
+                            unsafe { core::slice::from_raw_parts(ptr, ptr_len) }
                         })*
                     }
                 }
@@ -260,27 +259,8 @@ mod array {
                         $(ArrayContentType::$n(v) => {
                             // safe because we're just reading memory as bytes
                             let ptr = v.as_ptr() as *mut u8;
-                            let ptr_len = v.len() * std::mem::size_of::<$t>();
-                            unsafe { std::slice::from_raw_parts_mut(ptr, ptr_len) }
-                        })*
-                    }
-                }
-
-                fn index(
-                    &self,
-                    obj: PyObjectRef,
-                    start: usize,
-                    stop: usize,
-                    vm: &VirtualMachine
-                ) -> PyResult<usize> {
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            if let Ok(val) = <$t>::try_into_from_object(vm, obj) {
-                                if let Some(pos) = v.iter().take(stop as _).skip(start as _).position(|&elem| elem == val) {
-                                    return Ok(pos + start);
-                                }
-                            }
-                            Err(vm.new_value_error("array.index(x): x not in array".to_owned()))
+                            let ptr_len = v.len() * core::mem::size_of::<$t>();
+                            unsafe { core::slice::from_raw_parts_mut(ptr, ptr_len) }
                         })*
                     }
                 }
@@ -321,17 +301,31 @@ mod array {
                     }
                 }
 
-                fn setitem_by_index(
-                    &mut self,
-                    i: isize,
+                /// Convert an object to the element type of the array with
+                /// this typecode. This runs the object's conversion methods,
+                /// which can reach the array, so it takes the typecode by
+                /// value and holds no lock on it.
+                fn item_from_object(
+                    typecode: &str,
                     value: PyObjectRef,
                     vm: &VirtualMachine
+                ) -> PyResult<ArrayItem> {
+                    match typecode {
+                        $($c => Ok(ArrayItem::$n(<$t>::try_into_from_object(vm, value)?)),)*
+                        _ => unreachable!("array has a typecode"),
+                    }
+                }
+
+                fn setitem_by_item(
+                    &mut self,
+                    i: isize,
+                    item: ArrayItem,
+                    vm: &VirtualMachine
                 ) -> PyResult<()> {
-                    match self {
-                        $(ArrayContentType::$n(v) => {
-                            let value = <$t>::try_into_from_object(vm, value)?;
-                            v.setitem_by_index(vm, i, value)
-                        })*
+                    match (self, item) {
+                        $((ArrayContentType::$n(v), ArrayItem::$n(value)) =>
+                            v.setitem_by_index(vm, i, value),)*
+                        _ => unreachable!("item was converted for this array"),
                     }
                 }
 
@@ -343,7 +337,11 @@ mod array {
                 ) -> PyResult<()> {
                     match self {
                         $(Self::$n(elements) => if let ArrayContentType::$n(items) = items {
-                            elements.setitem_by_slice(vm, slice, items)
+                            if items.is_empty() {
+                                elements.delitem_by_slice(vm, slice)
+                            } else {
+                                elements.setitem_by_slice(vm, slice, items)
+                            }
                         } else {
                             Err(vm.new_type_error(
                                 "bad argument type for built-in operation".to_owned()
@@ -357,14 +355,18 @@ mod array {
                     slice: SaturatedSlice,
                     items: &ArrayContentType,
                     vm: &VirtualMachine
-                ) -> PyResult<()> {
+                ) -> Option<PyResult<()>> {
                     match self {
                         $(Self::$n(elements) => if let ArrayContentType::$n(items) = items {
-                            elements.setitem_by_slice_no_resize(vm, slice, items)
+                            if items.is_empty() {
+                                None
+                            } else {
+                                Some(elements.setitem_by_slice_no_resize(vm, slice, items))
+                            }
                         } else {
-                            Err(vm.new_type_error(
+                            Some(Err(vm.new_type_error(
                                 "bad argument type for built-in operation".to_owned()
-                            ))
+                            )))
                         },)*
                     }
                 }
@@ -416,7 +418,7 @@ mod array {
                         $(ArrayContentType::$n(v) => {
                             // MemoryError instead Overflow Error, hard to says it is right
                             // but it is how cpython doing right now
-                            let elements = v.mul(vm, value).map_err(|_| vm.new_memory_error("".to_owned()))?;
+                            let elements = v.mul(vm, value).map_err(|_| vm.no_memory_error())?;
                             Ok(ArrayContentType::$n(elements))
                         })*
                     }
@@ -427,7 +429,7 @@ mod array {
                         $(ArrayContentType::$n(v) => {
                             // MemoryError instead Overflow Error, hard to says it is right
                             // but it is how cpython doing right now
-                            v.imul(vm, value).map_err(|_| vm.new_memory_error("".to_owned()))
+                            v.imul(vm, value).map_err(|_| vm.no_memory_error())
                         })*
                     }
                 }
@@ -450,7 +452,7 @@ mod array {
                             if v.is_empty() {
                                 format!("{}('{}')", class_name, $c)
                             } else {
-                                format!("{}('{}', [{}])", class_name, $c, v.iter().format(", "))
+                                format!("{}('{}', [{}])", class_name, $c, v.iter().map(|x| x.repr_item()).format(", "))
                             }
                         })*
                     };
@@ -468,7 +470,7 @@ mod array {
                     match self {
                         $(ArrayContentType::$n(v) => {
                             if let ArrayContentType::$n(other) = other {
-                                Ok(PartialOrd::partial_cmp(v, other))
+                                <$t>::compare_slice(v, other)
                             } else {
                                 Err(())
                             }
@@ -487,36 +489,173 @@ mod array {
         };
     }
 
+    #[pyattr]
+    fn typecodes(vm: &VirtualMachine) -> PyTupleRef {
+        ArrayContentType::typecodes(vm)
+    }
+
     def_array_enum!(
-        (SignedByte, i8, 'b', "b"),
-        (UnsignedByte, u8, 'B', "B"),
-        (PyUnicode, WideChar, 'u', "u"),
-        (SignedShort, raw::c_short, 'h', "h"),
-        (UnsignedShort, raw::c_ushort, 'H', "H"),
-        (SignedInt, raw::c_int, 'i', "i"),
-        (UnsignedInt, raw::c_uint, 'I', "I"),
-        (SignedLong, raw::c_long, 'l', "l"),
-        (UnsignedLong, raw::c_ulong, 'L', "L"),
-        (SignedLongLong, raw::c_longlong, 'q', "q"),
-        (UnsignedLongLong, raw::c_ulonglong, 'Q', "Q"),
-        (Float, f32, 'f', "f"),
-        (Double, f64, 'd', "d"),
+        (SignedByte, i8, "b"),
+        (UnsignedByte, u8, "B"),
+        (PyUnicode, WideChar, "u"),
+        (PyUcs4, Ucs4Char, "w"),
+        (SignedShort, raw::c_short, "h"),
+        (UnsignedShort, raw::c_ushort, "H"),
+        (SignedInt, raw::c_int, "i"),
+        (UnsignedInt, raw::c_uint, "I"),
+        (SignedLong, raw::c_long, "l"),
+        (UnsignedLong, raw::c_ulong, "L"),
+        (SignedLongLong, raw::c_longlong, "q"),
+        (UnsignedLongLong, raw::c_ulonglong, "Q"),
+        (Half, HalfFloat, "e"),
+        (Float, f32, "f"),
+        (Double, f64, "d"),
+        (FloatComplex, ComplexFloat, "Zf"),
+        (DoubleComplex, ComplexDouble, "Zd"),
     );
 
-    #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Debug)]
+    #[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq, Debug)]
     pub struct WideChar(wchar_t);
 
-    trait ArrayElement: Sized {
+    /// Element type for the 'w' typecode: always a 4-byte unicode code point
+    /// (Py_UCS4), unlike 'u' which is platform-dependent `wchar_t`.
+    #[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq, Debug)]
+    pub struct Ucs4Char(u32);
+
+    trait ArrayElement: Sized + PartialOrd {
+        fn compare_slice(a: &[Self], b: &[Self]) -> Result<Option<Ordering>, ()> {
+            Ok(a.partial_cmp(b))
+        }
+
         fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self>;
         fn byteswap(self) -> Self;
         fn to_object(self, vm: &VirtualMachine) -> PyObjectRef;
+
+        fn repr_item(&self) -> String
+        where
+            Self: fmt::Display,
+        {
+            self.to_string()
+        }
+
+        fn validate_slice(_items: &[Self], _vm: &VirtualMachine) -> PyResult<()> {
+            Ok(())
+        }
+
+        // Only exact builtins can be compared without running Python. The inner
+        // None means that no element of this type can equal the given value.
+        fn exact_search_item(_obj: &PyObject, _vm: &VirtualMachine) -> Option<Option<Self>> {
+            None
+        }
     }
+
+    #[repr(transparent)]
+    #[derive(Debug, Copy, Clone, Default, PartialEq, PartialOrd)]
+    pub struct HalfFloat(f16);
+
+    impl ArrayElement for HalfFloat {
+        fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            // array's setter parses a C float before packing it as binary16,
+            // unlike struct's direct binary64-to-binary16 conversion.
+            let value = f32_try_into_from_object(vm, obj)?;
+            let half = f16::from_f64_const(value as f64);
+            if half.is_infinite() && value.is_finite() {
+                return Err(vm.new_overflow_error("float too large to pack with e format"));
+            }
+            Ok(Self(half))
+        }
+
+        fn byteswap(self) -> Self {
+            Self(f16::from_bits(self.0.to_bits().swap_bytes()))
+        }
+
+        fn to_object(self, vm: &VirtualMachine) -> PyObjectRef {
+            self.0.to_f64().to_pyobject(vm)
+        }
+
+        fn repr_item(&self) -> String {
+            crate::vm::literal::float::to_string(self.0.to_f64())
+        }
+    }
+
+    impl ToPyResult for HalfFloat {
+        fn to_pyresult(self, vm: &VirtualMachine) -> PyResult {
+            Ok(self.to_object(vm))
+        }
+    }
+
+    impl fmt::Display for HalfFloat {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.to_f64().fmt(f)
+        }
+    }
+
+    macro_rules! impl_complex_element {
+        ($name:ident, $complex:ty, $float:ty, $swap:ident) => {
+            #[repr(transparent)]
+            #[derive(Debug, Copy, Clone, Default, PartialEq)]
+            pub struct $name($complex);
+
+            impl PartialOrd for $name {
+                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                    (self == other).then_some(Ordering::Equal)
+                }
+            }
+
+            impl ArrayElement for $name {
+                fn compare_slice(_a: &[Self], _b: &[Self]) -> Result<Option<Ordering>, ()> {
+                    // Python sequence comparison checks equality before ordering
+                    // unequal complex elements (which must raise TypeError).
+                    Err(())
+                }
+
+                fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+                    let value = ArgIntoComplex::try_from_object(vm, obj)?.into_complex();
+                    Ok(Self(<$complex>::new(
+                        value.re as $float,
+                        value.im as $float,
+                    )))
+                }
+
+                fn byteswap(self) -> Self {
+                    Self(<$complex>::new($swap(self.0.re), $swap(self.0.im)))
+                }
+
+                fn to_object(self, vm: &VirtualMachine) -> PyObjectRef {
+                    Complex64::new(self.0.re as f64, self.0.im as f64).to_pyobject(vm)
+                }
+            }
+
+            impl ToPyResult for $name {
+                fn to_pyresult(self, vm: &VirtualMachine) -> PyResult {
+                    Ok(self.to_object(vm))
+                }
+            }
+
+            impl fmt::Display for $name {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(&crate::vm::literal::complex::to_string(
+                        self.0.re as f64,
+                        self.0.im as f64,
+                    ))
+                }
+            }
+        };
+    }
+
+    impl_complex_element!(ComplexFloat, Complex32, f32, f32_swap_bytes);
+    impl_complex_element!(ComplexDouble, Complex64, f64, f64_swap_bytes);
 
     macro_rules! impl_int_element {
         ($($t:ty,)*) => {$(
             impl ArrayElement for $t {
                 fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-                    obj.try_index(vm)?.try_to_primitive(vm)
+                    obj.try_index(vm)?.try_to_primitive_in_range(vm)
+                }
+                fn exact_search_item(obj: &PyObject, vm: &VirtualMachine) -> Option<Option<Self>> {
+                    obj.class().is(vm.ctx.types.int_type).then(|| {
+                        <$t>::try_from(obj.downcast_ref::<PyInt>().unwrap().as_bigint()).ok()
+                    })
                 }
                 fn byteswap(self) -> Self {
                     <$t>::swap_bytes(self)
@@ -534,11 +673,21 @@ mod array {
                 fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
                     $f_from(vm, obj)
                 }
+                fn exact_search_item(obj: &PyObject, vm: &VirtualMachine) -> Option<Option<Self>> {
+                    obj.class().is(vm.ctx.types.float_type).then(|| {
+                        let value = obj.downcast_ref::<PyFloat>().unwrap().to_f64();
+                        let item = value as Self;
+                        (item as f64 == value).then_some(item)
+                    })
+                }
                 fn byteswap(self) -> Self {
                     $f_swap(self)
                 }
                 fn to_object(self, vm: &VirtualMachine) -> PyObjectRef {
                     $f_to(self).into_pyobject(vm)
+                }
+                fn repr_item(&self) -> String {
+                    crate::vm::literal::float::to_string(*self as f64)
                 }
             }
         )*};
@@ -564,11 +713,11 @@ mod array {
     }
 
     fn f32_try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<f32> {
-        ArgIntoFloat::try_from_object(vm, obj).map(|x| *x as f32)
+        ArgIntoFloat::try_from_object(vm, obj).map(|x| x.into_float() as f32)
     }
 
     fn f64_try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<f64> {
-        ArgIntoFloat::try_from_object(vm, obj).map(Into::into)
+        ArgIntoFloat::try_from_object(vm, obj).map(|x| x.into_float())
     }
 
     fn pyfloat_from_f32(value: f32) -> PyFloat {
@@ -576,8 +725,35 @@ mod array {
     }
 
     impl ArrayElement for WideChar {
+        fn exact_search_item(obj: &PyObject, vm: &VirtualMachine) -> Option<Option<Self>> {
+            if !obj.class().is(vm.ctx.types.str_type) {
+                return None;
+            }
+            let ch = obj
+                .downcast_ref::<PyStr>()
+                .unwrap()
+                .as_wtf8()
+                .code_points()
+                .exactly_one()
+                .ok()?;
+            num_traits::cast(ch.to_u32()).map(Self).map(Some)
+        }
+
+        fn validate_slice(items: &[Self], vm: &VirtualMachine) -> PyResult<()> {
+            let codepoints = || {
+                items
+                    .iter()
+                    .map(|item| num_traits::AsPrimitive::<u32>::as_(item.0))
+            };
+            if codepoints().max().unwrap_or(0) > 0x10ffff {
+                let invalid = codepoints().find(|&value| value > 0x10ffff).unwrap();
+                return Err(vm.new_value_error(u32_to_char(invalid).unwrap_err()));
+            }
+            Ok(())
+        }
+
         fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-            PyStrRef::try_from_object(vm, obj)?
+            PyUtf8StrRef::try_from_object(vm, obj)?
                 .as_str()
                 .chars()
                 .exactly_one()
@@ -589,6 +765,69 @@ mod array {
         }
         fn to_object(self, _vm: &VirtualMachine) -> PyObjectRef {
             unreachable!()
+        }
+    }
+
+    impl ArrayElement for Ucs4Char {
+        fn exact_search_item(obj: &PyObject, vm: &VirtualMachine) -> Option<Option<Self>> {
+            if !obj.class().is(vm.ctx.types.str_type) {
+                return None;
+            }
+            let ch = obj
+                .downcast_ref::<PyStr>()
+                .unwrap()
+                .as_wtf8()
+                .code_points()
+                .exactly_one()
+                .ok()?;
+            Some(Some(Self(ch.to_u32())))
+        }
+
+        fn validate_slice(items: &[Self], vm: &VirtualMachine) -> PyResult<()> {
+            if items.iter().map(|item| item.0).max().unwrap_or(0) > 0x10ffff {
+                let invalid = items.iter().find(|item| item.0 > 0x10ffff).unwrap();
+                return Err(vm.new_value_error(u32_to_char(invalid.0).unwrap_err()));
+            }
+            Ok(())
+        }
+
+        fn try_into_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let s = obj.downcast::<PyStr>().map_err(|obj| {
+                vm.new_type_error(format!(
+                    "array item must be a unicode character, not {}",
+                    obj.class().name()
+                ))
+            })?;
+            s.as_wtf8()
+                .code_points()
+                .exactly_one()
+                .map(|ch| Self(ch.to_u32()))
+                .map_err(|e| {
+                    vm.new_type_error(format!(
+                        "array item must be a unicode character, not a string of length {}",
+                        e.count()
+                    ))
+                })
+        }
+        fn byteswap(self) -> Self {
+            Self(self.0.swap_bytes())
+        }
+        fn to_object(self, _vm: &VirtualMachine) -> PyObjectRef {
+            unreachable!()
+        }
+    }
+
+    impl ToPyResult for Ucs4Char {
+        fn to_pyresult(self, vm: &VirtualMachine) -> PyResult {
+            Ok(u32_to_char(self.0)
+                .map_err(|msg| vm.new_value_error(msg))?
+                .to_pyobject(vm))
+        }
+    }
+
+    impl fmt::Display for Ucs4Char {
+        fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            unreachable!("`repr(array('w'))` calls `PyStr::repr`")
         }
     }
 
@@ -609,7 +848,7 @@ mod array {
     impl ToPyResult for WideChar {
         fn to_pyresult(self, vm: &VirtualMachine) -> PyResult {
             Ok(CodePoint::try_from(self)
-                .map_err(|e| vm.new_unicode_encode_error(e))?
+                .map_err(|e| vm.new_value_error(e))?
                 .to_pyobject(vm))
         }
     }
@@ -622,11 +861,14 @@ mod array {
 
     #[pyattr]
     #[pyattr(name = "ArrayType")]
-    #[pyclass(name = "array")]
+    #[pyclass(name = "array", unhashable = true)]
     #[derive(Debug, PyPayload)]
     pub struct PyArray {
         array: PyRwLock<ArrayContentType>,
         exports: AtomicUsize,
+        // Published before an export is retained, for bounds checks that must
+        // not reacquire the payload lock while a buffer is active.
+        export_len: AtomicUsize,
     }
 
     pub type PyArrayRef = PyRef<PyArray>;
@@ -636,6 +878,7 @@ mod array {
             Self {
                 array: PyRwLock::new(array),
                 exports: AtomicUsize::new(0),
+                export_len: AtomicUsize::new(0),
             }
         }
     }
@@ -643,7 +886,7 @@ mod array {
     #[derive(FromArgs)]
     pub struct ArrayNewArgs {
         #[pyarg(positional)]
-        spec: PyStrRef,
+        spec: PyUtf8StrRef,
         #[pyarg(positional, optional)]
         init: OptionalArg<PyObjectRef>,
     }
@@ -656,22 +899,30 @@ mod array {
             (ArrayNewArgs { spec, init }, kwargs): Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let spec = spec.as_str().chars().exactly_one().map_err(|_| {
-                vm.new_type_error("array() argument 1 must be a unicode character, not str")
-            })?;
+            let spec = spec.as_str();
 
             if cls.is(Self::class(&vm.ctx)) && !kwargs.is_empty() {
                 return Err(vm.new_type_error("array.array() takes no keyword arguments"));
             }
 
+            if spec == "u" {
+                _warnings::warn(
+                    vm.ctx.exceptions.deprecation_warning,
+                    "The 'u' type code is deprecated and will be removed in Python 3.16".to_owned(),
+                    1,
+                    vm,
+                )?;
+            }
+
             let mut array =
-                ArrayContentType::from_char(spec).map_err(|err| vm.new_value_error(err))?;
+                ArrayContentType::from_typecode(spec).map_err(|err| vm.new_value_error(err))?;
 
             if let OptionalArg::Present(init) = init {
                 if let Some(init) = init.downcast_ref::<Self>() {
-                    match (spec, init.read().typecode()) {
+                    let value = init.read().typecode();
+                    match (spec, value) {
                         (spec, ch) if spec == ch => array.frombytes(&init.get_bytes()),
-                        (spec, 'u') => {
+                        (spec, "u" | "w") if !matches!(spec, "u" | "w") => {
                             return Err(vm.new_type_error(format!(
                             "cannot use a unicode array to initialize an array with typecode '{spec}'"
                         )))
@@ -683,7 +934,7 @@ mod array {
                         }
                     }
                 } else if let Some(wtf8) = init.downcast_ref::<PyStr>() {
-                    if spec == 'u' {
+                    if matches!(spec, "u" | "w") {
                         let bytes = Self::_unicode_to_wchar_bytes(wtf8.as_wtf8(), array.itemsize());
                         array.frombytes_move(bytes);
                     } else {
@@ -692,13 +943,21 @@ mod array {
                         )));
                     }
                 } else if init.downcastable::<PyBytes>() || init.downcastable::<PyByteArray>() {
-                    init.try_bytes_like(vm, |x| array.frombytes(x))?;
-                } else if let Ok(iter) = ArgIterable::try_from_object(vm, init.clone()) {
+                    init.try_bytes_like(vm, |x| {
+                        if !x.len().is_multiple_of(array.itemsize()) {
+                            return Err(
+                                vm.new_value_error("bytes length not a multiple of item size")
+                            );
+                        }
+                        array.frombytes(x);
+                        Ok(())
+                    })??;
+                } else {
+                    // Everything else is taken item by item, buffer or not.
+                    let iter = ArgIterable::try_from_object(vm, init)?;
                     for obj in iter.iter(vm)? {
                         array.push(obj?, vm)?;
                     }
-                } else {
-                    init.try_bytes_like(vm, |x| array.frombytes(x))?;
                 }
             }
 
@@ -706,19 +965,34 @@ mod array {
         }
     }
 
+    #[derive(FromArgs)]
+    struct PopArgs {
+        #[pyarg(positional, default = -1)]
+        i: isize,
+    }
+
+    #[derive(FromArgs)]
+    struct ArrayIndexArgs {
+        #[pyarg(positional, optional, py_default = "0")]
+        start: OptionalArg<ArgIndex>,
+        #[pyarg(positional, optional, py_default = "sys.maxsize")]
+        stop: OptionalArg<ArgIndex>,
+    }
+
     #[pyclass(
-        flags(BASETYPE),
-        with(
-            Comparable,
-            AsBuffer,
-            AsMapping,
-            AsSequence,
-            Iterable,
-            Constructor,
-            Representable
-        )
+        flags(BASETYPE, HAS_WEAKREF),
+        with(Comparable, AsBuffer, AsMapping, AsSequence, Iterable, Constructor)
     )]
     impl PyArray {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+        }
+
         fn read(&self) -> PyRwLockReadGuard<'_, ArrayContentType> {
             self.array.read()
         }
@@ -728,50 +1002,105 @@ mod array {
         }
 
         #[pygetset]
-        fn typecode(&self, vm: &VirtualMachine) -> PyStrRef {
+        fn typecode(zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
             vm.ctx
-                .intern_str(self.read().typecode().to_string())
+                .intern_str(zelf.read().typecode().to_string())
                 .to_owned()
         }
 
         #[pygetset]
-        fn itemsize(&self) -> usize {
-            self.read().itemsize()
+        fn itemsize(zelf: &Py<Self>) -> usize {
+            zelf.read().itemsize()
         }
 
         #[pymethod]
-        fn append(zelf: &Py<Self>, x: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.try_resizable(vm)?.push(x, vm)
+        fn append(zelf: &Py<Self>, v: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            let typecode = zelf.read().typecode();
+            let item = ArrayContentType::item_from_object(typecode, v, vm)?;
+            zelf.try_resizable(vm)?.push_item(item);
+            Ok(())
         }
 
         #[pymethod]
-        fn buffer_info(&self) -> (usize, usize) {
-            let array = self.read();
+        fn clear(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            zelf.try_resizable(vm)?.clear()
+        }
+
+        #[pymethod]
+        fn buffer_info(zelf: &Py<Self>) -> (usize, usize) {
+            let array = zelf.read();
             (array.addr(), array.len())
         }
 
         #[pymethod]
-        fn count(&self, x: PyObjectRef, vm: &VirtualMachine) -> usize {
-            self.read().count(x, vm)
+        fn count(zelf: &Py<Self>, v: PyObjectRef, vm: &VirtualMachine) -> PyResult<usize> {
+            let array = zelf.read();
+            if let Some(item) = ArrayContentType::search_item(array.typecode(), &v, vm) {
+                return item.map_or(Ok(0), |item| array.count_item(&item, vm));
+            }
+            drop(array);
+            let mut count = 0;
+            for index in 0..usize::MAX {
+                let item = zelf.read().get(index, vm);
+                let Some(item) = item else { break };
+                if item?.rich_compare_bool(&v, PyComparisonOp::Eq, vm)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        fn find(
+            &self,
+            value: &PyObject,
+            start: usize,
+            stop: usize,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
+            let array = self.read();
+            if let Some(item) = ArrayContentType::search_item(array.typecode(), value, vm) {
+                return item.map_or(Ok(None), |item| array.find_item(&item, start, stop, vm));
+            }
+            drop(array);
+            for index in start..stop {
+                let item = self.read().get(index, vm);
+                let Some(item) = item else { break };
+                if item?.rich_compare_bool(value, PyComparisonOp::Eq, vm)? {
+                    return Ok(Some(index));
+                }
+            }
+            Ok(None)
         }
 
         #[pymethod]
-        fn remove(zelf: &Py<Self>, x: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.try_resizable(vm)?.remove(x, vm)
+        fn remove(zelf: &Py<Self>, v: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            let index = zelf
+                .find(&v, 0, usize::MAX, vm)?
+                .ok_or_else(|| vm.new_value_error("array.remove(x): x not in array"))?;
+            // Equality can shrink the array past the matching position. An
+            // empty deletion succeeds even if the callback exported a buffer.
+            if index < zelf.__len__() {
+                let mut array = zelf.try_resizable(vm)?;
+                if index < array.len() {
+                    array.delitem_by_index(index as isize, vm)?;
+                }
+            }
+            Ok(())
         }
 
         #[pymethod]
-        fn extend(zelf: &Py<Self>, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            let mut w = zelf.try_resizable(vm)?;
-            if zelf.is(&obj) {
-                w.imul(2, vm)
-            } else if let Some(array) = obj.downcast_ref::<Self>() {
-                w.iadd(&array.read(), vm)
+        fn extend(zelf: &Py<Self>, bb: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            if zelf.is(&bb) {
+                if zelf.empty_with_export() {
+                    return Ok(());
+                }
+                zelf.try_resizable(vm)?.imul(2, vm)
+            } else if let Some(array) = bb.downcast_ref::<Self>() {
+                zelf.try_resizable(vm)?.iadd(&array.read(), vm)
             } else {
-                let iter = ArgIterable::try_from_object(vm, obj)?;
-                // zelf.extend_from_iterable(iter, vm)
+                let iter = ArgIterable::try_from_object(vm, bb)?;
                 for obj in iter.iter(vm)? {
-                    w.push(obj?, vm)?;
+                    Self::append(zelf, obj?, vm)?;
                 }
                 Ok(())
             }
@@ -785,18 +1114,18 @@ mod array {
             if item_size == 2 {
                 // safe because every configuration of bytes for the types we support are valid
                 let utf16 = unsafe {
-                    std::slice::from_raw_parts(
+                    core::slice::from_raw_parts(
                         bytes.as_ptr() as *const u16,
-                        bytes.len() / std::mem::size_of::<u16>(),
+                        bytes.len() / core::mem::size_of::<u16>(),
                     )
                 };
                 Ok(Wtf8Buf::from_wide(utf16))
             } else {
                 // safe because every configuration of bytes for the types we support are valid
                 let chars = unsafe {
-                    std::slice::from_raw_parts(
+                    core::slice::from_raw_parts(
                         bytes.as_ptr() as *const u32,
-                        bytes.len() / std::mem::size_of::<u32>(),
+                        bytes.len() / core::mem::size_of::<u32>(),
                     )
                 };
                 chars
@@ -820,17 +1149,17 @@ mod array {
         }
 
         #[pymethod]
-        fn fromunicode(zelf: &Py<Self>, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            let wtf8: &Wtf8 = obj.try_to_value(vm).map_err(|_| {
+        fn fromunicode(zelf: &Py<Self>, ustr: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            let wtf8: &Wtf8 = ustr.try_to_value(vm).map_err(|_| {
                 vm.new_type_error(format!(
                     "fromunicode() argument must be str, not {}",
-                    obj.class().name()
+                    ustr.class().name()
                 ))
             })?;
-            if zelf.read().typecode() != 'u' {
-                return Err(
-                    vm.new_value_error("fromunicode() may only be called on unicode type arrays")
-                );
+            if !matches!(zelf.read().typecode(), "u" | "w") {
+                return Err(vm.new_value_error(
+                    "fromunicode() may only be called on unicode type arrays ('u' or 'w')",
+                ));
             }
             let mut w = zelf.try_resizable(vm)?;
             let bytes = Self::_unicode_to_wchar_bytes(wtf8, w.itemsize());
@@ -839,15 +1168,15 @@ mod array {
         }
 
         #[pymethod]
-        fn tounicode(&self, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            let array = self.array.read();
-            if array.typecode() != 'u' {
-                return Err(
-                    vm.new_value_error("tounicode() may only be called on unicode type arrays")
-                );
+        fn tounicode(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+            let array = zelf.array.read();
+            if !matches!(array.typecode(), "u" | "w") {
+                return Err(vm.new_value_error(
+                    "tounicode() may only be called on unicode type arrays ('u' or 'w')",
+                ));
             }
             let bytes = array.get_bytes();
-            Self::_wchar_bytes_to_string(bytes, self.itemsize(), vm)
+            Self::_wchar_bytes_to_string(bytes, Self::itemsize(zelf), vm)
         }
 
         fn _from_bytes(&self, b: &[u8], itemsize: usize, vm: &VirtualMachine) -> PyResult<()> {
@@ -861,15 +1190,25 @@ mod array {
         }
 
         #[pymethod]
-        fn frombytes(&self, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<()> {
-            let b = b.borrow_buf();
-            let itemsize = self.read().itemsize();
-            self._from_bytes(&b, itemsize, vm)
+        fn frombytes(zelf: &Py<Self>, buffer: ArgBytesLike, vm: &VirtualMachine) -> PyResult<()> {
+            // The source is read as bytes, so items of any other width would
+            // be reinterpreted rather than appended.
+            if buffer.itemsize() != 1 {
+                return Err(vm.new_type_error("a bytes-like object is required"));
+            }
+            let buffer = buffer.borrow_buf();
+            let itemsize = zelf.read().itemsize();
+            zelf._from_bytes(&buffer, itemsize, vm)
         }
 
         #[pymethod]
-        fn fromfile(&self, f: PyObjectRef, n: isize, vm: &VirtualMachine) -> PyResult<()> {
-            let itemsize = self.itemsize();
+        fn fromfile(
+            zelf: &Py<Self>,
+            f: PyObjectRef,
+            n: isize,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let itemsize = Self::itemsize(zelf);
             if n < 0 {
                 return Err(vm.new_value_error("negative count"));
             }
@@ -881,65 +1220,77 @@ mod array {
                 .downcast::<PyBytes>()
                 .map_err(|_| vm.new_type_error("read() didn't return bytes"))?;
 
-            let not_enough_bytes = b.len() != n_bytes;
+            let not_enough_bytes = b.as_bytes().len() != n_bytes;
 
-            self._from_bytes(b.as_bytes(), itemsize, vm)?;
+            zelf._from_bytes(b.as_bytes(), itemsize, vm)?;
 
             if not_enough_bytes {
-                Err(vm.new_exception_msg(
-                    vm.ctx.exceptions.eof_error.to_owned(),
-                    "read() didn't return enough bytes".to_owned(),
-                ))
+                Err(vm.new_eof_error("read() didn't return enough bytes"))
             } else {
                 Ok(())
             }
         }
 
         #[pymethod]
-        fn byteswap(&self) {
-            self.write().byteswap();
+        fn byteswap(zelf: &Py<Self>) {
+            zelf.write().byteswap();
         }
 
         #[pymethod]
         fn index(
-            &self,
-            x: PyObjectRef,
-            range: OptionalRangeArgs,
+            zelf: &Py<Self>,
+            v: PyObjectRef,
+            ArrayIndexArgs { start, stop }: ArrayIndexArgs,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            let (start, stop) = range.saturate(self.__len__(), vm)?;
-            self.read().index(x, start, stop, vm)
+            let len = zelf.__len__();
+            let bound = |value: ArgIndex| {
+                let value = value.as_ref().as_bigint();
+                value.saturated_at(if value.is_negative() {
+                    len
+                } else {
+                    isize::MAX as usize
+                })
+            };
+            let start = start.map_or(0, bound);
+            let stop = stop.map_or(isize::MAX as usize, bound);
+            zelf.find(&v, start, stop, vm)?
+                .ok_or_else(|| vm.new_value_error("array.index(x): x not in array"))
         }
 
         #[pymethod]
-        fn insert(zelf: &Py<Self>, i: isize, x: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            let mut w = zelf.try_resizable(vm)?;
-            w.insert(i, x, vm)
+        fn insert(zelf: &Py<Self>, i: isize, v: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            let typecode = zelf.read().typecode();
+            let item = ArrayContentType::item_from_object(typecode, v, vm)?;
+            zelf.try_resizable(vm)?.insert_item(i, item);
+            Ok(())
         }
 
         #[pymethod]
-        fn pop(zelf: &Py<Self>, i: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult {
+        fn pop(zelf: &Py<Self>, args: PopArgs, vm: &VirtualMachine) -> PyResult {
             let mut w = zelf.try_resizable(vm)?;
             if w.len() == 0 {
                 Err(vm.new_index_error("pop from empty array"))
             } else {
-                w.pop(i.unwrap_or(-1), vm)
+                w.pop(args.i, vm)
             }
         }
 
         #[pymethod]
-        pub(crate) fn tobytes(&self) -> Vec<u8> {
-            self.read().get_bytes().to_vec()
+        pub(crate) fn tobytes(zelf: &Py<Self>) -> Vec<u8> {
+            zelf.read().get_bytes().to_vec()
         }
 
         #[pymethod]
-        fn tofile(&self, f: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        fn tofile(zelf: &Py<Self>, f: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
             /* Write 64K blocks at a time */
             /* XXX Make the block size settable */
             const BLOCKSIZE: usize = 64 * 1024;
 
-            let bytes = self.read();
-            let bytes = bytes.get_bytes();
+            let bytes = {
+                let bytes = zelf.read();
+                bytes.get_bytes().to_vec()
+            };
 
             for b in bytes.chunks(BLOCKSIZE) {
                 let b = PyBytes::from(b.to_vec()).into_ref(&vm.ctx);
@@ -957,8 +1308,8 @@ mod array {
         }
 
         #[pymethod]
-        fn tolist(&self, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
-            let array = self.read();
+        fn tolist(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+            let array = zelf.read();
             let mut v = Vec::with_capacity(array.len());
             for obj in array.iter(vm) {
                 v.push(obj?);
@@ -968,34 +1319,105 @@ mod array {
 
         #[pymethod]
         fn fromlist(zelf: &Py<Self>, list: PyListRef, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.try_resizable(vm)?.fromlist(&list, vm)
+            let n = list.borrow_vec().len();
+            if n == 0 {
+                return Ok(());
+            }
+            {
+                let items = list.borrow_vec();
+                if items.iter().all(|item| {
+                    let class = item.class();
+                    class.is(vm.ctx.types.int_type)
+                        || class.is(vm.ctx.types.float_type)
+                        || class.is(vm.ctx.types.bool_type)
+                        || class.is(vm.ctx.types.str_type)
+                }) {
+                    return zelf.try_resizable(vm)?.extend_builtin_list(&items, vm);
+                }
+            }
+            let (old_size, typecode) = {
+                let mut array = zelf.try_resizable(vm)?;
+                let old_size = array.len();
+                let new_size = old_size
+                    .checked_add(n)
+                    .ok_or_else(|| vm.no_memory_error())?;
+                // Callbacks can observe the new size, so initialize the new elements.
+                array.resize(new_size, vm)?;
+                (old_size, array.typecode())
+            };
+            let result = (|| {
+                for i in 0..n {
+                    let value = list.borrow_vec().get(i).cloned().ok_or_else(|| {
+                        vm.new_runtime_error("list changed size during iteration")
+                    })?;
+                    let index = zelf.read().len() as isize - n as isize + i as isize;
+                    let item = ArrayContentType::item_from_object(typecode, value, vm)?;
+                    // Conversion can resize the array. Check the saved index afterwards;
+                    // a negative index is the conversion-only sentinel used by CPython.
+                    if index >= 0 {
+                        zelf.write().setitem_by_item(index, item, vm)?;
+                    }
+                    if list.borrow_vec().len() != n {
+                        return Err(vm.new_runtime_error("list changed size during iteration"));
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() && zelf.read().len() != old_size {
+                // A callback may have exported a buffer, preventing even the rollback.
+                zelf.try_resizable(vm)?.resize(old_size, vm)?;
+            }
+            result
         }
 
         #[pymethod]
-        fn reverse(&self) {
-            self.write().reverse()
+        fn reverse(zelf: &Py<Self>) {
+            zelf.write().reverse()
         }
 
         #[pymethod]
-        fn __copy__(&self) -> Self {
-            self.array.read().clone().into()
+        fn __copy__(zelf: &Py<Self>) -> Self {
+            zelf.array.read().clone().into()
         }
 
         #[pymethod]
-        fn __deepcopy__(&self, _memo: PyObjectRef) -> Self {
-            self.__copy__()
+        fn __deepcopy__(zelf: &Py<Self>, _unused: PyObjectRef) -> Self {
+            Self::__copy__(zelf)
         }
 
         fn getitem_inner(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
-            match SequenceIndex::try_from_borrowed_object(vm, needle, "array")? {
+            match SequenceIndex::try_from_borrowed_object::<NameArray>(vm, needle)? {
                 SequenceIndex::Int(i) => self.read().getitem_by_index(i, vm),
                 SequenceIndex::Slice(slice) => self.read().getitem_by_slice(slice, vm),
             }
         }
 
-        #[pymethod]
-        fn __getitem__(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            self.getitem_inner(&needle, vm)
+        fn __getitem__(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
+            self.getitem_inner(needle, vm)
+        }
+
+        fn assign_item(
+            zelf: &Py<Self>,
+            i: isize,
+            value: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let (index, typecode) = {
+                let array = zelf.read();
+                (i.wrapped_at(array.len()), array.typecode())
+            };
+            let index =
+                index.ok_or_else(|| vm.new_index_error("array assignment index out of range"))?;
+            let item = ArrayContentType::item_from_object(typecode, value.clone(), vm)?;
+            let mut array = zelf.write();
+            if index >= array.len() {
+                drop(array);
+                return Err(vm.new_index_error("array assignment index out of range"));
+            }
+            let result = array.setitem_by_item(index as isize, item, vm);
+            drop(array);
+            drop(value);
+            result
         }
 
         fn setitem_inner(
@@ -1004,65 +1426,84 @@ mod array {
             value: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            match SequenceIndex::try_from_borrowed_object(vm, needle, "array")? {
-                SequenceIndex::Int(i) => zelf.write().setitem_by_index(i, value, vm),
+            match SequenceIndex::try_from_borrowed_object::<NameArray>(vm, needle)? {
+                SequenceIndex::Int(i) => Self::assign_item(zelf, i, value, vm),
                 SequenceIndex::Slice(slice) => {
-                    let cloned;
-                    let guard;
-                    let items = if zelf.is(&value) {
-                        cloned = zelf.read().clone();
-                        &cloned
-                    } else {
-                        match value.downcast_ref::<Self>() {
-                            Some(array) => {
-                                guard = array.read();
-                                &*guard
+                    let outcome = {
+                        let cloned;
+                        let guard;
+                        let items = if zelf.is(&value) {
+                            cloned = zelf.read().clone();
+                            &cloned
+                        } else {
+                            match value.downcast_ref::<Self>() {
+                                Some(array) => {
+                                    guard = array.read();
+                                    &*guard
+                                }
+                                None => {
+                                    return Err(vm.new_type_error(format!(
+                                        "can only assign array (not \"{}\") to array slice",
+                                        value.class()
+                                    )));
+                                }
                             }
-                            None => {
-                                return Err(vm.new_type_error(format!(
-                                    "can only assign array (not \"{}\") to array slice",
-                                    value.class()
-                                )));
-                            }
+                        };
+                        if let Some(mut w) = zelf.try_resizable_opt() {
+                            Some(w.setitem_by_slice(slice, items, vm))
+                        } else {
+                            zelf.write().setitem_by_slice_no_resize(slice, items, vm)
                         }
                     };
-                    if let Ok(mut w) = zelf.try_resizable(vm) {
-                        w.setitem_by_slice(slice, items, vm)
-                    } else {
-                        zelf.write().setitem_by_slice_no_resize(slice, items, vm)
-                    }
+                    outcome.unwrap_or_else(|| {
+                        Err(vm.new_buffer_error("cannot resize an array that is exporting buffers"))
+                    })
                 }
             }
         }
 
-        #[pymethod]
         fn __setitem__(
             zelf: &Py<Self>,
-            needle: PyObjectRef,
+            needle: &PyObject,
             value: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            Self::setitem_inner(zelf, &needle, value, vm)
+            Self::setitem_inner(zelf, needle, value, vm)
+        }
+
+        fn delitem_index(&self, i: isize, vm: &VirtualMachine) -> PyResult<()> {
+            if self.exports.load(atomic::Ordering::SeqCst) != 0 {
+                let len = self.export_len.load(atomic::Ordering::SeqCst);
+                if i.wrapped_at(len).is_none() {
+                    return Err(vm.new_index_error("assignment index out of range"));
+                }
+                return Err(vm.new_buffer_error("cannot resize an array that is exporting buffers"));
+            }
+            self.try_resizable(vm)?.delitem_by_index(i, vm)
         }
 
         fn delitem_inner(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            match SequenceIndex::try_from_borrowed_object(vm, needle, "array")? {
-                SequenceIndex::Int(i) => self.try_resizable(vm)?.delitem_by_index(i, vm),
+            match SequenceIndex::try_from_borrowed_object::<NameArray>(vm, needle)? {
+                SequenceIndex::Int(i) => self.delitem_index(i, vm),
                 SequenceIndex::Slice(slice) => self.try_resizable(vm)?.delitem_by_slice(slice, vm),
             }
         }
 
-        #[pymethod]
-        fn __delitem__(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            self.delitem_inner(&needle, vm)
+        fn __delitem__(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            self.delitem_inner(needle, vm)
         }
 
-        #[pymethod]
-        fn __add__(&self, other: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        fn __add__(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
             if let Some(other) = other.downcast_ref::<Self>() {
-                self.read()
-                    .add(&other.read(), vm)
-                    .map(|array| Self::from(array).into_ref(&vm.ctx))
+                let result = {
+                    let array = self.read();
+                    if core::ptr::eq(self, &**other) {
+                        array.add(&array, vm)
+                    } else {
+                        array.add(&other.read(), vm)
+                    }
+                }?;
+                Ok(Self::from(result).into_ref(&vm.ctx))
             } else {
                 Err(vm.new_type_error(format!(
                     "can only append array (not \"{}\") to array",
@@ -1071,14 +1512,15 @@ mod array {
             }
         }
 
-        #[pymethod]
         fn __iadd__(
             zelf: PyRef<Self>,
-            other: PyObjectRef,
+            other: &PyObject,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<Self>> {
-            if zelf.is(&other) {
-                zelf.try_resizable(vm)?.imul(2, vm)?;
+            if zelf.is(other) {
+                if !zelf.empty_with_export() {
+                    zelf.try_resizable(vm)?.imul(2, vm)?;
+                }
             } else if let Some(other) = other.downcast_ref::<Self>() {
                 zelf.try_resizable(vm)?.iadd(&other.read(), vm)?;
             } else {
@@ -1090,42 +1532,37 @@ mod array {
             Ok(zelf)
         }
 
-        #[pymethod(name = "__rmul__")]
-        #[pymethod]
         fn __mul__(&self, value: isize, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
             self.read()
                 .mul(value, vm)
                 .map(|x| Self::from(x).into_ref(&vm.ctx))
         }
 
-        #[pymethod]
         fn __imul__(zelf: PyRef<Self>, value: isize, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-            zelf.try_resizable(vm)?.imul(value, vm)?;
+            if value != 1 && !zelf.empty_with_export() {
+                zelf.try_resizable(vm)?.imul(value, vm)?;
+            }
             Ok(zelf)
         }
 
-        #[pymethod]
+        fn empty_with_export(&self) -> bool {
+            self.exports.load(atomic::Ordering::SeqCst) != 0
+                && self.export_len.load(atomic::Ordering::SeqCst) == 0
+        }
+
         pub(crate) fn __len__(&self) -> usize {
             self.read().len()
         }
 
-        fn array_eq(&self, other: &Self, vm: &VirtualMachine) -> PyResult<bool> {
-            // we cannot use zelf.is(other) for shortcut because if we contenting a
-            // float value NaN we always return False even they are the same object.
-            if self.__len__() != other.__len__() {
-                return Ok(false);
-            }
-            let array_a = self.read();
-            let array_b = other.read();
-
-            // fast path for same ArrayContentType type
-            if let Ok(ord) = array_a.cmp(&array_b) {
+        fn equal_contents(
+            left: &ArrayContentType,
+            right: &ArrayContentType,
+            vm: &VirtualMachine,
+        ) -> PyResult<bool> {
+            if let Ok(ord) = left.cmp(right) {
                 return Ok(ord == Some(Ordering::Equal));
             }
-
-            let iter = Iterator::zip(array_a.iter(vm), array_b.iter(vm));
-
-            for (a, b) in iter {
+            for (a, b) in Iterator::zip(left.iter(vm), right.iter(vm)) {
                 if !vm.bool_eq(&*a?, &*b?)? {
                     return Ok(false);
                 }
@@ -1133,18 +1570,54 @@ mod array {
             Ok(true)
         }
 
+        fn array_eq(&self, other: &Self, vm: &VirtualMachine) -> PyResult<bool> {
+            // Reuse one guard for the same array, but still compare its contents:
+            // floating-point NaNs must not compare equal to themselves.
+            if core::ptr::eq(self, other) {
+                let array = self.read();
+                return Self::equal_contents(&array, &array, vm);
+            }
+            if self.__len__() != other.__len__() {
+                return Ok(false);
+            }
+            let array_a = self.read();
+            let array_b = other.read();
+            Self::equal_contents(&array_a, &array_b, vm)
+        }
+
+        fn order_contents(
+            left: &ArrayContentType,
+            right: &ArrayContentType,
+            op: PyComparisonOp,
+            vm: &VirtualMachine,
+        ) -> PyResult<bool> {
+            match left.cmp(right) {
+                Ok(partial_ord) => Ok(partial_ord.is_some_and(|ord| op.eval_ord(ord))),
+                Err(()) => {
+                    for (a, b) in Iterator::zip(left.iter(vm), right.iter(vm)) {
+                        let (a, b) = (a?, b?);
+                        if vm.bool_eq(&a, &b)? {
+                            continue;
+                        }
+                        return a.rich_compare_bool(&b, op, vm);
+                    }
+                    Ok(op.eval_ord(left.len().cmp(&right.len())))
+                }
+            }
+        }
+
         #[pymethod]
         fn __reduce_ex__(
             zelf: &Py<Self>,
-            proto: usize,
+            value: usize,
             vm: &VirtualMachine,
         ) -> PyResult<(PyObjectRef, PyTupleRef, Option<PyDictRef>)> {
-            if proto < 3 {
+            if value < 3 {
                 return Self::__reduce__(zelf, vm);
             }
             let array = zelf.read();
             let cls = zelf.class().to_owned();
-            let typecode = vm.ctx.new_str(array.typecode_str());
+            let typecode = vm.ctx.new_str(array.typecode());
             let bytes = vm.ctx.new_bytes(array.get_bytes().to_vec());
             let code = MachineFormatCode::from_typecode(array.typecode()).unwrap();
             let code = PyInt::from(u8::from(code)).into_pyobject(vm);
@@ -1164,8 +1637,8 @@ mod array {
         ) -> PyResult<(PyObjectRef, PyTupleRef, Option<PyDictRef>)> {
             let array = zelf.read();
             let cls = zelf.class().to_owned();
-            let typecode = vm.ctx.new_str(array.typecode_str());
-            let values = if array.typecode() == 'u' {
+            let typecode = vm.ctx.new_str(array.typecode());
+            let values = if matches!(array.typecode(), "u" | "w") {
                 let s = Self::_wchar_bytes_to_string(array.get_bytes(), array.itemsize(), vm)?;
                 s.code_points().map(|x| x.to_pyobject(vm)).collect()
             } else {
@@ -1179,30 +1652,18 @@ mod array {
             ))
         }
 
-        #[pymethod]
-        fn __contains__(&self, value: PyObjectRef, vm: &VirtualMachine) -> bool {
-            let array = self.array.read();
-            for element in array
-                .iter(vm)
-                .map(|x| x.expect("Expected to be checked by array.len() and read lock."))
-            {
-                if let Ok(true) =
-                    element.rich_compare_bool(value.as_object(), PyComparisonOp::Eq, vm)
-                {
-                    return true;
-                }
-            }
-
-            false
+        fn __contains__(&self, value: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+            self.find(value, 0, usize::MAX, vm)
+                .map(|index| index.is_some())
         }
 
         #[pyclassmethod]
         fn __class_getitem__(
             cls: PyTypeRef,
-            args: PyObjectRef,
+            object: PyObjectRef,
             vm: &VirtualMachine,
-        ) -> PyGenericAlias {
-            PyGenericAlias::from_args(cls, args, vm)
+        ) -> PyResult<PyGenericAlias> {
+            PyGenericAlias::from_args(cls, object, vm)
         }
     }
 
@@ -1225,68 +1686,71 @@ mod array {
                 return Ok(x.into());
             }
 
+            if core::ptr::eq(zelf, other) {
+                let array = zelf.read();
+                return Self::order_contents(&array, &array, op, vm).map(Into::into);
+            }
+
             let array_a = zelf.read();
             let array_b = other.read();
+            Self::order_contents(&array_a, &array_b, op, vm).map(Into::into)
+        }
+    }
 
-            let res = match array_a.cmp(&array_b) {
-                // fast path for same ArrayContentType type
-                Ok(partial_ord) => partial_ord.is_some_and(|ord| op.eval_ord(ord)),
-                Err(()) => {
-                    let iter = Iterator::zip(array_a.iter(vm), array_b.iter(vm));
-
-                    for (a, b) in iter {
-                        let ret = match op {
-                            PyComparisonOp::Lt | PyComparisonOp::Le => {
-                                vm.bool_seq_lt(&*a?, &*b?)?
-                            }
-                            PyComparisonOp::Gt | PyComparisonOp::Ge => {
-                                vm.bool_seq_gt(&*a?, &*b?)?
-                            }
-                            _ => unreachable!(),
-                        };
-                        if let Some(v) = ret {
-                            return Ok(PyComparisonValue::Implemented(v));
-                        }
-                    }
-
-                    // fallback:
-                    op.eval_ord(array_a.len().cmp(&array_b.len()))
-                }
-            };
-
-            Ok(res.into())
+    impl PyArray {
+        fn buffer_desc(array: &ArrayContentType) -> BufferDescriptor {
+            BufferDescriptor::format(
+                array.len() * array.itemsize(),
+                false,
+                array.itemsize(),
+                array.typecode().into(),
+            )
         }
     }
 
     impl AsBuffer for PyArray {
+        const RELEASE_BUFFER: bool = true;
+
+        // array_buffer_getbuf, which reports the type code only when the request
+        // asked for a format.
+        fn slot_as_buffer(
+            zelf: &PyObject,
+            flags: BufferFlags,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyBuffer> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for as_buffer"))?;
+            flags.check_writable(false, "Object is not writable.", vm)?;
+            let array = zelf.read();
+            let desc = Self::buffer_desc(&array).projected(flags);
+            zelf.export_len.store(array.len(), atomic::Ordering::SeqCst);
+            let buffer = PyBuffer::new(zelf.to_owned().into(), desc, &BUFFER_METHODS);
+            Ok(buffer)
+        }
+
         fn as_buffer(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyBuffer> {
             let array = zelf.read();
-            let buf = PyBuffer::new(
-                zelf.to_owned().into(),
-                BufferDescriptor::format(
-                    array.len() * array.itemsize(),
-                    false,
-                    array.itemsize(),
-                    array.typecode_str().into(),
-                ),
-                &BUFFER_METHODS,
-            );
-            Ok(buf)
+            let desc = Self::buffer_desc(&array);
+            zelf.export_len.store(array.len(), atomic::Ordering::SeqCst);
+            let buffer = PyBuffer::new(zelf.to_owned().into(), desc, &BUFFER_METHODS);
+            Ok(buffer)
         }
     }
 
-    impl Representable for PyArray {
+    impl PyArray {
         #[inline]
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let class = zelf.class();
             let class_name = class.name();
-            if zelf.read().typecode() == 'u' {
+            let typecode = zelf.read().typecode();
+            if matches!(typecode, "u" | "w") {
                 if zelf.__len__() == 0 {
-                    return Ok(format!("{class_name}('u')"));
+                    return Ok(format!("{class_name}('{typecode}')"));
                 }
-                let to_unicode = zelf.tounicode(vm)?;
+                let to_unicode = Self::tounicode(zelf, vm)?;
                 let escape = crate::vm::literal::escape::UnicodeEscape::new_repr(&to_unicode);
-                return Ok(format!("{}('u', {})", class_name, escape.str_repr()));
+                return Ok(format!("{class_name}('{typecode}', {})", escape.str_repr()));
             }
             zelf.read().repr(&class_name, vm)
         }
@@ -1337,7 +1801,7 @@ mod array {
                 length: atomic_func!(|seq, _vm| Ok(PyArray::sequence_downcast(seq).__len__())),
                 concat: atomic_func!(|seq, other, vm| {
                     let zelf = PyArray::sequence_downcast(seq);
-                    PyArray::__add__(zelf, other.to_owned(), vm).map(|x| x.into())
+                    PyArray::__add__(zelf, other, vm).map(|x| x.into())
                 }),
                 repeat: atomic_func!(|seq, n, vm| {
                     PyArray::sequence_downcast(seq)
@@ -1352,18 +1816,18 @@ mod array {
                 ass_item: atomic_func!(|seq, i, value, vm| {
                     let zelf = PyArray::sequence_downcast(seq);
                     if let Some(value) = value {
-                        zelf.write().setitem_by_index(i, value, vm)
+                        PyArray::assign_item(zelf, i, value, vm)
                     } else {
-                        zelf.write().delitem_by_index(i, vm)
+                        zelf.delitem_index(i, vm)
                     }
                 }),
                 contains: atomic_func!(|seq, target, vm| {
                     let zelf = PyArray::sequence_downcast(seq);
-                    Ok(zelf.__contains__(target.to_owned(), vm))
+                    zelf.__contains__(target, vm)
                 }),
                 inplace_concat: atomic_func!(|seq, other, vm| {
                     let zelf = PyArray::sequence_downcast(seq).to_owned();
-                    PyArray::__iadd__(zelf, other.to_owned(), vm).map(|x| x.into())
+                    PyArray::__iadd__(zelf, other, vm).map(|x| x.into())
                 }),
                 inplace_repeat: atomic_func!(|seq, n, vm| {
                     let zelf = PyArray::sequence_downcast(seq).to_owned();
@@ -1387,8 +1851,23 @@ mod array {
         type Resizable<'a> = PyRwLockWriteGuard<'a, ArrayContentType>;
 
         fn try_resizable_opt(&self) -> Option<Self::Resizable<'_>> {
-            let w = self.write();
-            (self.exports.load(atomic::Ordering::SeqCst) == 0).then_some(w)
+            // An export is a borrow someone else still holds, so it is
+            // answered before the lock rather than by waiting on it.
+            if self.exports.load(atomic::Ordering::SeqCst) != 0 {
+                return None;
+            }
+            let array = self.write();
+            if self.exports.load(atomic::Ordering::SeqCst) == 0 {
+                Some(array)
+            } else {
+                None
+            }
+        }
+
+        fn try_resizable(&self, vm: &VirtualMachine) -> PyResult<Self::Resizable<'_>> {
+            self.try_resizable_opt().ok_or_else(|| {
+                vm.new_buffer_error("cannot resize an array that is exporting buffers")
+            })
         }
     }
 
@@ -1402,27 +1881,34 @@ mod array {
     #[pyclass(with(IterNext, Iterable), flags(HAS_DICT, DISALLOW_INSTANTIATION))]
     impl PyArrayIter {
         #[pymethod]
-        fn __setstate__(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-            self.internal
+        fn __setstate__(zelf: &Py<Self>, state: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            zelf.internal
                 .lock()
-                .set_state(state, |obj, pos| pos.min(obj.__len__()), vm)
+                .set_state(&state, |obj, pos| pos.min(obj.__len__()), vm)
         }
 
         #[pymethod]
-        fn __reduce__(&self, vm: &VirtualMachine) -> PyTupleRef {
-            self.internal
-                .lock()
-                .builtins_iter_reduce(|x| x.clone().into(), vm)
+        fn __reduce__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+            let func = builtins_iter(vm)?;
+            Ok(zelf.internal.lock().reduce(
+                func,
+                |x| x.clone().into(),
+                |vm| vm.ctx.empty_tuple.clone().into(),
+                vm,
+            ))
         }
     }
 
     impl SelfIter for PyArrayIter {}
+
     impl IterNext for PyArrayIter {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            zelf.internal.lock().next(|array, pos| {
-                Ok(match array.read().get(pos, vm) {
-                    Some(item) => PyIterReturn::Return(item?),
-                    None => PyIterReturn::StopIteration(None),
+            locked_next(&zelf.internal, |array, pos| {
+                let value = array.read().get(pos, vm);
+                Ok(if let Some(item) = value {
+                    PyIterReturn::Return(item?)
+                } else {
+                    PyIterReturn::StopIteration(None)
                 })
             })
         }
@@ -1430,41 +1916,54 @@ mod array {
 
     #[derive(FromArgs)]
     struct ReconstructorArgs {
+        // Clinic converts only the typecode and machine format before
+        // entering the implementation; the object checks happen there.
         #[pyarg(positional)]
-        arraytype: PyTypeRef,
+        arraytype: PyObjectRef,
         #[pyarg(positional)]
-        typecode: PyStrRef,
+        typecode: ArgNulFreeStr,
         #[pyarg(positional)]
-        mformat_code: MachineFormatCode,
+        mformat_code: ArgCInt,
         #[pyarg(positional)]
-        items: PyBytesRef,
+        items: PyObjectRef,
     }
 
     #[derive(Debug, Copy, Clone, Eq, PartialEq)]
     #[repr(u8)]
     enum MachineFormatCode {
-        Int8 { signed: bool },                    // 0, 1
-        Int16 { signed: bool, big_endian: bool }, // 2, 3, 4, 5
-        Int32 { signed: bool, big_endian: bool }, // 6, 7, 8, 9
-        Int64 { signed: bool, big_endian: bool }, // 10, 11, 12, 13
-        Ieee754Float { big_endian: bool },        // 14, 15
-        Ieee754Double { big_endian: bool },       // 16, 17
-        Utf16 { big_endian: bool },               // 18, 19
-        Utf32 { big_endian: bool },               // 20, 21
+        Int8 { signed: bool },                     // 0, 1
+        Int16 { signed: bool, big_endian: bool },  // 2, 3, 4, 5
+        Int32 { signed: bool, big_endian: bool },  // 6, 7, 8, 9
+        Int64 { signed: bool, big_endian: bool },  // 10, 11, 12, 13
+        Ieee754Float { big_endian: bool },         // 14, 15
+        Ieee754Double { big_endian: bool },        // 16, 17
+        Utf16 { big_endian: bool },                // 18, 19
+        Utf32 { big_endian: bool },                // 20, 21
+        Ieee754FloatComplex { big_endian: bool },  // 22, 23
+        Ieee754DoubleComplex { big_endian: bool }, // 24, 25
+        Ieee754Half { big_endian: bool },          // 26, 27
     }
 
     impl From<MachineFormatCode> for u8 {
         fn from(code: MachineFormatCode) -> Self {
-            use MachineFormatCode::*;
             match code {
-                Int8 { signed } => signed as Self,
-                Int16 { signed, big_endian } => 2 + signed as Self * 2 + big_endian as Self,
-                Int32 { signed, big_endian } => 6 + signed as Self * 2 + big_endian as Self,
-                Int64 { signed, big_endian } => 10 + signed as Self * 2 + big_endian as Self,
-                Ieee754Float { big_endian } => 14 + big_endian as Self,
-                Ieee754Double { big_endian } => 16 + big_endian as Self,
-                Utf16 { big_endian } => 18 + big_endian as Self,
-                Utf32 { big_endian } => 20 + big_endian as Self,
+                MachineFormatCode::Int8 { signed } => signed as Self,
+                MachineFormatCode::Int16 { signed, big_endian } => {
+                    2 + signed as Self * 2 + big_endian as Self
+                }
+                MachineFormatCode::Int32 { signed, big_endian } => {
+                    6 + signed as Self * 2 + big_endian as Self
+                }
+                MachineFormatCode::Int64 { signed, big_endian } => {
+                    10 + signed as Self * 2 + big_endian as Self
+                }
+                MachineFormatCode::Ieee754Float { big_endian } => 14 + big_endian as Self,
+                MachineFormatCode::Ieee754Double { big_endian } => 16 + big_endian as Self,
+                MachineFormatCode::Utf16 { big_endian } => 18 + big_endian as Self,
+                MachineFormatCode::Utf32 { big_endian } => 20 + big_endian as Self,
+                MachineFormatCode::Ieee754FloatComplex { big_endian } => 22 + big_endian as Self,
+                MachineFormatCode::Ieee754DoubleComplex { big_endian } => 24 + big_endian as Self,
+                MachineFormatCode::Ieee754Half { big_endian } => 26 + big_endian as Self,
             }
         }
     }
@@ -1488,45 +1987,33 @@ mod array {
                 16..=17 => Ok(Self::Ieee754Double { big_endian }),
                 18..=19 => Ok(Self::Utf16 { big_endian }),
                 20..=21 => Ok(Self::Utf32 { big_endian }),
+                22..=23 => Ok(Self::Ieee754FloatComplex { big_endian }),
+                24..=25 => Ok(Self::Ieee754DoubleComplex { big_endian }),
+                26..=27 => Ok(Self::Ieee754Half { big_endian }),
                 _ => Err(code),
             }
         }
     }
 
-    impl<'a> TryFromBorrowedObject<'a> for MachineFormatCode {
-        fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
-            obj.try_to_ref::<PyInt>(vm)
-                .map_err(|_| {
-                    vm.new_type_error(format!(
-                        "an integer is required (got type {})",
-                        obj.class().name()
-                    ))
-                })?
-                .try_to_primitive::<i32>(vm)?
-                .to_u8()
-                .unwrap_or(u8::MAX)
-                .try_into()
-                .map_err(|_| {
-                    vm.new_value_error("third argument must be a valid machine format code.")
-                })
-        }
-    }
-
     impl MachineFormatCode {
-        fn from_typecode(code: char) -> Option<Self> {
-            use std::mem::size_of;
-            let signed = code.is_ascii_uppercase();
+        fn from_typecode(code: &str) -> Option<Self> {
+            use core::mem::size_of;
+            let signed = matches!(code, "b" | "h" | "i" | "l" | "q");
             let big_endian = cfg!(target_endian = "big");
             let int_size = match code {
-                'b' | 'B' => return Some(Self::Int8 { signed }),
-                'u' => {
+                "b" | "B" => return Some(Self::Int8 { signed }),
+                "u" => {
                     return match size_of::<wchar_t>() {
                         2 => Some(Self::Utf16 { big_endian }),
                         4 => Some(Self::Utf32 { big_endian }),
                         _ => None,
                     };
                 }
-                'f' => {
+                "w" => return Some(Self::Utf32 { big_endian }),
+                "e" => return Some(Self::Ieee754Half { big_endian }),
+                "Zf" => return Some(Self::Ieee754FloatComplex { big_endian }),
+                "Zd" => return Some(Self::Ieee754DoubleComplex { big_endian }),
+                "f" => {
                     // Copied from CPython
                     const Y: f32 = 16711938.0;
                     return match &Y.to_ne_bytes() {
@@ -1535,7 +2022,7 @@ mod array {
                         _ => None,
                     };
                 }
-                'd' => {
+                "d" => {
                     // Copied from CPython
                     const Y: f64 = 9006104071832581.0;
                     return match &Y.to_ne_bytes() {
@@ -1557,12 +2044,36 @@ mod array {
                 _ => None,
             }
         }
+        fn compatible_integer_typecode(self) -> Option<&'static str> {
+            let signed = match self {
+                Self::Int8 { signed }
+                | Self::Int16 { signed, .. }
+                | Self::Int32 { signed, .. }
+                | Self::Int64 { signed, .. } => signed,
+                _ => return None,
+            };
+            let size = self.item_size();
+            // CPython uses the last matching integer descriptor, not
+            // necessarily the original type code on an ABI mismatch.
+            let codes = if signed {
+                ["q", "l", "i", "h", "b"]
+            } else {
+                ["Q", "L", "I", "H", "B"]
+            };
+            codes
+                .into_iter()
+                .find(|code| ArrayContentType::itemsize_of_typecode(code) == Some(size))
+        }
+
         const fn item_size(self) -> usize {
             match self {
                 Self::Int8 { .. } => 1,
-                Self::Int16 { .. } | Self::Utf16 { .. } => 2,
+                Self::Int16 { .. } | Self::Utf16 { .. } | Self::Ieee754Half { .. } => 2,
                 Self::Int32 { .. } | Self::Utf32 { .. } | Self::Ieee754Float { .. } => 4,
-                Self::Int64 { .. } | Self::Ieee754Double { .. } => 8,
+                Self::Int64 { .. }
+                | Self::Ieee754Double { .. }
+                | Self::Ieee754FloatComplex { .. } => 8,
+                Self::Ieee754DoubleComplex { .. } => 16,
             }
         }
     }
@@ -1576,19 +2087,14 @@ mod array {
         Ok(typ)
     }
 
-    fn check_type_code(spec: PyStrRef, vm: &VirtualMachine) -> PyResult<ArrayContentType> {
-        let spec = spec.as_str().chars().exactly_one().map_err(|_| {
-            vm.new_type_error(
-                "_array_reconstructor() argument 2 must be a unicode character, not str",
-            )
-        })?;
-        ArrayContentType::from_char(spec)
+    fn check_type_code(spec: &str, vm: &VirtualMachine) -> PyResult<ArrayContentType> {
+        ArrayContentType::from_typecode(spec)
             .map_err(|_| vm.new_value_error("second argument must be a valid type code"))
     }
 
     macro_rules! chunk_to_obj {
         ($BYTE:ident, $TY:ty, $BIG_ENDIAN:ident) => {{
-            let b = <[u8; ::std::mem::size_of::<$TY>()]>::try_from($BYTE).unwrap();
+            let b = <[u8; ::core::mem::size_of::<$TY>()]>::try_from($BYTE).unwrap();
             if $BIG_ENDIAN {
                 <$TY>::from_be_bytes(b)
             } else {
@@ -1599,7 +2105,7 @@ mod array {
             chunk_to_obj!($BYTE, $TY, $BIG_ENDIAN).to_pyobject($VM)
         };
         ($VM:ident, $BYTE:ident, $SIGNED_TY:ty, $UNSIGNED_TY:ty, $SIGNED:ident, $BIG_ENDIAN:ident) => {{
-            let b = <[u8; ::std::mem::size_of::<$SIGNED_TY>()]>::try_from($BYTE).unwrap();
+            let b = <[u8; ::core::mem::size_of::<$SIGNED_TY>()]>::try_from($BYTE).unwrap();
             match ($SIGNED, $BIG_ENDIAN) {
                 (false, false) => <$UNSIGNED_TY>::from_le_bytes(b).to_pyobject($VM),
                 (false, true) => <$UNSIGNED_TY>::from_be_bytes(b).to_pyobject($VM),
@@ -1611,16 +2117,36 @@ mod array {
 
     #[pyfunction]
     fn _array_reconstructor(args: ReconstructorArgs, vm: &VirtualMachine) -> PyResult<PyArrayRef> {
-        let cls = check_array_type(args.arraytype, vm)?;
-        let mut array = check_type_code(args.typecode, vm)?;
-        let format = args.mformat_code;
-        let bytes = args.items.as_bytes();
+        let cls = args.arraytype.downcast::<PyType>().map_err(|obj| {
+            vm.new_type_error(format!(
+                "first argument must be a type object, not {}",
+                obj.class().slot_name()
+            ))
+        })?;
+        let cls = check_array_type(cls, vm)?;
+        let mut array = check_type_code(args.typecode.as_str(), vm)?;
+        let format = u8::try_from(args.mformat_code.into_primitive())
+            .ok()
+            .and_then(|code| MachineFormatCode::try_from(code).ok())
+            .ok_or_else(|| {
+                vm.new_value_error("third argument must be a valid machine format code.")
+            })?;
+        let items = args.items.downcast::<PyBytes>().map_err(|obj| {
+            vm.new_type_error(format!(
+                "fourth argument should be bytes, not {}",
+                obj.class().slot_name()
+            ))
+        })?;
+        let bytes = items.as_bytes();
         if !bytes.len().is_multiple_of(format.item_size()) {
             return Err(vm.new_value_error("bytes length not a multiple of item size"));
         }
         if MachineFormatCode::from_typecode(array.typecode()) == Some(format) {
             array.frombytes(bytes);
             return PyArray::from(array).into_ref_with_type(vm, cls);
+        }
+        if let Some(typecode) = format.compatible_integer_typecode() {
+            array = check_type_code(typecode, vm)?;
         }
         if !matches!(
             format,
@@ -1630,6 +2156,26 @@ mod array {
         }
         let mut chunks = bytes.chunks(format.item_size());
         match format {
+            MachineFormatCode::Ieee754Half { big_endian } => chunks.try_for_each(|b| {
+                let value = f16::from_bits(chunk_to_obj!(b, u16, big_endian)).to_f64();
+                array.push(value.to_pyobject(vm), vm)
+            })?,
+            MachineFormatCode::Ieee754FloatComplex { big_endian } => chunks.try_for_each(|b| {
+                let (re, im) = b.split_at(4);
+                let value = Complex64::new(
+                    chunk_to_obj!(re, f32, big_endian) as f64,
+                    chunk_to_obj!(im, f32, big_endian) as f64,
+                );
+                array.push(value.to_pyobject(vm), vm)
+            })?,
+            MachineFormatCode::Ieee754DoubleComplex { big_endian } => chunks.try_for_each(|b| {
+                let (re, im) = b.split_at(8);
+                let value = Complex64::new(
+                    chunk_to_obj!(re, f64, big_endian),
+                    chunk_to_obj!(im, f64, big_endian),
+                );
+                array.push(value.to_pyobject(vm), vm)
+            })?,
             MachineFormatCode::Ieee754Float { big_endian } => {
                 chunks.try_for_each(|b| array.push(chunk_to_obj!(vm, b, f32, big_endian), vm))?
             }
@@ -1649,8 +2195,17 @@ mod array {
             })?,
             MachineFormatCode::Utf16 { big_endian } => {
                 let utf16: Vec<_> = chunks.map(|b| chunk_to_obj!(b, u16, big_endian)).collect();
-                let s = String::from_utf16(&utf16)
-                    .map_err(|_| vm.new_unicode_encode_error("items cannot decode as utf16"))?;
+                let s = String::from_utf16(&utf16).map_err(|_| {
+                    let (index, reason) = invalid_utf16(&utf16).unwrap();
+                    vm.new_unicode_decode_error(
+                        vm.ctx
+                            .new_str(if big_endian { "utf-16-be" } else { "utf-16-le" }),
+                        items.clone(),
+                        index * 2,
+                        index * 2 + 2,
+                        vm.ctx.new_str(reason),
+                    )
+                })?;
                 let bytes = PyArray::_unicode_to_wchar_bytes((*s).as_ref(), array.itemsize());
                 array.frombytes_move(bytes);
             }
@@ -1664,5 +2219,45 @@ mod array {
             }
         };
         PyArray::from(array).into_ref_with_type(vm, cls)
+    }
+
+    fn invalid_utf16(units: &[u16]) -> Option<(usize, &'static str)> {
+        let mut index = 0;
+        while index < units.len() {
+            let unit = units[index];
+            if (0xd800..=0xdbff).contains(&unit) {
+                match units.get(index + 1) {
+                    Some(next) if (0xdc00..=0xdfff).contains(next) => index += 2,
+                    Some(_) => return Some((index, "illegal UTF-16 surrogate")),
+                    None => return Some((index, "unexpected end of data")),
+                }
+            } else if (0xdc00..=0xdfff).contains(&unit) {
+                return Some((index, "illegal encoding"));
+            } else {
+                index += 1;
+            }
+        }
+        None
+    }
+
+    // Register array.array as collections.abc.MutableSequence
+    pub(crate) fn module_exec(
+        vm: &VirtualMachine,
+        module: &Py<crate::vm::builtins::PyModule>,
+    ) -> PyResult<()> {
+        __module_exec(vm, module);
+
+        let array_type = module
+            .get_attr("array", vm)
+            .expect("array module has array type");
+
+        // vm.import returns the top-level module, so we need to get abc submodule
+        let collections_abc = vm.import("collections.abc", 0)?;
+        let abc = collections_abc.get_attr("abc", vm)?;
+        let mutable_sequence = abc.get_attr("MutableSequence", vm)?;
+        let register = mutable_sequence.get_attr("register", vm)?;
+        register.call((array_type,), vm)?;
+
+        Ok(())
     }
 }

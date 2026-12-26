@@ -1,133 +1,430 @@
-// spell-checker:ignore ARMTHUMB
+// spell-checker:ignore ARMTHUMB memlimit
 
-pub(crate) use _lzma::make_module;
+pub(crate) use _lzma::module_def;
 
 #[pymodule]
 mod _lzma {
-    use crate::compression::{
-        CompressFlushKind, CompressState, CompressStatusKind, Compressor, DecompressArgs,
-        DecompressError, DecompressState, DecompressStatus, Decompressor,
-    };
-    #[pyattr]
-    use lzma_sys::{
-        LZMA_CHECK_CRC32 as CHECK_CRC32, LZMA_CHECK_CRC64 as CHECK_CRC64,
-        LZMA_CHECK_NONE as CHECK_NONE, LZMA_CHECK_SHA256 as CHECK_SHA256,
-    };
-    #[pyattr]
-    use lzma_sys::{
-        LZMA_FILTER_ARM as FILTER_ARM, LZMA_FILTER_ARMTHUMB as FILTER_ARMTHUMB,
-        LZMA_FILTER_IA64 as FILTER_IA64, LZMA_FILTER_LZMA1 as FILTER_LZMA1,
-        LZMA_FILTER_LZMA2 as FILTER_LZMA2, LZMA_FILTER_POWERPC as FILTER_POWERPC,
-        LZMA_FILTER_SPARC as FILTER_SPARC, LZMA_FILTER_X86 as FILTER_X86,
-    };
-    #[pyattr]
-    use lzma_sys::{
-        LZMA_MF_BT2 as MF_BT2, LZMA_MF_BT3 as MF_BT3, LZMA_MF_BT4 as MF_BT4, LZMA_MF_HC3 as MF_HC3,
-        LZMA_MF_HC4 as MF_HC4,
-    };
-    #[pyattr]
-    use lzma_sys::{LZMA_MODE_FAST as MODE_FAST, LZMA_MODE_NORMAL as MODE_NORMAL};
-    #[pyattr]
-    use lzma_sys::{
-        LZMA_PRESET_DEFAULT as PRESET_DEFAULT, LZMA_PRESET_EXTREME as PRESET_EXTREME,
-        LZMA_PRESET_LEVEL_MASK as PRESET_LEVEL_MASK,
-    };
-    use rustpython_common::lock::PyMutex;
-    use rustpython_vm::builtins::{PyBaseExceptionRef, PyBytesRef, PyType, PyTypeRef};
-    use rustpython_vm::convert::ToPyException;
-    use rustpython_vm::function::ArgBytesLike;
+    use crate::compression::DecompressorArgs;
+    use alloc::fmt;
+    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use rustpython_common::{compression::lzma as backend, lock::PyMutex};
+    use rustpython_vm::builtins::{PyBaseExceptionRef, PyBytes, PyDict, PyStr, PyType, PyTypeRef};
+    use rustpython_vm::function::{ArgBytesLike, ItemDoc};
+    use rustpython_vm::object::PyAtomicRef;
     use rustpython_vm::types::Constructor;
-    use rustpython_vm::{Py, PyObjectRef, PyPayload, PyResult, VirtualMachine};
-    use std::fmt;
-    use xz2::stream::{Action, Check, Error, Filters, LzmaOptions, Status, Stream};
-
-    #[cfg(windows)]
-    type EnumVal = i32;
-    #[cfg(not(windows))]
-    type EnumVal = u32;
-
-    const BUFSIZ: usize = 8192;
-    // TODO: can't find this in lzma-sys, but find way not to hardcode this
-    #[pyattr]
-    const FILTER_DELTA: i32 = 3;
-    #[pyattr]
-    const CHECK_UNKNOWN: i32 = 16;
-
-    // the variant ids are hardcoded to be equivalent to the C enum values
-    enum Format {
-        Auto = 0,
-        Xz = 1,
-        Alone = 2,
-        Raw = 3,
-    }
+    use rustpython_vm::{Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 
     #[pyattr]
-    const FORMAT_AUTO: i32 = Format::Auto as i32;
+    const CHECK_NONE: i32 = backend::CHECK_NONE;
     #[pyattr]
-    const FORMAT_XZ: i32 = Format::Xz as i32;
+    const CHECK_CRC32: i32 = backend::CHECK_CRC32;
     #[pyattr]
-    const FORMAT_ALONE: i32 = Format::Alone as i32;
+    const CHECK_CRC64: i32 = backend::CHECK_CRC64;
     #[pyattr]
-    const FORMAT_RAW: i32 = Format::Raw as i32;
+    const CHECK_SHA256: i32 = backend::CHECK_SHA256;
+    #[pyattr]
+    const CHECK_ID_MAX: i32 = backend::CHECK_ID_MAX;
+    #[pyattr]
+    const CHECK_UNKNOWN: i32 = backend::CHECK_UNKNOWN;
+
+    #[pyattr]
+    const MF_HC3: i32 = backend::MF_HC3;
+    #[pyattr]
+    const MF_HC4: i32 = backend::MF_HC4;
+    #[pyattr]
+    const MF_BT2: i32 = backend::MF_BT2;
+    #[pyattr]
+    const MF_BT3: i32 = backend::MF_BT3;
+    #[pyattr]
+    const MF_BT4: i32 = backend::MF_BT4;
+
+    #[pyattr]
+    const MODE_FAST: i32 = backend::MODE_FAST;
+    #[pyattr]
+    const MODE_NORMAL: i32 = backend::MODE_NORMAL;
+
+    #[pyattr]
+    const FORMAT_AUTO: i32 = backend::FORMAT_AUTO;
+    #[pyattr]
+    const FORMAT_XZ: i32 = backend::FORMAT_XZ;
+    #[pyattr]
+    const FORMAT_ALONE: i32 = backend::FORMAT_ALONE;
+    #[pyattr]
+    const FORMAT_RAW: i32 = backend::FORMAT_RAW;
+
+    #[pyattr]
+    const FILTER_LZMA1: u64 = backend::FILTER_LZMA1;
+    #[pyattr]
+    const FILTER_LZMA2: u64 = backend::FILTER_LZMA2;
+    #[pyattr]
+    const FILTER_DELTA: u64 = backend::FILTER_DELTA;
+    #[pyattr]
+    const FILTER_X86: u64 = backend::FILTER_X86;
+    #[pyattr]
+    const FILTER_POWERPC: u64 = backend::FILTER_POWERPC;
+    #[pyattr]
+    const FILTER_IA64: u64 = backend::FILTER_IA64;
+    #[pyattr]
+    const FILTER_ARM: u64 = backend::FILTER_ARM;
+    #[pyattr]
+    const FILTER_ARMTHUMB: u64 = backend::FILTER_ARMTHUMB;
+    #[pyattr]
+    const FILTER_SPARC: u64 = backend::FILTER_SPARC;
+
+    #[pyattr]
+    const PRESET_DEFAULT: u32 = backend::PRESET_DEFAULT;
+    #[pyattr]
+    const PRESET_EXTREME: u32 = backend::PRESET_EXTREME;
 
     #[pyattr(once, name = "LZMAError")]
     fn error(vm: &VirtualMachine) -> PyTypeRef {
-        vm.ctx.new_exception_type(
-            "lzma",
+        vm.ctx.new_exception_type_with_doc(
+            "_lzma",
             "LZMAError",
             Some(vec![vm.ctx.exceptions.exception_type.to_owned()]),
+            const { ItemDoc::db("_lzma.LZMAError") },
         )
     }
 
     fn new_lzma_error(message: impl Into<String>, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        let message: String = message.into();
         vm.new_exception_msg(vm.class("lzma", "LZMAError"), message.into())
     }
 
-    #[pyfunction]
-    fn is_check_supported(check: i32) -> bool {
-        unsafe { lzma_sys::lzma_check_is_supported(check as _) != 0 }
+    fn map_backend_error(error: backend::Error, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        match error {
+            backend::Error::Memory => vm.no_memory_error(),
+            backend::Error::Value(message) => vm.new_value_error(message),
+            backend::Error::Lzma(message) => new_lzma_error(message, vm),
+            backend::Error::Eof => vm.new_eof_error("End of stream already reached"),
+        }
     }
 
-    // TODO: To implement these we need a function to convert a pyobject to a lzma filter and related structs
-    #[pyfunction]
-    fn _encode_filter_properties() -> PyResult<()> {
+    fn get_dict_opt_u32(spec: &PyObject, key: &str, vm: &VirtualMachine) -> PyResult<Option<u32>> {
+        let dict = spec.downcast_ref::<PyDict>().ok_or_else(|| {
+            vm.new_type_error("Filter specifier must be a dict or dict-like object")
+        })?;
+        match dict.get_item_opt(key, vm)? {
+            Some(value) => Ok(Some(value.try_into_value::<u32>(vm)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_dict_opt_u64(spec: &PyObject, key: &str, vm: &VirtualMachine) -> PyResult<Option<u64>> {
+        let dict = spec.downcast_ref::<PyDict>().ok_or_else(|| {
+            vm.new_type_error("Filter specifier must be a dict or dict-like object")
+        })?;
+        match dict.get_item_opt(key, vm)? {
+            Some(value) => Ok(Some(value.try_into_value::<u64>(vm)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn filter_spec_with_id(spec: &PyObject, vm: &VirtualMachine) -> PyResult<backend::FilterSpec> {
+        let id = get_dict_opt_u64(spec, "id", vm)?
+            .ok_or_else(|| vm.new_value_error("Filter specifier must have an \"id\" entry"))?;
+        Ok(backend::FilterSpec {
+            id,
+            ..backend::FilterSpec::default()
+        })
+    }
+
+    /// A key the filter does not take makes the whole specifier invalid, as
+    /// the spec dict is read as keyword arguments.
+    fn check_filter_spec_keys(
+        spec: &PyObject,
+        allowed: &[&str],
+        error: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let dict = spec.downcast_ref::<PyDict>().ok_or_else(|| {
+            vm.new_type_error("Filter specifier must be a dict or dict-like object")
+        })?;
+        for key in dict.keys_vec() {
+            let ok = key.downcast_ref::<PyStr>().is_some_and(|k| {
+                allowed
+                    .iter()
+                    .any(|a| k.as_wtf8().as_bytes() == a.as_bytes())
+            });
+            if !ok {
+                return Err(vm.new_value_error(error.to_owned()));
+            }
+        }
         Ok(())
     }
 
+    fn parse_filter_chain_item(
+        spec: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<backend::FilterSpec> {
+        let mut parsed = filter_spec_with_id(spec, vm)?;
+        match parsed.id {
+            FILTER_LZMA1 | FILTER_LZMA2 => {
+                check_filter_spec_keys(
+                    spec,
+                    &[
+                        "id",
+                        "preset",
+                        "dict_size",
+                        "lc",
+                        "lp",
+                        "pb",
+                        "mode",
+                        "nice_len",
+                        "mf",
+                        "depth",
+                    ],
+                    "Invalid filter specifier for LZMA filter",
+                    vm,
+                )?;
+                parsed.preset = get_dict_opt_u32(spec, "preset", vm)?;
+                parsed.dict_size = get_dict_opt_u32(spec, "dict_size", vm)?;
+                parsed.lc = get_dict_opt_u32(spec, "lc", vm)?;
+                parsed.lp = get_dict_opt_u32(spec, "lp", vm)?;
+                parsed.pb = get_dict_opt_u32(spec, "pb", vm)?;
+                parsed.mode = get_dict_opt_u32(spec, "mode", vm)?;
+                parsed.nice_len = get_dict_opt_u32(spec, "nice_len", vm)?;
+                parsed.mf = get_dict_opt_u32(spec, "mf", vm)?;
+                parsed.depth = get_dict_opt_u32(spec, "depth", vm)?;
+            }
+            FILTER_DELTA => {
+                check_filter_spec_keys(
+                    spec,
+                    &["id", "dist"],
+                    "Invalid filter specifier for delta filter",
+                    vm,
+                )?;
+                parsed.dist = get_dict_opt_u32(spec, "dist", vm)?;
+            }
+            FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
+            | FILTER_SPARC => {
+                check_filter_spec_keys(
+                    spec,
+                    &["id", "start_offset"],
+                    "Invalid filter specifier for BCJ filter",
+                    vm,
+                )?;
+                parsed.start_offset = get_dict_opt_u32(spec, "start_offset", vm)?;
+            }
+            _ => {}
+        }
+        Ok(parsed)
+    }
+
+    fn parse_filter_properties(
+        spec: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<backend::FilterSpec> {
+        fn take_keyword(
+            dict: &PyDict,
+            key: &str,
+            remaining: &mut usize,
+            error: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<PyObjectRef>> {
+            if *remaining == 0 {
+                return Ok(None);
+            }
+            let value = dict
+                .inner_getitem_opt(key, vm)
+                .map_err(|_| vm.new_value_error(error))?;
+            if value.is_some() {
+                *remaining -= 1;
+            }
+            Ok(value)
+        }
+
+        fn field(
+            dict: &PyDict,
+            key: &str,
+            remaining: &mut usize,
+            error: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<u32>> {
+            take_keyword(dict, key, remaining, error, vm)?
+                .map(|value| {
+                    value
+                        .try_into_value::<u32>(vm)
+                        .map_err(|_| vm.new_value_error(error))
+                })
+                .transpose()
+        }
+
+        let mut parsed = filter_spec_with_id(spec, vm)?;
+        let dict = spec
+            .downcast_ref::<PyDict>()
+            .expect("filter ID was read from a dict");
+        let (max, error) = match parsed.id {
+            FILTER_LZMA1 | FILTER_LZMA2 => {
+                parsed.preset = get_dict_opt_u32(spec, "preset", vm)?;
+                if let Some(preset) = parsed.preset
+                    && preset & !PRESET_EXTREME > 9
+                {
+                    return Err(new_lzma_error(
+                        format!("Invalid compression preset: {preset}"),
+                        vm,
+                    ));
+                }
+                (10, "Invalid filter specifier for LZMA filter")
+            }
+            FILTER_DELTA => (2, "Invalid filter specifier for delta filter"),
+            FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
+            | FILTER_SPARC => (2, "Invalid filter specifier for BCJ filter"),
+            _ => return Ok(parsed),
+        };
+        // PyArg_ParseTupleAndKeywords snapshots the keyword count and stops
+        // looking up optional fields when all of those keywords are consumed.
+        let mut remaining = dict.__len__();
+        if remaining > max {
+            return Err(vm.new_value_error(error));
+        }
+        let _ = take_keyword(dict, "id", &mut remaining, error, vm)?;
+        if matches!(parsed.id, FILTER_LZMA1 | FILTER_LZMA2) {
+            let _ = take_keyword(dict, "preset", &mut remaining, error, vm)?;
+            parsed.dict_size = field(dict, "dict_size", &mut remaining, error, vm)?;
+            parsed.lc = field(dict, "lc", &mut remaining, error, vm)?;
+            parsed.lp = field(dict, "lp", &mut remaining, error, vm)?;
+            parsed.pb = field(dict, "pb", &mut remaining, error, vm)?;
+            parsed.mode = field(dict, "mode", &mut remaining, error, vm)?;
+            parsed.nice_len = field(dict, "nice_len", &mut remaining, error, vm)?;
+            parsed.mf = field(dict, "mf", &mut remaining, error, vm)?;
+            parsed.depth = field(dict, "depth", &mut remaining, error, vm)?;
+            if remaining > 0 {
+                check_filter_spec_keys(
+                    spec,
+                    &[
+                        "id",
+                        "preset",
+                        "dict_size",
+                        "lc",
+                        "lp",
+                        "pb",
+                        "mode",
+                        "nice_len",
+                        "mf",
+                        "depth",
+                    ],
+                    error,
+                    vm,
+                )?;
+            }
+        } else if parsed.id == FILTER_DELTA {
+            parsed.dist = field(dict, "dist", &mut remaining, error, vm)?;
+            if remaining > 0 {
+                check_filter_spec_keys(spec, &["id", "dist"], error, vm)?;
+            }
+        } else {
+            parsed.start_offset = field(dict, "start_offset", &mut remaining, error, vm)?;
+            if remaining > 0 {
+                check_filter_spec_keys(spec, &["id", "start_offset"], error, vm)?;
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn parse_filter_chain(
+        filter_specs: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<backend::FilterSpec>> {
+        const LZMA_FILTERS_MAX: usize = 4;
+        let length = filter_specs.length(vm)?;
+        if length > LZMA_FILTERS_MAX {
+            return Err(new_lzma_error(
+                format!("Too many filters - liblzma supports a maximum of {LZMA_FILTERS_MAX}"),
+                vm,
+            ));
+        }
+        let sequence = filter_specs.try_sequence(vm)?;
+        (0..length)
+            .map(|index| {
+                let spec = sequence.get_item(index as isize, vm)?;
+                parse_filter_chain_item(&spec, vm)
+            })
+            .collect()
+    }
+
+    fn filters_to_backend(
+        filters: Option<PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<Vec<backend::FilterSpec>>> {
+        filters
+            .map(|filters| parse_filter_chain(&filters, vm))
+            .transpose()
+    }
+
+    fn filter_spec_to_dict(
+        spec: backend::FilterSpec,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyObjectRef> {
+        let dict = vm.ctx.new_dict();
+        dict.set_item("id", vm.new_pyobj(spec.id), vm)?;
+        match spec.id {
+            FILTER_LZMA1 => {
+                dict.set_item("lc", vm.new_pyobj(spec.lc.unwrap()), vm)?;
+                dict.set_item("lp", vm.new_pyobj(spec.lp.unwrap()), vm)?;
+                dict.set_item("pb", vm.new_pyobj(spec.pb.unwrap()), vm)?;
+                dict.set_item("dict_size", vm.new_pyobj(spec.dict_size.unwrap()), vm)?;
+            }
+            FILTER_LZMA2 => {
+                dict.set_item("dict_size", vm.new_pyobj(spec.dict_size.unwrap()), vm)?;
+            }
+            FILTER_DELTA => {
+                dict.set_item("dist", vm.new_pyobj(spec.dist.unwrap()), vm)?;
+            }
+            FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
+            | FILTER_SPARC => {
+                if let Some(start_offset) = spec.start_offset {
+                    dict.set_item("start_offset", vm.new_pyobj(start_offset), vm)?;
+                }
+            }
+            _ => unreachable!("common backend validated the filter ID"),
+        }
+        Ok(dict.into())
+    }
+
     #[pyfunction]
-    fn _decode_filter_properties(_filter_id: u64, _buffer: ArgBytesLike) -> PyResult<()> {
-        Ok(())
+    fn is_check_supported(check_id: i32) -> bool {
+        backend::is_check_supported(check_id)
+    }
+
+    #[pyfunction]
+    fn _encode_filter_properties(filter: PyObjectRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let spec = parse_filter_properties(&filter, vm)?;
+        backend::encode_filter_properties(&spec).map_err(|error| map_backend_error(error, vm))
+    }
+
+    #[pyfunction]
+    fn _decode_filter_properties(
+        filter_id: u64,
+        encoded_props: ArgBytesLike,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyObjectRef> {
+        let spec = encoded_props
+            .with_ref(|properties| backend::decode_filter_properties(filter_id, properties));
+        filter_spec_to_dict(spec.map_err(|error| map_backend_error(error, vm))?, vm)
+    }
+
+    struct DecompressorInner {
+        backend: backend::Decompressor,
     }
 
     #[pyattr]
-    #[pyclass(name = "LZMADecompressor")]
+    #[pyclass(name = "LZMADecompressor", traverse)]
     #[derive(PyPayload)]
     struct LZMADecompressor {
-        state: PyMutex<DecompressState<Stream>>,
-    }
-
-    impl Decompressor for Stream {
-        type Flush = ();
-        type Status = Status;
-        type Error = Error;
-
-        fn total_in(&self) -> u64 {
-            self.total_in()
-        }
-        fn decompress_vec(
-            &mut self,
-            input: &[u8],
-            output: &mut Vec<u8>,
-            (): Self::Flush,
-        ) -> Result<Self::Status, Self::Error> {
-            self.process_vec(input, output, Action::Run)
-        }
-    }
-
-    impl DecompressStatus for Status {
-        fn is_stream_end(&self) -> bool {
-            *self == Status::StreamEnd
-        }
+        #[pytraverse(skip)]
+        state: PyMutex<DecompressorInner>,
+        #[pymember]
+        #[pytraverse(skip)]
+        check: AtomicI32,
+        #[pymember]
+        #[pytraverse(skip)]
+        eof: AtomicBool,
+        #[pymember]
+        #[pytraverse(skip)]
+        needs_input: AtomicBool,
+        #[pymember(type = "object_ex")]
+        unused_data: PyAtomicRef<Option<PyObject>>,
     }
 
     impl fmt::Debug for LZMADecompressor {
@@ -135,38 +432,40 @@ mod _lzma {
             write!(f, "_lzma.LZMADecompressor")
         }
     }
+
     #[derive(FromArgs)]
-    pub struct LZMADecompressorConstructorArgs {
-        #[pyarg(any, default = FORMAT_AUTO)]
+    pub(super) struct LZMADecompressorConstructorArgs {
+        #[pyarg(any, default = ::FORMAT_AUTO)]
         format: i32,
         #[pyarg(any, optional)]
-        mem_limit: Option<u64>,
+        memlimit: Option<u64>,
         #[pyarg(any, optional)]
-        filters: Option<u32>,
+        filters: Option<PyObjectRef>,
     }
 
     impl Constructor for LZMADecompressor {
         type Args = LZMADecompressorConstructorArgs;
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            if args.format == FORMAT_RAW && args.mem_limit.is_some() {
+            if args.format == FORMAT_RAW && args.memlimit.is_some() {
                 return Err(vm.new_value_error("Cannot specify memory limit with FORMAT_RAW"));
             }
-            let mem_limit = args.mem_limit.unwrap_or(u64::MAX);
-            let filters = args.filters.unwrap_or(0);
-            let stream_result = match args.format {
-                FORMAT_AUTO => Stream::new_auto_decoder(mem_limit, filters),
-                FORMAT_XZ => Stream::new_stream_decoder(mem_limit, filters),
-                FORMAT_ALONE => Stream::new_lzma_decoder(mem_limit),
-                // TODO: FORMAT_RAW
-                _ => return Err(new_lzma_error("Invalid format", vm)),
-            };
+            if args.format == FORMAT_RAW && args.filters.is_none() {
+                return Err(vm.new_value_error("Must specify filters for FORMAT_RAW"));
+            }
+            if args.format != FORMAT_RAW && args.filters.is_some() {
+                return Err(vm.new_value_error("Cannot specify filters except with FORMAT_RAW"));
+            }
+            let filters = filters_to_backend(args.filters, vm)?;
+            let backend = backend::Decompressor::new(args.format, args.memlimit, filters)
+                .map_err(|error| map_backend_error(error, vm))?;
+            let check = backend.check();
             Ok(Self {
-                state: PyMutex::new(DecompressState::new(
-                    stream_result
-                        .map_err(|_| new_lzma_error("Failed to initialize decoder", vm))?,
-                    vm,
-                )),
+                state: PyMutex::new(DecompressorInner { backend }),
+                check: AtomicI32::new(check),
+                eof: AtomicBool::new(false),
+                needs_input: AtomicBool::new(true),
+                unused_data: PyAtomicRef::from(Some(vm.ctx.empty_bytes.clone().into())),
             })
         }
     }
@@ -174,90 +473,28 @@ mod _lzma {
     #[pyclass(with(Constructor))]
     impl LZMADecompressor {
         #[pymethod]
-        fn decompress(&self, args: DecompressArgs, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        fn decompress(
+            zelf: &Py<Self>,
+            args: DecompressorArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
             let max_length = args.max_length();
             let data = &*args.data();
-
-            let mut state = self.state.lock();
-            state
-                .decompress(data, max_length, BUFSIZ, vm)
-                .map_err(|e| match e {
-                    DecompressError::Decompress(err) => vm.new_os_error(err.to_string()),
-                    DecompressError::Eof(err) => err.to_pyexception(vm),
-                })
-        }
-
-        #[pygetset]
-        fn eof(&self) -> bool {
-            self.state.lock().eof()
-        }
-
-        #[pygetset]
-        fn unused_data(&self) -> PyBytesRef {
-            self.state.lock().unused_data()
-        }
-
-        #[pygetset]
-        fn needs_input(&self) -> bool {
-            // False if the decompress() method can provide more
-            // decompressed data before requiring new uncompressed input.
-            self.state.lock().needs_input()
-        }
-
-        // TODO: mro()?
-    }
-
-    struct CompressorInner {
-        stream: Stream,
-    }
-
-    impl CompressStatusKind for Status {
-        const EOF: Self = Status::StreamEnd;
-
-        fn to_usize(self) -> usize {
-            self as usize
-        }
-    }
-
-    impl CompressFlushKind for Action {
-        const NONE: Self = Action::Run;
-        const FINISH: Self = Action::Finish;
-
-        fn to_usize(self) -> usize {
-            self as usize
-        }
-    }
-
-    impl Compressor for CompressorInner {
-        type Status = Status;
-        type Flush = Action;
-        const CHUNKSIZE: usize = u32::MAX as usize;
-        const DEF_BUF_SIZE: usize = 16 * 1024;
-
-        fn compress_vec(
-            &mut self,
-            input: &[u8],
-            output: &mut Vec<u8>,
-            flush: Self::Flush,
-            vm: &VirtualMachine,
-        ) -> PyResult<Self::Status> {
-            self.stream
-                .process_vec(input, output, flush)
-                .map_err(|_| new_lzma_error("Failed to compress data", vm))
-        }
-
-        fn total_in(&mut self) -> usize {
-            self.stream.total_in() as usize
-        }
-
-        fn new_error(message: impl Into<String>, vm: &VirtualMachine) -> PyBaseExceptionRef {
-            new_lzma_error(message, vm)
-        }
-    }
-
-    impl CompressorInner {
-        fn new(stream: Stream) -> Self {
-            Self { stream }
+            let mut state = zelf.state.lock();
+            let result = state.backend.decompress(data, max_length);
+            zelf.check.store(state.backend.check(), Ordering::Relaxed);
+            zelf.eof.store(state.backend.eof(), Ordering::Relaxed);
+            zelf.needs_input
+                .store(state.backend.needs_input(), Ordering::Relaxed);
+            let stale = zelf.unused_data.deref().is_none_or(|obj| {
+                obj.downcast_ref::<PyBytes>()
+                    .is_none_or(|bytes| bytes.as_bytes() != state.backend.unused_data())
+            });
+            if stale {
+                let bytes = vm.ctx.new_bytes(state.backend.unused_data().to_vec());
+                let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
+            }
+            result.map_err(|error| map_backend_error(error, vm))
         }
     }
 
@@ -265,7 +502,7 @@ mod _lzma {
     #[pyclass(name = "LZMACompressor")]
     #[derive(PyPayload)]
     struct LZMACompressor {
-        state: PyMutex<CompressState<CompressorInner>>,
+        state: PyMutex<backend::Compressor>,
     }
 
     impl fmt::Debug for LZMACompressor {
@@ -274,122 +511,40 @@ mod _lzma {
         }
     }
 
-    fn int_to_check(check: i32) -> Option<Check> {
-        if check == -1 {
-            return Some(Check::None);
-        }
-        match check as EnumVal {
-            CHECK_NONE => Some(Check::None),
-            CHECK_CRC32 => Some(Check::Crc32),
-            CHECK_CRC64 => Some(Check::Crc64),
-            CHECK_SHA256 => Some(Check::Sha256),
-            _ => None,
-        }
-    }
-
-    fn parse_filter_chain_spec(
-        filter_specs: Vec<PyObjectRef>,
-        vm: &VirtualMachine,
-    ) -> PyResult<Filters> {
-        // TODO: don't hardcode
-        const LZMA_FILTERS_MAX: usize = 4;
-        if filter_specs.len() > LZMA_FILTERS_MAX {
-            return Err(new_lzma_error(
-                format!("Too many filters - liblzma supports a maximum of {LZMA_FILTERS_MAX}"),
-                vm,
-            ));
-        }
-        let filters = Filters::new();
-        for _item in filter_specs {}
-        Ok(filters)
-    }
-
-    impl LZMACompressor {
-        fn init_xz(
-            check: i32,
-            preset: u32,
-            filters: Option<Vec<PyObjectRef>>,
-            vm: &VirtualMachine,
-        ) -> PyResult<Stream> {
-            let real_check =
-                int_to_check(check).ok_or_else(|| vm.new_type_error("Invalid check value"))?;
-            if let Some(filters) = filters {
-                let filters = parse_filter_chain_spec(filters, vm)?;
-                Ok(Stream::new_stream_encoder(&filters, real_check)
-                    .map_err(|_| new_lzma_error("Failed to initialize encoder", vm))?)
-            } else {
-                Ok(Stream::new_easy_encoder(preset, real_check)
-                    .map_err(|_| new_lzma_error("Failed to initialize encoder", vm))?)
-            }
-        }
-
-        fn init_alone(
-            preset: u32,
-            filter_specs: Option<Vec<PyObjectRef>>,
-            vm: &VirtualMachine,
-        ) -> PyResult<Stream> {
-            if let Some(_filter_specs) = filter_specs {
-                Err(new_lzma_error(
-                    "TODO: RUSTPYTHON: LZMA: Alone filter specs",
-                    vm,
-                ))
-            } else {
-                let options = LzmaOptions::new_preset(preset)
-                    .map_err(|_| new_lzma_error("Failed to initialize encoder", vm))?;
-                let stream = Stream::new_lzma_encoder(&options)
-                    .map_err(|_| new_lzma_error("Failed to initialize encoder", vm))?;
-                Ok(stream)
-            }
-        }
-    }
-
     #[derive(FromArgs)]
-    pub struct LZMACompressorConstructorArgs {
-        // format=FORMAT_XZ, check=-1, preset=None, filters=None
-        //  {'format': 3, 'filters': [{'id': 3, 'dist': 2}, {'id': 33, 'preset': 2147483654}]}
-        #[pyarg(any, default = FORMAT_XZ)]
+    pub(super) struct LZMACompressorConstructorArgs {
+        #[pyarg(any, default = ::FORMAT_XZ)]
         format: i32,
         #[pyarg(any, default = -1)]
         check: i32,
         #[pyarg(any, optional)]
-        preset: Option<u32>,
+        preset: Option<PyObjectRef>,
         #[pyarg(any, optional)]
-        filters: Option<Vec<PyObjectRef>>,
-        #[pyarg(any, optional)]
-        _filter_specs: Option<Vec<PyObjectRef>>,
-        #[pyarg(positional, optional)]
-        preset_obj: Option<PyObjectRef>,
+        filters: Option<PyObjectRef>,
     }
 
     impl Constructor for LZMACompressor {
         type Args = LZMACompressorConstructorArgs;
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            let preset = args.preset.unwrap_or(PRESET_DEFAULT);
-            #[allow(clippy::unnecessary_cast)]
-            if args.format != FORMAT_XZ as i32
-                && args.check != -1
-                && args.check != CHECK_NONE as i32
-            {
-                return Err(new_lzma_error(
-                    "Integrity checks are only supported by FORMAT_XZ",
-                    vm,
-                ));
+            if args.format != FORMAT_XZ && args.check != -1 && args.check != CHECK_NONE {
+                return Err(vm.new_value_error("Integrity checks are only supported by FORMAT_XZ"));
             }
-            if args.preset_obj.is_some() && args.filters.is_some() {
-                return Err(new_lzma_error(
-                    "Cannot specify both preset and filter chain",
-                    vm,
-                ));
+            if args.preset.is_some() && args.filters.is_some() {
+                return Err(vm.new_value_error("Cannot specify both preset and filter chain"));
             }
-            let stream = match args.format {
-                FORMAT_XZ => Self::init_xz(args.check, preset, args.filters, vm)?,
-                FORMAT_ALONE => Self::init_alone(preset, args.filters, vm)?,
-                // TODO: RAW
-                _ => return Err(new_lzma_error("Invalid format", vm)),
+            let preset = match args.preset {
+                Some(preset) => preset.try_into_value::<u32>(vm)?,
+                None => PRESET_DEFAULT,
             };
+            let filters = match args.format {
+                FORMAT_XZ | FORMAT_ALONE | FORMAT_RAW => filters_to_backend(args.filters, vm)?,
+                _ => None,
+            };
+            let backend = backend::Compressor::new(args.format, args.check, preset, filters)
+                .map_err(|error| map_backend_error(error, vm))?;
             Ok(Self {
-                state: PyMutex::new(CompressState::new(CompressorInner::new(stream))),
+                state: PyMutex::new(backend),
             })
         }
     }
@@ -397,18 +552,17 @@ mod _lzma {
     #[pyclass(with(Constructor))]
     impl LZMACompressor {
         #[pymethod]
-        fn compress(&self, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            let mut state = self.state.lock();
-            // TODO: Flush check
-            state.compress(&data.borrow_buf(), vm)
+        fn compress(zelf: &Py<Self>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            data.with_ref(|data| zelf.state.lock().compress(data))
+                .map_err(|error| map_backend_error(error, vm))
         }
 
         #[pymethod]
-        fn flush(&self, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            // TODO: flush check
-            let mut state = self.state.lock();
-            // TODO: check if action is correct
-            state.flush(Action::Finish, vm)
+        fn flush(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            zelf.state
+                .lock()
+                .flush()
+                .map_err(|error| map_backend_error(error, vm))
         }
     }
 }

@@ -1,11 +1,11 @@
 // export through sliceable module, not slice.
 use crate::{
-    PyObject, PyResult, VirtualMachine,
+    Py, PyObject, PyResult, VirtualMachine,
     builtins::{int::PyInt, slice::PySlice},
 };
-use malachite_bigint::BigInt;
+use core::ops::Range;
 use num_traits::{Signed, ToPrimitive};
-use std::ops::Range;
+use rustpython_bigint::BigInt;
 
 pub trait SliceableSequenceMutOp
 where
@@ -97,17 +97,17 @@ where
     fn delitem_by_slice(&mut self, _vm: &VirtualMachine, slice: SaturatedSlice) -> PyResult<()> {
         let (range, step, slice_len) = slice.adjust_indices(self.as_ref().len());
         if slice_len == 0 {
-            Ok(())
-        } else if step == 1 || step == -1 {
+            return Ok(());
+        }
+        if step == 1 || step == -1 {
             self.do_set_range(range, &[]);
-            Ok(())
         } else {
             self.do_delete_indexes(
                 range.clone(),
                 SaturatedSliceIter::from_adjust_indices(range, step, slice_len).positive_order(),
             );
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -123,7 +123,9 @@ impl<T: Clone> SliceableSequenceMutOp for Vec<T> {
     }
 
     fn do_set_range(&mut self, range: Range<usize>, items: &[Self::Item]) {
-        self.splice(range, items.to_vec());
+        // The slice iterator has an exact length: splice can reserve the
+        // destination directly without collecting the replacement first.
+        self.splice(range, items.iter().cloned());
     }
 
     fn do_delete_range(&mut self, range: Range<usize>) {
@@ -160,7 +162,7 @@ impl<T: Clone> SliceableSequenceMutOp for Vec<T> {
     }
 }
 
-#[allow(clippy::len_without_is_empty)]
+#[expect(clippy::len_without_is_empty, reason = "Doesn't match CPython code")]
 pub trait SliceableSequenceOp {
     type Item;
     type Sliced;
@@ -257,31 +259,97 @@ pub enum SequenceIndex {
     Slice(SaturatedSlice),
 }
 
+/// Compile-time type name used in sequence index TypeErrors.
+///
+/// `&'static str` is not a legal const-generic type, so the name is an associated
+/// constant on a marker type, the same pattern as [`crate::function::ArgName`].
+pub trait SequenceIndexName {
+    const NAME: &'static str;
+}
+
+macro_rules! sequence_index_name {
+    ($($ty:ident = $name:literal),* $(,)?) => {$(
+        #[derive(Clone, Copy, Debug)]
+        pub struct $ty;
+        impl SequenceIndexName for $ty {
+            const NAME: &'static str = $name;
+        }
+    )*};
+}
+
+sequence_index_name! {
+    NameList = "list",
+    NameTuple = "tuple",
+    NameByte = "byte",
+    NameBytearray = "bytearray",
+    NameArray = "array",
+    NameMmap = "mmap",
+    NameElement = "element",
+}
+
 impl SequenceIndex {
-    pub fn try_from_borrowed_object(
-        vm: &VirtualMachine,
-        obj: &PyObject,
-        type_name: &str,
-    ) -> PyResult<Self> {
+    /// The index or slice `obj` stands for, or `None` when it is neither.
+    fn try_from_object_opt(vm: &VirtualMachine, obj: &PyObject) -> Option<PyResult<Self>> {
+        // PyNumber_AsSsize_t reports the original index operand, not the
+        // temporary int returned by __index__.
+        let overflow = |_| {
+            let name = obj.class().slot_name();
+            let name = &name[..name.floor_char_boundary(200.min(name.len()))];
+            vm.new_index_error(format!("cannot fit '{name}' into an index-sized integer"))
+        };
         if let Some(i) = obj.downcast_ref::<PyInt>() {
             // TODO: number protocol
-            i.try_to_primitive(vm)
-                .map_err(|_| vm.new_index_error("cannot fit 'int' into an index-sized integer"))
-                .map(Self::Int)
+            Some(i.try_to_primitive(vm).map_err(overflow).map(Self::Int))
         } else if let Some(slice) = obj.downcast_ref::<PySlice>() {
-            slice.to_saturated(vm).map(Self::Slice)
-        } else if let Some(i) = obj.try_index_opt(vm) {
-            // TODO: __index__ for indices is no more supported?
-            i?.try_to_primitive(vm)
-                .map_err(|_| vm.new_index_error("cannot fit 'int' into an index-sized integer"))
-                .map(Self::Int)
+            Some(slice.to_saturated(vm).map(Self::Slice))
         } else {
-            Err(vm.new_type_error(format!(
-                "{} indices must be integers or slices or classes that override __index__ operator, not '{}'",
-                type_name,
-                obj.class()
-            )))
+            // TODO: __index__ for indices is no more supported?
+            obj.try_index_opt(vm)
+                .map(|i| i?.try_to_primitive(vm).map_err(overflow).map(Self::Int))
         }
+    }
+
+    fn try_from_object(
+        vm: &VirtualMachine,
+        obj: &PyObject,
+        err_fmt: fn(&str) -> String,
+    ) -> PyResult<Self> {
+        Self::try_from_object_opt(vm, obj)
+            .unwrap_or_else(|| Self::index_type_error(vm, obj, err_fmt))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn index_type_error(
+        vm: &VirtualMachine,
+        obj: &PyObject,
+        err_fmt: fn(&str) -> String,
+    ) -> PyResult<Self> {
+        let class_name = obj.class().slot_name();
+        Err(vm.new_type_error(err_fmt(&class_name)))
+    }
+
+    fn sequence_index_type_error<N: SequenceIndexName>(class_name: &str) -> String {
+        format!(
+            "{} indices must be integers or slices, not {class_name:.200}",
+            N::NAME
+        )
+    }
+
+    fn str_index_type_error(class_name: &str) -> String {
+        format!("string indices must be integers, not '{class_name:.200}'")
+    }
+
+    pub fn try_from_borrowed_object<N: SequenceIndexName>(
+        vm: &VirtualMachine,
+        obj: &PyObject,
+    ) -> PyResult<Self> {
+        Self::try_from_object(vm, obj, Self::sequence_index_type_error::<N>)
+    }
+
+    /// `unicode_subscript`, which turns down what it cannot use in its own words.
+    pub fn try_from_str_subscript(vm: &VirtualMachine, obj: &PyObject) -> PyResult<Self> {
+        Self::try_from_object(vm, obj, Self::str_index_type_error)
     }
 }
 
@@ -347,8 +415,28 @@ pub struct SaturatedSlice {
 }
 
 impl SaturatedSlice {
+    #[must_use]
+    pub const fn from_parts(start: isize, stop: isize, step: isize) -> Self {
+        Self { start, stop, step }
+    }
+
+    #[must_use]
+    pub const fn start(&self) -> isize {
+        self.start
+    }
+
+    #[must_use]
+    pub const fn stop(&self) -> isize {
+        self.stop
+    }
+
+    #[must_use]
+    pub const fn step(&self) -> isize {
+        self.step
+    }
+
     // Equivalent to PySlice_Unpack.
-    pub fn with_slice(slice: &PySlice, vm: &VirtualMachine) -> PyResult<Self> {
+    pub fn with_slice(slice: &Py<PySlice>, vm: &VirtualMachine) -> PyResult<Self> {
         let step = to_isize_index(vm, slice.step_ref(vm))?.unwrap_or(1);
         if step == 0 {
             return Err(vm.new_value_error("slice step cannot be zero"));
@@ -356,7 +444,7 @@ impl SaturatedSlice {
         let start = to_isize_index(vm, slice.start_ref(vm))?
             .unwrap_or_else(|| if step.is_negative() { isize::MAX } else { 0 });
 
-        let stop = to_isize_index(vm, &slice.stop(vm))?.unwrap_or_else(|| {
+        let stop = to_isize_index(vm, &slice.stop)?.unwrap_or_else(|| {
             if step.is_negative() {
                 isize::MIN
             } else {
@@ -369,6 +457,7 @@ impl SaturatedSlice {
     // Equivalent to PySlice_AdjustIndices
     /// Convert for usage in indexing the underlying rust collections. Called *after*
     /// __index__ has been called on the Slice which might mutate the collection.
+    #[must_use]
     pub fn adjust_indices(&self, len: usize) -> (Range<usize>, isize, usize) {
         if len == 0 {
             return (0..0, self.step, 0);
@@ -398,6 +487,51 @@ impl SaturatedSlice {
         (range, self.step, slice_len)
     }
 
+    // PySlice_AdjustIndices, keeping the adjusted start rather than a range.
+    /// The index the slice begins at, clamped into `0..=len` for a positive step
+    /// and into `-1..=len-1` for a negative one, together with its length.
+    ///
+    /// Unlike [`Self::adjust_indices`] this stays meaningful for an empty slice,
+    /// where it is still the position a strided view moves to.
+    #[must_use]
+    pub fn adjust_indices_start(&self, len: usize) -> (isize, usize) {
+        let len = len as isize;
+        let clamp = |i: isize| {
+            if i < 0 {
+                let i = i.saturating_add(len);
+                if i < 0 {
+                    if self.step.is_negative() { -1 } else { 0 }
+                } else {
+                    i
+                }
+            } else if i >= len {
+                if self.step.is_negative() {
+                    len - 1
+                } else {
+                    len
+                }
+            } else {
+                i
+            }
+        };
+        let start = clamp(self.start);
+        let stop = clamp(self.stop);
+        let step = self.step.unsigned_abs();
+        let slice_len = if self.step.is_negative() {
+            if stop < start {
+                (start - stop - 1) as usize / step + 1
+            } else {
+                0
+            }
+        } else if start < stop {
+            (stop - start - 1) as usize / step + 1
+        } else {
+            0
+        };
+        (start, slice_len)
+    }
+
+    #[must_use]
     pub fn iter(&self, len: usize) -> SaturatedSliceIter {
         SaturatedSliceIter::new(self, len)
     }
@@ -410,11 +544,13 @@ pub struct SaturatedSliceIter {
 }
 
 impl SaturatedSliceIter {
+    #[must_use]
     pub fn new(slice: &SaturatedSlice, seq_len: usize) -> Self {
         let (range, step, len) = slice.adjust_indices(seq_len);
         Self::from_adjust_indices(range, step, len)
     }
 
+    #[must_use]
     pub const fn from_adjust_indices(range: Range<usize>, step: isize, len: usize) -> Self {
         let index = if step.is_negative() {
             range.end as isize - 1
@@ -424,6 +560,7 @@ impl SaturatedSliceIter {
         Self { index, step, len }
     }
 
+    #[must_use]
     pub const fn positive_order(mut self) -> Self {
         if self.step.is_negative() {
             self.index += self.step * self.len.saturating_sub(1) as isize;
@@ -455,14 +592,21 @@ fn to_isize_index(vm: &VirtualMachine, obj: &PyObject) -> PyResult<Option<isize>
     if vm.is_none(obj) {
         return Ok(None);
     }
-    let result = obj.try_index_opt(vm).unwrap_or_else(|| {
-        Err(vm.new_type_error("slice indices must be integers or None or have an __index__ method"))
-    })?;
-    let value = result.as_bigint();
-    let is_negative = value.is_negative();
-    Ok(Some(value.to_isize().unwrap_or(if is_negative {
-        isize::MIN
-    } else {
-        isize::MAX
-    })))
+    to_saturated_index(
+        vm,
+        obj,
+        "slice indices must be integers or None or have an __index__ method",
+    )
+    .map(Some)
+}
+
+pub(crate) fn to_saturated_index(
+    vm: &VirtualMachine,
+    obj: &PyObject,
+    type_error: &'static str,
+) -> PyResult<isize> {
+    let result = obj
+        .try_index_opt(vm)
+        .unwrap_or_else(|| Err(vm.new_type_error(type_error)))?;
+    Ok(result.as_saturated_index())
 }
