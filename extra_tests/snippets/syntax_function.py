@@ -221,3 +221,51 @@ def check_trampoline_tracer_cleanup():
 
 
 check_trampoline_tracer_cleanup()
+
+
+# A call site specialized for one closure also runs later closures of the same
+# code, and methods bound to them, without using the native stack.
+def check_deep_calls_through_new_closures():
+    import sys
+    import threading
+    import types
+
+    def make_function():
+        def walk(depth, func):
+            return depth and 1 + func(depth - 1, func)
+
+        return walk
+
+    def make_method():
+        def walk(self, depth, func):
+            return depth and 1 + func(depth - 1, func)
+
+        return types.MethodType(walk, "self")
+
+    if sys.platform == "wasi":
+        return  # no threads
+
+    results = []
+
+    def run():
+        for make in (make_function, make_method):
+            first = make()
+            for _ in range(100):
+                first(3, first)
+            second = make()
+            try:
+                results.append(second(900, second))
+            except RecursionError as exc:
+                results.append(exc)
+
+    old_size = threading.stack_size(1024 * 1024)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(old_size)
+    assert results == [900, 900], results
+
+
+check_deep_calls_through_new_closures()

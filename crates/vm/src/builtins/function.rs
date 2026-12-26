@@ -87,7 +87,7 @@ static FUNC_VERSION_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 /// Atomically allocate the next function version, returning 0 if exhausted.
 /// Once the counter wraps to 0, it stays at 0 permanently.
-fn next_func_version() -> u32 {
+pub(super) fn next_func_version() -> u32 {
     FUNC_VERSION_COUNTER
         .try_update(Relaxed, Relaxed, |v| (v != 0).then(|| v.wrapping_add(1)))
         .unwrap_or(0)
@@ -221,11 +221,19 @@ impl PyFunction {
             annotate: PyMutex::new(None),
             module: PyAtomicRef::from(Some(module)),
             doc: PyAtomicRef::from(Some(doc)),
-            func_version: AtomicU32::new(next_func_version()),
+            func_version: AtomicU32::new(0),
             #[cfg(feature = "jit")]
             jitted_code: PyMutex::new(None),
         };
         Ok(func)
+    }
+
+    /// `_PyFunction_SetVersion`. Only `MAKE_FUNCTION` calls this, with the
+    /// `co_version` of the function's code, so functions made from the same code
+    /// share a version.
+    pub(crate) fn set_version(&mut self, version: u32) {
+        debug_assert_eq!(*self.func_version.get_mut(), 0);
+        *self.func_version.get_mut() = version;
     }
 
     fn fill_locals_from_args(
@@ -729,15 +737,19 @@ impl Py<PyFunction> {
         self.invoke_with_locals(func_args, None, vm)
     }
 
-    /// Returns the function version, or 0 if invalidated.
+    /// Returns the function version, or 0 if it was never set or was
+    /// invalidated.
     #[inline]
     pub fn func_version(&self) -> u32 {
         self.func_version.load(Relaxed)
     }
 
-    /// Returns the current version, assigning a fresh one if previously invalidated.
-    /// Returns 0 if the version counter has overflowed.
+    /// Returns the current version, assigning a fresh one if it was never set or
+    /// was invalidated. Returns 0 if the version counter has overflowed.
     /// `_PyFunction_GetVersionForCurrentState`
+    ///
+    /// CPython leaves such a function unspecialized. There the generic `CALL`
+    /// still runs it without native recursion; here only the specialized calls do.
     pub fn get_version_for_current_state(&self) -> u32 {
         let v = self.func_version.load(Relaxed);
         if v != 0 {

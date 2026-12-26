@@ -7077,8 +7077,8 @@ impl ExecutingFrame<'_> {
                         )
                     })
                     && !self.specialization_call_recursion_guard(vm)
-                    // This cache can belong to another closure from the same
-                    // code; validate the code that will actually be executed.
+                    // The callee is another function, or its version was
+                    // cleared; validate the code that will actually be executed.
                     && self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm)
                 {
                     Ok(Some(ExecutionResult::TailCall))
@@ -9774,9 +9774,11 @@ impl ExecutingFrame<'_> {
             .map_err(|_| bad_operand("MAKE_FUNCTION expects a code object", vm))?;
 
         // Create function with minimal attributes
-        let func_obj = PyFunction::new(code_obj, self.globals.to_owned(), vm)?.into_pyobject(vm);
+        let co_version = code_obj.co_version;
+        let mut func = PyFunction::new(code_obj, self.globals.to_owned(), vm)?;
+        func.set_version(co_version);
 
-        self.push_value(func_obj);
+        self.push_value(func.into_pyobject(vm));
         Ok(None)
     }
 
