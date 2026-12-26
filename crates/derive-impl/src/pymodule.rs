@@ -1000,7 +1000,16 @@ impl ModuleItem for AttributeItem {
                         syn::ReturnType::Type(_, ty) => ty,
                     };
                     let vm = match sig.inputs.first() {
-                        Some(syn::FnArg::Typed(syn::PatType { pat, .. })) => pat,
+                        Some(syn::FnArg::Typed(syn::PatType { pat, .. })) => match &**pat {
+                            // Without the `mut` it can have.
+                            syn::Pat::Ident(pat) => &pat.ident,
+                            pat => {
+                                return Err(self.new_syn_error(
+                                    pat.span(),
+                                    "the vm parameter of a #[pyattr(once)] function must have a name",
+                                ));
+                            }
+                        },
                         _ => {
                             return Err(self.new_syn_error(
                                 sig.ident.span(),
@@ -1166,6 +1175,33 @@ mod tests {
             ),
         ] {
             let item: Item = item;
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains(message), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn once_attr_uses_the_name_of_the_vm() {
+        let item = |param: TokenStream| -> Item {
+            parse_quote!(
+                #[pyattr(once)]
+                fn value(#param) -> i32 {
+                    1
+                }
+            )
+        };
+        for param in [quote!(vm: &VirtualMachine), quote!(mut vm: &VirtualMachine)] {
+            let item = item(param);
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(!tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains("CELL . get_or_init (vm ,"), "{tokens}");
+        }
+        for (param, message) in [
+            (quote!(), "function must take the vm"),
+            (quote!(_: &VirtualMachine), "function must have a name"),
+        ] {
+            let item = item(param);
             let tokens = expand(parse_quote!(mod example { #item }));
             assert!(tokens.contains("compile_error"), "{tokens}");
             assert!(tokens.contains(message), "{tokens}");

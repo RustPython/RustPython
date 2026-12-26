@@ -115,6 +115,17 @@ mod tests {
     }
 
     #[test]
+    fn unpack_to_same_name_twice() {
+        let unpack = jit_function! { unpack(a: i64, b: i64, c: i64) -> i64 => r##"
+        def unpack(a: int, b: int, c: int):
+            x, y, x = a, b, c
+            return x * 10 + y
+    "## };
+
+        assert_eq!(unpack(1, 2, 3), Ok(32));
+    }
+
+    #[test]
     fn recursive_fib() {
         let fib = jit_function! { fib(n: i64) -> i64 => r##"
         def fib(n: int) -> int:

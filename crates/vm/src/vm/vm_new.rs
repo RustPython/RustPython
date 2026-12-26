@@ -695,6 +695,14 @@ impl VirtualMachine {
             }) => Some(eof_token),
             _ => None,
         };
+        let ast_syntax_location = match error {
+            crate::compiler::CompileError::Codegen(error) => error.ast_syntax_location(),
+            _ => None,
+        };
+        let statement_lineno = ast_syntax_location.map_or_else(
+            || error.python_location().0,
+            |location| usize::try_from(location.line).unwrap_or_default(),
+        );
         let mut statement = if let Some(eof_token) = eof_token {
             Some(eof_token.line.clone())
         } else if matches!(error, crate::compiler::CompileError::Codegen(_)) {
@@ -702,8 +710,8 @@ impl VirtualMachine {
                 Some(filename) => self
                     .fsencode(filename)
                     .ok()
-                    .and_then(|path| self.program_text(path, error.python_location().0)),
-                None => self.program_text(error.source_path(), error.python_location().0),
+                    .and_then(|path| self.program_text(path, statement_lineno)),
+                None => self.program_text(error.source_path(), statement_lineno),
             }
         } else {
             source.and_then(|src| get_statement(src, error.location()))
@@ -807,12 +815,19 @@ impl VirtualMachine {
             || error.python_location(),
             |eof| (eof.lineno, eof.line.chars().count()),
         );
-        let lineno = if except_star_no_location {
-            self.ctx.new_int(-1)
+        let (lineno, offset) = if let Some(location) = ast_syntax_location {
+            (
+                self.ctx.new_int(location.line),
+                self.ctx.new_int(i64::from(location.col) + 1),
+            )
         } else {
-            self.ctx.new_int(lineno_raw)
+            let line = if except_star_no_location {
+                self.ctx.new_int(-1)
+            } else {
+                self.ctx.new_int(lineno_raw)
+            };
+            (line, self.ctx.new_int(offset_raw))
         };
-        let offset = self.ctx.new_int(offset_raw);
 
         // Set end_lineno and end_offset if available
         let end = error.python_end_location().map(|(end_lineno, end_offset)| {
@@ -858,7 +873,12 @@ impl VirtualMachine {
             };
             (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
         });
-        let end = if except_star_no_location {
+        let end = if let Some(location) = ast_syntax_location {
+            Some((
+                self.ctx.new_int(location.end_line),
+                self.ctx.new_int(i64::from(location.end_col) + 1),
+            ))
+        } else if except_star_no_location {
             Some((self.ctx.new_int(-1), self.ctx.new_int(0)))
         } else {
             end

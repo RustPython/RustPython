@@ -447,6 +447,112 @@ for source, name, location in [
         else:
             raise AssertionError("duplicate parameter accepted")
 
+# Code generation diagnostics use the compiler's explicit AST coordinates,
+# even if one node has moved independently of the rest of the source tree.
+for source, indices, message in [
+    (
+        "f(x=1, x=2)",
+        ("body", 0, "value", "keywords", 1),
+        "keyword argument repeated: x",
+    ),
+    (
+        "f(x=1, **kw, x=2)",
+        ("body", 0, "value", "keywords", 2),
+        "keyword argument repeated: x",
+    ),
+    (
+        "match subject:\n case C(x=1, x=2): pass",
+        ("body", 0, "cases", 0, "pattern", "kwd_patterns", 1),
+        "attribute name repeated in class pattern: x",
+    ),
+    (
+        "match subject:\n case {1: x, 1: y}: pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "mapping pattern checks duplicate key (1)",
+    ),
+    (
+        "match subject:\n case [*x, *y]: pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "multiple starred names in sequence pattern",
+    ),
+    (
+        "match subject:\n case (1 as x) | (2 as y): pass",
+        ("body", 0, "cases", 0, "pattern"),
+        "alternative patterns bind different names",
+    ),
+    (
+        "match subject:\n case _ | 1: pass",
+        ("body", 0, "cases", 0, "pattern", "patterns", 0),
+        "wildcard makes remaining patterns unreachable",
+    ),
+    (
+        "(*a, *b) = rhs",
+        ("body", 0, "targets", 0),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "[*a, *b] = rhs",
+        ("body", 0, "targets", 0),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "for (*a, *b) in rhs: pass",
+        ("body", 0, "target"),
+        "multiple starred expressions in assignment",
+    ),
+    (
+        "(" + "a," * 256 + "*rest) = rhs",
+        ("body", 0, "targets", 0),
+        "too many expressions in star-unpacking assignment",
+    ),
+    (
+        "*a = rhs",
+        ("body", 0, "targets", 0),
+        "starred assignment target must be in a list or tuple",
+    ),
+    ("x = *a", ("body", 0, "value"), "can't use starred expression here"),
+    ("yield 1", ("body", 0, "value"), "'yield' outside function"),
+    ("yield from seq", ("body", 0, "value"), "'yield from' outside function"),
+    (
+        "async def f():\n yield from seq",
+        ("body", 0, "body", 0, "value"),
+        "'yield from' inside async function",
+    ),
+    ("return 1", ("body", 0), "'return' outside function"),
+    ("break", ("body", 0), "'break' outside loop"),
+    ("continue", ("body", 0), "'continue' not properly in loop"),
+    (
+        "async def f():\n yield 1\n return 2",
+        ("body", 0, "body", 1),
+        "'return' with value in async generator",
+    ),
+    (
+        "def f():\n try: pass\n except* ValueError: return 2",
+        ("body", 0, "body", 0, "handlers", 0, "body", 0),
+        "'break', 'continue' and 'return' cannot appear in an except* block",
+    ),
+]:
+    for coords in ((41, 6, 42, 14), (0, 6, 0, 14), (-1, -1, -1, -1), (41, -1, 42, -1)):
+        tree = node = ast.parse(source)
+        for key in indices:
+            node = node[key] if isinstance(key, int) else getattr(node, key)
+        node.lineno, node.col_offset, node.end_lineno, node.end_col_offset = coords
+        line, col, end_line, end_col = coords
+        try:
+            compile(tree, "<modified AST>", "exec")
+        except SyntaxError as error:
+            assert error.msg == message, error
+            assert error.args[1] == (
+                "<modified AST>",
+                line,
+                col + 1,
+                None,
+                end_line,
+                end_col + 1,
+            ), error
+        else:
+            raise AssertionError(f"accepted invalid AST from {source!r}")
+
 # Validate normalized identifiers before AST optimization, in source order,
 # including function-type fragments and dotted import components.
 for source, mode, constant in [
@@ -743,3 +849,44 @@ def copy_int_ast():
 
 
 assert_raises(TypeError, copy_int_ast)
+
+
+def assert_ast_validation_error(tree, mode, expected):
+    try:
+        compile(tree, "<validation order>", mode)
+    except ValueError as error:
+        assert str(error) == expected, error
+    else:
+        raise AssertionError("expected an AST validation error")
+
+
+# The validator walks all Dict keys before it checks any value. The value
+# list is checked in its original order, including any missing AST nodes.
+for first_value in (ast.Name(id="False", ctx=ast.Load()), None):
+    tree = ast.parse("{a: x, b: y}", mode="eval")
+    tree.body.keys[1].ctx = ast.Store()
+    tree.body.values[0] = first_value
+    ast.fix_missing_locations(tree)
+    assert_ast_validation_error(
+        tree, "eval", "expression must have Load context but has Store instead"
+    )
+
+# A later null slot must not hide an earlier invalid statement, whether the
+# list is the module body, a nested body, or an optional continuation suite.
+for source, suite_name in (
+    ("x = 1", None),
+    ("def f(): x = 1", "body"),
+    ("for a in b: pass\nelse: x = 1", "orelse"),
+    ("while a: pass\nelse: x = 1", "orelse"),
+    ("if a: pass\nelse: x = 1", "orelse"),
+    ("try: pass\nfinally: x = 1", "finalbody"),
+):
+    tree = ast.parse(source)
+    suite = tree.body if suite_name is None else getattr(tree.body[0], suite_name)
+    suite[0].targets[0].ctx = ast.Load()
+    suite.append(None)
+    assert_ast_validation_error(
+        tree, "exec", "expression must have Store context but has Load instead"
+    )
+    suite.reverse()
+    assert_ast_validation_error(tree, "exec", "None disallowed in statement list")

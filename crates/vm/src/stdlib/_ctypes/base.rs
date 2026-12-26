@@ -482,10 +482,12 @@ pub struct PyCData {
     /// Resizing the owner may invalidate the slice; locks on distinct views
     /// do not synchronize access to their shared storage.
     pub buffer: PyRwLock<Cow<'static, [u8]>>,
+    // Modified while holding the buffer lock when starting a pin.
+    pins: AtomicCell<usize>,
     /// pointer to base object or None (b_base)
     pub base: PyRwLock<Option<PyObjectRef>>,
-    /// byte offset within base's buffer (for field access)
-    pub base_offset: AtomicCell<usize>,
+    /// Offset of an inline field or element, absent for separately addressed objects.
+    pub(super) base_offset: Option<usize>,
     /// index into base's b_objects list (b_index)
     pub index: AtomicCell<usize>,
     /// dictionary of references we need to keep (b_objects)
@@ -497,6 +499,29 @@ pub struct PyCData {
     /// RustPython's PyBytes lacks CPython's internal trailing null.
     /// Keyed by unique_key (hierarchical) so nested fields don't collide.
     kept_refs: PyRwLock<Option<Box<PrivateRefs>>>,
+}
+
+// Prevent allocation changes across Python callbacks without holding a buffer lock.
+#[derive(Debug)]
+pub(super) struct CDataPin(PyRef<PyCData>);
+
+// SAFETY: the guard stores exactly one owned reference.
+unsafe impl Traverse for CDataPin {
+    fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+        self.0.traverse(tracer);
+    }
+}
+
+impl CDataPin {
+    pub(super) fn covers(&self, address: usize, size: usize) -> bool {
+        self.0.contains_storage(address, size)
+    }
+}
+
+impl Drop for CDataPin {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1);
+    }
 }
 
 // SAFETY: visit each owned reference once; slot IDs are not additional owners.
@@ -1308,6 +1333,55 @@ impl CDataValue {
 }
 
 impl PyCData {
+    pub(super) fn pin_owned_view(
+        object: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<(usize, CDataPin)>> {
+        let mut root = object.to_owned();
+        let mut offset = 0usize;
+        let mut is_view = false;
+        while let Some(view) = root.downcast_ref::<Self>() {
+            let Some(view_offset) = view.base_offset else {
+                break;
+            };
+            let Some(base) = view.base.read().clone() else {
+                return Err(vm.new_buffer_error("ctypes view has no backing object"));
+            };
+            offset = offset
+                .checked_add(view_offset)
+                .ok_or_else(|| vm.new_buffer_error("ctypes view offset overflow"))?;
+            root = base;
+            is_view = true;
+        }
+        let Ok(root) = root.downcast::<Self>() else {
+            return Ok(None);
+        };
+        let span = is_view.then(|| {
+            let view = object.downcast_ref::<Self>().expect("ctypes view");
+            let span = view.buffer.read();
+            (span.as_ptr() as usize, span.len())
+        });
+        let buffer = root.buffer.read();
+        let Cow::Owned(bytes) = &*buffer else {
+            return Ok(None);
+        };
+        let address = bytes.as_ptr().wrapping_add(offset) as usize;
+        if let Some((cached_address, len)) = span
+            && (cached_address != address
+                || offset.checked_add(len).is_none_or(|end| end > bytes.len()))
+        {
+            return Err(vm.new_buffer_error("ctypes view no longer refers to its backing buffer"));
+        }
+        root.pins.fetch_add(1);
+        drop(buffer);
+        Ok(Some((address, CDataPin(root))))
+    }
+
+    // The caller must hold the write lock on buffer while checking this.
+    pub(super) fn has_pinned_buffer(&self) -> bool {
+        self.pins.load() != 0
+    }
+
     pub(super) fn from_param(cls: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         // If already an instance of the requested type, return it
         if value.is_instance(cls.as_object(), vm)? {
@@ -1351,11 +1425,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Owned(vec![0u8; stg_info.size])),
             base: PyRwLock::new(None),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(0),
             objects: PyRwLock::new(None),
             length: AtomicCell::new(stg_info.length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1364,11 +1439,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Owned(data)),
             base: PyRwLock::new(None),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(0),
             objects: PyRwLock::new(objects),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1381,11 +1457,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Owned(data)),
             base: PyRwLock::new(None),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(0),
             objects: PyRwLock::new(objects),
             length: AtomicCell::new(length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1408,11 +1485,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Borrowed(slice)),
             base: PyRwLock::new(None),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(0),
             objects: PyRwLock::new(None),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1437,11 +1515,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Borrowed(slice)),
             base: PyRwLock::new(Some(base_obj)),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(idx),
             objects: PyRwLock::new(None),
             length: AtomicCell::new(0),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1472,11 +1551,12 @@ impl PyCData {
         Self {
             buffer: PyRwLock::new(Cow::Borrowed(slice)),
             base: PyRwLock::new(None),
-            base_offset: AtomicCell::new(0),
+            base_offset: None,
             index: AtomicCell::new(0),
             objects: PyRwLock::new(Some(objects_dict.into())),
             length: AtomicCell::new(length),
             kept_refs: PyRwLock::new(None),
+            pins: AtomicCell::new(0),
         }
     }
 
@@ -1847,6 +1927,75 @@ impl PyCData {
                 ))
             }
         }
+    }
+
+    // Follow the exact field key, also through dictionaries retained by a
+    // copied aggregate. The same path representation is used for writers.
+    pub(super) fn retained_slot_values(&self, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let Some(base) = self.base.read().clone() else {
+            return Ok(self.objects.read().iter().cloned().collect());
+        };
+        let Some(parent) = base.downcast_ref::<Self>() else {
+            return Ok(Vec::new());
+        };
+        let key = parent.unique_key(self.index.load());
+        let root = Self::find_root_object(&base);
+        let Some(root) = root.downcast_ref::<Self>() else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::view_writer_objects(root, &key, vm)?
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect())
+    }
+
+    pub(super) fn retained_string_bytes(
+        object: &PyObject,
+        address: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
+        let matches_address = |value: &PyObject| {
+            value.downcast_ref::<PyBytes>().is_some_and(|bytes| {
+                let start = bytes.as_bytes().as_ptr() as usize;
+                address
+                    .checked_sub(start)
+                    .is_some_and(|offset| offset < bytes.len())
+            })
+        };
+        let root = Self::find_root_object(object);
+        if let Some(data) = root.downcast_ref::<Self>()
+            && let Some(refs) = data.kept_refs.read().as_ref()
+            && let Some((owner, _)) = refs
+                .owners
+                .values()
+                .find(|(value, _)| matches_address(value))
+        {
+            return Ok(Some(owner.clone()));
+        }
+        let Some(data) = object.downcast_ref::<Self>() else {
+            return Ok(None);
+        };
+        Ok(data
+            .retained_slot_values(vm)?
+            .into_iter()
+            .find(|value| matches_address(value)))
+    }
+
+    pub(super) fn callback_thunk_in_slot(
+        slot: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyRef<super::function::PyCThunk>>> {
+        use super::function::PyCThunk;
+
+        if let Some(thunk) = slot.downcast_ref::<PyCThunk>() {
+            return Ok(Some(thunk.to_owned()));
+        }
+        let Some(dict) = slot.downcast_ref::<PyDict>() else {
+            return Ok(None);
+        };
+        Ok(dict
+            .inner_getitem_opt(&ObjectKey("0"), vm)?
+            .and_then(|value| value.downcast::<PyCThunk>().ok()))
     }
 
     // A scalar owns one reference; a scalar view stores it in its root instead.
@@ -3150,7 +3299,7 @@ impl PyCData {
             // SAFETY: the field lies within the currently locked base buffer.
             // The base reference retains the owner, not the allocation address;
             // a reallocating resize can invalidate this view, as with other ctypes views.
-            let cdata_obj = unsafe {
+            let mut cdata_obj = unsafe {
                 Self::from_base_obj(
                     buffer.as_ptr().add(offset).cast_mut(),
                     size,
@@ -3158,7 +3307,7 @@ impl PyCData {
                     index,
                 )
             };
-            cdata_obj.base_offset.store(offset);
+            cdata_obj.base_offset = Some(offset);
             cdata_obj.length.store(stg.length);
             drop(buffer);
             let array_type: PyTypeRef = proto
@@ -3205,7 +3354,8 @@ impl PyCData {
 
         // Complex types: create ctypes instance via PyCData_FromBaseObj
         let ptr = self.buffer.read().as_ptr().wrapping_add(offset) as *mut u8;
-        let cdata_obj = unsafe { Self::from_base_obj(ptr, size, base_obj, index) };
+        let mut cdata_obj = unsafe { Self::from_base_obj(ptr, size, base_obj, index) };
+        cdata_obj.base_offset = Some(offset);
 
         if proto_metaclass.fast_issubclass(super::simple::PyCSimpleType::static_type())
             || proto_metaclass.fast_issubclass(super::structure::PyCStructType::static_type())
@@ -3961,7 +4111,7 @@ fn simple_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject>
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -3983,7 +4133,7 @@ fn array_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject> 
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -4007,7 +4157,7 @@ fn pointer_paramfunc(obj: &PyObject, vm: &VirtualMachine) -> PyResult<CArgObject
         obj: obj.to_owned(),
         keep: None,
         size: 0,
-        offset: 0,
+        byref_offset: None,
     })
 }
 
@@ -4028,7 +4178,7 @@ fn struct_union_paramfunc(obj: &PyObject, stg_info: &StgInfo, _vm: &VirtualMachi
         obj: obj.to_owned(),
         keep: None,
         size,
-        offset: 0,
+        byref_offset: None,
     }
 }
 

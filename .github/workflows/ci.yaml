@@ -877,7 +877,7 @@ jobs:
         with:
           repository: python/cpython
           path: cpython
-          ref: "v3.15.0"
+          ref: "v3.15.2"
           persist-credentials: false
 
       - name: prek run (manual stage)

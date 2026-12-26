@@ -864,9 +864,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 self.store_variable(idx2, val2)
             }
             Instruction::Swap { i: index } => {
+                // Swaps the top with the n-th entry, where the top is the first.
                 let len = self.stack.len();
                 let i = len - 1;
-                let j = len - 1 - index.get(arg) as usize;
+                let j = len - index.get(arg) as usize;
                 self.stack.swap(i, j);
                 Ok(())
             }
