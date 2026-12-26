@@ -30979,6 +30979,20 @@ def f():
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn complex_power_with_infinite_phase_stays_at_runtime() {
+        for expression in ["2 ** 1e309j", "1j ** 1e309", "1e309 ** 1j"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must stay at runtime to raise its domain error"
+            );
+        }
+    }
+
     #[test]
     fn large_constant_list_keeps_streaming_build() {
         let source = format!(
