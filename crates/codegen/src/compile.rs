@@ -7311,7 +7311,7 @@ impl<'warnings> Compiler<'warnings> {
         key: &ast::Expr,
     ) -> CompileResult<()> {
         let is_attribute = matches!(key, ast::Expr::Attribute(_));
-        let constant = match self.try_compile_match_mapping_key_constant(key)? {
+        let constant = match self.try_compile_match_mapping_key_direct_constant(key)? {
             Some(constant) => Some(constant),
             None if is_attribute => None,
             None => {
@@ -7373,27 +7373,7 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
 
-        self.compile_match_pattern_expr(key)
-    }
-
-    fn try_compile_match_mapping_key_constant(
-        &mut self,
-        key: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(key)? {
-            return Ok(Some(constant));
-        }
-        self.try_compile_match_mapping_key_direct_constant(key)
-    }
-
-    fn try_compile_match_value_constant(
-        &mut self,
-        value: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(value)? {
-            return Ok(Some(constant));
-        }
-        self.try_compile_match_pattern_direct_literal(value)
+        self.compile_expression(key)
     }
 
     fn match_mapping_key_repr(key: &ConstantData) -> String {
@@ -7611,7 +7591,7 @@ impl<'warnings> Compiler<'warnings> {
         // Match CPython codegen_pattern_value(): compare, then normalize to bool
         // before the fail jump. Late IR folding will collapse COMPARE_OP+TO_BOOL
         // into COMPARE_OP bool(...) when applicable.
-        if let Some(constant) = self.try_compile_match_value_constant(&p.value)? {
+        if let Some(constant) = self.try_compile_match_pattern_direct_literal(&p.value)? {
             self.set_source_node(p.value.range(), p.value.node_index());
             self.emit_load_const(constant)?;
         } else if matches!(*p.value, ast::Expr::Attribute(_)) {
@@ -11604,153 +11584,6 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn try_negate_match_pattern_constant(constant: ConstantData) -> Option<ConstantData> {
-        match constant {
-            ConstantData::Integer { value } => Some(ConstantData::Integer { value: -value }),
-            ConstantData::Float { value } => Some(ConstantData::Float { value: -value }),
-            ConstantData::Complex { value } => Some(ConstantData::Complex { value: -value }),
-            _ => None,
-        }
-    }
-
-    fn try_fold_match_pattern_binop(
-        op: ast::Operator,
-        left: &ConstantData,
-        right: &ConstantData,
-    ) -> Option<ConstantData> {
-        let left = match left {
-            ConstantData::Integer { value } => literal_float::bigint_to_finite_float(value)?,
-            ConstantData::Float { value } => *value,
-            _ => return None,
-        };
-        let ConstantData::Complex { value: right } = right else {
-            return None;
-        };
-        let value = match op {
-            ast::Operator::Add => Complex::new(left + right.re, right.im),
-            ast::Operator::Sub => Complex::new(left - right.re, -right.im),
-            _ => return None,
-        };
-        Some(ConstantData::Complex { value })
-    }
-
-    fn try_fold_match_pattern_const_expr(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        // CPython ast_preprocess.c::fold_const_match_patterns()
-        // folds only the constant forms needed by match patterns before
-        // codegen_pattern_value()/codegen_pattern_mapping_key() visit them.
-        Ok(match expr {
-            ast::Expr::UnaryOp(ast::ExprUnaryOp {
-                op: op @ (ast::UnaryOp::UAdd | ast::UnaryOp::USub),
-                operand,
-                ..
-            }) => {
-                let Some(constant) = self.try_compile_match_pattern_number_constant(operand)?
-                else {
-                    return Ok(None);
-                };
-                if *op == ast::UnaryOp::USub {
-                    Self::try_negate_match_pattern_constant(constant)
-                } else {
-                    Some(constant)
-                }
-            }
-            ast::Expr::BinOp(ast::ExprBinOp {
-                left, op, right, ..
-            }) if matches!(op, ast::Operator::Add | ast::Operator::Sub) => {
-                let Some(left) = self.try_compile_match_pattern_signed_real_constant(left)? else {
-                    return Ok(None);
-                };
-                let Some(right) = self.try_compile_match_pattern_imaginary_constant(right)? else {
-                    return Ok(None);
-                };
-                Self::try_fold_match_pattern_binop(*op, &left, &right)
-            }
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_signed_real_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_compile_match_pattern_real_constant(expr)? {
-            return Ok(Some(constant));
-        }
-        let ast::Expr::UnaryOp(ast::ExprUnaryOp {
-            op: op @ (ast::UnaryOp::UAdd | ast::UnaryOp::USub),
-            operand,
-            ..
-        }) = expr
-        else {
-            return Ok(None);
-        };
-        let Some(constant) = self.try_compile_match_pattern_real_constant(operand)? else {
-            return Ok(None);
-        };
-        Ok(if *op == ast::UnaryOp::USub {
-            Self::try_negate_match_pattern_constant(constant)
-        } else {
-            Some(constant)
-        })
-    }
-
-    fn try_compile_match_pattern_real_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        let Some(constant) = self.try_compile_match_pattern_number_constant(expr)? else {
-            return Ok(None);
-        };
-        Ok(match constant {
-            ConstantData::Integer { .. } | ConstantData::Float { .. } => Some(constant),
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_imaginary_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        let Some(constant) = self.try_compile_match_pattern_number_constant(expr)? else {
-            return Ok(None);
-        };
-        Ok(match constant {
-            ConstantData::Complex { .. } => Some(constant),
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_number_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.ast_constant_value(expr) {
-            return Ok(match constant {
-                ConstantData::Integer { .. }
-                | ConstantData::Float { .. }
-                | ConstantData::Complex { .. } => Some(constant),
-                _ => None,
-            });
-        }
-        match expr {
-            ast::Expr::NumberLiteral(_) => self.try_compile_ast_constant(expr),
-            _ => Ok(None),
-        }
-    }
-
-    fn compile_match_pattern_expr(&mut self, expr: &ast::Expr) -> CompileResult<()> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(expr)? {
-            self.set_source_node(expr.range(), expr.node_index());
-            self.emit_load_const(constant)?;
-        } else {
-            self.compile_expression(expr)?;
-        }
-        Ok(())
-    }
-
     fn emit_load_const(&mut self, constant: ConstantData) -> CompileResult<()> {
         let idx = self.arg_constant(constant)?;
         self.emit_arg(idx, |consti| Instruction::LoadConst { consti })?;
@@ -14613,52 +14446,6 @@ match x:
             );
         }
         compile_exec(&format!("match x:\n    case {just_below} + 1j: pass\n"));
-    }
-
-    #[test]
-    fn match_literal_binop_folding_uses_cpython_complex_shape() {
-        assert!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Integer {
-                    value: BigInt::from(1)
-                },
-                &ConstantData::Integer {
-                    value: BigInt::from(2)
-                },
-            )
-            .is_none()
-        );
-        assert!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Float { value: 1.0 },
-                &ConstantData::Float { value: 2.0 },
-            )
-            .is_none()
-        );
-        assert!(matches!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Integer {
-                    value: BigInt::from(1)
-                },
-                &ConstantData::Complex {
-                    value: Complex::new(0.0, 2.0)
-                },
-            ),
-            Some(ConstantData::Complex { value }) if value == Complex::new(1.0, 2.0)
-        ));
-        assert!(matches!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Sub,
-                &ConstantData::Float { value: 1.5 },
-                &ConstantData::Complex {
-                    value: Complex::new(0.0, 2.0)
-                },
-            ),
-            Some(ConstantData::Complex { value }) if value == Complex::new(1.5, -2.0)
-        ));
     }
 
     #[test]
