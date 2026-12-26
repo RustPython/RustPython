@@ -1207,6 +1207,28 @@ jobs:
           python3 example_projects/wasm32_without_js/test_wasi_fs.py -v \
             --wasmer "$(command -v wasmer)" \
             --wasi-module target/wasm32-wasip1/wasm-release/rustpython.wasm
+      - name: Run filesystem CPython tests on Wasmtime
+        if: env.RUN_WASM_WASI == 'true'
+        timeout-minutes: 4
+        run: |
+          # Wasmer's preopened filesystem does not preserve the timestamps
+          # and hard-link behavior these suites exercise. Reuse the same WASM.
+          release=wasmtime-v52.0.0-x86_64-linux
+          tools=$(mktemp -d "$RUNNER_TEMP/wasmtime.XXXXXX")
+          work=$(mktemp -d "$PWD/.wasi-wasmtime-test.XXXXXX")
+          trap 'rm -rf -- "$tools" "$work"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/$release.tar.xz" \
+            --output "$tools/$release.tar.xz"
+          (cd "$tools" && printf '%s  %s\n' \
+            '40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7' \
+            "$release.tar.xz" | sha256sum --check)
+          tar -xf "$tools/$release.tar.xz" -C "$tools" "$release/wasmtime"
+          "$tools/$release/wasmtime" run --dir "$PWD" \
+            --env "PWD=$PWD" --env "RUSTPYTHONPATH=$PWD/Lib" \
+            target/wasm32-wasip1/wasm-release/rustpython.wasm \
+            -X frozen_modules=off -m test -u none --tempdir "$work" \
+            test_filecmp test_compileall
       - name: Setup Python for the snippet harness
         if: env.RUN_WASM_WASI == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
