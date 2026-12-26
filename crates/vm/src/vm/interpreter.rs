@@ -2411,6 +2411,33 @@ _ast.Tuple.late = late('type')
         assert!(refs.iter().all(|typ| typ.is_dead()));
     }
 
+    /// A type that only its cell and its own attributes refer to is freed with
+    /// its interpreter.
+    #[test]
+    fn interpreter_cell_type_with_getset_is_freed() {
+        use crate::builtins::{PyBaseExceptionRef, PyType, PyTypeRef};
+        use crate::vm::InterpreterCell;
+
+        static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+
+        let main = Interpreter::without_stdlib(Default::default());
+        let sub = main.create_subinterpreter();
+        let typ = sub.enter(|vm| {
+            let typ = CELL.get_or_init(vm, || {
+                let ctx = &vm.ctx;
+                let typ = PyType::new_simple_heap("E", ctx.exceptions.exception_type, ctx).unwrap();
+                let getter = |exc: PyBaseExceptionRef| exc.get_arg(0);
+                let value = ctx.new_readonly_getset("value", &typ, getter);
+                typ.set_attr(ctx.intern_str("value"), value.into());
+                typ
+            });
+            typ.as_object().downgrade(None, vm).unwrap()
+        });
+        assert!(!typ.is_dead());
+        sub.finalize(None);
+        assert!(typ.is_dead());
+    }
+
     /// An assignment to a static type takes its version away in every
     /// interpreter, but reaches only the subclasses in the assigning one.
     #[test]
