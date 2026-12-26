@@ -102,3 +102,122 @@ def check_function_constructor_error_owners():
 
 
 check_function_constructor_error_owners()
+
+
+def check_prepared_call_monitoring_unwind():
+    import dis
+    import sys
+
+    def leaf(exc):
+        if exc is not None:
+            raise exc
+        return 42
+
+    def middle(exc):
+        return leaf(exc)
+
+    def outer(exc):
+        try:
+            return middle(exc)
+        except ValueError:
+            return 0
+
+    for _ in range(100):
+        assert outer(None) == 42
+
+    def call_event_offset(func):
+        return next(
+            op.offset - 2 for op in dis.get_instructions(func) if op.opname == "CALL"
+        )
+
+    leaf_offset = next(
+        op.offset for op in dis.get_instructions(leaf) if op.opname == "RAISE_VARARGS"
+    )
+    events = []
+    failure = ValueError("prepared call")
+    monitored = {leaf.__code__, middle.__code__, outer.__code__}
+    monitor = sys.monitoring
+    tool = 3
+
+    def record(kind):
+        def callback(code, offset, exc):
+            if code in monitored:
+                assert exc is failure
+                events.append((kind, code.co_name, offset))
+
+        return callback
+
+    expected = [
+        ("raise", "leaf", leaf_offset),
+        ("unwind", "leaf", leaf_offset),
+        ("raise", "middle", call_event_offset(middle)),
+        ("unwind", "middle", call_event_offset(middle)),
+        ("raise", "outer", call_event_offset(outer)),
+    ]
+
+    monitor.use_tool_id(tool, "prepared call unwind")
+    try:
+        monitor.register_callback(tool, monitor.events.RAISE, record("raise"))
+        monitor.register_callback(tool, monitor.events.PY_UNWIND, record("unwind"))
+        monitor.set_events(tool, monitor.events.RAISE | monitor.events.PY_UNWIND)
+        assert outer(failure) == 0
+        assert events == expected, events
+
+        # Invalidate the warm call target without changing the executed body.
+        leaf.__code__ = leaf.__code__.replace()
+        monitored.add(leaf.__code__)
+        events.clear()
+        assert outer(failure) == 0
+        assert events == expected, events
+    finally:
+        monitor.set_events(tool, 0)
+        monitor.register_callback(tool, monitor.events.RAISE, None)
+        monitor.register_callback(tool, monitor.events.PY_UNWIND, None)
+        monitor.free_tool_id(tool)
+
+
+check_prepared_call_monitoring_unwind()
+
+
+def check_trampoline_tracer_cleanup():
+    import sys
+
+    events = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code is caller.__code__ and event == "exception":
+            events.append(("trace", type(arg[1]).__name__))
+            raise LookupError("tracer failure")
+        return tracer
+
+    def leaf(fail):
+        if fail:
+            sys.settrace(tracer)
+            sys._getframe(1).f_trace = tracer
+            raise ValueError("callee failure")
+        return 1
+
+    def caller(fail):
+        try:
+            return leaf(fail)
+        except LookupError as exc:
+            events.append(("caught", str(exc)))
+            return 2
+        finally:
+            if fail:
+                events.append(("finally", None))
+
+    for _ in range(1000):
+        assert next(map(caller, (False,))) == 1
+    try:
+        assert next(map(caller, (True,))) == 2
+    finally:
+        sys.settrace(None)
+    assert events == [
+        ("trace", "ValueError"),
+        ("caught", "tracer failure"),
+        ("finally", None),
+    ], events
+
+
+check_trampoline_tracer_cleanup()

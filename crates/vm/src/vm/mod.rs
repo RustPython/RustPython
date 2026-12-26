@@ -1200,8 +1200,10 @@ pub(crate) fn hash_secret() -> &'static HashSecret {
 /// solely to let a `Cell<Option<PendingFrame>>` field on the per-thread
 /// VM satisfy `Send + Sync`. If you need a `Send`-able pointer
 /// elsewhere, justify and document the safety invariant at that site.
-#[repr(transparent)]
-struct PendingFrame(core::ptr::NonNull<crate::frame::InterpreterFrame>);
+struct PendingFrame {
+    callee: core::ptr::NonNull<crate::frame::InterpreterFrame>,
+    call_index: u32,
+}
 
 impl Copy for PendingFrame {}
 impl Clone for PendingFrame {
@@ -1309,7 +1311,7 @@ impl TrampolineIFrame {
 struct SuspendedFrame {
     iframe: TrampolineIFrame,
     kind: FrameKind,
-    /// Function that owns the callee's raw pointers (code, globals, builtins,
+    /// Function that owns the callee's borrowed fields (globals, builtins,
     /// closure, and func_obj). Moved from `vm.pending_tailcall_owner` when the
     /// callee's TailCall is consumed.
     /// Dropped as soon as this SuspendedFrame is popped — the callee has
@@ -1319,6 +1321,8 @@ struct SuspendedFrame {
     /// `GenCont::NONE` for an ordinary call, whose return value is simply
     /// pushed.
     cont: crate::frame::GenCont,
+    /// Original CALL opcode, independent of the post-cache resume location.
+    call_index: Option<u32>,
 }
 
 // SAFETY: the VM is per-thread, and a suspended-frame record is pushed, read
@@ -2189,9 +2193,15 @@ impl VirtualMachine {
     /// on the current thread's datastack and remain valid until the
     /// trampoline calls `take_pending_tailcall`.
     #[inline(always)]
-    pub(crate) fn set_pending_tailcall(&self, iframe: &mut crate::frame::InterpreterFrame) {
-        self.pending_tailcall_frame
-            .set(Some(PendingFrame(core::ptr::NonNull::from(iframe))));
+    pub(crate) fn set_pending_tailcall(
+        &self,
+        iframe: &mut crate::frame::InterpreterFrame,
+        call_index: u32,
+    ) {
+        self.pending_tailcall_frame.set(Some(PendingFrame {
+            callee: core::ptr::NonNull::from(iframe),
+            call_index,
+        }));
     }
 
     /// Store the function that owns the fields borrowed by the pending callee.
@@ -2266,12 +2276,10 @@ impl VirtualMachine {
 
     /// Take the pending tailcall frame pointer, resetting the side channel.
     #[inline(always)]
-    fn take_pending_tailcall(&self) -> *mut crate::frame::InterpreterFrame {
+    fn take_pending_tailcall(&self) -> PendingFrame {
         self.pending_tailcall_frame
             .take()
             .expect("TailCall without pending frame")
-            .0
-            .as_ptr()
     }
 
     /// Run a stack-allocated InterpreterFrame without heap allocation.
@@ -2303,8 +2311,9 @@ impl VirtualMachine {
             }
             Ok(ExecutionResult::Yield(_)) => panic!("Yield in non-generator frame"),
             Err(exc) => {
+                let result = self.trace_frame_unwind(Err(exc));
                 self.exit_iframe(entry_state);
-                Err(exc)
+                result
             }
         }
     }
@@ -2414,6 +2423,7 @@ impl VirtualMachine {
                         kind: FrameKind::Gen(state),
                         callee_owner: None,
                         cont,
+                        call_index: None,
                     });
                     jen = delegate;
                     value = sent;
@@ -2493,13 +2503,14 @@ impl VirtualMachine {
                         let callee_owner = self.take_pending_tailcall_owner();
                         // SAFETY: the callee was just allocated on this
                         // thread's data stack; this is the first handle.
-                        let callee =
-                            unsafe { TrampolineIFrame::from_ptr(self.take_pending_tailcall()) };
+                        let pending = self.take_pending_tailcall();
+                        let callee = unsafe { TrampolineIFrame::from_ptr(pending.callee.as_ptr()) };
                         self.trampoline_push(SuspendedFrame {
                             iframe,
                             kind,
                             callee_owner: Some(callee_owner),
                             cont: crate::frame::GenCont::NONE,
+                            call_index: Some(pending.call_index),
                         });
                         Action::EnterCallee(callee)
                     }
@@ -2512,6 +2523,7 @@ impl VirtualMachine {
                             kind,
                             callee_owner: None,
                             cont,
+                            call_index: None,
                         });
                         Action::ResumeGen { jen, value }
                     }
@@ -2524,6 +2536,7 @@ impl VirtualMachine {
                         }
                         FrameKind::Entry(state) => {
                             debug_assert_eq!(self.trampoline_depth(), base);
+                            let result = self.trace_frame_unwind(result);
                             self.exit_iframe(state);
                             return match result {
                                 Ok(ExecutionResult::Yield(_)) => {
@@ -2533,6 +2546,7 @@ impl VirtualMachine {
                             };
                         }
                         FrameKind::Callee(state) => {
+                            let result = self.trace_frame_unwind(result);
                             self.exit_iframe(state);
                             self.release_trampoline_callee(iframe);
                             match result {
@@ -2566,6 +2580,7 @@ impl VirtualMachine {
                     kind,
                     callee_owner: None,
                     cont,
+                    call_index: None,
                 });
                 Action::ResumeGen {
                     jen: delegate,
@@ -2611,6 +2626,7 @@ impl VirtualMachine {
                         kind,
                         callee_owner,
                         cont,
+                        call_index,
                     } = self
                         .trampoline_pop(base)
                         .expect("trampoline outcome with no frame to deliver it to");
@@ -2670,6 +2686,7 @@ impl VirtualMachine {
                             let result = match crate::frame::trampoline_handle_exception(
                                 iframe.as_mut(),
                                 &exc,
+                                call_index,
                                 self,
                             ) {
                                 // Handler found — resume the caller's loop.
@@ -3515,33 +3532,23 @@ impl VirtualMachine {
         frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
+        self.trace_frame_unwind(f(frame))
+    }
+
+    /// PY_UNWIND reports a legacy return event with a None argument while
+    /// the unwinding frame is still linked, even if tracing began mid-call.
+    #[inline]
+    fn trace_frame_unwind<R>(&self, result: PyResult<R>) -> PyResult<R> {
         use crate::protocol::TraceEvent;
-
-        // 'call' is PY_START / PY_RESUME, fired from RESUME once lasti is
-        // the resume unit. Wrapping the body would report lasti=0 (and
-        // trace RETURN_GENERATOR on async-def construction).
-
-        let result = f(frame);
-
-        // PY_RETURN / PY_YIELD are fired from RETURN_VALUE / YIELD_VALUE.
-        // PY_UNWIND fires PyTrace_RETURN with arg=None when the exception
-        // leaves this frame.
         if result.is_err()
             && self.use_tracing.get()
             && (!self.is_none(&self.profile_func.borrow())
-                || if frame.iframe().is_incomplete() {
-                    crate::frame::current_complete_frame_for_trace(self).is_some_and(|visible| {
-                        visible
-                            .iframe()
-                            .cold_opt()
-                            .is_some_and(|c| c.trace.lock().is_some())
-                    })
-                } else {
+                || crate::frame::current_complete_frame_for_trace(self).is_some_and(|frame| {
                     frame
                         .iframe()
                         .cold_opt()
                         .is_some_and(|c| c.trace.lock().is_some())
-                })
+                }))
         {
             let ret_result = self.trace_event_what(
                 TraceEvent::Return,

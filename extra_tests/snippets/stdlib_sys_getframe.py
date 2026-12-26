@@ -153,3 +153,76 @@ finally:
     if _fd is not None:
         os.close(_fd)
     os.remove(_path)
+
+
+# Enabling a profiler inside an initially untraced exact call must still
+# deliver the exceptional return. Exercise both a native caller (map) and
+# a warmed Python call site.
+def check_late_profile_unwind(call):
+    events = []
+
+    def profiler(frame, event, arg):
+        if frame.f_code is callback.__code__:
+            events.append((event, arg))
+
+    def callback(enabled):
+        if enabled:
+            sys.setprofile(profiler)
+            raise ValueError
+        return 42
+
+    for _ in range(64):
+        assert call(callback, False) == 42
+    try:
+        call(callback, True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("callback did not raise")
+    finally:
+        sys.setprofile(None)
+    assert events == [("return", None)], events
+
+
+def call_exact(callback, enabled):
+    return callback(enabled)
+
+
+check_late_profile_unwind(lambda callback, enabled: next(map(callback, (enabled,))))
+check_late_profile_unwind(call_exact)
+
+
+# After specialization the traceback should identify CALL, not its caches.
+def check_call_traceback_offset():
+    import dis
+
+    def forward(callback, should_raise):
+        return callback(should_raise)
+
+    def make_callback():
+        def callback(should_raise):
+            if should_raise:
+                raise ValueError
+            return 42
+
+        return callback
+
+    first = make_callback()
+    for _ in range(64):
+        assert forward(first, False) == 42
+    # Cover both the cached function and another closure using the same code.
+    for callback in (first, make_callback()):
+        try:
+            forward(callback, True)
+        except ValueError as exc:
+            caller = exc.__traceback__.tb_next
+            assert caller.tb_frame.f_code is forward.__code__
+            offset = next(
+                i.offset for i in dis.get_instructions(forward) if i.opname == "CALL"
+            )
+            assert caller.tb_lasti == offset, (caller.tb_lasti, offset)
+        else:
+            raise AssertionError("callback did not raise")
+
+
+check_call_traceback_offset()

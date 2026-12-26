@@ -1529,8 +1529,12 @@ pub mod sys {
         // The rest of the current line already started before tracing was
         // enabled; sync prev_line so leftover opcodes on this line do not
         // emit a spurious 'line' event.
-        if let Some(frame) = vm.current_frame() {
-            frame.iframe().sync_prev_line_from_lasti();
+        let frame = crate::vm::thread::get_current_frame();
+        if !frame.is_null() {
+            // SAFETY: the current thread's top frame remains active for this
+            // synchronous update. A materialized FrameObject may hold a copy
+            // of prev_line instead of the cell used by the dispatch loop.
+            unsafe { &*frame }.sync_prev_line_from_lasti();
         }
         #[cfg(feature = "threading")]
         drop(old_slot);

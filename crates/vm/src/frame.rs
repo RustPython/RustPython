@@ -1078,7 +1078,7 @@ impl InterpreterFrame {
     /// after heap allocation; the pointers passed here are then overwritten.
     ///
     /// # Safety
-    /// `code`, `globals`, `builtins`, and `func_obj` (if any) must remain
+    /// `globals`, `builtins`, and `func_obj` (if any) must remain
     /// valid for the lifetime of this frame, or until `init_iframe_ptrs`
     /// overwrites the stored pointers.
     #[allow(clippy::too_many_arguments)]
@@ -1161,7 +1161,7 @@ impl InterpreterFrame {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) unsafe fn new_on_datastack<'a>(
-        code: &Py<PyCode>,
+        code: PyRef<PyCode>,
         globals: &PyAnyDict,
         builtins: &PyObject,
         func_obj: Option<&PyObject>,
@@ -1203,7 +1203,7 @@ impl InterpreterFrame {
             // SAFETY: the caller of `new_on_datastack` guarantees these
             // objects outlive the datastack frame.
             Self::new(
-                code,
+                &code,
                 globals,
                 builtins,
                 func_obj,
@@ -1214,6 +1214,9 @@ impl InterpreterFrame {
             )
         };
         iframe.datastack_base = base;
+        // The data-stack frame owns the exact code it executes. A function
+        // may replace its code independently of this frame's lifetime.
+        let _ = PyRef::leak(code);
 
         // Write the fully initialized InterpreterFrame into the datastack.
         unsafe {
@@ -1243,6 +1246,9 @@ impl InterpreterFrame {
             self.localsplus.stack_capacity(),
         );
         self.datastack_base = core::ptr::null_mut();
+        // SAFETY: a non-null datastack base means new_on_datastack
+        // transferred one strong reference. Keep it through teardown.
+        let _code = unsafe { PyRef::<PyCode>::from_raw(self.code) };
         // Drop all localsplus values while the backing store is still valid.
         self.localsplus.drop_values();
         // Detach from the data stack so further accesses see an empty frame.
@@ -2804,6 +2810,19 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
         .expect("datastack iframe total size overflow")
 }
 
+#[cold]
+fn contextualize_observer_error(
+    exception: PyBaseExceptionRef,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    // A callback can fail while binding its arguments, before
+    // any Python frame has established the exception chain.
+    if exception.traceback().is_none() && exception.__context__().is_none() {
+        vm.contextualize_exception(&exception);
+    }
+    exception
+}
+
 /// Handle an exception propagating into a suspended caller frame in the
 /// trampoline. Adds a traceback entry at the caller's call site, then
 /// tries the caller's exception table via `unwind_blocks`.
@@ -2815,13 +2834,19 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 pub(crate) fn trampoline_handle_exception(
     iframe: &mut InterpreterFrame,
     exception: &Py<PyBaseException>,
+    call_index: Option<u32>,
     vm: &VirtualMachine,
 ) -> FrameResult {
     let mut exec = exec_iframe(iframe, Flatten::Nothing, vm);
 
-    // lasti points past the call opcode and its inline caches. Do not
-    // decode those cache units: their bytes are not valid opcodes.
-    let idx = (exec.lasti() as usize).saturating_sub(1);
+    // Ordinary calls store their actual opcode, separately from the
+    // post-cache resume position. Generator continuations retain their
+    // existing unwind position.
+    let idx = call_index.unwrap_or_else(|| exec.lasti().saturating_sub(1)) as usize;
+
+    // After unlinking an inlined callee, CPython restores the caller's CALL
+    // pointer and reports next_instr - 1 to the monitoring callbacks.
+    let event_offset = call_index.map_or(idx as u32, |call| call.saturating_sub(1)) * 2;
 
     // Add traceback entry at the call site.
     if let Some((loc, _end_loc)) = exec.code.locations.get(idx) {
@@ -2830,28 +2855,42 @@ pub(crate) fn trampoline_handle_exception(
         exception.set_traceback(Some(new_traceback.into_ref(&vm.ctx)));
     }
 
-    exec.fire_exception_trace(exception, vm)?;
-    let exception = {
-        let mon_events = vm.state.monitoring_events.load();
-        if mon_events & MonitoringEvent::Raise.mask() != 0 {
-            let offset = idx as u32 * 2;
-            let exc_obj: PyObjectRef = exception.to_owned().into();
-            match monitoring::fire_raise(vm, exec.code, offset, &exc_obj) {
-                Ok(()) => exception.to_owned(),
-                Err(monitor_exc) => monitor_exc,
+    let exception = match exec.fire_exception_trace(exception, vm) {
+        Ok(()) => {
+            let mon_events = vm.state.monitoring_events.load();
+            if mon_events & MonitoringEvent::Raise.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.to_owned().into();
+                match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
+                    Ok(()) => exception.to_owned(),
+                    Err(monitor_exc) => monitor_exc,
+                }
+            } else {
+                exception.to_owned()
             }
-        } else {
-            exception.to_owned()
         }
+        // Like ordinary dispatch, unwind through the caller with the observer's
+        // error so its exception handlers and finally blocks still execute.
+        Err(trace_exc) => contextualize_observer_error(trace_exc, vm),
     };
 
-    exec.unwind_blocks(
+    let result = exec.unwind_blocks(
         vm,
         UnwindReason::Raising {
             exception,
             offset: idx as u32,
         },
-    )
+    );
+    match result {
+        Err(exception) if call_index.is_some() => {
+            monitoring::reset_reraise_pending();
+            if vm.state.monitoring_events.load() & MonitoringEvent::PyUnwind.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.clone().into();
+                monitoring::fire_py_unwind(vm, exec.code, event_offset, &exc_obj)?;
+            }
+            Err(exception)
+        }
+        result => result,
+    }
 }
 
 /// Borrow an `InterpreterFrame` as an `ExecutingFrame`.
@@ -4189,19 +4228,6 @@ impl ExecutingFrame<'_> {
                         if is_new_raise || !had_prior_traceback {
                             vm.contextualize_exception(exception);
                         }
-                    }
-
-                    #[cold]
-                    fn contextualize_observer_error(
-                        exception: PyBaseExceptionRef,
-                        vm: &VirtualMachine,
-                    ) -> PyBaseExceptionRef {
-                        // A callback can fail while binding its arguments, before
-                        // any Python frame has established the exception chain.
-                        if exception.traceback().is_none() && exception.__context__().is_none() {
-                            vm.contextualize_exception(&exception);
-                        }
-                        exception
                     }
 
                     // Check if this is a RERAISE instruction
@@ -7018,8 +7044,11 @@ impl ExecutingFrame<'_> {
                         return self.execute_call_vectorcall(nargs, vm);
                     }
                     if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
-                        self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm);
-                        return Ok(Some(ExecutionResult::TailCall));
+                        return if self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm) {
+                            Ok(Some(ExecutionResult::TailCall))
+                        } else {
+                            self.execute_call_vectorcall(nargs, vm)
+                        };
                     }
                     // Recursive path: pop args and call.
                     let base = usize::from(self_or_null_is_some);
@@ -7041,6 +7070,22 @@ impl ExecutingFrame<'_> {
                     let result = func.invoke_exact_args_slots(args, vm)?;
                     self.push_value(result);
                     Ok(None)
+                } else if self.flatten == Flatten::CallAndGenResume
+                    && callable
+                        .downcast_ref_if_exact::<PyFunction>(vm)
+                        .is_some_and(|func| !func.is_jitted())
+                    && callable.vectorcall_func().is_some_and(|slot| {
+                        core::ptr::fn_addr_eq(
+                            slot,
+                            vectorcall_function as crate::types::VectorCallFunc,
+                        )
+                    })
+                    && !self.specialization_call_recursion_guard(vm)
+                    // This cache can belong to another closure from the same
+                    // code; validate the code that will actually be executed.
+                    && self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm)
+                {
+                    Ok(Some(ExecutionResult::TailCall))
                 } else {
                     self.execute_call_vectorcall(nargs, vm)
                 }
@@ -7082,13 +7127,16 @@ impl ExecutingFrame<'_> {
                             return self.execute_call_vectorcall(nargs, vm);
                         }
                         if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
-                            self.tailcall_prepare_bound_method_frame(
+                            return if self.tailcall_prepare_bound_method_frame(
                                 nargs,
                                 bound_function,
                                 bound_self,
                                 vm,
-                            );
-                            return Ok(Some(ExecutionResult::TailCall));
+                            ) {
+                                Ok(Some(ExecutionResult::TailCall))
+                            } else {
+                                self.execute_call_vectorcall(nargs, vm)
+                            };
                         }
                         // Recursive path: stage args without a per-call Vec.
                         // [bound_self, arg1, ..., argN]
@@ -11953,7 +12001,7 @@ impl ExecutingFrame<'_> {
         nargs: u32,
         self_or_null_is_some: bool,
         vm: &VirtualMachine,
-    ) {
+    ) -> bool {
         let base = usize::from(self_or_null_is_some);
         let effective_nargs = nargs as usize + base;
 
@@ -11963,7 +12011,13 @@ impl ExecutingFrame<'_> {
         let callable = self.nth_value(nargs + 1);
         let func = callable.downcast_ref_if_exact::<PyFunction>(vm).unwrap();
 
-        let code: &Py<PyCode> = &func.code;
+        let code = func.code.load_owned();
+        if !Py::<PyFunction>::code_accepts_exact_args(&code, effective_nargs as u32)
+            || !crate::builtins::function::datastack_frame_size_bytes_for_code(&code)
+                .is_some_and(|size| vm.datastack_has_space(size))
+        {
+            return false;
+        }
 
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             FrameLocals::lazy()
@@ -12005,12 +12059,13 @@ impl ExecutingFrame<'_> {
             }
         }
 
-        // Pop the callable and transfer ownership to the trampoline. This one
-        // reference keeps every field borrowed by the callee frame alive.
+        // Pop the callable and transfer ownership to the trampoline. This
+        // keeps the function and its immutable fields alive.
         let callable = self.pop_value();
         vm.set_pending_tailcall_owner(callable);
 
-        vm.set_pending_tailcall(callee_iframe);
+        vm.set_pending_tailcall(callee_iframe, self.lasti() - 1);
+        true
     }
 
     /// Prepare a callee frame for a bound method TailCall.
@@ -12023,13 +12078,19 @@ impl ExecutingFrame<'_> {
         bound_function: PyObjectRef,
         bound_self: PyObjectRef,
         vm: &VirtualMachine,
-    ) {
+    ) -> bool {
         let effective_nargs = nargs as usize + 1; // +1 for bound_self
 
         let func = bound_function
             .downcast_ref_if_exact::<PyFunction>(vm)
             .unwrap();
-        let code: &Py<PyCode> = &func.code;
+        let code = func.code.load_owned();
+        if !Py::<PyFunction>::code_accepts_exact_args(&code, effective_nargs as u32)
+            || !crate::builtins::function::datastack_frame_size_bytes_for_code(&code)
+                .is_some_and(|size| vm.datastack_has_space(size))
+        {
+            return false;
+        }
 
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             FrameLocals::lazy()
@@ -12071,7 +12132,8 @@ impl ExecutingFrame<'_> {
         // no longer needed and was dropped above, matching the recursive path.
         vm.set_pending_tailcall_owner(bound_function);
 
-        vm.set_pending_tailcall(callee_iframe);
+        vm.set_pending_tailcall(callee_iframe, self.lasti() - 1);
+        true
     }
 
     #[inline]
