@@ -289,8 +289,8 @@ mod _locale {
 
     #[cfg(target_os = "wasi")]
     #[pyfunction]
-    fn nl_langinfo(item: rustpython_vm::function::ArgCInt, vm: &VirtualMachine) -> PyResult {
-        let bytes = host_locale::wasi_langinfo(item.into_primitive())
+    fn nl_langinfo(key: rustpython_vm::function::ArgCInt, vm: &VirtualMachine) -> PyResult {
+        let bytes = host_locale::wasi_langinfo(key.into_primitive())
             .ok_or_else(|| vm.new_value_error("unsupported langinfo constant"))?;
         Ok(pystr_from_bytes(vm, &bytes))
     }

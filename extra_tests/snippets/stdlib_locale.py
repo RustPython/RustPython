@@ -25,6 +25,9 @@ if sys.platform == "wasi":
         assert conv["decimal_point"] == _locale.nl_langinfo(_locale.RADIXCHAR) == "."
         assert conv["thousands_sep"] == _locale.nl_langinfo(_locale.THOUSEP) == ""
         assert _locale.nl_langinfo(_locale.DAY_1) == "Sunday"
+        assert _locale.nl_langinfo.__text_signature__ == "($module, key, /)"
+        with assert_raises(TypeError):
+            _locale.nl_langinfo(key=_locale.DAY_1)
         assert codecs.lookup(_locale.getencoding()) == codecs.lookup(
             _locale.nl_langinfo(_locale.CODESET)
         )
