@@ -62,7 +62,7 @@ mod _ssl {
                 PyBaseExceptionRef, PyBytesRef, PyListRef, PyStrRef, PyType, PyTypeRef,
                 PyUtf8StrRef, PyWeak,
             },
-            convert::IntoPyException,
+            convert::{IntoPyException, ToPyObject},
             function::{
                 ArgBytesLike, ArgIndex, ArgIntoBool, ArgIntoFloat, ArgMemoryBuffer,
                 ArgStrOrBytesLike, Either, FsPath, FuncArgs, OptionalArg, PyComparisonValue,
@@ -93,6 +93,7 @@ mod _ssl {
     use rustpython_vm::exceptions;
     use std::{
         collections::{HashMap, hash_map::DefaultHasher},
+        path::{Path, PathBuf},
         time::SystemTime,
     };
 
@@ -137,12 +138,12 @@ mod _ssl {
 
     /// Certificate and private key pair used in SSL contexts
     type CertKeyPair = (Arc<CertifiedKey>, PrivateKeyDer<'static>);
-    type CapathStamp = (String, Option<SystemTime>);
+    type CapathStamp = (PathBuf, Option<SystemTime>);
     type CapathCache = (Vec<CapathStamp>, Arc<Vec<Vec<u8>>>);
 
     #[derive(Debug, Default)]
     struct CapathState {
-        directories: Vec<String>,
+        directories: Vec<PathBuf>,
         cache: Option<CapathCache>,
     }
 
@@ -445,20 +446,20 @@ mod _ssl {
 
     #[derive(FromArgs)]
     struct LoadVerifyLocationsArgs {
-        #[pyarg(any, optional, error_msg = "path should be a str or bytes")]
-        cafile: Option<Either<PyStrRef, ArgBytesLike>>,
-        #[pyarg(any, optional, error_msg = "path should be a str or bytes")]
-        capath: Option<Either<PyStrRef, ArgBytesLike>>,
+        #[pyarg(any, optional)]
+        cafile: Option<PyObjectRef>,
+        #[pyarg(any, optional)]
+        capath: Option<PyObjectRef>,
         #[pyarg(any, optional, error_msg = "cadata should be a str or bytes")]
         cadata: Option<Either<PyStrRef, ArgBytesLike>>,
     }
 
     #[derive(FromArgs)]
     struct LoadCertChainArgs {
-        #[pyarg(any, error_msg = "path should be a str or bytes")]
-        certfile: Either<PyStrRef, ArgBytesLike>,
-        #[pyarg(any, optional, error_msg = "path should be a str or bytes")]
-        keyfile: Option<Either<PyStrRef, ArgBytesLike>>,
+        #[pyarg(any)]
+        certfile: PyObjectRef,
+        #[pyarg(any, optional)]
+        keyfile: Option<PyObjectRef>,
         #[pyarg(any, optional)]
         password: Option<PyObjectRef>,
     }
@@ -517,7 +518,7 @@ mod _ssl {
             cert::cert_der_to_dict_helper(vm, cert_der)
         }
 
-        fn add_verify_dir(&self, directory: String) {
+        fn add_verify_dir(&self, directory: PathBuf) {
             let mut capath_state = self.capath_state.write();
             if capath_state
                 .directories
@@ -861,14 +862,16 @@ mod _ssl {
         ) -> PyResult<()> {
             let crypto_ext = CryptoExt::get_ext();
 
-            // Parse certfile argument (str or bytes) to path
-            let cert_path = Self::parse_path_arg(&args.certfile, vm)?;
+            // Parse certfile argument to path
+            let certfile = Self::parse_path_arg(args.certfile, "certfile", vm)?;
 
             // Parse keyfile argument (default to certfile if not provided)
-            let key_path = match args.keyfile {
-                Some(ref k) => Self::parse_path_arg(k, vm)?,
-                None => cert_path.clone(),
-            };
+            let keyfile = args
+                .keyfile
+                .map(|keyfile| Self::parse_path_arg(keyfile, "keyfile", vm))
+                .transpose()?;
+            let cert_path = certfile.to_path_buf(vm)?;
+            let key_path = keyfile.as_ref().unwrap_or(&certfile).to_path_buf(vm)?;
 
             // Parse password argument (str, bytes-like, or callable)
             // Callable passwords are NOT invoked immediately (lazy evaluation)
@@ -933,14 +936,11 @@ mod _ssl {
                 let e = match e.downcast::<rustpython_host_env::ssl::verify::CertFileError>() {
                     Ok(error) => {
                         let filename = if error.key_file {
-                            args.keyfile.as_ref().unwrap_or(&args.certfile)
+                            keyfile.as_ref().unwrap_or(&certfile)
                         } else {
-                            &args.certfile
+                            &certfile
                         };
-                        let filename: PyObjectRef = match filename {
-                            Either::A(s) => s.clone().into(),
-                            Either::B(b) => vm.ctx.new_bytes(b.borrow_buf().to_vec()).into(),
-                        };
+                        let filename = filename.clone().to_pyobject(vm);
                         let exc = error.error.into_pyexception(vm);
                         exc.as_object()
                             .set_attr("filename", filename, vm)
@@ -1076,17 +1076,15 @@ mod _ssl {
             }
 
             // Parse arguments BEFORE acquiring locks to reduce lock scope
-            let cafile_path = if let Some(ref cafile_obj) = args.cafile {
-                Some(Self::parse_path_arg(cafile_obj, vm)?)
-            } else {
-                None
-            };
+            let cafile_path = args
+                .cafile
+                .map(|cafile| Self::parse_path_arg(cafile, "cafile", vm)?.to_path_buf(vm))
+                .transpose()?;
 
-            let capath_dir = if let Some(ref capath_obj) = args.capath {
-                Some(Self::parse_path_arg(capath_obj, vm)?)
-            } else {
-                None
-            };
+            let capath_dir = args
+                .capath
+                .map(|capath| Self::parse_path_arg(capath, "capath", vm)?.to_path_buf(vm))
+                .transpose()?;
 
             let cadata_parsed = if let Some(ref cadata_obj) = args.cadata {
                 let is_string = matches!(cadata_obj, Either::A(_));
@@ -1192,7 +1190,7 @@ mod _ssl {
             if let Ok(cert_dir) = Self::get_env_path(&environ, "SSL_CERT_DIR", vm)
                 && rustpython_host_env::fs::is_dir(&cert_dir)
             {
-                self.add_verify_dir(cert_dir);
+                self.add_verify_dir(cert_dir.into());
             }
 
             Ok(loaded_file)
@@ -1727,24 +1725,10 @@ mod _ssl {
         ) -> PyResult<()> {
             // Py_fopen audits before filesystem conversion or opening.
             vm.audit("open", || (path.clone(), "rb", 0))?;
-            // Validate filepath is not None
-            if vm.is_none(&path) {
-                return Err(vm.new_type_error("DH params filepath cannot be None"));
-            }
-
-            // Validate filepath is str or bytes
-            let path_str = if let Ok(s) = PyUtf8StrRef::try_from_object(vm, path.clone()) {
-                s.as_str().to_owned()
-            } else if path.check_buffer() {
-                let b = ArgBytesLike::try_from_object(vm, path)?;
-                String::from_utf8(b.borrow_buf().to_vec())
-                    .map_err(|_| vm.new_value_error("Invalid path encoding"))?
-            } else {
-                return Err(vm.new_type_error("DH params filepath must be str or bytes"));
-            };
+            let file_path = FsPath::try_from_path_like(path.clone(), true, vm)?.to_path_buf(vm)?;
 
             // Check if file exists
-            if !rustpython_host_env::fs::exists(&path_str) {
+            if !rustpython_host_env::fs::exists(&file_path) {
                 // Create FileNotFoundError with errno=ENOENT (2)
                 let exc = vm.new_os_subtype_error(
                     vm.ctx.exceptions.file_not_found_error.to_owned(),
@@ -1752,15 +1736,13 @@ mod _ssl {
                     "No such file or directory",
                 );
                 // Set filename attribute
-                let _ = exc
-                    .as_object()
-                    .set_attr("filename", vm.ctx.new_str(path_str), vm);
+                let _ = exc.as_object().set_attr("filename", path, vm);
                 return Err(exc.upcast());
             }
 
             // Validate that the file contains DH parameters
             // Read the file and check for DH PARAMETERS header
-            let contents = rustpython_host_env::fs::read_to_string(&path_str)
+            let contents = rustpython_host_env::fs::read_to_string(&file_path)
                 .map_err(|e| vm.new_os_error(e.to_string()))?;
 
             if !contents.contains("BEGIN DH PARAMETERS")
@@ -1971,16 +1953,16 @@ mod _ssl {
 
         // Helper functions (private):
 
-        /// Parse path argument (str or bytes) to string
-        fn parse_path_arg(
-            arg: &Either<PyStrRef, ArgBytesLike>,
-            vm: &VirtualMachine,
-        ) -> PyResult<String> {
-            match arg {
-                Either::A(s) => Ok(s.clone().try_into_utf8(vm)?.as_str().to_owned()),
-                Either::B(b) => String::from_utf8(b.borrow_buf().to_vec())
-                    .map_err(|_| vm.new_value_error("path contains invalid UTF-8")),
-            }
+        /// Convert a path argument with `PyUnicode_FSConverter`'s rules. A TypeError
+        /// is replaced by one that names the argument, as `_ssl.c` does.
+        fn parse_path_arg(arg: PyObjectRef, name: &str, vm: &VirtualMachine) -> PyResult<FsPath> {
+            FsPath::try_from_path_like(arg, true, vm).map_err(|exc| {
+                if exc.fast_isinstance(vm.ctx.exceptions.type_error) {
+                    vm.new_type_error(format!("{name} should be a valid filesystem path"))
+                } else {
+                    exc
+                }
+            })
         }
 
         /// Parse password argument (str, bytes-like, or callable)
@@ -2025,7 +2007,7 @@ mod _ssl {
             &self,
             root_store: &mut RootCertStore,
             ca_certs_der: &mut Vec<Vec<u8>>,
-            path: &str,
+            path: &Path,
             vm: &VirtualMachine,
         ) -> PyResult<cert::CertStats> {
             let mut loader = cert::CertLoader::new(root_store, ca_certs_der);
@@ -2113,7 +2095,7 @@ mod _ssl {
         /// Helper: Load CRL from file
         fn load_crl_from_file(
             &self,
-            path: &str,
+            path: &Path,
             vm: &VirtualMachine,
         ) -> PyResult<Option<CertificateRevocationListDer<'static>>> {
             let data = rustpython_host_env::fs::read(path).map_err(|e| match e.kind() {
