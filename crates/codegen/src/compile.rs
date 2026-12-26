@@ -178,6 +178,8 @@ struct Compiler<'a> {
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
     /// If true, keep unoptimized nested instruction sequences on the parent.
     save_nested_seqs: bool,
+    #[cfg(test)]
+    fail_emission_at: Option<(usize, bytecode::Opcode)>,
 }
 
 /// A Python `__future__` feature flag imported via `from __future__ import <feature>`.
@@ -506,7 +508,7 @@ fn lower_ast<'a>(
         source_file.clone(),
         "<module>",
         syntax_warning_handler,
-    );
+    )?;
     compiler.ast_locations = locations;
     compiler.save_nested_seqs = save_nested_seqs;
     match ast {
@@ -716,6 +718,40 @@ fn unwrap_internal<T>(zelf: &Compiler<'_>, r: InternalResult<T>) -> T {
         eprintln!("=== END PANIC INFO ===");
     }
     r.unwrap()
+}
+
+fn memory_error() -> CodegenError {
+    CodegenError {
+        error: CodegenErrorType::MemoryError,
+        location: None,
+        end_location: None,
+        source_path: String::new(),
+    }
+}
+
+fn copy_compiler_name(name: &str) -> CompileResult<String> {
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| memory_error())?;
+    owned.push_str(name);
+    Ok(owned)
+}
+
+fn compiler_name_index(cache: &mut IndexSet<String>, name: &str) -> CompileResult<usize> {
+    if let Some(index) = cache.get_index_of(name) {
+        return Ok(index);
+    }
+    let name = copy_compiler_name(name)?;
+    cache.try_reserve(1).map_err(|_| memory_error())?;
+    Ok(cache.insert_full(name).0)
+}
+
+fn propagate_internal<T>(zelf: &Compiler<'_>, result: InternalResult<T>) -> CompileResult<T> {
+    match result {
+        Err(InternalError::AllocationFailed) => Err(memory_error()),
+        result => Ok(unwrap_internal(zelf, result)),
+    }
 }
 
 fn compiler_unwrap_option<T>(zelf: &Compiler<'_>, o: Option<T>) -> T {
@@ -1131,7 +1167,15 @@ impl<'warnings> Compiler<'warnings> {
         source_file: SourceFile,
         code_name: &str,
         syntax_warning_handler: Option<&'warnings mut SyntaxWarningHandler<'warnings>>,
-    ) -> Self {
+    ) -> CompileResult<Self> {
+        let mut fblock = Vec::new();
+        fblock
+            .try_reserve_exact(CO_MAXBLOCKS)
+            .map_err(|_| memory_error())?;
+        let mut code_stack = Vec::new();
+        code_stack
+            .try_reserve_exact(1)
+            .map_err(|_| memory_error())?;
         let module_code = ir::CodeInfo {
             // CPython convention: top-level module / interactive /
             // expression code does not carry CO_NEWLOCALS or CO_OPTIMIZED.
@@ -1142,16 +1186,17 @@ impl<'warnings> Compiler<'warnings> {
             // for module/REPL frames whose `scope.locals` is None - the
             // correct semantics for `exec(code, globals)` and module init.
             flags: bytecode::CodeFlags::empty(),
-            source_path: source_file.name().to_owned(),
+            source_path: copy_compiler_name(source_file.name())?,
             private: None,
-            blocks: Blocks::from([Block::default()]),
+            blocks: Blocks::try_with_entry().map_err(|_| memory_error())?,
             current_block: BlockIdx::new(0),
             instr_sequence: ir::InstructionSequence::new(),
-            instr_sequence_label_map: ir::InstructionSequenceLabelMap::new(),
+            instr_sequence_label_map: ir::InstructionSequenceLabelMap::try_new()
+                .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: code_name.to_string(),
-                qualname: Some(code_name.to_string()),
+                name: copy_compiler_name(code_name)?,
+                qualname: Some(copy_compiler_name(code_name)?),
                 consts: Default::default(),
                 names: IndexSet::default(),
                 varnames: IndexSet::default(),
@@ -1165,15 +1210,16 @@ impl<'warnings> Compiler<'warnings> {
             },
             static_attributes: None,
             in_inlined_comp: false,
-            fblock: Vec::with_capacity(CO_MAXBLOCKS),
+            fblock,
             symbol_table_index: 0, // Module is always the first symbol table
             nparams: 0,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
             deferred_annotations: Vec::new(),
         };
-        Self {
-            code_stack: vec![module_code],
+        code_stack.push(module_code);
+        Ok(Self {
+            code_stack,
             symbol_table_stack: Vec::new(),
             source_file,
             // current_source_location: SourceLocation::default(),
@@ -1191,7 +1237,9 @@ impl<'warnings> Compiler<'warnings> {
             disable_warning: 0,
             syntax_warning_handler,
             save_nested_seqs: false,
-        }
+            #[cfg(test)]
+            fail_emission_at: None,
+        })
     }
 
     fn compile_module_annotation_setup_sequence(
@@ -1199,6 +1247,8 @@ impl<'warnings> Compiler<'warnings> {
         body: &[ast::Stmt],
         loc: CompilerSourceSpan,
     ) -> CompileResult<()> {
+        let entry_blocks = Blocks::try_with_entry().map_err(|_| memory_error())?;
+        let label_map = ir::InstructionSequenceLabelMap::try_new().map_err(|_| memory_error())?;
         let (
             saved_blocks,
             saved_current_block,
@@ -1209,13 +1259,10 @@ impl<'warnings> Compiler<'warnings> {
             let code = self.current_code_info();
 
             (
-                mem::replace(&mut code.blocks, Blocks::from([Block::default()])),
+                mem::replace(&mut code.blocks, entry_blocks),
                 mem::replace(&mut code.current_block, BlockIdx::new(0)),
                 mem::replace(&mut code.instr_sequence, ir::InstructionSequence::new()),
-                mem::replace(
-                    &mut code.instr_sequence_label_map,
-                    ir::InstructionSequenceLabelMap::new(),
-                ),
+                mem::replace(&mut code.instr_sequence_label_map, label_map),
                 code.annotations_instr_sequence.take(),
             )
         };
@@ -1248,7 +1295,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_expression(lower)?;
         } else {
             self.set_source_node(s.range, &s.node_index);
-            self.emit_load_const(ConstantData::None);
+            self.emit_load_const(ConstantData::None)?;
         }
 
         // Compile upper (or None)
@@ -1256,7 +1303,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_expression(upper)?;
         } else {
             self.set_source_node(s.range, &s.node_index);
-            self.emit_load_const(ConstantData::None);
+            self.emit_load_const(ConstantData::None)?;
         }
 
         Ok(())
@@ -1299,17 +1346,17 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(subscript_range_span);
 
         match (use_slice_opt, ctx) {
-            (true, ast::ExprContext::Load) => emit!(self, Instruction::BinarySlice),
-            (true, ast::ExprContext::Store) => emit!(self, Instruction::StoreSlice),
+            (true, ast::ExprContext::Load) => emit!(self, Instruction::BinarySlice)?,
+            (true, ast::ExprContext::Store) => emit!(self, Instruction::StoreSlice)?,
             (true, _) => unreachable!(),
             (false, ast::ExprContext::Load) => emit!(
                 self,
                 Instruction::BinaryOp {
                     op: BinaryOperator::Subscr
                 }
-            ),
-            (false, ast::ExprContext::Store) => emit!(self, Instruction::StoreSubscr),
-            (false, ast::ExprContext::Del) => emit!(self, Instruction::DeleteSubscr),
+            )?,
+            (false, ast::ExprContext::Store) => emit!(self, Instruction::StoreSubscr)?,
+            (false, ast::ExprContext::Del) => emit!(self, Instruction::DeleteSubscr)?,
             (false, ast::ExprContext::Invalid) => {
                 return Err(self.error(CodegenErrorType::SyntaxError(
                     "Invalid expression context".to_owned(),
@@ -1360,13 +1407,13 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List => {
-                    emit!(self, Instruction::BuildList { count: total_size });
+                    emit!(self, Instruction::BuildList { count: total_size })?;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::BuildSet { count: total_size });
+                    emit!(self, Instruction::BuildSet { count: total_size })?;
                 }
                 CollectionType::Tuple => {
-                    emit!(self, Instruction::BuildTuple { count: total_size });
+                    emit!(self, Instruction::BuildTuple { count: total_size })?;
                 }
             }
             return Ok(());
@@ -1380,15 +1427,15 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List => {
-                    emit!(self, Instruction::BuildList { count: pushed });
+                    emit!(self, Instruction::BuildList { count: pushed })?;
                     sequence_built = true;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::BuildSet { count: pushed });
+                    emit!(self, Instruction::BuildSet { count: pushed })?;
                     sequence_built = true;
                 }
                 CollectionType::Tuple => {
-                    emit!(self, Instruction::BuildList { count: pushed });
+                    emit!(self, Instruction::BuildList { count: pushed })?;
                     sequence_built = true;
                 }
             }
@@ -1401,13 +1448,13 @@ impl<'warnings> Compiler<'warnings> {
                     self.restore_source_span(collection_range_span);
                     match collection_type {
                         CollectionType::List => {
-                            emit!(self, Instruction::BuildList { count: i + pushed });
+                            emit!(self, Instruction::BuildList { count: i + pushed })?;
                         }
                         CollectionType::Set => {
-                            emit!(self, Instruction::BuildSet { count: i + pushed });
+                            emit!(self, Instruction::BuildSet { count: i + pushed })?;
                         }
                         CollectionType::Tuple => {
-                            emit!(self, Instruction::BuildList { count: i + pushed });
+                            emit!(self, Instruction::BuildList { count: i + pushed })?;
                         }
                     }
                     sequence_built = true;
@@ -1418,13 +1465,13 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(collection_range_span);
                 match collection_type {
                     CollectionType::List => {
-                        emit!(self, Instruction::ListExtend { i: 1 });
+                        emit!(self, Instruction::ListExtend { i: 1 })?;
                     }
                     CollectionType::Set => {
-                        emit!(self, Instruction::SetUpdate { i: 1 });
+                        emit!(self, Instruction::SetUpdate { i: 1 })?;
                     }
                     CollectionType::Tuple => {
-                        emit!(self, Instruction::ListExtend { i: 1 });
+                        emit!(self, Instruction::ListExtend { i: 1 })?;
                     }
                 }
             } else {
@@ -1436,13 +1483,13 @@ impl<'warnings> Compiler<'warnings> {
                     self.restore_source_span(collection_range_span);
                     match collection_type {
                         CollectionType::List => {
-                            emit!(self, Instruction::ListAppend { i: 1 });
+                            emit!(self, Instruction::ListAppend { i: 1 })?;
                         }
                         CollectionType::Set => {
-                            emit!(self, Instruction::SetAdd { i: 1 });
+                            emit!(self, Instruction::SetAdd { i: 1 })?;
                         }
                         CollectionType::Tuple => {
-                            emit!(self, Instruction::ListAppend { i: 1 });
+                            emit!(self, Instruction::ListAppend { i: 1 })?;
                         }
                     }
                 } else {
@@ -1459,10 +1506,10 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List | CollectionType::Tuple => {
-                    emit!(self, Instruction::ListAppend { i: 1 });
+                    emit!(self, Instruction::ListAppend { i: 1 })?;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::SetAdd { i: 1 });
+                    emit!(self, Instruction::SetAdd { i: 1 })?;
                 }
             }
         }
@@ -1474,7 +1521,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::CallIntrinsic1 {
                     func: IntrinsicFunction1::ListToTuple
                 }
-            );
+            )?;
         }
 
         Ok(())
@@ -1543,48 +1590,29 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Get the cell-relative index of a free variable.
     /// Returns ncells + freevar_idx. Fixed up to localsplus index during finalize.
-    fn get_free_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .freevars
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.freevars.insert_full(name.to_owned()).0);
-        (idx + info.metadata.cellvars.len()).to_u32().into()
+    fn get_free_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let metadata = &mut self.current_code_info().metadata;
+        let idx = compiler_name_index(&mut metadata.freevars, name)?;
+        Ok((idx + metadata.cellvars.len()).to_u32().into())
     }
 
     /// Get the cell-relative index of a cell variable.
     /// Returns cellvar_idx. Fixed up to localsplus index during finalize.
-    fn get_cell_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .cellvars
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.cellvars.insert_full(name.to_owned()).0);
-        idx.to_u32().into()
+    fn get_cell_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.cellvars, name)?;
+        Ok(idx.to_u32().into())
     }
 
     /// Get the index of a local variable.
-    fn get_local_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .varnames
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.varnames.insert_full(name.to_owned()).0);
-        idx.to_u32().into()
+    fn get_local_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.varnames, name)?;
+        Ok(idx.to_u32().into())
     }
 
     /// Get the index of a global name.
-    fn get_global_name_index(&mut self, name: &str) -> oparg::NameIdx {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .names
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.names.insert_full(name.to_owned()).0);
-        oparg::NameIdx::from_u32(idx.to_u32())
+    fn get_global_name_index(&mut self, name: &str) -> CompileResult<oparg::NameIdx> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.names, name)?;
+        Ok(oparg::NameIdx::from_u32(idx.to_u32()))
     }
 
     /// Push the next symbol table on to the stack
@@ -1622,6 +1650,9 @@ impl<'warnings> Compiler<'warnings> {
         let table = current_table.sub_tables[idx].clone();
 
         // Push the next table onto the stack
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
         Ok(self.current_symbol_table())
     }
@@ -1658,6 +1689,9 @@ impl<'warnings> Compiler<'warnings> {
 
         let table = current_table.sub_tables[idx].clone();
         current_table.next_sub_table = idx + 1;
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
         Ok(self.current_symbol_table())
     }
@@ -1666,7 +1700,7 @@ impl<'warnings> Compiler<'warnings> {
     /// Signature annotation blocks are stored in st_blocks keyed by the
     /// arguments AST node. Without future annotations they are also children;
     /// with future annotations they are hidden from children and consumed here.
-    fn push_annotation_symbol_table(&mut self) -> bool {
+    fn push_annotation_symbol_table(&mut self) -> CompileResult<bool> {
         let Some(annotation_table) = ({
             let current_table = self
                 .symbol_table_stack
@@ -1690,11 +1724,15 @@ impl<'warnings> Compiler<'warnings> {
                 None
             }
         }) else {
-            return false;
+            return Ok(false);
         };
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(annotation_table);
-        true
+        Ok(true)
     }
 
     fn next_function_annotation_symbol_table_uses_annotations(&self) -> bool {
@@ -1718,7 +1756,7 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Push the annotation symbol table for module/class level annotations
     /// This takes annotation_block from the current symbol table (not sub_tables)
-    fn push_current_annotation_symbol_table(&mut self) -> bool {
+    fn push_current_annotation_symbol_table(&mut self) -> CompileResult<bool> {
         let current_table = self
             .symbol_table_stack
             .last_mut()
@@ -1726,10 +1764,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // For modules/classes, annotation_block is directly in the current table
         if let Some(annotation_block) = current_table.annotation_block.take() {
+            self.symbol_table_stack
+                .try_reserve(1)
+                .map_err(|_| memory_error())?;
             self.symbol_table_stack.push(*annotation_block);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -1861,15 +1902,15 @@ impl<'warnings> Compiler<'warnings> {
                     .get_ref_type(&"__class__".into())
                     .map_err(|e| self.error(e))?;
                 let idx = match scope {
-                    SymbolScope::Cell => self.get_cell_var_index("__class__"),
-                    SymbolScope::Free => self.get_free_var_index("__class__"),
+                    SymbolScope::Cell => self.get_cell_var_index("__class__")?,
+                    SymbolScope::Free => self.get_free_var_index("__class__")?,
                     _ => {
                         return Err(self.error(CodegenErrorType::SyntaxError(
                             "super(): __class__ cell not found".to_owned(),
                         )));
                     }
                 };
-                emit!(self, Instruction::LoadDeref { i: idx });
+                emit!(self, Instruction::LoadDeref { i: idx })?;
 
                 // Load first parameter (typically 'self').
                 // Safety: can_optimize_super_call() ensures argcount > 0, and
@@ -1915,7 +1956,7 @@ impl<'warnings> Compiler<'warnings> {
         // Allocate a new compiler unit
 
         // In Rust, we'll create the structure directly
-        let source_path = self.source_file.name().to_owned();
+        let source_path = copy_compiler_name(self.source_file.name())?;
 
         // Lookup symbol table entry using key (_PySymtable_Lookup)
         let ste = match self.symbol_table_stack.get(key) {
@@ -2062,18 +2103,26 @@ impl<'warnings> Compiler<'warnings> {
             None
         };
 
+        // Allocate the fixed-depth frame-block stack with the compiler unit.
+        let mut fblock = Vec::new();
+        fblock
+            .try_reserve_exact(CO_MAXBLOCKS)
+            .map_err(|_| memory_error())?;
+        self.code_stack.try_reserve(1).map_err(|_| memory_error())?;
+
         // Create the new compilation unit
         let code_info = ir::CodeInfo {
             flags,
             source_path,
             private,
-            blocks: Blocks::from([Block::default()]),
+            blocks: Blocks::try_with_entry().map_err(|_| memory_error())?,
             current_block: BlockIdx::new(0),
             instr_sequence: ir::InstructionSequence::new(),
-            instr_sequence_label_map: ir::InstructionSequenceLabelMap::new(),
+            instr_sequence_label_map: ir::InstructionSequenceLabelMap::try_new()
+                .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: name.to_owned(),
+                name: copy_compiler_name(name)?,
                 qualname: None, // Will be set below
                 consts: Default::default(),
                 names: IndexSet::default(),
@@ -2092,7 +2141,7 @@ impl<'warnings> Compiler<'warnings> {
                 None
             },
             in_inlined_comp: false,
-            fblock: Vec::with_capacity(CO_MAXBLOCKS),
+            fblock,
             symbol_table_index: key,
             nparams,
             in_conditional_block: 0,
@@ -2109,8 +2158,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_qualname();
         }
 
-        self.emit_scope_prefix(scope_type, lineno, is_generator);
-
+        self.emit_scope_prefix(scope_type, lineno, is_generator)?;
         Ok(())
     }
 
@@ -2122,74 +2170,78 @@ impl<'warnings> Compiler<'warnings> {
         scope_type: CompilerScope,
         lineno: u32,
         is_generator: bool,
-    ) -> ir::InstructionInfo {
-        // Add the generator prefix instructions.
-        if is_generator {
-            // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
-            // RETURN_GENERATOR pushes the generator before returning.
+    ) -> CompileResult<ir::InstructionInfo> {
+        Ok({
+            // Add the generator prefix instructions.
+            if is_generator {
+                // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
+                // RETURN_GENERATOR pushes the generator before returning.
+                let location = SourceLocation {
+                    line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
+                    character_offset: OneIndexed::MIN,
+                };
+                for instr in [Instruction::ReturnGenerator, Instruction::PopTop] {
+                    self.cpython_cfg_builder_addop(ir::InstructionInfo {
+                        instr: instr.into(),
+                        arg: OpArg::NULL,
+                        target: None,
+                        location,
+                        end_location: location,
+                        except_handler: None,
+                        semantic_location: None,
+                        lineno_override: Some(ir::LINE_ONLY_LOCATION_OVERRIDE),
+                    })?;
+                }
+            }
+
+            // CPython: LOCATION(lineno, lineno, 0, 0)
+            // Module scope: loc.lineno = 0 (before the first line)
+            let lineno_override = if scope_type == CompilerScope::Module {
+                Some(0)
+            } else {
+                None
+            };
+
+            // Use lineno for location (col = 0 as in CPython)
             let location = SourceLocation {
                 line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
-                character_offset: OneIndexed::MIN,
+                character_offset: OneIndexed::MIN, // col = 0
             };
-            for instr in [Instruction::ReturnGenerator, Instruction::PopTop] {
-                self.cpython_cfg_builder_addop(ir::InstructionInfo {
-                    instr: instr.into(),
-                    arg: OpArg::NULL,
-                    target: None,
-                    location,
-                    end_location: location,
-                    except_handler: None,
-                    semantic_location: None,
-                    lineno_override: Some(ir::LINE_ONLY_LOCATION_OVERRIDE),
-                });
-            }
-        }
+            let end_location = location; // end_lineno = lineno, end_col = 0
+            let except_handler = None;
 
-        // CPython: LOCATION(lineno, lineno, 0, 0)
-        // Module scope: loc.lineno = 0 (before the first line)
-        let lineno_override = if scope_type == CompilerScope::Module {
-            Some(0)
-        } else {
-            None
-        };
-
-        // Use lineno for location (col = 0 as in CPython)
-        let location = SourceLocation {
-            line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
-            character_offset: OneIndexed::MIN, // col = 0
-        };
-        let end_location = location; // end_lineno = lineno, end_col = 0
-        let except_handler = None;
-
-        let resume = ir::InstructionInfo {
-            instr: Instruction::Resume {
-                context: OpArgMarker::marker(),
-            }
-            .into(),
-            arg: OpArg::new(oparg::ResumeLocation::AtFuncStart.into()),
-            target: None,
-            location,
-            end_location,
-            except_handler,
-            semantic_location: None,
-            lineno_override,
-        };
-        self.cpython_cfg_builder_addop(resume);
-        resume
+            let resume = ir::InstructionInfo {
+                instr: Instruction::Resume {
+                    context: OpArgMarker::marker(),
+                }
+                .into(),
+                arg: OpArg::new(oparg::ResumeLocation::AtFuncStart.into()),
+                target: None,
+                location,
+                end_location,
+                except_handler,
+                semantic_location: None,
+                lineno_override,
+            };
+            self.cpython_cfg_builder_addop(resume)?;
+            resume
+        })
     }
 
     /// CPython's anonymous module scope shares the RESUME location with
     /// ANNOTATIONS_PLACEHOLDER in exec, single and eval modes.
-    fn emit_anonymous_scope_prefix(&mut self, mode: Mode) {
+    fn emit_anonymous_scope_prefix(&mut self, mode: Mode) -> CompileResult<()> {
         let is_coroutine = self.current_symbol_table().is_coroutine;
-        let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine);
+        let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine)?;
         if !matches!(mode, Mode::BlockExpr) {
             self.cpython_cfg_builder_addop(ir::InstructionInfo {
                 instr: PseudoInstruction::AnnotationsPlaceholder.into(),
                 arg: OpArg::NULL,
                 ..resume
-            });
+            })?;
         }
+
+        Ok(())
     }
 
     fn push_output(
@@ -2239,15 +2291,7 @@ impl<'warnings> Compiler<'warnings> {
 
     // compile.c optimize_and_assemble_code_unit propagates allocation errors.
     fn finalize_code_scope(&self, code: ir::CodeInfo) -> CompileResult<CodeObject> {
-        match code.finalize_code(&self.opts) {
-            Err(InternalError::AllocationFailed) => Err(CodegenError {
-                error: CodegenErrorType::MemoryError,
-                location: None,
-                end_location: None,
-                source_path: String::new(),
-            }),
-            result => Ok(unwrap_internal(self, result)),
-        }
+        propagate_internal(self, code.finalize_code(&self.opts))
     }
 
     // compiler_exit_scope
@@ -2281,10 +2325,11 @@ impl<'warnings> Compiler<'warnings> {
         unsafe { code.unchecked_verified() }
     }
 
-    fn configure_annotation_format_parameter(&mut self) {
+    fn configure_annotation_format_parameter(&mut self) -> CompileResult<()> {
         let info = self.current_code_info();
-        info.metadata.varnames.insert(".format".to_owned());
+        compiler_name_index(&mut info.metadata.varnames, ".format")?;
         info.nparams = 1;
+        Ok(())
     }
 
     /// Exit a function signature annotation scope.
@@ -2311,7 +2356,7 @@ impl<'warnings> Compiler<'warnings> {
         func_name: &str,
         loc: CompilerSourceSpan,
     ) -> CompileResult<Option<CompileContext>> {
-        if !self.push_annotation_symbol_table() {
+        if !self.push_annotation_symbol_table()? {
             return Ok(None);
         }
 
@@ -2341,28 +2386,28 @@ impl<'warnings> Compiler<'warnings> {
 
         // Keep the internal ".format" name; exit_annotation_scope()
         // renames it to "format" on the final code object.
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
         // Emit format validation: if format > VALUE_WITH_FAKE_GLOBALS: raise NotImplementedError
         // VALUE_WITH_FAKE_GLOBALS = 2 (from annotationlib.Format)
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
         Ok(Some(saved_ctx))
     }
 
     /// Emit format parameter validation for annotation scope
     /// if format > VALUE_WITH_FAKE_GLOBALS (2): raise NotImplementedError
-    fn emit_format_validation(&mut self) {
+    fn emit_format_validation(&mut self) -> CompileResult<()> {
         // Load format parameter (first local variable, index 0)
         emit!(
             self,
             Instruction::LoadFast {
                 var_num: oparg::VarNum::from_u32(0)
             }
-        );
+        )?;
 
         // Load VALUE_WITH_FAKE_GLOBALS constant (2)
-        self.emit_load_const(ConstantData::Integer { value: 2.into() });
+        self.emit_load_const(ConstantData::Integer { value: 2.into() })?;
 
         // Compare: format > 2
         emit!(
@@ -2370,11 +2415,11 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::CompareOp {
                 opname: ComparisonOperator::Greater
             }
-        );
+        )?;
 
         // Jump to body if format <= 2 (comparison is false)
-        let body_block = self.new_block();
-        emit!(self, Instruction::PopJumpIfFalse { delta: body_block });
+        let body_block = self.new_block()?;
+        emit!(self, Instruction::PopJumpIfFalse { delta: body_block })?;
 
         // Raise NotImplementedError
         emit!(
@@ -2382,16 +2427,16 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::LoadCommonConstant {
                 idx: bytecode::CommonConstant::NotImplementedError
             }
-        );
+        )?;
         emit!(
             self,
             Instruction::RaiseVarargs {
                 argc: bytecode::RaiseKind::Raise
             }
-        );
+        )?;
 
         // Body label - continue with annotation evaluation
-        self.use_cpython_label_block(body_block);
+        self.use_cpython_label_block(body_block)
     }
 
     /// CPython `_PyCompile_PushFBlock()`: store the active label targets on the
@@ -2515,26 +2560,26 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::Swap {
                             i: iterator_slots + 1
                         }
-                    );
+                    )?;
                     self.mark_unwind_no_location(*loc);
                 }
                 for _ in 0..iterator_slots {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::PopTop);
+                    emit!(self, Instruction::PopTop)?;
                     self.mark_unwind_no_location(*loc);
                 }
             }
 
             FBlockType::TryExcept => {
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
             }
 
             FBlockType::FinallyTry => {
                 // codegen_unwind_fblock(FINALLY_TRY)
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
 
                 if preserve_tos {
@@ -2582,22 +2627,22 @@ impl<'warnings> Compiler<'warnings> {
                 // codegen_unwind_fblock(FINALLY_END)
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop); // exc_value
+                emit!(self, Instruction::PopTop)?; // exc_value
                 self.mark_unwind_no_location(*loc);
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.mark_unwind_no_location(*loc);
             }
 
@@ -2608,34 +2653,34 @@ impl<'warnings> Compiler<'warnings> {
                 // instructions artificial with *ploc = NO_LOCATION.
                 *loc = Some(info.fb_span);
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
 
                 if preserve_tos {
                     // Rotate return value below the exit pair
                     // [exit_func, self_exit, value] → [value, exit_func, self_exit]
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 3 }); // [value, self_exit, exit_func]
+                    emit!(self, Instruction::Swap { i: 3 })?; // [value, self_exit, exit_func]
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 }); // [value, exit_func, self_exit]
+                    emit!(self, Instruction::Swap { i: 2 })?; // [value, exit_func, self_exit]
                 }
 
                 self.set_unwind_source_range(*loc);
-                self.compile_call_exit_with_nones();
+                self.compile_call_exit_with_nones()?;
 
                 // For async with, await the result
                 if matches!(info.fb_type, FBlockType::AsyncWith) {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::GetAwaitable { r#where: 2 });
+                    emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::PushNull);
+                    emit!(self, Instruction::PushNull)?;
                     self.set_unwind_source_range(*loc);
-                    self.emit_load_const(ConstantData::None);
-                    let _ = self.compile_yield_from_sequence(true);
+                    self.emit_load_const(ConstantData::None)?;
+                    let _ = self.compile_yield_from_sequence(true)?;
                 }
 
                 // Pop the __exit__ result
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 *loc = None;
             }
 
@@ -2644,26 +2689,26 @@ impl<'warnings> Compiler<'warnings> {
                 if let FBlockDatum::ExceptionName(_) = info.fb_datum {
                     // Named handler: PopBlock for inner SETUP_CLEANUP
                     self.set_unwind_source_range(*loc);
-                    emit!(self, PseudoInstruction::PopBlock);
+                    emit!(self, PseudoInstruction::PopBlock)?;
                     self.mark_unwind_no_location(*loc);
                 }
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 // PopBlock for outer SETUP_CLEANUP (ExceptionHandler)
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.mark_unwind_no_location(*loc);
 
                 // If there's an exception name, clean it up
                 if let FBlockDatum::ExceptionName(ref name) = info.fb_datum {
                     self.set_unwind_source_range(*loc);
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                     self.mark_unwind_no_location(*loc);
                     self.set_unwind_source_range(*loc);
                     self.store_name(&name.into())?;
@@ -2677,11 +2722,11 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::PopValue => {
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 self.mark_unwind_no_location(*loc);
             }
         }
@@ -2752,27 +2797,28 @@ impl<'warnings> Compiler<'warnings> {
 
     // could take impl Into<Cow<str>>, but everything is borrowed from ast structs; we never
     // actually have a `String` to pass
-    fn name(&mut self, name: &str) -> bytecode::NameIdx {
-        oparg::NameIdx::from_u32(self._name_inner(name, |i| &mut i.metadata.names))
+    fn name(&mut self, name: &str) -> CompileResult<bytecode::NameIdx> {
+        Ok(oparg::NameIdx::from_u32(
+            self._name_inner(name, |i| &mut i.metadata.names)?,
+        ))
     }
 
-    fn varname(&mut self, name: &str) -> oparg::VarNum {
+    fn varname(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
         // NOTE: __debug__ checks are now handled in symboltable phase
-        oparg::VarNum::from_u32(self._name_inner(name, |i| &mut i.metadata.varnames))
+        Ok(oparg::VarNum::from_u32(
+            self._name_inner(name, |i| &mut i.metadata.varnames)?,
+        ))
     }
 
     fn _name_inner(
         &mut self,
         name: &str,
         cache: impl FnOnce(&mut ir::CodeInfo) -> &mut IndexSet<String>,
-    ) -> u32 {
+    ) -> CompileResult<u32> {
         let target = name.into();
         let name = self.mangle(&target);
         let cache = cache(self.current_code_info());
-        cache
-            .get_index_of(name.as_str())
-            .unwrap_or_else(|| cache.insert_full(name.to_string()).0)
-            .to_u32()
+        Ok(compiler_name_index(cache, name.as_str())?.to_u32())
     }
 
     /// Set the qualified name for the current code object
@@ -2924,9 +2970,13 @@ impl<'warnings> Compiler<'warnings> {
                 .insert("__conditional_annotations__".to_string());
         }
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(symbol_table);
 
-        self.emit_anonymous_scope_prefix(Mode::Exec);
+        self.emit_anonymous_scope_prefix(Mode::Exec)?;
 
         let doc_span = self.docstring_span(&body.body);
         let (doc, statements) = self.split_doc_with_range(&body.body)?;
@@ -2936,13 +2986,13 @@ impl<'warnings> Compiler<'warnings> {
         // codegen_body() does after _PyCodegen_Module() inserts the prefix set.
         if Self::scope_needs_conditional_annotations_cell(self.current_symbol_table()) {
             self.restore_source_span(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 });
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
             self.restore_source_span(module_start_loc);
-            emit!(self, Instruction::SetupAnnotations);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
         if let Some(Docstring { text: value, range }) = doc {
@@ -2950,7 +3000,7 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
             self.emit_load_const(ConstantData::Str {
                 value: value.into(),
-            });
+            })?;
             self.store_name(&"__doc__".into())?;
             self.set_no_location();
             self.restore_source_span(saved_range);
@@ -2968,7 +3018,7 @@ impl<'warnings> Compiler<'warnings> {
         // Match _PyCodegen_AddReturnAtEnd(): implicit scope epilogues start
         // without a source location and receive one later via CFG line
         // propagation.
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
         Ok(())
     }
 
@@ -3003,23 +3053,27 @@ impl<'warnings> Compiler<'warnings> {
                 .insert("__conditional_annotations__".to_string());
         }
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(symbol_table);
         let module_start_loc = self.module_start_location(body);
 
-        self.emit_anonymous_scope_prefix(Mode::Single);
+        self.emit_anonymous_scope_prefix(Mode::Single)?;
 
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotations based on future_annotations flag
         if self.current_symbol_table().has_conditional_annotations {
             self.restore_source_span(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 });
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
             self.restore_source_span(module_start_loc);
             // PEP 563: Initialize __annotations__ dict
-            emit!(self, Instruction::SetupAnnotations);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
         self.compile_statements(body)?;
@@ -3028,7 +3082,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_module_annotation_setup_sequence(body, module_start_loc)?;
         }
 
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
         Ok(())
     }
 
@@ -3044,8 +3098,11 @@ impl<'warnings> Compiler<'warnings> {
                 .flags
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(symbol_table);
-        self.emit_anonymous_scope_prefix(Mode::BlockExpr);
+        self.emit_anonymous_scope_prefix(Mode::BlockExpr)?;
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -3093,15 +3150,13 @@ impl<'warnings> Compiler<'warnings> {
                 }
                 _ => {
                     self.compile_statement(last_statement)?;
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                 }
             }
         } else {
-            self.emit_load_const(ConstantData::None);
+            self.emit_load_const(ConstantData::None)?;
         }
-        self.emit_return_value();
-
-        Ok(())
+        self.emit_return_value()
     }
 
     // Compile statement in eval mode:
@@ -3117,11 +3172,14 @@ impl<'warnings> Compiler<'warnings> {
                 .flags
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(symbol_table);
-        self.emit_anonymous_scope_prefix(Mode::Eval);
+        self.emit_anonymous_scope_prefix(Mode::Eval)?;
 
         self.compile_expression(&expression.body)?;
-        self.emit_return_value();
+        self.emit_return_value()?;
         // The return belongs to no expression, so the exit block can take its
         // location from whichever path reaches it.
         self.set_no_location();
@@ -3143,58 +3201,58 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// CPython `codegen_call_exit_with_nones()`.
-    fn compile_call_exit_with_nones(&mut self) {
-        self.emit_load_const(ConstantData::None);
-        self.emit_load_const(ConstantData::None);
-        self.emit_load_const(ConstantData::None);
-        emit!(self, Instruction::Call { argc: 3 });
+    fn compile_call_exit_with_nones(&mut self) -> CompileResult<()> {
+        self.emit_load_const(ConstantData::None)?;
+        self.emit_load_const(ConstantData::None)?;
+        self.emit_load_const(ConstantData::None)?;
+        emit!(self, Instruction::Call { argc: 3 })
     }
 
     /// CPython `codegen_with_except_finish()`.
-    fn compile_with_except_finish(&mut self, cleanup_block: BlockIdx) {
-        let suppress_block = self.new_block();
+    fn compile_with_except_finish(&mut self, cleanup_block: BlockIdx) -> CompileResult<()> {
+        let suppress_block = self.new_block()?;
 
-        emit!(self, Instruction::ToBool);
+        emit!(self, Instruction::ToBool)?;
         self.set_no_location();
         emit!(
             self,
             Instruction::PopJumpIfTrue {
                 delta: suppress_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 2 });
+        emit!(self, Instruction::Reraise { depth: 2 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(suppress_block);
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(suppress_block)?;
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        let exit_block = self.new_block();
+        let exit_block = self.new_block()?;
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_loop_body_statements(&mut self, statements: &[ast::Stmt]) -> CompileResult<()> {
@@ -3221,7 +3279,7 @@ impl<'warnings> Compiler<'warnings> {
     fn emit_no_location_exception_name_cleanup(&mut self, name: &Name) -> CompileResult<()> {
         // CPython codegen_try_except() emits `name = None; del name`
         // with NO_LOCATION for `except ... as name` cleanup.
-        self.emit_load_const(ConstantData::None);
+        self.emit_load_const(ConstantData::None)?;
         self.set_no_location();
         self.store_name(name)?;
         self.set_no_location();
@@ -3400,8 +3458,8 @@ impl<'warnings> Compiler<'warnings> {
         match op_type {
             NameOp::Deref => {
                 let i = match actual_scope {
-                    SymbolScope::Free => self.get_free_var_index(&name),
-                    SymbolScope::Cell => self.get_cell_var_index(&name),
+                    SymbolScope::Free => self.get_free_var_index(&name)?,
+                    SymbolScope::Cell => self.get_cell_var_index(&name)?,
                     _ => unreachable!("Invalid scope for Deref operation"),
                 };
 
@@ -3412,63 +3470,63 @@ impl<'warnings> Compiler<'warnings> {
                             && !self.ctx.in_func()
                             && !self.current_code_info().in_inlined_comp
                         {
-                            emit!(self, Instruction::LoadLocals);
-                            emit!(self, Instruction::LoadFromDictOrDeref { i });
+                            emit!(self, Instruction::LoadLocals)?;
+                            emit!(self, Instruction::LoadFromDictOrDeref { i })?;
                         // can_see_class_scope: LOAD_DEREF(__classdict__) first
                         } else if can_see_class_scope {
-                            let classdict_idx = self.get_free_var_index("__classdict__");
-                            emit!(self, Instruction::LoadDeref { i: classdict_idx });
-                            emit!(self, Instruction::LoadFromDictOrDeref { i });
+                            let classdict_idx = self.get_free_var_index("__classdict__")?;
+                            emit!(self, Instruction::LoadDeref { i: classdict_idx })?;
+                            emit!(self, Instruction::LoadFromDictOrDeref { i })?;
                         } else {
-                            emit!(self, Instruction::LoadDeref { i });
+                            emit!(self, Instruction::LoadDeref { i })?;
                         }
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreDeref { i }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteDeref { i }),
+                    NameUsage::Store => emit!(self, Instruction::StoreDeref { i })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteDeref { i })?,
                 };
             }
             NameOp::Fast => {
-                let var_num = self.get_local_var_index(&name);
+                let var_num = self.get_local_var_index(&name)?;
                 match usage {
-                    NameUsage::Load => emit!(self, Instruction::LoadFast { var_num }),
-                    NameUsage::Store => emit!(self, Instruction::StoreFast { var_num }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteFast { var_num }),
+                    NameUsage::Load => emit!(self, Instruction::LoadFast { var_num })?,
+                    NameUsage::Store => emit!(self, Instruction::StoreFast { var_num })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteFast { var_num })?,
                 };
             }
             NameOp::Global => {
-                let namei = self.get_global_name_index(&name);
+                let namei = self.get_global_name_index(&name)?;
                 match usage {
                     NameUsage::Load => {
-                        self.emit_load_global(namei, false);
+                        self.emit_load_global(namei, false)?;
                         return Ok(());
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreGlobal { namei }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteGlobal { namei }),
+                    NameUsage::Store => emit!(self, Instruction::StoreGlobal { namei })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteGlobal { namei })?,
                 };
             }
             NameOp::Name => {
-                let namei = self.get_global_name_index(&name);
+                let namei = self.get_global_name_index(&name)?;
                 match usage {
                     NameUsage::Load => {
                         if self.current_symbol_table().typ == CompilerScope::Class
                             && self.current_code_info().in_inlined_comp
                         {
-                            self.emit_load_global(namei, false);
+                            self.emit_load_global(namei, false)?;
                         } else {
-                            emit!(self, Instruction::LoadName { namei });
+                            emit!(self, Instruction::LoadName { namei })?;
                         }
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreName { namei }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteName { namei }),
+                    NameUsage::Store => emit!(self, Instruction::StoreName { namei })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteName { namei })?,
                 };
             }
             NameOp::DictOrGlobals => {
                 // PEP 649: First check classdict (from __classdict__ freevar), then globals
-                let idx = self.get_global_name_index(&name);
+                let idx = self.get_global_name_index(&name)?;
                 debug_assert!(usage == NameUsage::Load);
-                let classdict_idx = self.get_free_var_index("__classdict__");
-                emit!(self, Instruction::LoadDeref { i: classdict_idx });
-                emit!(self, Instruction::LoadFromDictOrGlobals { i: idx });
+                let classdict_idx = self.get_free_var_index("__classdict__")?;
+                emit!(self, Instruction::LoadDeref { i: classdict_idx })?;
+                emit!(self, Instruction::LoadFromDictOrGlobals { i: idx })?;
             }
         }
 
@@ -3515,29 +3573,29 @@ impl<'warnings> Compiler<'warnings> {
                     let name = &name;
                     self.emit_load_const(ConstantData::Integer {
                         value: num_traits::Zero::zero(),
-                    });
-                    self.emit_load_const(ConstantData::None);
+                    })?;
+                    self.emit_load_const(ConstantData::None)?;
                     let namei = oparg::ImportName::new(
-                        self.name(&name.name),
+                        self.name(&name.name)?,
                         self.import_policy(*is_lazy, false),
                     );
-                    emit!(self, Instruction::ImportName { namei });
+                    emit!(self, Instruction::ImportName { namei })?;
                     if let Some(alias) = &name.asname {
                         let mut parts = name.name.split('.').skip(1).peekable();
                         let dotted = parts.peek().is_some();
                         while let Some(part) = parts.next() {
                             // codegen_import_as uses ADDOP_N for the raw module
                             // attribute. Only the local binding is mangled.
-                            let namei = self.get_global_name_index(part);
-                            emit!(self, Instruction::ImportFrom { namei });
+                            let namei = self.get_global_name_index(part)?;
+                            emit!(self, Instruction::ImportFrom { namei })?;
                             if parts.peek().is_some() {
-                                emit!(self, Instruction::Swap { i: 2 });
-                                emit!(self, Instruction::PopTop);
+                                emit!(self, Instruction::Swap { i: 2 })?;
+                                emit!(self, Instruction::PopTop)?;
                             }
                         }
                         self.store_name(alias.id())?;
                         if dotted {
-                            emit!(self, Instruction::PopTop);
+                            emit!(self, Instruction::PopTop)?;
                         }
                     } else {
                         self.store_name(&name.name.split('.').next().unwrap().into())?
@@ -3563,17 +3621,17 @@ impl<'warnings> Compiler<'warnings> {
                 // from .... import (*fromlist)
                 self.emit_load_const(ConstantData::Integer {
                     value: (*level).into(),
-                });
+                })?;
                 self.emit_load_const(ConstantData::Tuple {
                     elements: from_list,
-                });
+                })?;
 
                 let module_name = module.as_ref().map_or("", |s| s.as_str());
                 let module_idx = oparg::ImportName::new(
-                    self.name(module_name),
+                    self.name(module_name)?,
                     self.import_policy(*is_lazy, import_star),
                 );
-                emit!(self, Instruction::ImportName { namei: module_idx });
+                emit!(self, Instruction::ImportName { namei: module_idx })?;
 
                 if import_star {
                     // from .... import *
@@ -3582,17 +3640,17 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::ImportStar
                         }
-                    );
-                    emit!(self, Instruction::PopTop);
+                    )?;
+                    emit!(self, Instruction::PopTop)?;
                     self.set_no_location();
                 } else {
                     // from mod import a, b as c
 
                     for name in names {
                         let name = &name;
-                        let idx = self.name(name.name.as_str());
+                        let idx = self.name(name.name.as_str())?;
                         // import symbol from module:
-                        emit!(self, Instruction::ImportFrom { namei: idx });
+                        emit!(self, Instruction::ImportFrom { namei: idx })?;
 
                         // Store module under proper name:
                         if let Some(alias) = &name.asname {
@@ -3603,7 +3661,7 @@ impl<'warnings> Compiler<'warnings> {
                     }
 
                     // Pop module from stack:
-                    emit!(self, Instruction::PopTop);
+                    emit!(self, Instruction::PopTop)?;
                 }
             }
             ast::Stmt::Expr(ast::StmtExpr { value, .. }) => {
@@ -3612,7 +3670,7 @@ impl<'warnings> Compiler<'warnings> {
                 let dominated_by_interactive =
                     self.interactive && !self.ctx.in_func() && !self.ctx.in_class;
                 if !dominated_by_interactive && value.is_constant() {
-                    emit!(self, Instruction::Nop);
+                    emit!(self, Instruction::Nop)?;
                 } else {
                     let statement_range_span = self.current_source_span;
 
@@ -3627,10 +3685,10 @@ impl<'warnings> Compiler<'warnings> {
                             Instruction::CallIntrinsic1 {
                                 func: bytecode::IntrinsicFunction1::Print
                             }
-                        );
+                        )?;
                     }
 
-                    emit!(self, Instruction::PopTop);
+                    emit!(self, Instruction::PopTop)?;
                     self.set_no_location();
                 }
             }
@@ -3678,7 +3736,7 @@ impl<'warnings> Compiler<'warnings> {
                     None => bytecode::RaiseKind::BareRaise,
                 };
                 self.set_source_node(statement.range(), statement.node_index());
-                emit!(self, Instruction::RaiseVarargs { argc: kind });
+                emit!(self, Instruction::RaiseVarargs { argc: kind })?;
             }
             ast::Stmt::Try(ast::StmtTry {
                 body,
@@ -3735,7 +3793,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.check_assert(assert_stmt)?;
                 // if some flag, ignore all assert statements!
                 if self.opts.optimize == 0 {
-                    let after_block = self.new_block();
+                    let after_block = self.new_block()?;
                     self.compile_jump_if_inner(
                         test,
                         true,
@@ -3748,11 +3806,11 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::LoadCommonConstant {
                             idx: bytecode::CommonConstant::AssertionError
                         }
-                    );
+                    )?;
                     if let Some(e) = msg {
                         self.compile_expression(e)?;
                         self.set_source_node(statement.range(), statement.node_index());
-                        emit!(self, Instruction::Call { argc: 0 });
+                        emit!(self, Instruction::Call { argc: 0 })?;
                     }
                     self.set_source_node(test.range(), test.node_index());
                     emit!(
@@ -3760,8 +3818,8 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::RaiseVarargs {
                             argc: bytecode::RaiseKind::Raise,
                         }
-                    );
-                    self.use_cpython_label_block(after_block);
+                    )?;
+                    self.use_cpython_label_block(after_block)?;
                 } else {
                     // Optimized-out asserts still need to consume any nested
                     // scope symbol tables they contain so later nested scopes
@@ -3812,7 +3870,7 @@ impl<'warnings> Compiler<'warnings> {
                         } else {
                             return_span = value_span;
                             self.restore_source_span(value_span);
-                            emit!(self, Instruction::Nop);
+                            emit!(self, Instruction::Nop)?;
                         }
 
                         // codegen_return compares the AST lineno fields. A
@@ -3828,23 +3886,23 @@ impl<'warnings> Compiler<'warnings> {
                         if lineno(value_span) != lineno(statement_span) {
                             return_span = statement_span;
                             self.restore_source_span(statement_span);
-                            emit!(self, Instruction::Nop);
+                            emit!(self, Instruction::Nop)?;
                         }
                         self.restore_source_span(return_span);
                         let unwind_loc = self.unwind_fblock_stack(preserve_tos, false)?;
                         if let Some(loc) = unwind_loc {
                             self.restore_source_span(loc);
                             match folded_constant {
-                                Some(constant) => self.emit_return_const(constant),
+                                Some(constant) => self.emit_return_const(constant)?,
                                 None => {
-                                    self.emit_return_value();
+                                    self.emit_return_value()?;
                                 }
                             }
                         } else {
                             match folded_constant {
-                                Some(constant) => self.emit_return_const_no_location(constant),
+                                Some(constant) => self.emit_return_const_no_location(constant)?,
                                 None => {
-                                    self.emit_return_value();
+                                    self.emit_return_value()?;
                                     self.set_no_location();
                                 }
                             }
@@ -3852,14 +3910,14 @@ impl<'warnings> Compiler<'warnings> {
                     }
                     None => {
                         self.set_source_node(statement.range(), statement.node_index());
-                        emit!(self, Instruction::Nop);
+                        emit!(self, Instruction::Nop)?;
                         // Unwind fblock stack with preserve_tos=false (no value to preserve)
                         let unwind_loc = self.unwind_fblock_stack(false, false)?;
                         if let Some(loc) = unwind_loc {
                             self.restore_source_span(loc);
-                            self.emit_return_const(ConstantData::None);
+                            self.emit_return_const(ConstantData::None)?;
                         } else {
-                            self.emit_return_const_no_location(ConstantData::None);
+                            self.emit_return_const_no_location(ConstantData::None)?;
                         }
                     }
                 }
@@ -3871,7 +3929,7 @@ impl<'warnings> Compiler<'warnings> {
                 for (i, target) in targets.iter().enumerate() {
                     if i + 1 != targets.len() {
                         self.set_source_node(statement.range(), statement.node_index());
-                        emit!(self, Instruction::Copy { i: 1 });
+                        emit!(self, Instruction::Copy { i: 1 })?;
                     }
                     self.compile_store(target)?;
                 }
@@ -3893,7 +3951,7 @@ impl<'warnings> Compiler<'warnings> {
                 }
             }
             ast::Stmt::Pass(_) => {
-                emit!(self, Instruction::Nop); // NOP for line tracing
+                emit!(self, Instruction::Nop)?; // NOP for line tracing
             }
             ast::Stmt::TypeAlias(ast::StmtTypeAlias {
                 name,
@@ -3927,23 +3985,23 @@ impl<'warnings> Compiler<'warnings> {
                     self.set_source_node(statement.range(), statement.node_index());
                     self.emit_load_const(ConstantData::Str {
                         value: name_string.as_str().into(),
-                    });
+                    })?;
                     self.compile_type_params(type_params)?;
                     self.compile_typealias_body(name_string, value, self.node_span(statement))?;
-                    emit!(self, Instruction::ReturnValue);
+                    emit!(self, Instruction::ReturnValue)?;
 
                     let code = self.exit_scope()?;
                     self.ctx = prev_ctx;
                     self.set_source_node(statement.range(), statement.node_index());
                     self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
                     self.set_source_node(statement.range(), statement.node_index());
-                    emit!(self, Instruction::PushNull);
-                    emit!(self, Instruction::Call { argc: 0 });
+                    emit!(self, Instruction::PushNull)?;
+                    emit!(self, Instruction::Call { argc: 0 })?;
                 } else {
                     self.emit_load_const(ConstantData::Str {
                         value: name_string.as_str().into(),
-                    });
-                    self.emit_load_const(ConstantData::None);
+                    })?;
+                    self.emit_load_const(ConstantData::None)?;
                     self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                 }
 
@@ -3970,13 +4028,13 @@ impl<'warnings> Compiler<'warnings> {
                 }
                 ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
                     self.compile_expression(value)?;
-                    let namei = self.name(attr.as_str());
+                    let namei = self.name(attr.as_str())?;
                     self.restore_source_span(self.update_start_span_to_match_attr(
                         self.node_span(expression),
                         self.node_span(expression),
                         attr.as_str(),
                     )?);
-                    emit!(self, Instruction::DeleteAttr { namei });
+                    emit!(self, Instruction::DeleteAttr { namei })?;
                 }
                 ast::Expr::Subscript(ast::ExprSubscript {
                     value, slice, ctx, ..
@@ -4015,16 +4073,16 @@ impl<'warnings> Compiler<'warnings> {
             .map(|arg| &arg.parameter)
             .chain(parameters.kwonlyargs.iter().map(|arg| &arg.parameter));
         for name in args_iter {
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
 
         if let Some(name) = parameters.vararg.as_deref() {
             self.current_code_info().flags |= bytecode::CodeFlags::VARARGS;
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
         if let Some(name) = parameters.kwarg.as_deref() {
             self.current_code_info().flags |= bytecode::CodeFlags::VARKEYWORDS;
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
 
         Ok(())
@@ -4041,14 +4099,16 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Apply decorators: each decorator calls the function below it.
     /// Stack: [dec1, dec2, func] → CALL 0 → [dec1, dec2(func)] → CALL 0 → [dec1(dec2(func))]
-    fn apply_decorators(&mut self, decorator_list: &[ast::Decorator]) {
+    fn apply_decorators(&mut self, decorator_list: &[ast::Decorator]) -> CompileResult<()> {
         for decorator in decorator_list.iter().rev() {
             self.set_source_node(
                 decorator.expression.range(),
                 decorator.expression.node_index(),
             );
-            emit!(self, Instruction::Call { argc: 0 });
+            emit!(self, Instruction::Call { argc: 0 })?;
         }
+
+        Ok(())
     }
 
     /// Compile type parameter bound or default in a separate scope and return closure
@@ -4061,7 +4121,7 @@ impl<'warnings> Compiler<'warnings> {
         self.set_source_node(expr.range(), expr.node_index());
         self.emit_load_const(ConstantData::Tuple {
             elements: vec![ConstantData::Integer { value: 1.into() }],
-        });
+        })?;
 
         // Push the next symbol table onto the stack
         self.push_symbol_table()?;
@@ -4073,9 +4133,9 @@ impl<'warnings> Compiler<'warnings> {
         // Enter scope with the type parameter name
         self.enter_scope(name, CompilerScope::TypeVariable, key, lineno)?;
 
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
         // TypeParams scope is function-like
         let prev_ctx = self.ctx;
@@ -4090,7 +4150,7 @@ impl<'warnings> Compiler<'warnings> {
             if let ast::Expr::Starred(starred) = expr {
                 self.compile_expression(&starred.value)?;
                 self.set_source_node(expr.range(), expr.node_index());
-                emit!(self, Instruction::UnpackSequence { count: 1 });
+                emit!(self, Instruction::UnpackSequence { count: 1 })?;
             }
         } else {
             self.compile_expression(expr)?;
@@ -4098,8 +4158,8 @@ impl<'warnings> Compiler<'warnings> {
 
         // Return value
         self.set_source_node(expr.range(), expr.node_index());
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and create closure
         let code = self.exit_scope()?;
@@ -4124,14 +4184,14 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(alias_range);
         self.emit_load_const(ConstantData::Tuple {
             elements: vec![ConstantData::Integer { value: 1.into() }],
-        });
+        })?;
 
         self.push_symbol_table()?;
         let key = self.symbol_table_stack.len() - 1;
         let lineno = self.get_source_line_number().get().to_u32();
         self.enter_scope(alias_name, CompilerScope::TypeAlias, key, lineno)?;
-        self.configure_annotation_format_parameter();
-        self.emit_format_validation();
+        self.configure_annotation_format_parameter()?;
+        self.emit_format_validation()?;
 
         let prev_ctx = self.ctx;
         self.ctx = CompileContext {
@@ -4142,7 +4202,7 @@ impl<'warnings> Compiler<'warnings> {
 
         self.compile_expression(value)?;
         self.restore_source_span(alias_range);
-        emit!(self, Instruction::ReturnValue);
+        emit!(self, Instruction::ReturnValue)?;
 
         let code = self.exit_scope()?;
         self.ctx = prev_ctx;
@@ -4152,13 +4212,13 @@ impl<'warnings> Compiler<'warnings> {
             bytecode::MakeFunctionFlags::from([bytecode::MakeFunctionFlag::Defaults]),
         )?;
 
-        emit!(self, Instruction::BuildTuple { count: 3 });
+        emit!(self, Instruction::BuildTuple { count: 3 })?;
         emit!(
             self,
             Instruction::CallIntrinsic1 {
                 func: bytecode::IntrinsicFunction1::TypeAlias
             }
-        );
+        )?;
 
         Ok(())
     }
@@ -4197,7 +4257,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(range, node_index);
             self.emit_load_const(ConstantData::Str {
                 value: name.as_str().into(),
-            });
+            })?;
 
             if let Some(bound) = bound {
                 self.compile_type_param_bound_or_default(bound, name.as_str(), false)?;
@@ -4207,9 +4267,9 @@ impl<'warnings> Compiler<'warnings> {
                 } else {
                     IntrinsicFunction2::TypeVarWithBound
                 };
-                emit!(self, Instruction::CallIntrinsic2 { func });
+                emit!(self, Instruction::CallIntrinsic2 { func })?;
             } else {
-                emit!(self, Instruction::CallIntrinsic1 { func: intrinsic });
+                emit!(self, Instruction::CallIntrinsic1 { func: intrinsic })?;
             }
 
             if let Some(default) = default {
@@ -4224,7 +4284,7 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::CallIntrinsic2 {
                         func: IntrinsicFunction2::SetTypeparamDefault
                     }
-                );
+                )?;
                 seen_default = true;
             } else if seen_default {
                 return Err(self.error_ranged(
@@ -4235,7 +4295,7 @@ impl<'warnings> Compiler<'warnings> {
                 ));
             }
 
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
             self.store_name(name.id())?;
         }
         if let Some(first) = type_params.type_params.first() {
@@ -4246,7 +4306,7 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::BuildTuple {
                 count: u32::try_from(type_params.len()).unwrap(),
             }
-        );
+        )?;
         Ok(())
     }
 
@@ -4261,20 +4321,20 @@ impl<'warnings> Compiler<'warnings> {
             return self.compile_try_except_no_finally(body, handlers, orelse);
         }
 
-        let body_block = self.new_block();
-        let finally_except_block = self.new_block();
-        let exit_block = self.new_block();
-        let finally_cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let finally_except_block = self.new_block()?;
+        let exit_block = self.new_block()?;
+        let finally_cleanup_block = self.new_block()?;
 
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: finally_except_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block)?;
         self.push_fblock_labels(
             FBlockType::FinallyTry,
             body_label,
@@ -4288,7 +4348,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_try_except_no_finally(body, handlers, orelse)?;
         }
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         self.pop_fblock_label(FBlockType::FinallyTry, body_label);
 
@@ -4298,20 +4358,20 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
         self.set_symbol_table_cursors(symbol_table_cursors);
 
-        self.use_cpython_label_block(finally_except_block);
+        self.use_cpython_label_block(finally_except_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: finally_cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::FinallyEnd,
@@ -4321,20 +4381,18 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(finalbody)?;
         self.pop_fblock_label(FBlockType::FinallyEnd, finally_except_label);
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(finally_cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(finally_cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
-
-        Ok(())
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_try_except_no_finally(
@@ -4343,18 +4401,18 @@ impl<'warnings> Compiler<'warnings> {
         handlers: &[ast::ExceptHandler],
         orelse: &[ast::Stmt],
     ) -> CompileResult<()> {
-        let body_block = self.new_block();
-        let handler_block = self.new_block();
-        let end_block = self.new_block();
-        let cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let handler_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
         self.push_fblock_labels(
             FBlockType::TryExcept,
             body_label,
@@ -4363,7 +4421,7 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(body)?;
         self.pop_fblock_label(FBlockType::TryExcept, body_label);
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
 
         // The symtable stores child scopes in AST visit order
@@ -4378,18 +4436,18 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
 
-        self.use_cpython_label_block(handler_block);
+        self.use_cpython_label_block(handler_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::ExceptionHandler,
@@ -4411,29 +4469,29 @@ impl<'warnings> Compiler<'warnings> {
                     "default 'except:' must be last".to_owned(),
                 )));
             }
-            let next_handler = self.new_block();
+            let next_handler = self.new_block()?;
 
             if let Some(exc_type) = type_ {
                 self.compile_expression(exc_type)?;
                 self.set_source_node(handler.range(), handler.node_index());
-                emit!(self, Instruction::CheckExcMatch);
+                emit!(self, Instruction::CheckExcMatch)?;
                 emit!(
                     self,
                     Instruction::PopJumpIfFalse {
                         delta: next_handler
                     }
-                );
+                )?;
             }
 
             if let Some(alias) = name {
-                let cleanup_end = self.new_block();
-                let cleanup_body = self.new_block();
+                let cleanup_end = self.new_block()?;
+                let cleanup_body = self.new_block()?;
 
                 self.store_name(alias.id())?;
 
-                emit!(self, PseudoInstruction::SetupCleanup { delta: cleanup_end });
-                self.use_cpython_label_block(cleanup_body);
-                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body);
+                emit!(self, PseudoInstruction::SetupCleanup { delta: cleanup_end })?;
+                self.use_cpython_label_block(cleanup_body)?;
+                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body)?;
                 self.push_fblock_labels(
                     FBlockType::HandlerCleanup,
                     cleanup_body_label,
@@ -4444,11 +4502,11 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_statements(body)?;
 
                 self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.set_no_location();
 
                 self.emit_no_location_exception_name_cleanup(alias.id())?;
@@ -4456,18 +4514,18 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
+                )?;
                 self.set_no_location();
 
-                self.use_cpython_label_block(cleanup_end);
+                self.use_cpython_label_block(cleanup_end)?;
                 self.emit_no_location_exception_name_cleanup(alias.id())?;
-                emit!(self, Instruction::Reraise { depth: 1 });
+                emit!(self, Instruction::Reraise { depth: 1 })?;
             } else {
-                let cleanup_body = self.new_block();
+                let cleanup_body = self.new_block()?;
 
-                emit!(self, Instruction::PopTop);
-                self.use_cpython_label_block(cleanup_body);
-                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body);
+                emit!(self, Instruction::PopTop)?;
+                self.use_cpython_label_block(cleanup_body)?;
+                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body)?;
                 self.push_fblock_labels(
                     FBlockType::HandlerCleanup,
                     cleanup_body_label,
@@ -4478,18 +4536,18 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_statements(body)?;
 
                 self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.set_no_location();
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
+                )?;
             }
             self.set_no_location();
 
-            self.use_cpython_label_block(next_handler);
+            self.use_cpython_label_block(next_handler)?;
         }
         self.set_symbol_table_cursors(after_orelse_symbol_table_cursors);
 
@@ -4497,18 +4555,18 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::ExceptionHandler,
             ir::InstructionSequenceLabel::NO_LABEL,
         );
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
         Ok(())
     }
 
@@ -4523,20 +4581,20 @@ impl<'warnings> Compiler<'warnings> {
             return self.compile_try_star_except(body, handlers, orelse);
         }
 
-        let body_block = self.new_block();
-        let finally_except_block = self.new_block();
-        let exit_block = self.new_block();
-        let finally_cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let finally_except_block = self.new_block()?;
+        let exit_block = self.new_block()?;
+        let finally_cleanup_block = self.new_block()?;
 
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: finally_except_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block)?;
         self.push_fblock_labels(
             FBlockType::FinallyTry,
             body_label,
@@ -4550,7 +4608,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_try_star_except(body, handlers, orelse)?;
         }
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         self.pop_fblock_label(FBlockType::FinallyTry, body_label);
 
@@ -4560,20 +4618,20 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
         self.set_symbol_table_cursors(symbol_table_cursors);
 
-        self.use_cpython_label_block(finally_except_block);
+        self.use_cpython_label_block(finally_except_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: finally_cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::FinallyEnd,
@@ -4583,20 +4641,18 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(finalbody)?;
         self.pop_fblock_label(FBlockType::FinallyEnd, finally_except_label);
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(finally_cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(finally_cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
-
-        Ok(())
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_try_star_except(
@@ -4607,12 +4663,12 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // compiler_try_star_except
         // Stack layout during handler processing: [prev_exc, orig, list, rest]
-        let body_block = self.new_block();
-        let handler_block = self.new_block();
-        let else_block = self.new_block();
-        let end_block = self.new_block();
-        let cleanup_block = self.new_block();
-        let reraise_star_block = self.new_block();
+        let body_block = self.new_block()?;
+        let handler_block = self.new_block()?;
+        let else_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
+        let reraise_star_block = self.new_block()?;
 
         // SETUP_FINALLY for try body
         emit!(
@@ -4620,9 +4676,9 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupFinally {
                 delta: handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
         self.push_fblock_labels(
             FBlockType::TryExcept,
             body_label,
@@ -4631,16 +4687,16 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(body)?;
         self.pop_fblock_label(FBlockType::TryExcept, body_label);
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: else_block }
-        );
+        )?;
         self.set_no_location();
 
         // Exception handler entry
-        self.use_cpython_label_block(handler_block);
+        self.use_cpython_label_block(handler_block)?;
         // Stack: [exc] (from exception table)
 
         emit!(
@@ -4648,11 +4704,11 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
 
         // PUSH_EXC_INFO
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         // Stack: [prev_exc, exc]
 
@@ -4675,15 +4731,15 @@ impl<'warnings> Compiler<'warnings> {
             let is_last_handler = i == n - 1;
             self.set_source_node(handler.range(), handler.node_index());
 
-            let next_handler_block = self.new_block();
-            let except_with_error_block = self.new_block();
-            let no_match_block = self.new_block();
+            let next_handler_block = self.new_block()?;
+            let except_with_error_block = self.new_block()?;
+            let no_match_block = self.new_block()?;
 
             if i == 0 {
                 // CPython initializes the except* work stack inside the first
                 // handler iteration in codegen_try_star_except().
-                emit!(self, Instruction::BuildList { count: 0 });
-                emit!(self, Instruction::Copy { i: 2 });
+                emit!(self, Instruction::BuildList { count: 0 })?;
+                emit!(self, Instruction::Copy { i: 2 })?;
             }
 
             // Compile exception type. The public-AST validator allows a
@@ -4696,31 +4752,31 @@ impl<'warnings> Compiler<'warnings> {
             if type_.is_some() {
                 // Stack: [prev_exc, orig, list, rest, type]
                 // ADDOP(c, loc, CHECK_EG_MATCH);
-                emit!(self, Instruction::CheckEgMatch);
+                emit!(self, Instruction::CheckEgMatch)?;
                 // Stack: [prev_exc, orig, list, new_rest, match]
 
                 // ADDOP_I(c, loc, COPY, 1);
                 // ADDOP_JUMP(c, loc, POP_JUMP_IF_NONE, no_match);
-                emit!(self, Instruction::Copy { i: 1 });
+                emit!(self, Instruction::Copy { i: 1 })?;
                 emit!(
                     self,
                     Instruction::PopJumpIfNone {
                         delta: no_match_block
                     }
-                );
+                )?;
             }
 
             // Handler matched
             // Stack: [prev_exc, orig, list, new_rest, match]
             // Note: CheckEgMatch already sets the matched exception as current exception
-            let cleanup_end_block = self.new_block();
-            let cleanup_body_block = self.new_block();
+            let cleanup_end_block = self.new_block()?;
+            let cleanup_body_block = self.new_block()?;
 
             // Store match to name or pop
             if let Some(alias) = name {
                 self.store_name(alias.id())?;
             } else {
-                emit!(self, Instruction::PopTop); // pop match
+                emit!(self, Instruction::PopTop)?; // pop match
             }
             // Stack: [prev_exc, orig, list, new_rest]
 
@@ -4730,9 +4786,9 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::SetupCleanup {
                     delta: cleanup_end_block
                 }
-            );
-            self.use_cpython_label_block(cleanup_body_block);
-            let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body_block);
+            )?;
+            self.use_cpython_label_block(cleanup_body_block)?;
+            let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body_block)?;
             self.push_fblock_labels(
                 FBlockType::HandlerCleanup,
                 cleanup_body_label,
@@ -4749,7 +4805,7 @@ impl<'warnings> Compiler<'warnings> {
 
             // Handler body completed normally
             self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-            emit!(self, PseudoInstruction::PopBlock);
+            emit!(self, PseudoInstruction::PopBlock)?;
             self.set_no_location();
 
             // Cleanup name binding
@@ -4762,11 +4818,11 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::JumpNoInterrupt {
                     delta: next_handler_block
                 }
-            );
+            )?;
             self.set_no_location();
 
             // Handler raised an exception (cleanup_end label)
-            self.use_cpython_label_block(cleanup_end_block);
+            self.use_cpython_label_block(cleanup_end_block)?;
             // Stack: [prev_exc, orig, list, new_rest, lasti, raised_exc]
             // (lasti is pushed because push_lasti=true in HANDLER_CLEANUP fblock)
 
@@ -4780,12 +4836,12 @@ impl<'warnings> Compiler<'warnings> {
             // After pop: [prev_exc, orig, list, new_rest, lasti] (len=5)
             // nth_value(i) = stack[len - i - 1], we need stack[2] = list
             // stack[5 - i - 1] = 2 -> i = 2
-            emit!(self, Instruction::ListAppend { i: 3 });
+            emit!(self, Instruction::ListAppend { i: 3 })?;
             self.set_no_location();
             // Stack: [prev_exc, orig, list, new_rest, lasti]
 
             // POP_TOP - pop lasti
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
             self.set_no_location();
             // Stack: [prev_exc, orig, list, new_rest]
 
@@ -4794,36 +4850,36 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::JumpNoInterrupt {
                     delta: except_with_error_block
                 }
-            );
+            )?;
             self.set_no_location();
 
-            self.use_cpython_label_block(next_handler_block);
-            emit!(self, Instruction::Nop);
+            self.use_cpython_label_block(next_handler_block)?;
+            emit!(self, Instruction::Nop)?;
             self.set_no_location();
             emit!(
                 self,
                 PseudoInstruction::JumpNoInterrupt {
                     delta: except_with_error_block
                 }
-            );
+            )?;
             self.set_no_location();
 
-            self.use_cpython_label_block(no_match_block);
+            self.use_cpython_label_block(no_match_block)?;
             self.set_source_node(handler.range(), handler.node_index());
-            emit!(self, Instruction::PopTop); // pop match (None)
+            emit!(self, Instruction::PopTop)?; // pop match (None)
             // Stack: [prev_exc, orig, list, new_rest]
 
-            self.use_cpython_label_block(except_with_error_block);
+            self.use_cpython_label_block(except_with_error_block)?;
 
             if is_last_handler {
-                emit!(self, Instruction::ListAppend { i: 1 });
+                emit!(self, Instruction::ListAppend { i: 1 })?;
                 self.set_no_location();
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt {
                         delta: reraise_star_block
                     }
-                );
+                )?;
                 self.set_no_location();
             }
         }
@@ -4833,10 +4889,10 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::ExceptionGroupHandler,
             ir::InstructionSequenceLabel::NO_LABEL,
         );
-        let reraise_block = self.new_block();
+        let reraise_block = self.new_block()?;
 
         // Reraise star block
-        self.use_cpython_label_block(reraise_star_block);
+        self.use_cpython_label_block(reraise_star_block)?;
         // Stack: [prev_exc, orig, list]
 
         // CALL_INTRINSIC_2 PREP_RERAISE_STAR
@@ -4846,12 +4902,12 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::CallIntrinsic2 {
                 func: bytecode::IntrinsicFunction2::PrepReraiseStar
             }
-        );
+        )?;
         self.set_no_location();
         // Stack: [prev_exc, result]
 
         // COPY 1
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         self.set_no_location();
         // Stack: [prev_exc, result, result]
 
@@ -4861,62 +4917,60 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::PopJumpIfNotNone {
                 delta: reraise_block
             }
-        );
+        )?;
         self.set_no_location();
         // Stack: [prev_exc, result]
 
         // Nothing to reraise
         // POP_TOP - pop result (None)
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
         // Stack: [prev_exc]
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         // POP_EXCEPT - restore previous exception context
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
         // Stack: []
 
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
 
         // Reraise the result
-        self.use_cpython_label_block(reraise_block);
+        self.use_cpython_label_block(reraise_block)?;
 
         // Stack: [prev_exc, result]
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
-        emit!(self, Instruction::Swap { i: 2 });
+        emit!(self, Instruction::Swap { i: 2 })?;
         self.set_no_location();
         // Stack: [result, prev_exc]
 
         // POP_EXCEPT
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
         // Stack: [result]
 
         // RERAISE 0
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(else_block);
+        self.use_cpython_label_block(else_block)?;
         self.compile_statements(orelse)?;
 
-        self.use_cpython_label_block(end_block);
-
-        Ok(())
+        self.use_cpython_label_block(end_block)
     }
 
     /// Compile default arguments
@@ -4946,7 +5000,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BuildTuple {
                     count: defaults.len().to_u32()
                 }
-            );
+            )?;
             funcflags.insert(bytecode::MakeFunctionFlag::Defaults);
         }
 
@@ -4964,7 +5018,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(arg.name().id()).as_str().into(),
-                });
+                })?;
                 self.compile_expression(default)?;
             }
             self.restore_source_span(loc);
@@ -4973,7 +5027,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BuildMap {
                     count: kw_with_defaults.len().to_u32(),
                 }
-            );
+            )?;
             funcflags.insert(bytecode::MakeFunctionFlag::KwOnlyDefaults);
         }
 
@@ -5017,20 +5071,22 @@ impl<'warnings> Compiler<'warnings> {
         let (doc_info, body) = self.split_doc_with_range(body)?;
         if let Some(Docstring { text: doc, .. }) = doc_info {
             // Docstring present: store in co_consts[0] and set HAS_DOCSTRING flag
-            self.current_code_info()
+            let result = self
+                .current_code_info()
                 .metadata
                 .consts
-                .insert_full(ConstantData::Str { value: doc.into() });
+                .try_insert_full(ConstantData::Str { value: doc.into() });
+            propagate_internal(self, result)?;
             self.current_code_info().flags |= bytecode::CodeFlags::HAS_DOCSTRING;
         }
 
-        let start_label = self.use_cpython_function_start_label();
+        let start_label = self.use_cpython_function_start_label()?;
 
         // PEP 479: Wrap generator/coroutine body with StopIteration handler
         let is_gen = is_async || self.current_symbol_table().is_generator;
         let stop_iteration_block = if is_gen {
-            let handler_block = self.new_block();
-            self.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = self.new_block()?;
+            self.insert_cpython_stopiteration_setup_cleanup(handler_block)?;
             self.push_fblock_labels(
                 FBlockType::StopIteration,
                 start_label,
@@ -5045,24 +5101,24 @@ impl<'warnings> Compiler<'warnings> {
         self.compile_statements(body)?;
 
         if stop_iteration_block.is_some() {
-            self.emit_return_const_no_location(ConstantData::None);
+            self.emit_return_const_no_location(ConstantData::None)?;
         }
 
         // Close StopIteration handler and emit handler code
         if let Some(handler_block) = stop_iteration_block {
             self.pop_fblock_label(FBlockType::StopIteration, start_label);
-            self.use_cpython_label_block(handler_block);
+            self.use_cpython_label_block(handler_block)?;
             emit!(
                 self,
                 Instruction::CallIntrinsic1 {
                     func: oparg::IntrinsicFunction1::StopIterationError
                 }
-            );
+            )?;
             self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
+            emit!(self, Instruction::Reraise { depth: 1u32 })?;
             self.set_no_location();
         }
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and create function object
         let code = self.exit_scope()?;
@@ -5095,7 +5151,7 @@ impl<'warnings> Compiler<'warnings> {
             // an unannotated one.  It still belongs to this function: consume
             // it so the next function sees its own block rather than remaining
             // pinned to this unused entry.
-            if self.push_annotation_symbol_table() {
+            if self.push_annotation_symbol_table()? {
                 self.pop_annotation_symbol_table();
             }
             return Ok(false);
@@ -5124,7 +5180,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(func_range);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(param.name.id()).as_str().into(),
-                });
+                })?;
                 self.compile_arg_annotation(annotation)?;
                 num_annotations += 1;
             }
@@ -5135,7 +5191,7 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(func_range);
             self.emit_load_const(ConstantData::Str {
                 value: "return".into(),
-            });
+            })?;
             self.compile_arg_annotation(annotation)?;
             num_annotations += 1;
         }
@@ -5147,9 +5203,9 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::BuildMap {
                 count: u32::try_from(num_annotations).expect("too many annotations"),
             }
-        );
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        )?;
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit the annotation scope and get the code object
         let annotate_code = self.exit_annotation_scope(saved_ctx)?;
@@ -5237,7 +5293,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Try to push annotation symbol table from current scope
-        if !self.push_current_annotation_symbol_table() {
+        if !self.push_current_annotation_symbol_table()? {
             return Ok(false);
         }
 
@@ -5262,13 +5318,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // Keep the internal ".format" name; the final code object
         // exposes this parameter as "format".
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
         // Emit format validation: if format > VALUE_WITH_FAKE_GLOBALS: raise NotImplementedError
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
         self.restore_source_span(loc);
-        emit!(self, Instruction::BuildMap { count: 0 });
+        emit!(self, Instruction::BuildMap { count: 0 })?;
 
         // Symbol-table children were collected in lexical AST order, but
         // codegen visits else/except in a different order and can revisit
@@ -5289,7 +5345,7 @@ impl<'warnings> Compiler<'warnings> {
         for (key, conditional_index) in deferred {
             let (stmt, name, cursors) = lexical_annotations[&key];
             self.set_symbol_table_cursors(cursors);
-            let not_set_block = conditional_index.map(|_| self.new_block());
+            let not_set_block = conditional_index.map(|_| self.new_block()).transpose()?;
             let not_set_label = conditional_index
                 .is_none()
                 .then(|| self.current_code_info().new_instr_sequence_label());
@@ -5298,50 +5354,50 @@ impl<'warnings> Compiler<'warnings> {
                 self.set_source_node(stmt.range, &stmt.node_index);
                 self.emit_load_const(ConstantData::Integer {
                     value: index.into(),
-                });
+                })?;
                 if parent_scope_type == CompilerScope::Class {
-                    let idx = self.get_free_var_index("__conditional_annotations__");
-                    emit!(self, Instruction::LoadDeref { i: idx });
+                    let idx = self.get_free_var_index("__conditional_annotations__")?;
+                    emit!(self, Instruction::LoadDeref { i: idx })?;
                 } else {
-                    let cond_annotations_name = self.name("__conditional_annotations__");
-                    self.emit_load_global(cond_annotations_name, false);
+                    let cond_annotations_name = self.name("__conditional_annotations__")?;
+                    self.emit_load_global(cond_annotations_name, false)?;
                 }
                 emit!(
                     self,
                     Instruction::ContainsOp {
                         invert: bytecode::Invert::No
                     }
-                );
+                )?;
                 emit!(
                     self,
                     Instruction::PopJumpIfFalse {
                         delta: not_set_block
                     }
-                );
+                )?;
             }
 
             self.compile_annotation(&stmt.annotation)?;
             self.set_source_node(stmt.range, &stmt.node_index);
-            emit!(self, Instruction::Copy { i: 2 });
+            emit!(self, Instruction::Copy { i: 2 })?;
             self.emit_load_const(ConstantData::Str {
                 value: self.mangle(name).as_str().into(),
-            });
+            })?;
             self.restore_source_span(loc);
-            emit!(self, Instruction::StoreSubscr);
+            emit!(self, Instruction::StoreSubscr)?;
 
             if let Some(not_set_block) = not_set_block {
-                self.use_cpython_label_block(not_set_block);
+                self.use_cpython_label_block(not_set_block)?;
             } else if let Some(not_set_label) = not_set_label {
                 let result = self
                     .current_code_info()
                     .use_raw_instr_sequence_label(not_set_label);
-                unwrap_internal(self, result);
+                propagate_internal(self, result)?;
             }
         }
 
         self.restore_source_span(loc);
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit annotation scope - pop symbol table, restore to parent's annotation_block, and get code
         let annotation_table = self.pop_symbol_table();
@@ -5438,7 +5494,7 @@ impl<'warnings> Compiler<'warnings> {
             }
             if num_typeparam_args == 2 {
                 self.restore_source_span(def_source_span);
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
             }
 
             // Enter type params scope
@@ -5483,7 +5539,7 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(def_source_span);
             for i in 0..num_typeparam_args {
                 let var_num = oparg::VarNum::from(i);
-                emit!(self, Instruction::LoadFast { var_num });
+                emit!(self, Instruction::LoadFast { var_num })?;
             }
         }
 
@@ -5511,7 +5567,7 @@ impl<'warnings> Compiler<'warnings> {
             // SWAP to get function on top
             // Stack: [type_params_tuple, function] -> [function, type_params_tuple]
             self.restore_source_span(def_source_span);
-            emit!(self, Instruction::Swap { i: 2 });
+            emit!(self, Instruction::Swap { i: 2 })?;
 
             // Call INTRINSIC_SET_FUNCTION_TYPE_PARAMS
             self.restore_source_span(def_source_span);
@@ -5520,10 +5576,10 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::CallIntrinsic2 {
                     func: bytecode::IntrinsicFunction2::SetFunctionTypeParams,
                 }
-            );
+            )?;
 
             // Return the function object from type params scope
-            emit!(self, Instruction::ReturnValue);
+            emit!(self, Instruction::ReturnValue)?;
             self.set_no_location();
 
             // Set argcount for type params scope
@@ -5545,34 +5601,32 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: num_typeparam_args + 1
                     }
-                );
+                )?;
                 self.restore_source_span(def_source_span);
                 emit!(
                     self,
                     Instruction::Call {
                         argc: num_typeparam_args - 1
                     }
-                );
+                )?;
             } else {
                 // Stack: [closure]
-                emit!(self, Instruction::PushNull);
+                emit!(self, Instruction::PushNull)?;
                 // Stack: [closure, NULL]
                 self.restore_source_span(def_source_span);
-                emit!(self, Instruction::Call { argc: 0 });
+                emit!(self, Instruction::Call { argc: 0 })?;
             }
         }
 
         // Apply decorators
-        self.apply_decorators(decorator_list);
+        self.apply_decorators(decorator_list)?;
 
         // Store the function
         self.restore_source_span(def_source_span);
         if preserve_value_before_store {
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
         }
-        self.store_name(name)?;
-
-        Ok(())
+        self.store_name(name)
     }
 
     /// Determines if a variable should be CELL or FREE type
@@ -5666,7 +5720,7 @@ impl<'warnings> Compiler<'warnings> {
                     PseudoInstruction::LoadClosure {
                         i: oparg::VarNum::from_u32(idx.to_u32())
                     }
-                );
+                )?;
             }
 
             // Build tuple of closure variables
@@ -5675,16 +5729,16 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BuildTuple {
                     count: code.freevars.len().to_u32(),
                 }
-            );
+            )?;
         }
 
         // load code object and create function
         self.emit_load_const(ConstantData::Code {
             code: Box::new(code),
-        });
+        })?;
 
         // Create function with no flags
-        emit!(self, Instruction::MakeFunction);
+        emit!(self, Instruction::MakeFunction)?;
 
         // Now set attributes one by one using SET_FUNCTION_ATTRIBUTE
         // Note: The order matters! Values must be on stack before calling SET_FUNCTION_ATTRIBUTE
@@ -5696,7 +5750,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Closure
                 }
-            );
+            )?;
         }
 
         // Set annotations if present
@@ -5706,7 +5760,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Annotations
                 }
-            );
+            )?;
         }
 
         // Set __annotate__ closure if present (PEP 649)
@@ -5716,7 +5770,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Annotate
                 }
-            );
+            )?;
         }
 
         // Set kwdefaults if present
@@ -5726,7 +5780,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::KwOnlyDefaults
                 }
-            );
+            )?;
         }
 
         // Set defaults if present
@@ -5736,7 +5790,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Defaults
                 }
-            );
+            )?;
         }
 
         Ok(())
@@ -5803,13 +5857,13 @@ impl<'warnings> Compiler<'warnings> {
         // Store __qualname__
         self.emit_load_const(ConstantData::Str {
             value: qualname.into(),
-        });
+        })?;
         self.store_name(&"__qualname__".into())?;
 
         // Store __firstlineno__ before __doc__
         self.emit_load_const(ConstantData::Integer {
             value: BigInt::from(firstlineno),
-        });
+        })?;
         self.store_name(&"__firstlineno__".into())?;
 
         // Set __type_params__ from the enclosing type-params closure when
@@ -5822,27 +5876,27 @@ impl<'warnings> Compiler<'warnings> {
         // PEP 649: Initialize __classdict__ after synthetic generic-class
         // setup so nested generic classes match CPython's prologue order.
         if self.current_symbol_table().needs_classdict {
-            emit!(self, Instruction::LoadLocals);
-            let classdict_idx = self.get_cell_var_index("__classdict__");
-            emit!(self, Instruction::StoreDeref { i: classdict_idx });
+            emit!(self, Instruction::LoadLocals)?;
+            let classdict_idx = self.get_cell_var_index("__classdict__")?;
+            emit!(self, Instruction::StoreDeref { i: classdict_idx })?;
         }
 
         // Handle class annotation bookkeeping in CPython order.
         let annotations_used = self.current_symbol_table().annotations_used;
         if Self::scope_needs_conditional_annotations_cell(self.current_symbol_table()) {
-            emit!(self, Instruction::BuildSet { count: 0 });
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
-            emit!(self, Instruction::SetupAnnotations);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
         // Store __doc__ only if there's an explicit docstring.
         if let Some(Docstring { text: doc, range }) = doc_str {
             let saved_range = self.current_source_span;
             self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
-            self.emit_load_const(ConstantData::Str { value: doc.into() });
+            self.emit_load_const(ConstantData::Str { value: doc.into() })?;
             self.store_name(&"__doc__".into())?;
             self.set_no_location();
             self.restore_source_span(saved_range);
@@ -5880,7 +5934,7 @@ impl<'warnings> Compiler<'warnings> {
                     .into_iter()
                     .map(|s| ConstantData::Str { value: s.into() })
                     .collect(),
-            });
+            })?;
             self.set_no_location();
             self.store_name(&"__static_attributes__".into())?;
             self.set_no_location();
@@ -5888,8 +5942,8 @@ impl<'warnings> Compiler<'warnings> {
 
         // Store __classdictcell__ if __classdict__ is a cell variable
         if self.current_symbol_table().needs_classdict {
-            let classdict_idx = self.get_cell_var_index("__classdict__");
-            emit!(self, PseudoInstruction::LoadClosure { i: classdict_idx });
+            let classdict_idx = self.get_cell_var_index("__classdict__")?;
+            emit!(self, PseudoInstruction::LoadClosure { i: classdict_idx })?;
             self.set_no_location();
             self.store_name(&"__classdictcell__".into())?;
             self.set_no_location();
@@ -5901,21 +5955,21 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::LoadClosure {
                     i: oparg::VarNum::from_u32(classcell_idx.to_u32())
                 }
-            );
+            )?;
             self.set_no_location();
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
             self.set_no_location();
             self.store_name(&"__classcell__".into())?;
         } else {
-            self.emit_load_const(ConstantData::None);
+            self.emit_load_const(ConstantData::None)?;
         }
 
         self.set_no_location();
 
         // Return the class namespace
-        self.emit_return_value();
+        self.emit_return_value()?;
         self.set_no_location();
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and return the code object
         self.exit_scope()
@@ -6022,15 +6076,15 @@ impl<'warnings> Compiler<'warnings> {
 
         // Step 3: Generate the rest of the code for the call
         // Generate class creation code
-        emit!(self, Instruction::LoadBuildClass);
-        emit!(self, Instruction::PushNull);
+        emit!(self, Instruction::LoadBuildClass)?;
+        emit!(self, Instruction::PushNull)?;
 
         // Create the class body function with closure. For generic classes the
         // .type_params closure is captured through the class code object's freevars.
         self.make_closure(class_code, bytecode::MakeFunctionFlags::new())?;
         self.emit_load_const(ConstantData::Str {
             value: name.as_str().into(),
-        });
+        })?;
 
         if is_generic {
             // Create .generic_base after the class function and name are on the
@@ -6042,7 +6096,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::CallIntrinsic1 {
                     func: bytecode::IntrinsicFunction1::SubscriptGeneric
                 }
-            );
+            )?;
             self.restore_source_span(class_source_span);
             self.store_name(&".generic_base".into())?;
 
@@ -6059,7 +6113,7 @@ impl<'warnings> Compiler<'warnings> {
             )?;
 
             // Return the created class
-            self.emit_return_value();
+            self.emit_return_value()?;
             self.set_no_location();
 
             // Exit type params scope and wrap in function
@@ -6070,25 +6124,25 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(class_source_span);
             self.make_closure(type_params_code, bytecode::MakeFunctionFlags::new())?;
             self.restore_source_span(class_source_span);
-            emit!(self, Instruction::PushNull);
+            emit!(self, Instruction::PushNull)?;
             self.restore_source_span(class_source_span);
-            emit!(self, Instruction::Call { argc: 0 });
+            emit!(self, Instruction::Call { argc: 0 })?;
         } else {
             // Non-generic class: standard path
             if let Some(arguments) = arguments {
                 self.codegen_call_helper(2, arguments, class_source_span, None)?;
             } else {
                 self.restore_source_span(class_source_span);
-                emit!(self, Instruction::Call { argc: 2 });
+                emit!(self, Instruction::Call { argc: 2 })?;
             }
             self.set_symbol_table_cursors(post_class_body_symbol_table_cursors);
         }
 
         // Step 4: Apply decorators and store (common to both paths)
-        self.apply_decorators(decorator_list);
+        self.apply_decorators(decorator_list)?;
         self.restore_source_span(class_source_span);
         if preserve_value_before_store {
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
         }
         self.store_name(name)
     }
@@ -6102,27 +6156,27 @@ impl<'warnings> Compiler<'warnings> {
         elif_else_clauses: &[ast::ElifElseClause],
         stmt_span: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        let end_block = self.new_block();
+        let end_block = self.new_block()?;
         let next_block = if elif_else_clauses.is_empty() {
             end_block
         } else {
-            self.new_block()
+            self.new_block()?
         };
 
         self.compile_jump_if_inner(test, false, next_block, Some(stmt_span))?;
         self.compile_statements(body)?;
 
         let Some((clause, rest)) = elif_else_clauses.split_first() else {
-            self.use_cpython_label_block(end_block);
+            self.use_cpython_label_block(end_block)?;
             return Ok(());
         };
 
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
-        self.use_cpython_label_block(next_block);
+        self.use_cpython_label_block(next_block)?;
 
         if let Some(test) = &clause.test {
             self.compile_if(test, &clause.body, rest, self.node_span(clause))?;
@@ -6130,7 +6184,7 @@ impl<'warnings> Compiler<'warnings> {
             debug_assert!(rest.is_empty());
             self.compile_statements(&clause.body)?;
         }
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
         Ok(())
     }
 
@@ -6143,12 +6197,12 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         self.enter_conditional_block();
 
-        let loop_block = self.new_block();
-        let end_block = self.new_block();
-        let anchor_block = self.new_block();
-        let loop_label = self.instr_sequence_label_for_block(loop_block);
-        let end_label = self.instr_sequence_label_for_block(end_block);
-        self.use_cpython_label_block(loop_block);
+        let loop_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let anchor_block = self.new_block()?;
+        let loop_label = self.instr_sequence_label_for_block(loop_block)?;
+        let end_label = self.instr_sequence_label_for_block(end_block)?;
+        self.use_cpython_label_block(loop_block)?;
         self.push_fblock_labels(
             FBlockType::WhileLoop,
             loop_label,
@@ -6158,13 +6212,13 @@ impl<'warnings> Compiler<'warnings> {
         self.compile_jump_if_inner(test, false, anchor_block, Some(while_span))?;
 
         self.compile_loop_body_statements(body)?;
-        emit!(self, PseudoInstruction::Jump { delta: loop_block });
+        emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
         self.set_no_location();
 
         self.pop_fblock_label(FBlockType::WhileLoop, loop_label);
-        self.use_cpython_label_block(anchor_block);
+        self.use_cpython_label_block(anchor_block)?;
         self.compile_statements(orelse)?;
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
 
         self.leave_conditional_block();
         Ok(())
@@ -6177,9 +6231,9 @@ impl<'warnings> Compiler<'warnings> {
         is_async: bool,
     ) -> CompileResult<()> {
         self.enter_conditional_block();
-        let result = self.compile_with_inner(items, body, is_async);
+        self.compile_with_inner(items, body, is_async)?;
         self.leave_conditional_block();
-        result
+        Ok(())
     }
 
     fn compile_with_inner(
@@ -6220,17 +6274,17 @@ impl<'warnings> Compiler<'warnings> {
         };
         let with_range = self.node_span(&item.context_expr);
 
-        let body_block = self.new_block();
-        let exc_handler_block = self.new_block();
-        let after_block = self.new_block();
-        let cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let exc_handler_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
 
         // Compile context expression and load __enter__/__exit__ methods
         self.compile_expression(&item.context_expr)?;
         self.restore_source_span(with_range);
 
         // Stack: [cm]
-        emit!(self, Instruction::Copy { i: 1 }); // [cm, cm]
+        emit!(self, Instruction::Copy { i: 1 })?; // [cm, cm]
 
         if is_async {
             if self.ctx.func != FunctionContext::AsyncFunction
@@ -6244,20 +6298,20 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::LoadSpecial {
                     method: SpecialMethod::AExit
                 }
-            ); // [cm, aexit_func, self_ae]
-            emit!(self, Instruction::Swap { i: 2 }); // [cm, self_ae, aexit_func]
-            emit!(self, Instruction::Swap { i: 3 }); // [aexit_func, self_ae, cm]
+            )?; // [cm, aexit_func, self_ae]
+            emit!(self, Instruction::Swap { i: 2 })?; // [cm, self_ae, aexit_func]
+            emit!(self, Instruction::Swap { i: 3 })?; // [aexit_func, self_ae, cm]
             emit!(
                 self,
                 Instruction::LoadSpecial {
                     method: SpecialMethod::AEnter
                 }
-            ); // [aexit_func, self_ae, aenter_func, self_an]
-            emit!(self, Instruction::Call { argc: 0 }); // [aexit_func, self_ae, awaitable]
-            emit!(self, Instruction::GetAwaitable { r#where: 1 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            )?; // [aexit_func, self_ae, aenter_func, self_an]
+            emit!(self, Instruction::Call { argc: 0 })?; // [aexit_func, self_ae, awaitable]
+            emit!(self, Instruction::GetAwaitable { r#where: 1 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         } else {
             // Load __exit__ and __enter__, then call __enter__
             emit!(
@@ -6265,16 +6319,16 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::LoadSpecial {
                     method: SpecialMethod::Exit
                 }
-            ); // [cm, exit_func, self_exit]
-            emit!(self, Instruction::Swap { i: 2 }); // [cm, self_exit, exit_func]
-            emit!(self, Instruction::Swap { i: 3 }); // [exit_func, self_exit, cm]
+            )?; // [cm, exit_func, self_exit]
+            emit!(self, Instruction::Swap { i: 2 })?; // [cm, self_exit, exit_func]
+            emit!(self, Instruction::Swap { i: 3 })?; // [exit_func, self_exit, cm]
             emit!(
                 self,
                 Instruction::LoadSpecial {
                     method: SpecialMethod::Enter
                 }
-            ); // [exit_func, self_exit, enter_func, self_enter]
-            emit!(self, Instruction::Call { argc: 0 }); // [exit_func, self_exit, result]
+            )?; // [exit_func, self_exit, enter_func, self_enter]
+            emit!(self, Instruction::Call { argc: 0 })?; // [exit_func, self_exit, result]
         }
 
         // Stack: [..., __exit__, enter_result]
@@ -6285,15 +6339,15 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupWith {
                 delta: exc_handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
         let fblock_type = if is_async {
             FBlockType::AsyncWith
         } else {
             FBlockType::With
         };
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let exc_handler_label = self.instr_sequence_label_for_block(exc_handler_block);
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let exc_handler_label = self.instr_sequence_label_for_block(exc_handler_block)?;
         self.push_fblock_labels(
             fblock_type,
             body_label,
@@ -6308,7 +6362,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_store(var)?;
             }
             None => {
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
             }
         }
         // Stack: [..., __exit__]
@@ -6332,54 +6386,52 @@ impl<'warnings> Compiler<'warnings> {
         if is_async {
             self.pop_fblock_label(fblock_type, body_label);
             self.restore_source_span(with_range);
-            emit!(self, PseudoInstruction::PopBlock);
+            emit!(self, PseudoInstruction::PopBlock)?;
         } else {
-            emit!(self, PseudoInstruction::PopBlock);
+            emit!(self, PseudoInstruction::PopBlock)?;
             self.set_no_location();
             self.restore_source_span(with_range);
             self.pop_fblock_label(fblock_type, body_label);
         }
 
-        self.compile_call_exit_with_nones();
+        self.compile_call_exit_with_nones()?;
         if is_async {
-            emit!(self, Instruction::GetAwaitable { r#where: 2 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         }
-        emit!(self, Instruction::PopTop); // Pop __exit__ result
-        emit!(self, PseudoInstruction::Jump { delta: after_block });
+        emit!(self, Instruction::PopTop)?; // Pop __exit__ result
+        emit!(self, PseudoInstruction::Jump { delta: after_block })?;
 
         // ===== Exception handler path =====
         // Stack at entry: [..., exit_func, self_exit, lasti, exc]
         // PUSH_EXC_INFO -> [..., exit_func, self_exit, lasti, prev_exc, exc]
-        self.use_cpython_label_block(exc_handler_block);
+        self.use_cpython_label_block(exc_handler_block)?;
 
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
 
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
 
         // WITH_EXCEPT_START: call exit_func(self_exit, type, value, tb)
         // Stack: [..., exit_func, self_exit, lasti, prev_exc, exc]
-        emit!(self, Instruction::WithExceptStart);
+        emit!(self, Instruction::WithExceptStart)?;
 
         if is_async {
-            emit!(self, Instruction::GetAwaitable { r#where: 2 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         }
 
-        self.compile_with_except_finish(cleanup_block);
+        self.compile_with_except_finish(cleanup_block)?;
 
-        self.use_cpython_label_block(after_block);
-
-        Ok(())
+        self.use_cpython_label_block(after_block)
     }
 
     fn compile_for_statement(
@@ -6395,7 +6447,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_for(for_stmt)?
         };
         self.compile_statements(&for_stmt.orelse)?;
-        self.use_cpython_label_block(after_block);
+        self.use_cpython_label_block(after_block)?;
 
         // Implicit return after for-loop should be attributed to the iterator.
         self.set_source_node(for_stmt.iter.range(), for_stmt.iter.node_index());
@@ -6407,12 +6459,12 @@ impl<'warnings> Compiler<'warnings> {
     /// CPython `codegen_for()`: the loop fblock encloses iterable evaluation
     /// and remains active through the iterator cleanup.
     fn compile_for(&mut self, for_stmt: &ast::StmtFor) -> CompileResult<BlockIdx> {
-        let for_block = self.new_block();
+        let for_block = self.new_block()?;
         let body_label = self.current_code_info().new_instr_sequence_label();
-        let cleanup_block = self.new_block();
-        let after_block = self.new_block();
-        let for_label = self.instr_sequence_label_for_block(for_block);
-        let after_label = self.instr_sequence_label_for_block(after_block);
+        let cleanup_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let for_label = self.instr_sequence_label_for_block(for_block)?;
+        let after_label = self.instr_sequence_label_for_block(after_block)?;
 
         self.push_fblock_labels(
             FBlockType::ForLoop,
@@ -6422,34 +6474,34 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_expression(&for_stmt.iter)?;
         self.set_source_node(for_stmt.iter.range(), for_stmt.iter.node_index());
-        emit!(self, Instruction::GetIter { mode: 0 });
+        emit!(self, Instruction::GetIter { mode: 0 })?;
 
-        self.use_cpython_label_block(for_block);
+        self.use_cpython_label_block(for_block)?;
         emit!(
             self,
             Instruction::ForIter {
                 delta: cleanup_block
             }
-        );
+        )?;
 
         // Keep the raw sequence body label after the traceable target NOP.
         let saved_range = self.current_source_span;
         let target = &for_stmt.target;
         self.set_source_node(target.range(), target.node_index());
-        emit!(self, Instruction::Nop);
+        emit!(self, Instruction::Nop)?;
         let result = self
             .current_code_info()
             .use_raw_instr_sequence_label(body_label);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
         self.compile_store(target)?;
         self.restore_source_span(saved_range);
 
         self.compile_for_body_and_backedge(&for_stmt.body, for_block)?;
-        self.use_cpython_label_block(cleanup_block);
+        self.use_cpython_label_block(cleanup_block)?;
         // Keep END_FOR before POP_ITER for flowgraph line propagation and tracing.
-        emit!(self, Instruction::EndFor);
+        emit!(self, Instruction::EndFor)?;
         self.set_no_location();
-        emit!(self, Instruction::PopIter);
+        emit!(self, Instruction::PopIter)?;
         self.set_no_location();
         self.pop_fblock_label(FBlockType::ForLoop, for_label);
 
@@ -6463,12 +6515,12 @@ impl<'warnings> Compiler<'warnings> {
         for_stmt: &ast::StmtFor,
         for_span: CompilerSourceSpan,
     ) -> CompileResult<BlockIdx> {
-        let for_block = self.new_block();
-        let send_block = self.new_block();
-        let except_block = self.new_block();
-        let after_block = self.new_block();
-        let for_label = self.instr_sequence_label_for_block(for_block);
-        let after_label = self.instr_sequence_label_for_block(after_block);
+        let for_block = self.new_block()?;
+        let send_block = self.new_block()?;
+        let except_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let for_label = self.instr_sequence_label_for_block(for_block)?;
+        let after_label = self.instr_sequence_label_for_block(after_block)?;
 
         let iter = &for_stmt.iter;
         self.compile_expression(iter)?;
@@ -6478,9 +6530,9 @@ impl<'warnings> Compiler<'warnings> {
             return Err(self.error(CodegenErrorType::InvalidAsyncFor));
         }
         self.set_source_node(iter.range(), iter.node_index());
-        emit!(self, Instruction::GetAiter);
+        emit!(self, Instruction::GetAiter)?;
 
-        self.use_cpython_label_block(for_block);
+        self.use_cpython_label_block(for_block)?;
         self.restore_source_span(for_span);
         self.push_fblock_labels(
             FBlockType::AsyncForLoop,
@@ -6494,14 +6546,14 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupFinally {
                 delta: except_block
             }
-        );
-        emit!(self, Instruction::GetAnext);
-        emit!(self, Instruction::PushNull);
-        self.emit_load_const(ConstantData::None);
-        self.use_cpython_label_block(send_block);
-        let _ = self.compile_yield_from_sequence(true);
-        emit!(self, PseudoInstruction::PopBlock);
-        emit!(self, Instruction::NotTaken);
+        )?;
+        emit!(self, Instruction::GetAnext)?;
+        emit!(self, Instruction::PushNull)?;
+        self.emit_load_const(ConstantData::None)?;
+        self.use_cpython_label_block(send_block)?;
+        let _ = self.compile_yield_from_sequence(true)?;
+        emit!(self, PseudoInstruction::PopBlock)?;
+        emit!(self, Instruction::NotTaken)?;
 
         self.compile_store(&for_stmt.target)?;
         self.compile_for_body_and_backedge(&for_stmt.body, for_block)?;
@@ -6509,10 +6561,10 @@ impl<'warnings> Compiler<'warnings> {
 
         // END_ASYNC_FOR uses the iterator location but leaves the current
         // source span unchanged for the common else suite.
-        self.use_cpython_label_block(except_block);
+        self.use_cpython_label_block(except_block)?;
         let saved_range = self.current_source_span;
         self.set_source_node(iter.range(), iter.node_index());
-        self.emit_end_async_for(send_block);
+        self.emit_end_async_for(send_block)?;
         self.restore_source_span(saved_range);
 
         Ok(after_block)
@@ -6524,7 +6576,7 @@ impl<'warnings> Compiler<'warnings> {
         for_block: BlockIdx,
     ) -> CompileResult<()> {
         self.compile_loop_body_statements(body)?;
-        emit!(self, PseudoInstruction::Jump { delta: for_block });
+        emit!(self, PseudoInstruction::Jump { delta: for_block })?;
         self.set_no_location();
         Ok(())
     }
@@ -6532,18 +6584,20 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_comprehension_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
         let saved_range = self.current_source_span;
         self.compile_expression(&generator.iter)?;
-        self.emit_comprehension_get_iter(generator);
+        self.emit_comprehension_get_iter(generator)?;
         self.restore_source_span(saved_range);
         Ok(())
     }
 
-    fn emit_comprehension_get_iter(&mut self, generator: &ast::Comprehension) {
+    fn emit_comprehension_get_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
         self.set_source_node(generator.iter.range(), generator.iter.node_index());
         if generator.is_async {
-            emit!(self, Instruction::GetAiter);
+            emit!(self, Instruction::GetAiter)?;
         } else {
-            emit!(self, Instruction::GetIter { mode: 0 });
+            emit!(self, Instruction::GetIter { mode: 0 })?;
         }
+
+        Ok(())
     }
 
     fn singleton_comprehension_assignment_iter(iter: &ast::Expr) -> Option<&ast::Expr> {
@@ -6560,70 +6614,83 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Ensures that `pc.fail_pop` has at least `n + 1` entries.
     /// If not, new labels are generated and pushed until the required size is reached.
-    fn ensure_fail_pop(&mut self, pc: &mut PatternContext, n: usize) {
+    fn ensure_fail_pop(&mut self, pc: &mut PatternContext, n: usize) -> CompileResult<()> {
         let required_size = n + 1;
         if required_size <= pc.fail_pop.len() {
-            return;
+            return Ok(());
         }
+        pc.fail_pop
+            .try_reserve(required_size - pc.fail_pop.len())
+            .map_err(|_| memory_error())?;
         while pc.fail_pop.len() < required_size {
-            let new_block = self.new_block();
+            let new_block = self.new_block()?;
             pc.fail_pop.push(new_block);
         }
+
+        Ok(())
     }
 
-    fn jump_to_fail_pop(&mut self, pc: &mut PatternContext, op: JumpOp) {
+    fn jump_to_fail_pop(&mut self, pc: &mut PatternContext, op: JumpOp) -> CompileResult<()> {
         // Compute the total number of items to pop:
         // items on top plus the captured objects.
         let pops = pc.on_top + pc.stores.len();
         // Ensure that the fail_pop vector has at least `pops + 1` elements.
-        self.ensure_fail_pop(pc, pops);
+        self.ensure_fail_pop(pc, pops)?;
         // Emit a jump using the jump target stored at index `pops`.
         match op {
-            JumpOp::Jump => {
-                emit!(
-                    self,
-                    PseudoInstruction::Jump {
-                        delta: pc.fail_pop[pops]
-                    }
-                )
-            }
-            JumpOp::PopJumpIfFalse => {
-                emit!(
-                    self,
-                    Instruction::PopJumpIfFalse {
-                        delta: pc.fail_pop[pops]
-                    }
-                )
-            }
+            JumpOp::Jump => emit!(
+                self,
+                PseudoInstruction::Jump {
+                    delta: pc.fail_pop[pops]
+                }
+            )?,
+            JumpOp::PopJumpIfFalse => emit!(
+                self,
+                Instruction::PopJumpIfFalse {
+                    delta: pc.fail_pop[pops]
+                }
+            )?,
         };
+
+        Ok(())
     }
 
     /// Emits the necessary POP instructions for all failure targets in the pattern context,
     /// then resets the fail_pop vector.
-    fn emit_and_reset_fail_pop(&mut self, pc: &mut PatternContext, loc: CompilerSourceSpan) {
+    fn emit_and_reset_fail_pop(
+        &mut self,
+        pc: &mut PatternContext,
+        loc: CompilerSourceSpan,
+    ) -> CompileResult<()> {
         // If the fail_pop vector is empty, nothing needs to be done.
         if pc.fail_pop.is_empty() {
             debug_assert!(pc.fail_pop.is_empty());
-            return;
+            return Ok(());
         }
         // Iterate over the fail_pop vector in reverse order, skipping the first label.
         for &label in pc.fail_pop.iter().skip(1).rev() {
             // CPython emit_and_reset_fail_pop() uses USE_LABEL here.
-            self.use_cpython_label_block(label);
+            self.use_cpython_label_block(label)?;
             // Emit the POP instruction.
             self.restore_source_span(loc);
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
         }
         // Finally, use the first label.
         // CPython emit_and_reset_fail_pop() uses USE_LABEL here too.
-        self.use_cpython_label_block(pc.fail_pop[0]);
+        self.use_cpython_label_block(pc.fail_pop[0])?;
         pc.fail_pop.clear();
         // Free the memory used by the vector.
         pc.fail_pop.shrink_to_fit();
+
+        Ok(())
     }
 
     /// Duplicate the effect of Python 3.10's ROT_* instructions using SWAPs.
-    fn pattern_helper_rotate(&mut self, loc: CompilerSourceSpan, mut count: usize) {
+    fn pattern_helper_rotate(
+        &mut self,
+        loc: CompilerSourceSpan,
+        mut count: usize,
+    ) -> CompileResult<()> {
         // Rotate TOS (top of stack) to position `count` down
         // This is done by a series of swaps
         // For count=1, no rotation needed (already at top)
@@ -6637,9 +6704,11 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::Swap {
                     i: u32::try_from(count).unwrap()
                 }
-            );
+            )?;
             count -= 1;
         }
+
+        Ok(())
     }
 
     /// Helper to store a captured name for a star pattern.
@@ -6658,7 +6727,7 @@ impl<'warnings> Compiler<'warnings> {
             // If no name is provided, simply pop the top of the stack.
             None => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
             }
             Some(name) => {
                 // Ensure we don't store the same name twice.
@@ -6672,7 +6741,7 @@ impl<'warnings> Compiler<'warnings> {
 
                 // Calculate how many items to rotate:
                 let rotations = pc.on_top + pc.stores.len() + 1;
-                self.pattern_helper_rotate(loc, rotations);
+                self.pattern_helper_rotate(loc, rotations)?;
 
                 // Append the name to the captured stores.
                 pc.stores.push(name.id().clone());
@@ -6715,7 +6784,7 @@ impl<'warnings> Compiler<'warnings> {
                     after: u32::try_from(n - i - 1).unwrap(),
                 };
                 self.restore_source_span(loc);
-                emit!(self, Instruction::UnpackEx { counts });
+                emit!(self, Instruction::UnpackEx { counts })?;
                 seen_star = true;
             } else if elt.is_match_star() {
                 return Err(self.error_ranged(
@@ -6731,7 +6800,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::UnpackSequence {
                     count: u32::try_from(n).unwrap()
                 }
-            );
+            )?;
         }
         Ok(())
     }
@@ -6777,19 +6846,19 @@ impl<'warnings> Compiler<'warnings> {
             }
             // Duplicate the subject.
             self.restore_source_span(loc);
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
             self.restore_source_span(loc);
             if i < star {
                 // For indices before the star, use a nonnegative index equal to i.
-                self.emit_load_const(ConstantData::Integer { value: i.into() });
+                self.emit_load_const(ConstantData::Integer { value: i.into() })?;
             } else {
                 // For indices after the star, compute a nonnegative index:
                 // index = len(subject) - (size - i)
-                emit!(self, Instruction::GetLen);
+                emit!(self, Instruction::GetLen)?;
                 self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Integer {
                     value: (patterns.len() - i).into(),
-                });
+                })?;
                 // Subtract to compute the correct index.
                 self.restore_source_span(loc);
                 emit!(
@@ -6797,7 +6866,7 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::BinaryOp {
                         op: BinaryOperator::Subtract
                     }
-                );
+                )?;
             }
             // Use BINARY_OP/NB_SUBSCR to extract the element.
             self.restore_source_span(loc);
@@ -6806,14 +6875,14 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BinaryOp {
                     op: BinaryOperator::Subscr
                 }
-            );
+            )?;
             // Compile the subpattern in irrefutable mode.
             self.compile_pattern_subpattern(pattern, pc)?;
         }
         // Pop the subject off the stack.
         pc.on_top -= 1;
         self.restore_source_span(loc);
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -6859,7 +6928,7 @@ impl<'warnings> Compiler<'warnings> {
         // Otherwise, there is a sub-pattern. Duplicate the object on top of the stack.
         pc.on_top += 1;
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         // Compile the sub-pattern.
         self.compile_pattern(p.pattern.as_ref().unwrap(), pc)?;
         // After success, decrement the on_top counter.
@@ -6941,30 +7010,30 @@ impl<'warnings> Compiler<'warnings> {
         // 1. Load the new tuple of attribute names.
         self.emit_load_const(ConstantData::Tuple {
             elements: attr_names,
-        });
+        })?;
         // 2. Emit MATCH_CLASS with nargs.
         emit!(
             self,
             Instruction::MatchClass {
                 count: u32::try_from(nargs).unwrap()
             }
-        );
+        )?;
         // 3. Duplicate the top of the stack.
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         // 4. Load None.
-        self.emit_load_const(ConstantData::None);
+        self.emit_load_const(ConstantData::None)?;
         // 5. Compare with IS_OP 1.
         emit!(
             self,
             Instruction::IsOp {
                 invert: Invert::Yes
             }
-        );
+        )?;
 
         // At this point the TOS is a tuple of (nargs + n_attrs) attributes (or None).
         pc.on_top += 1;
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
 
         // Unpack the tuple into (nargs + n_attrs) items.
         let total = nargs + n_attrs;
@@ -6973,7 +7042,7 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::UnpackSequence {
                 count: u32::try_from(total).unwrap()
             }
-        );
+        )?;
         if total == 0 {
             pc.on_top -= 1;
         } else {
@@ -6990,7 +7059,7 @@ impl<'warnings> Compiler<'warnings> {
 
             if Self::pattern_wildcard_check(subpattern) {
                 self.set_source_node(p.range, &p.node_index);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 continue; // Don't compile wildcard patterns
             }
 
@@ -7039,18 +7108,18 @@ impl<'warnings> Compiler<'warnings> {
         pc.on_top += 1;
 
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::MatchMapping);
+        emit!(self, Instruction::MatchMapping)?;
         // Stack: [subject, is_mapping]
 
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         // Stack: [subject]
 
         // Special case: empty pattern {} with no rest
         if size == 0 && star_target.is_none() {
             // If the pattern is just "{}", we're done! Pop the subject
             pc.on_top -= 1;
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
             return Ok(());
         }
 
@@ -7058,9 +7127,9 @@ impl<'warnings> Compiler<'warnings> {
         if size > 0 {
             // Check if the mapping has at least 'size' keys
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::GetLen);
+            emit!(self, Instruction::GetLen)?;
             self.set_source_node(p.range, &p.node_index);
-            self.emit_load_const(ConstantData::Integer { value: size.into() });
+            self.emit_load_const(ConstantData::Integer { value: size.into() })?;
             // Stack: [subject, len, size]
             self.set_source_node(p.range, &p.node_index);
             emit!(
@@ -7068,9 +7137,9 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::CompareOp {
                     opname: ComparisonOperator::GreaterOrEqual
                 }
-            );
+            )?;
             self.set_source_node(p.range, &p.node_index);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
             // Stack: [subject]
         }
 
@@ -7095,37 +7164,37 @@ impl<'warnings> Compiler<'warnings> {
         // Stack: [subject, key1, key2, ..., key_n]
 
         // Build tuple of keys (empty tuple if size==0)
-        emit!(self, Instruction::BuildTuple { count: size });
+        emit!(self, Instruction::BuildTuple { count: size })?;
         // Stack: [subject, keys_tuple]
 
         // Match keys
-        emit!(self, Instruction::MatchKeys);
+        emit!(self, Instruction::MatchKeys)?;
         // Stack: [subject, keys_tuple, values_or_none]
         pc.on_top += 2; // subject and keys_tuple are underneath
 
         // Check if match succeeded
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         // Stack: [subject, keys_tuple, values_tuple, values_tuple_copy]
 
         // Check if copy is None (consumes the copy like POP_JUMP_IF_NONE)
         self.set_source_node(p.range, &p.node_index);
-        self.emit_load_const(ConstantData::None);
+        self.emit_load_const(ConstantData::None)?;
         self.set_source_node(p.range, &p.node_index);
         emit!(
             self,
             Instruction::IsOp {
                 invert: Invert::Yes
             }
-        );
+        )?;
 
         // Stack: [subject, keys_tuple, values_tuple, bool]
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         // Stack: [subject, keys_tuple, values_tuple]
 
         // Unpack values (the original values_tuple)
-        emit!(self, Instruction::UnpackSequence { count: size });
+        emit!(self, Instruction::UnpackSequence { count: size })?;
         // Stack after unpack: [subject, keys_tuple, ...unpacked values...]
         if size == 0 {
             pc.on_top -= 1;
@@ -7151,19 +7220,19 @@ impl<'warnings> Compiler<'warnings> {
             // Stack: [subject, keys_tuple]
 
             // Build rest dict exactly
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
             // Stack: [subject, keys_tuple, {}]
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::Swap { i: 3 });
+            emit!(self, Instruction::Swap { i: 3 })?;
             // Stack: [{}, keys_tuple, subject]
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::DictUpdate { i: 2 });
+            emit!(self, Instruction::DictUpdate { i: 2 })?;
             // Stack after DICT_UPDATE: [rest_dict, keys_tuple]
             // DICT_UPDATE consumes source (subject) and leaves dict in place
 
             // Unpack keys and delete from rest_dict
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::UnpackSequence { count: size });
+            emit!(self, Instruction::UnpackSequence { count: size })?;
             // Stack: [rest_dict, k1, k2, ..., kn] (if size==0, nothing pushed)
 
             // Delete each key from rest_dict (skipped when size==0)
@@ -7172,13 +7241,13 @@ impl<'warnings> Compiler<'warnings> {
             while remaining > 0 {
                 // Copy rest_dict which is at position (1 + remaining) from TOS
                 self.set_source_node(p.range, &p.node_index);
-                emit!(self, Instruction::Copy { i: 1 + remaining });
+                emit!(self, Instruction::Copy { i: 1 + remaining })?;
                 // Stack: [rest_dict, k1, ..., kn, rest_dict]
                 self.set_source_node(p.range, &p.node_index);
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
                 // Stack: [rest_dict, k1, ..., kn-1, rest_dict, kn]
                 self.set_source_node(p.range, &p.node_index);
-                emit!(self, Instruction::DeleteSubscr);
+                emit!(self, Instruction::DeleteSubscr)?;
                 // Stack: [rest_dict, k1, ..., kn-1] (removed kn from rest_dict)
                 remaining -= 1;
             }
@@ -7191,9 +7260,9 @@ impl<'warnings> Compiler<'warnings> {
             // Non-rest pattern: just clean up the stack
 
             // Pop them as we're not using them
-            emit!(self, Instruction::PopTop); // Pop keys_tuple
+            emit!(self, Instruction::PopTop)?; // Pop keys_tuple
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::PopTop); // Pop subject
+            emit!(self, Instruction::PopTop)?; // Pop subject
         }
 
         Ok(())
@@ -7324,7 +7393,7 @@ impl<'warnings> Compiler<'warnings> {
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
         // Ensure the pattern is a MatchOr.
-        let end = self.new_block(); // Create a new jump target label.
+        let end = self.new_block()?; // Create a new jump target label.
         let size = p.patterns.len();
         if size <= 1 {
             return Err(self.error(CodegenErrorType::SyntaxError(
@@ -7342,7 +7411,7 @@ impl<'warnings> Compiler<'warnings> {
                 ..PatternContext::new()
             };
             self.set_source_node(alt.range(), alt.node_index());
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
             self.compile_pattern(alt, &mut alternative)?;
 
             if i == 0 {
@@ -7372,31 +7441,31 @@ impl<'warnings> Compiler<'warnings> {
                         alternative.stores[..=expected].rotate_left(rotations);
                         self.set_source_node(alt.range(), alt.node_index());
                         for _ in 0..rotations {
-                            self.pattern_helper_rotate(self.node_span(alt), expected + 1);
+                            self.pattern_helper_rotate(self.node_span(alt), expected + 1)?;
                         }
                     }
                 }
             }
 
             self.set_source_node(alt.range(), alt.node_index());
-            emit!(self, PseudoInstruction::Jump { delta: end });
+            emit!(self, PseudoInstruction::Jump { delta: end })?;
             self.set_source_node(alt.range(), alt.node_index());
-            self.emit_and_reset_fail_pop(&mut alternative, self.node_span(alt));
+            self.emit_and_reset_fail_pop(&mut alternative, self.node_span(alt))?;
         }
 
         // No alternative matched: pop the subject and fail.
         self.set_source_node(p.range(), p.node_index());
-        emit!(self, Instruction::PopTop);
-        self.jump_to_fail_pop(pc, JumpOp::Jump);
+        emit!(self, Instruction::PopTop)?;
+        self.jump_to_fail_pop(pc, JumpOp::Jump)?;
 
         // Use the label "end".
         // CPython codegen_pattern_or() emits USE_LABEL(c, end).
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
 
         let rotations = control.len() + 1 + pc.on_top + pc.stores.len();
         for name in control {
             self.set_source_node(p.range(), p.node_index());
-            self.pattern_helper_rotate(self.node_span(p), rotations);
+            self.pattern_helper_rotate(self.node_span(p), rotations)?;
             if pc.stores.contains(&name) {
                 return Err(self.error_ranged(
                     CodegenErrorType::DuplicateStore(name.to_string()),
@@ -7408,7 +7477,7 @@ impl<'warnings> Compiler<'warnings> {
 
         // Finally, pop the copy of the subject.
         self.set_source_node(p.range(), p.node_index());
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -7446,42 +7515,42 @@ impl<'warnings> Compiler<'warnings> {
         // Keep the subject on top during the sequence and length checks.
         pc.on_top += 1;
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::MatchSequence);
+        emit!(self, Instruction::MatchSequence)?;
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
 
         if star.is_none() {
             // No star: len(subject) == size
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::GetLen);
+            emit!(self, Instruction::GetLen)?;
             self.set_source_node(p.range, &p.node_index);
-            self.emit_load_const(ConstantData::Integer { value: size.into() });
+            self.emit_load_const(ConstantData::Integer { value: size.into() })?;
             self.set_source_node(p.range, &p.node_index);
             emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Equal
                 }
-            );
+            )?;
             self.set_source_node(p.range, &p.node_index);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         } else if size > 1 {
             // Star exists: len(subject) >= size - 1
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::GetLen);
+            emit!(self, Instruction::GetLen)?;
             self.set_source_node(p.range, &p.node_index);
             self.emit_load_const(ConstantData::Integer {
                 value: (size - 1).into(),
-            });
+            })?;
             self.set_source_node(p.range, &p.node_index);
             emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::GreaterOrEqual
                 }
-            );
+            )?;
             self.set_source_node(p.range, &p.node_index);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         }
 
         // Whatever comes next should consume the subject.
@@ -7489,7 +7558,7 @@ impl<'warnings> Compiler<'warnings> {
         if only_wildcard {
             // ast::Patterns like: [] / [_] / [_, _] / [*_] / [_, *_] / [_, _, *_] / etc.
             self.set_source_node(p.range, &p.node_index);
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
         } else if star_wildcard {
             self.pattern_helper_sequence_subscr(self.node_span(p), patterns, star.unwrap(), pc)?;
         } else {
@@ -7508,7 +7577,7 @@ impl<'warnings> Compiler<'warnings> {
         // into COMPARE_OP bool(...) when applicable.
         if let Some(constant) = self.try_compile_match_value_constant(&p.value)? {
             self.set_source_node(p.value.range(), p.value.node_index());
-            self.emit_load_const(constant);
+            self.emit_load_const(constant)?;
         } else if matches!(*p.value, ast::Expr::Attribute(_)) {
             self.compile_expression(&p.value)?;
         } else {
@@ -7533,11 +7602,11 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::CompareOp {
                 opname: bytecode::ComparisonOperator::Equal
             }
-        );
+        )?;
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::ToBool);
+        emit!(self, Instruction::ToBool)?;
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         Ok(())
     }
 
@@ -7545,20 +7614,20 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         p: &ast::PatternMatchSingleton,
         pc: &mut PatternContext,
-    ) {
+    ) -> CompileResult<()> {
         // Load the singleton constant value.
         self.set_source_node(p.range, &p.node_index);
         self.emit_load_const(match p.value {
             ast::Singleton::None => ConstantData::None,
             ast::Singleton::False => ConstantData::Boolean { value: false },
             ast::Singleton::True => ConstantData::Boolean { value: true },
-        });
+        })?;
         // Compare using the "Is" operator.
         self.set_source_node(p.range, &p.node_index);
-        emit!(self, Instruction::IsOp { invert: Invert::No });
+        emit!(self, Instruction::IsOp { invert: Invert::No })?;
         // Jump to the failure label if the comparison is false.
         self.set_source_node(p.range, &p.node_index);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)
     }
 
     fn compile_pattern(
@@ -7573,7 +7642,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_pattern_value(pattern_type, pattern_context)
             }
             ast::Pattern::MatchSingleton(pattern_type) => {
-                self.compile_pattern_singleton(pattern_type, pattern_context);
+                self.compile_pattern_singleton(pattern_type, pattern_context)?;
                 Ok(())
             }
             ast::Pattern::MatchSequence(pattern_type) => {
@@ -7606,7 +7675,7 @@ impl<'warnings> Compiler<'warnings> {
         pattern_context: &mut PatternContext,
     ) -> CompileResult<()> {
         self.compile_expression(subject)?;
-        let end = self.new_block();
+        let end = self.new_block()?;
 
         let num_cases = cases.len();
         assert!(num_cases > 0);
@@ -7618,7 +7687,7 @@ impl<'warnings> Compiler<'warnings> {
             // Only copy the subject if not on the last case
             if i != case_count - 1 {
                 self.set_source_node(m.pattern.range(), m.pattern.node_index());
-                emit!(self, Instruction::Copy { i: 1 });
+                emit!(self, Instruction::Copy { i: 1 })?;
             }
 
             pattern_context.stores = Vec::with_capacity(1);
@@ -7635,7 +7704,7 @@ impl<'warnings> Compiler<'warnings> {
             }
 
             if let Some(ref guard) = m.guard {
-                self.ensure_fail_pop(pattern_context, 0);
+                self.ensure_fail_pop(pattern_context, 0)?;
                 self.compile_jump_if_inner(
                     guard,
                     false,
@@ -7648,26 +7717,26 @@ impl<'warnings> Compiler<'warnings> {
                 if let Some(first_stmt) = m.body.first() {
                     self.set_source_node(first_stmt.range(), first_stmt.node_index());
                 }
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 // CPython emits NEXT_LOCATION here; resolve it after redundant
                 // NOP removal so a following pass NOP survives.
                 self.set_last_emitted_lineno_override(ir::NEXT_LOCATION_OVERRIDE);
             }
 
             self.compile_statements(&m.body)?;
-            emit!(self, PseudoInstruction::Jump { delta: end });
+            emit!(self, PseudoInstruction::Jump { delta: end })?;
             self.set_no_location();
             self.set_source_node(m.pattern.range(), m.pattern.node_index());
-            self.emit_and_reset_fail_pop(pattern_context, self.node_span(&m.pattern));
+            self.emit_and_reset_fail_pop(pattern_context, self.node_span(&m.pattern))?;
         }
 
         if has_default {
             let m = &cases[num_cases - 1];
             self.set_source_node(m.pattern.range(), m.pattern.node_index());
             if num_cases == 1 {
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
             } else {
-                emit!(self, Instruction::Nop);
+                emit!(self, Instruction::Nop)?;
             }
             if let Some(ref guard) = m.guard {
                 self.compile_jump_if_inner(guard, false, end, Some(self.node_span(&m.pattern)))?;
@@ -7675,7 +7744,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_statements(&m.body)?;
         }
         // CPython codegen_match_inner() emits USE_LABEL(c, end).
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
@@ -7692,61 +7761,61 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// [CPython `compiler_addcompare`](https://github.com/python/cpython/blob/627894459a84be3488a1789919679c997056a03c/Python/compile.c#L2880-L2924)
-    fn compile_addcompare(&mut self, op: ast::CmpOp) {
+    fn compile_addcompare(&mut self, op: ast::CmpOp) -> CompileResult<()> {
         match op {
             ast::CmpOp::Eq => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Equal
                 }
-            ),
+            )?,
             ast::CmpOp::NotEq => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::NotEqual
                 }
-            ),
+            )?,
             ast::CmpOp::Lt => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Less
                 }
-            ),
+            )?,
             ast::CmpOp::LtE => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::LessOrEqual
                 }
-            ),
+            )?,
             ast::CmpOp::Gt => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Greater
                 }
-            ),
-            ast::CmpOp::GtE => {
-                emit!(
-                    self,
-                    Instruction::CompareOp {
-                        opname: ComparisonOperator::GreaterOrEqual
-                    }
-                )
-            }
-            ast::CmpOp::In => emit!(self, Instruction::ContainsOp { invert: Invert::No }),
+            )?,
+            ast::CmpOp::GtE => emit!(
+                self,
+                Instruction::CompareOp {
+                    opname: ComparisonOperator::GreaterOrEqual
+                }
+            )?,
+            ast::CmpOp::In => emit!(self, Instruction::ContainsOp { invert: Invert::No })?,
             ast::CmpOp::NotIn => emit!(
                 self,
                 Instruction::ContainsOp {
                     invert: Invert::Yes
                 }
-            ),
-            ast::CmpOp::Is => emit!(self, Instruction::IsOp { invert: Invert::No }),
+            )?,
+            ast::CmpOp::Is => emit!(self, Instruction::IsOp { invert: Invert::No })?,
             ast::CmpOp::IsNot => emit!(
                 self,
                 Instruction::IsOp {
                     invert: Invert::Yes
                 }
-            ),
+            )?,
         }
+
+        Ok(())
     }
 
     /// Compile a chained comparison.
@@ -7785,12 +7854,12 @@ impl<'warnings> Compiler<'warnings> {
         if mid_comparators.is_empty() {
             self.compile_expression(last_comparator)?;
             self.restore_source_span(compare_range_span);
-            self.compile_addcompare(*last_op);
+            self.compile_addcompare(*last_op)?;
 
             return Ok(());
         }
 
-        let cleanup = self.new_block();
+        let cleanup = self.new_block()?;
 
         // for all comparisons except the last (as the last one doesn't need a conditional jump)
         for (op, comparator) in mid_ops.iter().zip(mid_comparators) {
@@ -7798,32 +7867,32 @@ impl<'warnings> Compiler<'warnings> {
 
             // store rhs for the next comparison in chain
             self.restore_source_span(compare_range_span);
-            emit!(self, Instruction::Swap { i: 2 });
-            emit!(self, Instruction::Copy { i: 2 });
+            emit!(self, Instruction::Swap { i: 2 })?;
+            emit!(self, Instruction::Copy { i: 2 })?;
 
-            self.compile_addcompare(*op);
+            self.compile_addcompare(*op)?;
 
             // if comparison result is false, we break with this value; if true, try the next one.
-            emit!(self, Instruction::Copy { i: 1 });
-            emit!(self, Instruction::ToBool);
-            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup });
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::Copy { i: 1 })?;
+            emit!(self, Instruction::ToBool)?;
+            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup })?;
+            emit!(self, Instruction::PopTop)?;
         }
 
         self.compile_expression(last_comparator)?;
         self.restore_source_span(compare_range_span);
-        self.compile_addcompare(*last_op);
+        self.compile_addcompare(*last_op)?;
 
-        let end = self.new_block();
-        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+        let end = self.new_block()?;
+        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
         self.set_no_location();
 
         // early exit left us with stack: `rhs, comparison_result`. We need to clean up rhs.
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::Swap { i: 2 });
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::Swap { i: 2 })?;
+        emit!(self, Instruction::PopTop)?;
 
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
@@ -7844,65 +7913,71 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_expression(left)?;
             self.compile_expression(last_comparator)?;
             self.restore_source_span(compare_range_span);
-            self.compile_addcompare(*last_op);
-            self.emit_pop_jump_by_condition(condition, target_block);
+            self.compile_addcompare(*last_op)?;
+            self.emit_pop_jump_by_condition(condition, target_block)?;
             return Ok(());
         }
 
-        let cleanup = self.new_block();
+        let cleanup = self.new_block()?;
         self.compile_expression(left)?;
 
         for (op, comparator) in mid_ops.iter().zip(mid_comparators) {
             self.compile_expression(comparator)?;
             self.restore_source_span(compare_range_span);
-            emit!(self, Instruction::Swap { i: 2 });
-            emit!(self, Instruction::Copy { i: 2 });
-            self.compile_addcompare(*op);
-            emit!(self, Instruction::ToBool);
-            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup });
+            emit!(self, Instruction::Swap { i: 2 })?;
+            emit!(self, Instruction::Copy { i: 2 })?;
+            self.compile_addcompare(*op)?;
+            emit!(self, Instruction::ToBool)?;
+            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup })?;
         }
 
         self.compile_expression(last_comparator)?;
         self.restore_source_span(compare_range_span);
-        self.compile_addcompare(*last_op);
-        emit!(self, Instruction::ToBool);
-        self.emit_pop_jump_by_condition(condition, target_block);
-        let end = self.new_block();
-        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+        self.compile_addcompare(*last_op)?;
+        emit!(self, Instruction::ToBool)?;
+        self.emit_pop_jump_by_condition(condition, target_block)?;
+        let end = self.new_block()?;
+        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::PopTop)?;
         if !condition {
             emit!(
                 self,
                 PseudoInstruction::JumpNoInterrupt {
                     delta: target_block
                 }
-            );
+            )?;
             self.set_no_location();
         }
 
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
-    fn emit_pop_jump_by_condition(&mut self, condition: bool, target_block: BlockIdx) {
+    fn emit_pop_jump_by_condition(
+        &mut self,
+        condition: bool,
+        target_block: BlockIdx,
+    ) -> CompileResult<()> {
         if condition {
             emit!(
                 self,
                 Instruction::PopJumpIfTrue {
                     delta: target_block
                 }
-            );
+            )?;
         } else {
             emit!(
                 self,
                 Instruction::PopJumpIfFalse {
                     delta: target_block,
                 }
-            );
+            )?;
         }
+
+        Ok(())
     }
 
     fn compile_annotation(&mut self, annotation: &ast::Expr) -> CompileResult<()> {
@@ -7911,7 +7986,7 @@ impl<'warnings> Compiler<'warnings> {
             self.emit_load_const(ConstantData::Str {
                 value: UnparseExpr::new(annotation, &self.source_file)
                     .to_wtf8(self.ast_locations.as_ref()),
-            });
+            })?;
         } else {
             self.compile_expression(annotation)?;
         }
@@ -7927,7 +8002,7 @@ impl<'warnings> Compiler<'warnings> {
             let saved_range = self.current_source_span;
             self.compile_expression(value)?;
             self.restore_source_span(saved_range);
-            emit!(self, Instruction::UnpackSequence { count: 1 });
+            emit!(self, Instruction::UnpackSequence { count: 1 })?;
             Ok(())
         } else {
             self.compile_annotation(annotation)
@@ -7937,7 +8012,7 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_check_annotation_expression(&mut self, expression: &ast::Expr) -> CompileResult<()> {
         self.compile_expression(expression)?;
         self.set_source_node(expression.range(), expression.node_index());
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -7991,21 +8066,21 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_annotation(annotation)?;
                 self.restore_source_span(loc);
                 // Load __annotations__
-                let annotations_name = self.name("__annotations__");
+                let annotations_name = self.name("__annotations__")?;
                 emit!(
                     self,
                     Instruction::LoadName {
                         namei: annotations_name
                     }
-                );
+                )?;
                 // Load the variable name
                 self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(id).as_str().into(),
-                });
+                })?;
                 // Store: __annotations__[name] = annotation
                 self.restore_source_span(loc);
-                emit!(self, Instruction::StoreSubscr);
+                emit!(self, Instruction::StoreSubscr)?;
             } else {
                 let scope_type = self.current_symbol_table().typ;
                 let conditional = self.current_symbol_table().has_conditional_annotations
@@ -8023,17 +8098,17 @@ impl<'warnings> Compiler<'warnings> {
                 if let Some(index) = conditional_index {
                     self.restore_source_span(loc);
                     if scope_type == CompilerScope::Class {
-                        let i = self.get_cell_var_index("__conditional_annotations__");
-                        emit!(self, Instruction::LoadDeref { i });
+                        let i = self.get_cell_var_index("__conditional_annotations__")?;
+                        emit!(self, Instruction::LoadDeref { i })?;
                     } else {
-                        let namei = self.name("__conditional_annotations__");
-                        emit!(self, Instruction::LoadName { namei });
+                        let namei = self.name("__conditional_annotations__")?;
+                        emit!(self, Instruction::LoadName { namei })?;
                     }
                     self.emit_load_const(ConstantData::Integer {
                         value: index.into(),
-                    });
-                    emit!(self, Instruction::SetAdd { i: 1 });
-                    emit!(self, Instruction::PopTop);
+                    })?;
+                    emit!(self, Instruction::SetAdd { i: 1 })?;
+                    emit!(self, Instruction::PopTop)?;
                 }
             }
         }
@@ -8073,8 +8148,8 @@ impl<'warnings> Compiler<'warnings> {
                         self.node_span(target),
                         attr.as_str(),
                     )?);
-                    let namei = self.name(attr.as_str());
-                    emit!(self, Instruction::StoreAttr { namei });
+                    let namei = self.name(attr.as_str())?;
+                    emit!(self, Instruction::StoreAttr { namei })?;
                 }
                 ast::Expr::List(ast::ExprList { elts, .. })
                 | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
@@ -8099,7 +8174,7 @@ impl<'warnings> Compiler<'warnings> {
                             })?;
                             let after = after.to_u32();
                             let counts = bytecode::UnpackExArgs { before, after };
-                            emit!(self, Instruction::UnpackEx { counts });
+                            emit!(self, Instruction::UnpackEx { counts })?;
                             seen_star = true;
                         } else if matches!(element, ast::Expr::Starred(_)) {
                             return Err(self.error(CodegenErrorType::MultipleStarArgs));
@@ -8112,7 +8187,7 @@ impl<'warnings> Compiler<'warnings> {
                             Instruction::UnpackSequence {
                                 count: elts.len().to_u32(),
                             }
-                        );
+                        )?;
                     }
 
                     for element in elts {
@@ -8179,21 +8254,21 @@ impl<'warnings> Compiler<'warnings> {
                     };
                     self.compile_slice_two_parts(slice_expr)?;
                     self.restore_source_span(target_span);
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::BinarySlice);
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::BinarySlice)?;
                 } else {
                     self.compile_expression(slice)?;
                     self.restore_source_span(target_span);
-                    emit!(self, Instruction::Copy { i: 2 });
-                    emit!(self, Instruction::Copy { i: 2 });
+                    emit!(self, Instruction::Copy { i: 2 })?;
+                    emit!(self, Instruction::Copy { i: 2 })?;
                     emit!(
                         self,
                         Instruction::BinaryOp {
                             op: BinaryOperator::Subscr
                         }
-                    );
+                    )?;
                 }
                 AugAssignKind::Subscript { use_slice_opt }
             }
@@ -8203,10 +8278,10 @@ impl<'warnings> Compiler<'warnings> {
                 let attr_range =
                     self.update_start_span_to_match_attr(target_span, target_span, attr)?;
                 self.restore_source_span(target_span);
-                emit!(self, Instruction::Copy { i: 1 });
-                let idx = self.name(attr);
+                emit!(self, Instruction::Copy { i: 1 })?;
+                let idx = self.name(attr)?;
                 self.restore_source_span(attr_range);
-                self.emit_load_attr(idx);
+                self.emit_load_attr(idx)?;
                 AugAssignKind::Attr { idx, attr_range }
             }
             _ => {
@@ -8216,7 +8291,7 @@ impl<'warnings> Compiler<'warnings> {
 
         self.compile_expression(value)?;
         self.restore_source_span(stmt_range_span);
-        self.compile_op(op, true);
+        self.compile_op(op, true)?;
 
         match kind {
             AugAssignKind::Name { id } => {
@@ -8228,29 +8303,29 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(target_span);
                 if use_slice_opt {
                     // stack: CONTAINER START STOP RESULT
-                    emit!(self, Instruction::Swap { i: 4 });
-                    emit!(self, Instruction::Swap { i: 3 });
-                    emit!(self, Instruction::Swap { i: 2 });
-                    emit!(self, Instruction::StoreSlice);
+                    emit!(self, Instruction::Swap { i: 4 })?;
+                    emit!(self, Instruction::Swap { i: 3 })?;
+                    emit!(self, Instruction::Swap { i: 2 })?;
+                    emit!(self, Instruction::StoreSlice)?;
                 } else {
                     // stack: CONTAINER SLICE RESULT
-                    emit!(self, Instruction::Swap { i: 3 });
-                    emit!(self, Instruction::Swap { i: 2 });
-                    emit!(self, Instruction::StoreSubscr);
+                    emit!(self, Instruction::Swap { i: 3 })?;
+                    emit!(self, Instruction::Swap { i: 2 })?;
+                    emit!(self, Instruction::StoreSubscr)?;
                 }
             }
             AugAssignKind::Attr { idx, attr_range } => {
                 // stack: CONTAINER RESULT
                 self.restore_source_span(attr_range);
-                emit!(self, Instruction::Swap { i: 2 });
-                emit!(self, Instruction::StoreAttr { namei: idx });
+                emit!(self, Instruction::Swap { i: 2 })?;
+                emit!(self, Instruction::StoreAttr { namei: idx })?;
             }
         }
 
         Ok(())
     }
 
-    fn compile_op(&mut self, op: ast::Operator, inplace: bool) {
+    fn compile_op(&mut self, op: ast::Operator, inplace: bool) -> CompileResult<()> {
         let bin_op = match op {
             ast::Operator::Add => BinaryOperator::Add,
             ast::Operator::Sub => BinaryOperator::Subtract,
@@ -8268,7 +8343,8 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         let op = if inplace { bin_op.as_inplace() } else { bin_op };
-        emit!(self, Instruction::BinaryOp { op })
+        emit!(self, Instruction::BinaryOp { op })?;
+        Ok(())
     }
 
     /// Implement boolean short circuit evaluation logic.
@@ -8295,7 +8371,7 @@ impl<'warnings> Compiler<'warnings> {
                 let (last_value, prefix_values) = values.split_last().unwrap();
                 let cond2 = matches!(op, ast::BoolOp::Or);
                 let next2 = if cond2 != condition {
-                    self.new_block()
+                    self.new_block()?
                 } else {
                     target_block
                 };
@@ -8306,7 +8382,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_jump_if_inner(last_value, condition, target_block, source_range)?;
 
                 if next2 != target_block {
-                    self.use_cpython_label_block(next2);
+                    self.use_cpython_label_block(next2)?;
                 }
                 Ok(())
             }
@@ -8318,17 +8394,17 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
             }) => {
-                let end = self.new_block();
-                let next2 = self.new_block();
+                let end = self.new_block()?;
+                let next2 = self.new_block()?;
                 self.compile_jump_if_inner(test, false, next2, source_range)?;
                 self.compile_jump_if_inner(body, condition, target_block, source_range)?;
-                emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+                emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
                 self.set_no_location();
 
-                self.use_cpython_label_block(next2);
+                self.use_cpython_label_block(next2)?;
                 self.compile_jump_if_inner(orelse, condition, target_block, source_range)?;
 
-                self.use_cpython_label_block(end);
+                self.use_cpython_label_block(end)?;
                 Ok(())
             }
             ast::Expr::Compare(compare) if compare.ops.len() > 1 => {
@@ -8345,21 +8421,21 @@ impl<'warnings> Compiler<'warnings> {
                 // Fall back case which always will work!
                 self.compile_expression(expression)?;
                 self.set_source_node(expression.range(), expression.node_index());
-                emit!(self, Instruction::ToBool);
+                emit!(self, Instruction::ToBool)?;
                 if condition {
                     emit!(
                         self,
                         Instruction::PopJumpIfTrue {
                             delta: target_block,
                         }
-                    );
+                    )?;
                 } else {
                     emit!(
                         self,
                         Instruction::PopJumpIfFalse {
                             delta: target_block,
                         }
-                    );
+                    )?;
                 }
                 Ok(())
             }
@@ -8383,33 +8459,35 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_bool_op(&mut self, op: ast::BoolOp, values: &[ast::Expr]) -> CompileResult<()> {
         let boolop_range_span = self.current_source_span;
 
-        let after_block = self.new_block();
+        let after_block = self.new_block()?;
         let (last_value, prefix_values) = values.split_last().unwrap();
 
         for value in prefix_values {
             self.compile_expression(value)?;
             self.restore_source_span(boolop_range_span);
-            self.emit_short_circuit_test(op, after_block);
+            self.emit_short_circuit_test(op, after_block)?;
             self.restore_source_span(boolop_range_span);
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
         }
 
         self.compile_expression(last_value)?;
-        self.use_cpython_label_block(after_block);
+        self.use_cpython_label_block(after_block)?;
         Ok(())
     }
 
     /// Emit CPython-style pseudo conditional jump for short-circuit evaluation.
     /// flowgraph.c lowers it to `COPY 1; TO_BOOL; POP_JUMP_IF_*`.
-    fn emit_short_circuit_test(&mut self, op: ast::BoolOp, target: BlockIdx) {
+    fn emit_short_circuit_test(&mut self, op: ast::BoolOp, target: BlockIdx) -> CompileResult<()> {
         match op {
             ast::BoolOp::And => {
-                emit!(self, PseudoInstruction::JumpIfFalse { delta: target });
+                emit!(self, PseudoInstruction::JumpIfFalse { delta: target })?;
             }
             ast::BoolOp::Or => {
-                emit!(self, PseudoInstruction::JumpIfTrue { delta: target });
+                emit!(self, PseudoInstruction::JumpIfTrue { delta: target })?;
             }
         }
+
+        Ok(())
     }
 
     fn compile_subdict(
@@ -8423,19 +8501,19 @@ impl<'warnings> Compiler<'warnings> {
         let big = n * 2 > STACK_USE_GUIDELINE as usize;
         if big {
             self.restore_source_span(span);
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
         }
         for item in &items[begin..end] {
             self.compile_expression(item.key.as_ref().unwrap())?;
             self.compile_expression(&item.value)?;
             if big {
                 self.restore_source_span(span);
-                emit!(self, Instruction::MapAdd { i: 1 });
+                emit!(self, Instruction::MapAdd { i: 1 })?;
             }
         }
         if !big {
             self.restore_source_span(span);
-            emit!(self, Instruction::BuildMap { count: n.to_u32() });
+            emit!(self, Instruction::BuildMap { count: n.to_u32() })?;
         }
         Ok(())
     }
@@ -8455,24 +8533,24 @@ impl<'warnings> Compiler<'warnings> {
                     self.compile_subdict(items, i - elements, i, span)?;
                     if have_dict {
                         self.restore_source_span(span);
-                        emit!(self, Instruction::DictUpdate { i: 1 });
+                        emit!(self, Instruction::DictUpdate { i: 1 })?;
                     }
                     have_dict = true;
                     elements = 0;
                 }
                 if !have_dict {
                     self.restore_source_span(span);
-                    emit!(self, Instruction::BuildMap { count: 0 });
+                    emit!(self, Instruction::BuildMap { count: 0 })?;
                     have_dict = true;
                 }
                 self.compile_expression(&item.value)?;
                 self.restore_source_span(span);
-                emit!(self, Instruction::DictUpdate { i: 1 });
+                emit!(self, Instruction::DictUpdate { i: 1 })?;
             } else if elements * 2 > STACK_USE_GUIDELINE as usize {
                 self.compile_subdict(items, i - elements, i + 1, span)?;
                 if have_dict {
                     self.restore_source_span(span);
-                    emit!(self, Instruction::DictUpdate { i: 1 });
+                    emit!(self, Instruction::DictUpdate { i: 1 })?;
                 }
                 have_dict = true;
                 elements = 0;
@@ -8485,13 +8563,13 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_subdict(items, n - elements, n, span)?;
             if have_dict {
                 self.restore_source_span(span);
-                emit!(self, Instruction::DictUpdate { i: 1 });
+                emit!(self, Instruction::DictUpdate { i: 1 })?;
             }
             have_dict = true;
         }
         if !have_dict {
             self.restore_source_span(span);
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
         }
 
         Ok(())
@@ -8512,59 +8590,61 @@ impl<'warnings> Compiler<'warnings> {
     ///     JUMP exit
     ///   exit:
     ///     END_SEND
-    fn compile_yield_from_sequence(&mut self, is_await: bool) -> BlockIdx {
-        let send_block = self.new_block();
-        let fail_block = self.new_block();
-        let exit_block = self.new_block();
+    fn compile_yield_from_sequence(&mut self, is_await: bool) -> CompileResult<BlockIdx> {
+        Ok({
+            let send_block = self.new_block()?;
+            let fail_block = self.new_block()?;
+            let exit_block = self.new_block()?;
 
-        // send:
-        self.use_cpython_label_block(send_block);
-        emit!(self, Instruction::Send { delta: exit_block });
+            // send:
+            self.use_cpython_label_block(send_block)?;
+            emit!(self, Instruction::Send { delta: exit_block })?;
 
-        // SETUP_FINALLY fail - set up exception handler for YIELD_VALUE
-        emit!(self, PseudoInstruction::SetupFinally { delta: fail_block });
+            // SETUP_FINALLY fail - set up exception handler for YIELD_VALUE
+            emit!(self, PseudoInstruction::SetupFinally { delta: fail_block })?;
 
-        // YIELD_VALUE with arg=1 (yield-from/await mode - not wrapped for async gen)
-        emit!(self, Instruction::YieldValue { arg: 1 });
+            // YIELD_VALUE with arg=1 (yield-from/await mode - not wrapped for async gen)
+            emit!(self, Instruction::YieldValue { arg: 1 })?;
 
-        // POP_BLOCK before RESUME
-        emit!(self, PseudoInstruction::PopBlock);
-        self.set_no_location();
+            // POP_BLOCK before RESUME
+            emit!(self, PseudoInstruction::PopBlock)?;
+            self.set_no_location();
 
-        // RESUME
-        emit!(
-            self,
-            Instruction::Resume {
-                context: if is_await {
-                    oparg::ResumeContext::from(oparg::ResumeLocation::AfterAwait)
-                } else {
-                    oparg::ResumeContext::from(oparg::ResumeLocation::AfterYieldFrom)
+            // RESUME
+            emit!(
+                self,
+                Instruction::Resume {
+                    context: if is_await {
+                        oparg::ResumeContext::from(oparg::ResumeLocation::AfterAwait)
+                    } else {
+                        oparg::ResumeContext::from(oparg::ResumeLocation::AfterYieldFrom)
+                    }
                 }
-            }
-        );
+            )?;
 
-        // JUMP_BACKWARD_NO_INTERRUPT send
-        emit!(
-            self,
-            PseudoInstruction::JumpNoInterrupt { delta: send_block }
-        );
+            // JUMP_BACKWARD_NO_INTERRUPT send
+            emit!(
+                self,
+                PseudoInstruction::JumpNoInterrupt { delta: send_block }
+            )?;
 
-        // fail: CLEANUP_THROW
-        // Stack when exception: [receiver, NULL, yielded_value, exc]
-        // CLEANUP_THROW: [sub_iter, NULL, last_sent_val, exc] -> [None, NULL, value]
-        // CPython lets this block fall through to END_SEND during codegen;
-        // push_cold_blocks_to_end later inserts the no-interrupt jump after
-        // moving the cold fail block behind the warm exit path.
-        self.use_cpython_label_block(fail_block);
-        emit!(self, Instruction::CleanupThrow);
+            // fail: CLEANUP_THROW
+            // Stack when exception: [receiver, NULL, yielded_value, exc]
+            // CLEANUP_THROW: [sub_iter, NULL, last_sent_val, exc] -> [None, NULL, value]
+            // CPython lets this block fall through to END_SEND during codegen;
+            // push_cold_blocks_to_end later inserts the no-interrupt jump after
+            // moving the cold fail block behind the warm exit path.
+            self.use_cpython_label_block(fail_block)?;
+            emit!(self, Instruction::CleanupThrow)?;
 
-        // exit: END_SEND
-        // Stack: [receiver, NULL, value] or [None, NULL, value] after CLEANUP_THROW.
-        // END_SEND: [receiver/None, NULL, value] -> [value]
-        self.use_cpython_label_block(exit_block);
-        emit!(self, Instruction::EndSend);
+            // exit: END_SEND
+            // Stack: [receiver, NULL, value] or [None, NULL, value] after CLEANUP_THROW.
+            // END_SEND: [receiver/None, NULL, value] -> [value]
+            self.use_cpython_label_block(exit_block)?;
+            emit!(self, Instruction::EndSend)?;
 
-        send_block
+            send_block
+        })
     }
 
     fn ast_constant_value(&self, expr: &ast::Expr) -> Option<ConstantData> {
@@ -8597,7 +8677,7 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(expression_span);
 
         if let Some(constant) = self.ast_constant_value(expression) {
-            self.emit_load_const(constant);
+            self.emit_load_const(constant)?;
             return Ok(());
         }
 
@@ -8616,7 +8696,7 @@ impl<'warnings> Compiler<'warnings> {
 
                 // Restore full expression range before emitting the operation
                 self.restore_source_span(expression_span);
-                self.compile_op(*op, false);
+                self.compile_op(*op, false)?;
             }
             ast::Expr::Subscript(ast::ExprSubscript {
                 value, slice, ctx, ..
@@ -8634,13 +8714,13 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::UnaryPositive
                         }
-                    ),
-                    ast::UnaryOp::USub => emit!(self, Instruction::UnaryNegative),
+                    )?,
+                    ast::UnaryOp::USub => emit!(self, Instruction::UnaryNegative)?,
                     ast::UnaryOp::Not => {
-                        emit!(self, Instruction::ToBool);
-                        emit!(self, Instruction::UnaryNot);
+                        emit!(self, Instruction::ToBool)?;
+                        emit!(self, Instruction::UnaryNot)?;
                     }
-                    ast::UnaryOp::Invert => emit!(self, Instruction::UnaryInvert),
+                    ast::UnaryOp::Invert => emit!(self, Instruction::UnaryInvert)?,
                 };
             }
             ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
@@ -8665,17 +8745,17 @@ impl<'warnings> Compiler<'warnings> {
                         attr.as_str(),
                     )?;
                     self.restore_source_span(expression_span);
-                    let idx = self.name(attr.as_str());
+                    let idx = self.name(attr.as_str())?;
                     match super_type {
                         SuperCallType::TwoArg { .. } => {
-                            self.emit_load_super_attr(idx);
+                            self.emit_load_super_attr(idx)?;
                         }
                         SuperCallType::ZeroArg => {
-                            self.emit_load_zero_super_attr(idx);
+                            self.emit_load_zero_super_attr(idx)?;
                         }
                     }
                     self.restore_source_span(attr_access_span);
-                    emit!(self, Instruction::Nop);
+                    emit!(self, Instruction::Nop)?;
                 } else {
                     // Normal attribute access
                     self.compile_expression(value)?;
@@ -8684,15 +8764,15 @@ impl<'warnings> Compiler<'warnings> {
                         expression_span,
                         attr.as_str(),
                     )?);
-                    let idx = self.name(attr.as_str());
-                    self.emit_load_attr(idx);
+                    let idx = self.name(attr.as_str())?;
+                    self.emit_load_attr(idx)?;
                 }
             }
             ast::Expr::Compare(compare) => {
                 self.compile_compare(compare.first_operand(), &compare.ops, compare.comparators())?;
             }
             ast::Expr::Constant(ast::ExprConstant { value, .. }) => {
-                self.emit_load_const(ast_constant_value_to_constant_data(value.clone()));
+                self.emit_load_const(ast_constant_value_to_constant_data(value.clone()))?;
             }
             ast::Expr::List(ast::ExprList { elts, .. }) => {
                 self.restore_source_span(expression_span);
@@ -8718,20 +8798,20 @@ impl<'warnings> Compiler<'warnings> {
                     step.as_deref(),
                 )? {
                     self.restore_source_span(expression_span);
-                    self.emit_load_const(folded_const);
+                    self.emit_load_const(folded_const)?;
                     return Ok(());
                 }
                 if let Some(lower) = lower {
                     self.compile_expression(lower)?;
                 } else {
                     self.restore_source_span(expression_span);
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                 }
                 if let Some(upper) = upper {
                     self.compile_expression(upper)?;
                 } else {
                     self.restore_source_span(expression_span);
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                 }
                 if let Some(step) = step {
                     self.compile_expression(step)?;
@@ -8741,7 +8821,7 @@ impl<'warnings> Compiler<'warnings> {
                     None => BuildSliceArgCount::Two,
                 };
                 self.restore_source_span(expression_span);
-                emit!(self, Instruction::BuildSlice { argc });
+                emit!(self, Instruction::BuildSlice { argc })?;
             }
             ast::Expr::Yield(ast::ExprYield { value, .. }) => {
                 if !self.ctx.in_func() {
@@ -8750,7 +8830,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.mark_generator();
                 match value {
                     Some(expression) => self.compile_expression(expression)?,
-                    Option::None => self.emit_load_const(ConstantData::None),
+                    Option::None => self.emit_load_const(ConstantData::None)?,
                 };
                 self.restore_source_span(expression_span);
                 if self.ctx.func == FunctionContext::AsyncFunction {
@@ -8759,16 +8839,16 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::AsyncGenWrap
                         }
-                    );
+                    )?;
                 }
                 // arg=0: direct yield (wrapped for async generators)
-                emit!(self, Instruction::YieldValue { arg: 0 });
+                emit!(self, Instruction::YieldValue { arg: 0 })?;
                 emit!(
                     self,
                     Instruction::Resume {
                         context: oparg::ResumeContext::from(oparg::ResumeLocation::AfterYield)
                     }
-                );
+                )?;
             }
             ast::Expr::Await(ast::ExprAwait { value, .. }) => {
                 if self.ctx.func != FunctionContext::AsyncFunction
@@ -8778,10 +8858,10 @@ impl<'warnings> Compiler<'warnings> {
                 }
                 self.compile_expression(value)?;
                 self.restore_source_span(expression_span);
-                emit!(self, Instruction::GetAwaitable { r#where: 0 });
-                emit!(self, Instruction::PushNull);
-                self.emit_load_const(ConstantData::None);
-                let _ = self.compile_yield_from_sequence(true);
+                emit!(self, Instruction::GetAwaitable { r#where: 0 })?;
+                emit!(self, Instruction::PushNull)?;
+                self.emit_load_const(ConstantData::None)?;
+                let _ = self.compile_yield_from_sequence(true)?;
             }
             ast::Expr::YieldFrom(ast::ExprYieldFrom { value, .. }) => {
                 match self.ctx.func {
@@ -8801,9 +8881,9 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::GetIter {
                         mode: oparg::GET_ITER_YIELD_FROM
                     }
-                );
-                self.emit_load_const(ConstantData::None);
-                let _ = self.compile_yield_from_sequence(false);
+                )?;
+                self.emit_load_const(ConstantData::None)?;
+                let _ = self.compile_yield_from_sequence(false)?;
             }
             ast::Expr::Name(ast::ExprName { id, .. }) => self.load_name(id)?,
             ast::Expr::Lambda(ast::ExprLambda {
@@ -8836,12 +8916,12 @@ impl<'warnings> Compiler<'warnings> {
                     // codegen_lambda() calls OptimizeAndAssemble with
                     // addNone=0, so AddReturnAtEnd appends RETURN_VALUE without
                     // adding None to co_consts.
-                    emit!(self, Instruction::ReturnValue);
+                    emit!(self, Instruction::ReturnValue)?;
                     self.set_no_location();
                 } else {
                     self.set_source_node(body.range(), body.node_index());
-                    self.emit_return_value();
-                    self.emit_return_const_no_location(ConstantData::None);
+                    self.emit_return_value()?;
+                    self.emit_return_const_no_location(ConstantData::None)?;
                 }
                 let code = self.exit_scope()?;
 
@@ -8868,9 +8948,9 @@ impl<'warnings> Compiler<'warnings> {
                         compiler.set_source_node(elt.range(), elt.node_index());
                         let i = collection_add_i.to_u32();
                         if unpack {
-                            emit!(compiler, Instruction::ListExtend { i });
+                            emit!(compiler, Instruction::ListExtend { i })?;
                         } else {
-                            emit!(compiler, Instruction::ListAppend { i });
+                            emit!(compiler, Instruction::ListAppend { i })?;
                         }
                         Ok(())
                     },
@@ -8897,9 +8977,9 @@ impl<'warnings> Compiler<'warnings> {
                         compiler.set_source_node(elt.range(), elt.node_index());
                         let i = collection_add_i.to_u32();
                         if unpack {
-                            emit!(compiler, Instruction::SetUpdate { i });
+                            emit!(compiler, Instruction::SetUpdate { i })?;
                         } else {
-                            emit!(compiler, Instruction::SetAdd { i });
+                            emit!(compiler, Instruction::SetAdd { i })?;
                         }
                         Ok(())
                     },
@@ -8939,9 +9019,9 @@ impl<'warnings> Compiler<'warnings> {
                         compiler.restore_source_span(element_span);
                         let i = collection_add_i.to_u32();
                         if key.is_some() {
-                            emit!(compiler, Instruction::MapAdd { i });
+                            emit!(compiler, Instruction::MapAdd { i })?;
                         } else {
-                            emit!(compiler, Instruction::DictUpdate { i });
+                            emit!(compiler, Instruction::DictUpdate { i })?;
                         }
 
                         Ok(())
@@ -8963,8 +9043,8 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
             }) => {
-                let after_block = self.new_block();
-                let else_block = self.new_block();
+                let after_block = self.new_block()?;
+                let else_block = self.new_block()?;
                 self.compile_jump_if(test, false, else_block)?;
 
                 // True case
@@ -8972,15 +9052,15 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: after_block }
-                );
+                )?;
                 self.set_no_location();
 
                 // False case
-                self.use_cpython_label_block(else_block);
+                self.use_cpython_label_block(else_block)?;
                 self.compile_expression(orelse)?;
 
                 // End
-                self.use_cpython_label_block(after_block);
+                self.use_cpython_label_block(after_block)?;
             }
 
             ast::Expr::Named(ast::ExprNamed {
@@ -8991,7 +9071,7 @@ impl<'warnings> Compiler<'warnings> {
             }) => {
                 self.compile_expression(value)?;
                 self.restore_source_span(expression_span);
-                emit!(self, Instruction::Copy { i: 1 });
+                emit!(self, Instruction::Copy { i: 1 })?;
                 self.compile_store(target)?;
                 self.set_source_node(target.range(), target.node_index());
             }
@@ -9014,35 +9094,35 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Expr::StringLiteral(string) => {
                 let value = string_literal_value(&self.source_file, &string.value);
-                self.emit_load_const(ConstantData::Str { value });
+                self.emit_load_const(ConstantData::Str { value })?;
             }
             ast::Expr::BytesLiteral(bytes) => {
                 let iter = bytes.value.iter().flat_map(|x| x.iter().copied());
                 let v: Vec<u8> = iter.collect();
-                self.emit_load_const(ConstantData::Bytes { value: v });
+                self.emit_load_const(ConstantData::Bytes { value: v })?;
             }
             ast::Expr::NumberLiteral(number) => match &number.value {
                 ast::Number::Int(int) => {
                     let value = ruff_int_to_bigint(int).map_err(|e| self.error(e))?;
-                    self.emit_load_const(ConstantData::Integer { value });
+                    self.emit_load_const(ConstantData::Integer { value })?;
                 }
                 ast::Number::Float(float) => {
-                    self.emit_load_const(ConstantData::Float { value: *float });
+                    self.emit_load_const(ConstantData::Float { value: *float })?;
                 }
                 ast::Number::Complex { real, imag } => {
                     self.emit_load_const(ConstantData::Complex {
                         value: Complex::new(*real, *imag),
-                    });
+                    })?;
                 }
             },
             ast::Expr::BooleanLiteral(b) => {
-                self.emit_load_const(ConstantData::Boolean { value: b.value });
+                self.emit_load_const(ConstantData::Boolean { value: b.value })?;
             }
             ast::Expr::NoneLiteral(_) => {
-                self.emit_load_const(ConstantData::None);
+                self.emit_load_const(ConstantData::None)?;
             }
             ast::Expr::EllipsisLiteral(_) => {
-                self.emit_load_const(ConstantData::Ellipsis);
+                self.emit_load_const(ConstantData::Ellipsis)?;
             }
             ast::Expr::IpyEscapeCommand(expr) => {
                 return Err(self.error_ranged(
@@ -9115,34 +9195,34 @@ impl<'warnings> Compiler<'warnings> {
             BuiltinGeneratorCallKind::Any => bytecode::CommonConstant::BuiltinAny,
         };
 
-        let skip_optimization = self.new_block();
+        let skip_optimization = self.new_block()?;
 
         // Stack: [func] - copy function for identity check
         self.restore_source_span(loc);
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         emit!(
             self,
             Instruction::LoadCommonConstant {
                 idx: common_constant
             }
-        );
-        emit!(self, Instruction::IsOp { invert: Invert::No });
+        )?;
+        emit!(self, Instruction::IsOp { invert: Invert::No })?;
         emit!(
             self,
             Instruction::PopJumpIfFalse {
                 delta: skip_optimization
             }
-        );
-        emit!(self, Instruction::PopTop);
+        )?;
+        emit!(self, Instruction::PopTop)?;
 
         match kind {
             BuiltinGeneratorCallKind::Tuple | BuiltinGeneratorCallKind::List => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::BuildList { count: 0 });
+                emit!(self, Instruction::BuildList { count: 0 })?;
             }
             BuiltinGeneratorCallKind::Set => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::BuildSet { count: 0 });
+                emit!(self, Instruction::BuildSet { count: 0 })?;
             }
             BuiltinGeneratorCallKind::All | BuiltinGeneratorCallKind::Any => {}
         }
@@ -9151,55 +9231,55 @@ impl<'warnings> Compiler<'warnings> {
         self.compile_expression(generator_expr)?;
         self.set_symbol_table_cursors(symbol_table_cursors);
         self.restore_source_span(loc);
-        emit!(self, Instruction::PushNull);
+        emit!(self, Instruction::PushNull)?;
 
-        let loop_block = self.new_block();
-        let cleanup = self.new_block();
-        self.use_cpython_label_block(loop_block);
+        let loop_block = self.new_block()?;
+        let cleanup = self.new_block()?;
+        self.use_cpython_label_block(loop_block)?;
         self.restore_source_span(loc);
-        emit!(self, Instruction::ForIter { delta: cleanup });
+        emit!(self, Instruction::ForIter { delta: cleanup })?;
 
         match kind {
             BuiltinGeneratorCallKind::Tuple | BuiltinGeneratorCallKind::List => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::ListAppend { i: 3 });
+                emit!(self, Instruction::ListAppend { i: 3 })?;
                 self.restore_source_span(loc);
-                emit!(self, PseudoInstruction::Jump { delta: loop_block });
+                emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
             }
             BuiltinGeneratorCallKind::Set => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::SetAdd { i: 3 });
+                emit!(self, Instruction::SetAdd { i: 3 })?;
                 self.restore_source_span(loc);
-                emit!(self, PseudoInstruction::Jump { delta: loop_block });
+                emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
             }
             BuiltinGeneratorCallKind::All => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::ToBool);
-                emit!(self, Instruction::PopJumpIfTrue { delta: loop_block });
-                emit!(self, Instruction::PopIter);
+                emit!(self, Instruction::ToBool)?;
+                emit!(self, Instruction::PopJumpIfTrue { delta: loop_block })?;
+                emit!(self, Instruction::PopIter)?;
                 self.set_no_location();
                 self.restore_source_span(loc);
-                self.emit_load_const(ConstantData::Boolean { value: false });
+                self.emit_load_const(ConstantData::Boolean { value: false })?;
                 self.restore_source_span(loc);
-                emit!(self, PseudoInstruction::Jump { delta: end });
+                emit!(self, PseudoInstruction::Jump { delta: end })?;
             }
             BuiltinGeneratorCallKind::Any => {
                 self.restore_source_span(loc);
-                emit!(self, Instruction::ToBool);
-                emit!(self, Instruction::PopJumpIfFalse { delta: loop_block });
-                emit!(self, Instruction::PopIter);
+                emit!(self, Instruction::ToBool)?;
+                emit!(self, Instruction::PopJumpIfFalse { delta: loop_block })?;
+                emit!(self, Instruction::PopIter)?;
                 self.set_no_location();
                 self.restore_source_span(loc);
-                self.emit_load_const(ConstantData::Boolean { value: true });
+                self.emit_load_const(ConstantData::Boolean { value: true })?;
                 self.restore_source_span(loc);
-                emit!(self, PseudoInstruction::Jump { delta: end });
+                emit!(self, PseudoInstruction::Jump { delta: end })?;
             }
         }
 
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::EndFor);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::EndFor)?;
         self.set_no_location();
-        emit!(self, Instruction::PopIter);
+        emit!(self, Instruction::PopIter)?;
         self.set_no_location();
         match kind {
             BuiltinGeneratorCallKind::Tuple => {
@@ -9209,22 +9289,22 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::CallIntrinsic1 {
                         func: IntrinsicFunction1::ListToTuple
                     }
-                );
+                )?;
             }
             BuiltinGeneratorCallKind::List | BuiltinGeneratorCallKind::Set => {}
             BuiltinGeneratorCallKind::All => {
                 self.restore_source_span(loc);
-                self.emit_load_const(ConstantData::Boolean { value: true });
+                self.emit_load_const(ConstantData::Boolean { value: true })?;
             }
             BuiltinGeneratorCallKind::Any => {
                 self.restore_source_span(loc);
-                self.emit_load_const(ConstantData::Boolean { value: false });
+                self.emit_load_const(ConstantData::Boolean { value: false })?;
             }
         }
         self.restore_source_span(loc);
-        emit!(self, PseudoInstruction::Jump { delta: end });
+        emit!(self, PseudoInstruction::Jump { delta: end })?;
 
-        self.use_cpython_label_block(skip_optimization);
+        self.use_cpython_label_block(skip_optimization)?;
         Ok(())
     }
 
@@ -9265,7 +9345,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::Call {
                     argc: args.args.len().to_u32()
                 }
-            );
+            )?;
             return Ok(());
         }
 
@@ -9279,14 +9359,14 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(kw_names_range);
         self.emit_load_const(ConstantData::Tuple {
             elements: kwarg_names,
-        });
+        })?;
         self.restore_source_span(call_range);
         emit!(
             self,
             Instruction::CallKw {
                 argc: (args.args.len() + args.keywords.len()).to_u32()
             }
-        );
+        )?;
         Ok(())
     }
 
@@ -9309,7 +9389,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.check_caller(func)?;
                 self.compile_expression(func)?;
                 self.set_source_node(func.range(), func.node_index());
-                emit!(self, Instruction::PushNull);
+                emit!(self, Instruction::PushNull)?;
                 self.codegen_call_helper(0, args, call_range, None)?;
                 return Ok(());
             }
@@ -9335,28 +9415,28 @@ impl<'warnings> Compiler<'warnings> {
                     attr.as_str(),
                 )?;
                 self.set_source_node(func.range(), func.node_index());
-                let idx = self.name(attr.as_str());
+                let idx = self.name(attr.as_str())?;
                 match super_type {
                     SuperCallType::TwoArg { .. } => {
-                        self.emit_load_super_method(idx);
+                        self.emit_load_super_method(idx)?;
                     }
                     SuperCallType::ZeroArg => {
-                        self.emit_load_zero_super_method(idx);
+                        self.emit_load_zero_super_method(idx)?;
                     }
                 }
                 // NOP for line tracking at .method( line
                 self.restore_source_span(attr_access_range);
-                emit!(self, Instruction::Nop);
+                emit!(self, Instruction::Nop)?;
             } else {
                 self.compile_expression(value)?;
-                let idx = self.name(attr.as_str());
+                let idx = self.name(attr.as_str())?;
                 let attr_access_range = self.update_start_span_to_match_attr(
                     self.node_span(func),
                     self.node_span(func),
                     attr.as_str(),
                 )?;
                 self.restore_source_span(attr_access_range);
-                self.emit_load_attr_method(idx);
+                self.emit_load_attr_method(idx)?;
             }
             // CALL at .method( line (not the full expression line)
             self.compile_method_call_arguments(
@@ -9375,7 +9455,7 @@ impl<'warnings> Compiler<'warnings> {
         } else if let Some(kind) =
             genexpr_call_name.and_then(|name| self.detect_builtin_generator_call(name))
         {
-            let skip_normal_call = self.new_block();
+            let skip_normal_call = self.new_block()?;
             self.check_caller(func)?;
             self.compile_expression(func)?;
             self.optimize_builtin_generator_call(
@@ -9385,9 +9465,9 @@ impl<'warnings> Compiler<'warnings> {
                 skip_normal_call,
             )?;
             self.set_source_node(func.range(), func.node_index());
-            emit!(self, Instruction::PushNull);
+            emit!(self, Instruction::PushNull)?;
             self.codegen_call_helper(0, args, call_range, None)?;
-            self.use_cpython_label_block(skip_normal_call);
+            self.use_cpython_label_block(skip_normal_call)?;
         } else {
             // Regular call: push func, then NULL for self_or_null slot
             // Stack layout: [func, NULL, args...] - same as method call [func, self, args...]
@@ -9405,15 +9485,15 @@ impl<'warnings> Compiler<'warnings> {
                 let result = self
                     .current_code_info()
                     .use_raw_instr_sequence_label(skip_optimization);
-                unwrap_internal(self, result);
+                propagate_internal(self, result)?;
             }
             self.set_source_node(func.range(), func.node_index());
-            emit!(self, Instruction::PushNull);
+            emit!(self, Instruction::PushNull)?;
             self.codegen_call_helper(0, args, call_range, None)?;
             let result = self
                 .current_code_info()
                 .use_raw_instr_sequence_label(skip_normal_call);
-            unwrap_internal(self, result);
+            propagate_internal(self, result)?;
         }
         Ok(())
     }
@@ -9466,7 +9546,7 @@ impl<'warnings> Compiler<'warnings> {
         let big = n * 2 > STACK_USE_GUIDELINE as usize;
 
         if big {
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
             self.set_no_location();
         }
 
@@ -9475,18 +9555,18 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(call_range);
             self.emit_load_const(ConstantData::Str {
                 value: kw.arg.as_ref().unwrap().as_str().into(),
-            });
+            })?;
             self.compile_expression(&kw.value)?;
 
             if big {
-                emit!(self, Instruction::MapAdd { i: 1 });
+                emit!(self, Instruction::MapAdd { i: 1 })?;
                 self.set_no_location();
             }
         }
 
         if !big {
             self.restore_source_span(call_range);
-            emit!(self, Instruction::BuildMap { count: n.to_u32() });
+            emit!(self, Instruction::BuildMap { count: n.to_u32() })?;
         }
 
         Ok(())
@@ -9562,16 +9642,16 @@ impl<'warnings> Compiler<'warnings> {
                 self.restore_source_span(kw_names_range.unwrap_or(call_range));
                 self.emit_load_const(ConstantData::Tuple {
                     elements: kwarg_names,
-                });
+                })?;
 
                 self.restore_source_span(call_range);
                 let argc =
                     additional_positional + nelts.to_u32() + injected_count + nkwelts.to_u32();
-                emit!(self, Instruction::CallKw { argc });
+                emit!(self, Instruction::CallKw { argc })?;
             } else {
                 self.restore_source_span(call_range);
                 let argc = additional_positional + nelts.to_u32() + injected_count;
-                emit!(self, Instruction::Call { argc });
+                emit!(self, Instruction::Call { argc })?;
             }
         } else {
             // ex_call path: has * or ** args
@@ -9602,7 +9682,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_call_function_ex_keywords(keywords, call_range)?;
 
             self.restore_source_span(call_range);
-            emit!(self, Instruction::CallFunctionEx);
+            emit!(self, Instruction::CallFunctionEx)?;
         }
 
         Ok(())
@@ -9615,7 +9695,7 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         if keywords.is_empty() {
             self.restore_source_span(call_range);
-            emit!(self, Instruction::PushNull);
+            emit!(self, Instruction::PushNull)?;
             return Ok(());
         }
 
@@ -9628,7 +9708,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.codegen_subkwargs(keywords, i - nseen, i, call_range)?;
                     if have_dict {
                         self.restore_source_span(call_range);
-                        emit!(self, Instruction::DictMerge { i: 1 });
+                        emit!(self, Instruction::DictMerge { i: 1 })?;
                     }
                     have_dict = true;
                     nseen = 0;
@@ -9636,13 +9716,13 @@ impl<'warnings> Compiler<'warnings> {
 
                 if !have_dict {
                     self.restore_source_span(call_range);
-                    emit!(self, Instruction::BuildMap { count: 0 });
+                    emit!(self, Instruction::BuildMap { count: 0 })?;
                     have_dict = true;
                 }
 
                 self.compile_expression(&keyword.value)?;
                 self.restore_source_span(call_range);
-                emit!(self, Instruction::DictMerge { i: 1 });
+                emit!(self, Instruction::DictMerge { i: 1 })?;
             } else {
                 nseen += 1;
             }
@@ -9652,7 +9732,7 @@ impl<'warnings> Compiler<'warnings> {
             self.codegen_subkwargs(keywords, keywords.len() - nseen, keywords.len(), call_range)?;
             if have_dict {
                 self.restore_source_span(call_range);
-                emit!(self, Instruction::DictMerge { i: 1 });
+                emit!(self, Instruction::DictMerge { i: 1 })?;
             }
             have_dict = true;
         }
@@ -9685,13 +9765,17 @@ impl<'warnings> Compiler<'warnings> {
                 // Note: if element is an async comprehension, compile_expression
                 // already handles awaiting it, so we don't need to await again here
                 let unpack = compiler.compile_comprehension_element(elt)?;
-                let unpack_loop = unpack.then(|| (compiler.new_block(), compiler.new_block()));
+                let unpack_loop = if unpack {
+                    Some((compiler.new_block()?, compiler.new_block()?))
+                } else {
+                    None
+                };
                 if let Some((start, end)) = unpack_loop {
                     // Unpacking forwards values, not send()/throw() as yield-from would.
                     compiler.set_source_node(elt.range(), elt.node_index());
-                    emit!(compiler, Instruction::GetIter { mode: 0 });
-                    compiler.use_cpython_label_block(start);
-                    emit!(compiler, Instruction::ForIter { delta: end });
+                    emit!(compiler, Instruction::GetIter { mode: 0 })?;
+                    compiler.use_cpython_label_block(start)?;
+                    emit!(compiler, Instruction::ForIter { delta: end })?;
                 }
 
                 compiler.mark_generator();
@@ -9702,23 +9786,23 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::AsyncGenWrap
                         }
-                    );
+                    )?;
                 }
                 // arg=0: direct yield (wrapped for async generators)
                 compiler.set_source_node(elt.range(), elt.node_index());
-                emit!(compiler, Instruction::YieldValue { arg: 0 });
+                emit!(compiler, Instruction::YieldValue { arg: 0 })?;
                 emit!(
                     compiler,
                     Instruction::Resume {
                         context: oparg::ResumeContext::from(oparg::ResumeLocation::AfterYield)
                     }
-                );
-                emit!(compiler, Instruction::PopTop);
+                )?;
+                emit!(compiler, Instruction::PopTop)?;
                 if let Some((start, end)) = unpack_loop {
-                    emit!(compiler, PseudoInstruction::Jump { delta: start });
+                    emit!(compiler, PseudoInstruction::Jump { delta: start })?;
                     compiler.set_no_location();
-                    compiler.use_cpython_label_block(end);
-                    compiler.emit_sync_comprehension_end_for();
+                    compiler.use_cpython_label_block(end)?;
+                    compiler.emit_sync_comprehension_end_for()?;
                 }
 
                 Ok(())
@@ -9742,7 +9826,7 @@ impl<'warnings> Compiler<'warnings> {
         if !self.next_function_annotation_symbol_table_uses_annotations() {
             return Ok(());
         }
-        if !self.push_annotation_symbol_table() {
+        if !self.push_annotation_symbol_table()? {
             let current_table = self.current_symbol_table();
             return Err(self.error(CodegenErrorType::SyntaxError(format!(
                 "no annotation symbol table available in {} (type: {:?})",
@@ -10266,6 +10350,9 @@ impl<'warnings> Compiler<'warnings> {
         obj_name: &str,
     ) -> CompileResult<()> {
         let scope_type = table.typ;
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
 
         let key = self.symbol_table_stack.len() - 1;
@@ -10392,7 +10479,7 @@ impl<'warnings> Compiler<'warnings> {
         self.set_qualname();
         self.restore_source_span(comprehension_range);
 
-        let arg0 = self.varname(".0");
+        let arg0 = self.varname(".0")?;
 
         let return_none = init_collection.is_none();
 
@@ -10400,8 +10487,8 @@ impl<'warnings> Compiler<'warnings> {
         // with codegen_wrap_in_stopiteration_handler(); unlike function bodies,
         // it does not push a COMPILE_FBLOCK_STOP_ITERATION fblock.
         let stop_iteration_block = if comprehension_type == ComprehensionType::Generator {
-            let handler_block = self.new_block();
-            self.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = self.new_block()?;
+            self.insert_cpython_stopiteration_setup_cleanup(handler_block)?;
             let source = self.source_file.to_source_code();
             let iterator = ir::InstructionInfo {
                 instr: if outermost.is_async {
@@ -10418,7 +10505,7 @@ impl<'warnings> Compiler<'warnings> {
                 lineno_override: None,
             };
             let result = self.current_code_info().insert_genexpr_prefix(iterator);
-            unwrap_internal(self, result);
+            propagate_internal(self, result)?;
             Some(handler_block)
         } else {
             None
@@ -10426,7 +10513,7 @@ impl<'warnings> Compiler<'warnings> {
 
         // Create empty object of proper type.
         if let Some(init_collection) = init_collection {
-            self._emit(init_collection, OpArg::new(0), None)
+            self._emit(init_collection, OpArg::new(0), None)?
         }
 
         let input = if comprehension_type == ComprehensionType::Generator {
@@ -10442,26 +10529,26 @@ impl<'warnings> Compiler<'warnings> {
         )?;
 
         if return_none {
-            self.emit_return_const_no_location(ConstantData::None);
+            self.emit_return_const_no_location(ConstantData::None)?;
         } else {
             self.restore_source_span(comprehension_range);
-            self.emit_return_value();
+            self.emit_return_value()?;
         }
 
         // Close StopIteration handler and emit handler code
         if let Some(handler_block) = stop_iteration_block {
-            self.use_cpython_label_block(handler_block);
+            self.use_cpython_label_block(handler_block)?;
             emit!(
                 self,
                 Instruction::CallIntrinsic1 {
                     func: oparg::IntrinsicFunction1::StopIterationError
                 }
-            );
+            )?;
             self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
+            emit!(self, Instruction::Reraise { depth: 1u32 })?;
             self.set_no_location();
         }
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         let code = self.exit_scope()?;
 
@@ -10480,12 +10567,12 @@ impl<'warnings> Compiler<'warnings> {
 
         // Call just created <listcomp> function:
         self.restore_source_span(comprehension_range);
-        emit!(self, Instruction::Call { argc: 0 });
+        emit!(self, Instruction::Call { argc: 0 })?;
         if is_async_list_set_dict_comprehension {
-            emit!(self, Instruction::GetAwaitable { r#where: 0 });
-            emit!(self, Instruction::PushNull);
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            emit!(self, Instruction::GetAwaitable { r#where: 0 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         }
 
         Ok(())
@@ -10513,7 +10600,7 @@ impl<'warnings> Compiler<'warnings> {
                 // CPython allocates start/if_cleanup/anchor labels before the
                 // singleton sub-iterator fast path sets start = NO_LABEL.
                 let _start_label = self.current_code_info().new_instr_sequence_label();
-                let if_cleanup_block = self.new_block();
+                let if_cleanup_block = self.new_block()?;
                 let _anchor_label = self.current_code_info().new_instr_sequence_label();
                 self.compile_expression(singleton_iter)?;
                 self.compile_store(&generator.target)?;
@@ -10527,15 +10614,15 @@ impl<'warnings> Compiler<'warnings> {
                 continue;
             }
 
-            let loop_block = self.new_block();
+            let loop_block = self.new_block()?;
             let (send_block, after_block, if_cleanup_block) = if generator.is_async {
-                let send_block = self.new_block();
-                let after_block = self.new_block();
-                let if_cleanup_block = self.new_block();
+                let send_block = self.new_block()?;
+                let after_block = self.new_block()?;
+                let if_cleanup_block = self.new_block()?;
                 (Some(send_block), after_block, if_cleanup_block)
             } else {
-                let if_cleanup_block = self.new_block();
-                let after_block = self.new_block();
+                let if_cleanup_block = self.new_block()?;
+                let after_block = self.new_block()?;
                 (None, after_block, if_cleanup_block)
             };
 
@@ -10543,11 +10630,11 @@ impl<'warnings> Compiler<'warnings> {
                 let saved_span = self.current_source_span;
                 match input {
                     ComprehensionInput::IterableInLocal(var_num) => {
-                        emit!(self, Instruction::LoadFast { var_num });
-                        self.emit_comprehension_get_iter(generator);
+                        emit!(self, Instruction::LoadFast { var_num })?;
+                        self.emit_comprehension_get_iter(generator)?;
                     }
                     ComprehensionInput::IterableOnStack => {
-                        self.emit_comprehension_get_iter(generator);
+                        self.emit_comprehension_get_iter(generator)?;
                     }
                     ComprehensionInput::IteratorOnStack => {
                         // Genexpr creation acquired the outermost iterator.
@@ -10558,32 +10645,32 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_comprehension_iter(generator)?;
             }
 
-            self.use_cpython_label_block(loop_block);
+            self.use_cpython_label_block(loop_block)?;
             let mut end_async_for_target = None;
             if generator.is_async {
-                let loop_label = self.instr_sequence_label_for_block(loop_block);
+                let loop_label = self.instr_sequence_label_for_block(loop_block)?;
                 self.push_fblock_labels(
                     FBlockType::AsyncComprehensionGenerator,
                     loop_label,
                     ir::InstructionSequenceLabel::NO_LABEL,
                     FBlockDatum::None,
                 )?;
-                emit!(self, PseudoInstruction::SetupFinally { delta: after_block });
-                emit!(self, Instruction::GetAnext);
-                emit!(self, Instruction::PushNull);
-                self.emit_load_const(ConstantData::None);
+                emit!(self, PseudoInstruction::SetupFinally { delta: after_block })?;
+                emit!(self, Instruction::GetAnext)?;
+                emit!(self, Instruction::PushNull)?;
+                self.emit_load_const(ConstantData::None)?;
                 self.use_cpython_label_block(
                     send_block.expect("async comprehension must have send block"),
-                );
-                let _ = self.compile_yield_from_sequence(true);
+                )?;
+                let _ = self.compile_yield_from_sequence(true)?;
                 end_async_for_target = send_block;
                 // POP_BLOCK before store: only __anext__/yield_from are
                 // protected by SetupFinally targeting END_ASYNC_FOR.
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
             } else {
                 let saved_range = self.current_source_span;
                 self.set_source_node(generator.iter.range(), generator.iter.node_index());
-                emit!(self, Instruction::ForIter { delta: after_block });
+                emit!(self, Instruction::ForIter { delta: after_block })?;
                 self.restore_source_span(saved_range);
             }
             self.compile_store(&generator.target)?;
@@ -10621,16 +10708,16 @@ impl<'warnings> Compiler<'warnings> {
                     is_async,
                     end_async_for_target,
                 } => {
-                    self.use_cpython_label_block(if_cleanup_block);
+                    self.use_cpython_label_block(if_cleanup_block)?;
                     self.restore_source_span(backedge_range);
-                    emit!(self, PseudoInstruction::Jump { delta: loop_block });
+                    emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
 
                     if is_async {
-                        let loop_label = self.instr_sequence_label_for_block(loop_block);
+                        let loop_label = self.instr_sequence_label_for_block(loop_block)?;
                         self.pop_fblock_label(FBlockType::AsyncComprehensionGenerator, loop_label);
                     }
 
-                    self.use_cpython_label_block(after_block);
+                    self.use_cpython_label_block(after_block)?;
                     if is_async {
                         self.restore_source_span(comprehension_range);
                         // EndAsyncFor pops both the exception and the aiter
@@ -10638,13 +10725,13 @@ impl<'warnings> Compiler<'warnings> {
                         self.emit_end_async_for(
                             end_async_for_target
                                 .expect("async comprehension must have END_ASYNC_FOR target"),
-                        );
+                        )?;
                     } else {
-                        self.emit_sync_comprehension_end_for();
+                        self.emit_sync_comprehension_end_for()?;
                     }
                 }
                 ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block } => {
-                    self.use_cpython_label_block(if_cleanup_block);
+                    self.use_cpython_label_block(if_cleanup_block)?;
                 }
             }
         }
@@ -10780,8 +10867,8 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(comprehension_range);
             let mut total_stack_items: usize = 0;
             for name in &pushed_locals {
-                let var_num = self.varname(name);
-                emit!(self, Instruction::LoadFastAndClear { var_num });
+                let var_num = self.varname(name)?;
+                emit!(self, Instruction::LoadFastAndClear { var_num })?;
                 total_stack_items += 1;
                 // If the comp symbol is CELL, emit MAKE_CELL to create fresh cell
                 if let Some(comp_sym) = comp_table.symbols.get(name)
@@ -10793,11 +10880,11 @@ impl<'warnings> Compiler<'warnings> {
                         .get(name)
                         .is_some_and(|s| s.scope == SymbolScope::Free)
                     {
-                        self.get_free_var_index(name)
+                        self.get_free_var_index(name)?
                     } else {
-                        self.get_cell_var_index(name)
+                        self.get_cell_var_index(name)?
                     };
-                    emit!(self, Instruction::MakeCell { i });
+                    emit!(self, Instruction::MakeCell { i })?;
                 }
             }
 
@@ -10808,15 +10895,15 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
             }
 
             // CPython's codegen_push_inlined_comprehension_locals()
             // installs the virtual cleanup before codegen_comprehension()
             // emits BUILD_LIST/BUILD_SET/BUILD_MAP for the result object.
             let cleanup_block = if !pushed_locals.is_empty() {
-                let cleanup_block = self.new_block();
-                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                let cleanup_block = self.new_block()?;
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block)?;
                 self.push_fblock_labels(
                     FBlockType::InlinedComprehension,
                     cleanup_label,
@@ -10828,7 +10915,7 @@ impl<'warnings> Compiler<'warnings> {
                     PseudoInstruction::SetupFinally {
                         delta: cleanup_block
                     }
-                );
+                )?;
                 Some(cleanup_block)
             } else {
                 None
@@ -10836,9 +10923,9 @@ impl<'warnings> Compiler<'warnings> {
 
             // Step 4: Create the collection (list/set/dict).
             if let Some(init_collection) = init_collection {
-                self._emit(init_collection, OpArg::new(0), None);
+                self._emit(init_collection, OpArg::new(0), None)?;
                 // SWAP to get iterator on top
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
             }
 
             self.compile_comprehension_generators(
@@ -10851,8 +10938,8 @@ impl<'warnings> Compiler<'warnings> {
             // Step 8: Clean up - restore saved locals (and cell values)
             self.restore_source_span(comprehension_range);
             if let Some(cleanup_block) = cleanup_block {
-                emit!(self, PseudoInstruction::PopBlock);
-                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block);
+                emit!(self, PseudoInstruction::PopBlock)?;
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block)?;
                 self.pop_fblock_label(FBlockType::InlinedComprehension, cleanup_label);
                 self.set_no_location();
 
@@ -10860,19 +10947,19 @@ impl<'warnings> Compiler<'warnings> {
                 // the synthetic jump that skips the exception cleanup uses
                 // JUMP_NO_INTERRUPT, which becomes JUMP_BACKWARD_NO_INTERRUPT
                 // when the cleanup tail sits above the final restore block.
-                let end_block = self.new_block();
+                let end_block = self.new_block()?;
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
+                )?;
                 self.set_no_location();
 
                 // Exception cleanup path
-                self.use_cpython_label_block(cleanup_block);
+                self.use_cpython_label_block(cleanup_block)?;
                 // Stack: [saved_values..., collection, exception]
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
                 self.set_no_location();
-                emit!(self, Instruction::PopTop); // Pop incomplete collection
+                emit!(self, Instruction::PopTop)?; // Pop incomplete collection
                 self.set_no_location();
 
                 // Restore locals and cell values
@@ -10882,17 +10969,17 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
                 for name in pushed_locals.iter().rev() {
-                    let var_num = self.varname(name);
-                    emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num });
+                    let var_num = self.varname(name)?;
+                    emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num })?;
                 }
                 // Re-raise the exception
-                emit!(self, Instruction::Reraise { depth: 0 });
+                emit!(self, Instruction::Reraise { depth: 0 })?;
                 self.set_no_location();
 
                 // Normal end path
-                self.use_cpython_label_block(end_block);
+                self.use_cpython_label_block(end_block)?;
                 self.restore_source_span(comprehension_range);
             }
 
@@ -10903,13 +10990,13 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
             }
 
             // Restore saved locals (StoreFast restores the saved cell object for merged cells)
             for name in pushed_locals.iter().rev() {
-                let var_num = self.varname(name);
-                emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num });
+                let var_num = self.varname(name)?;
+                emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num })?;
             }
             self.restore_source_span(saved_source_range_span);
 
@@ -10935,31 +11022,39 @@ impl<'warnings> Compiler<'warnings> {
     // Low level helper functions:
     /// CPython `_PyCfgBuilder_Addop()`: start a new basic block if the current
     /// one is terminated, then append the instruction to the current block.
-    fn cpython_cfg_builder_addop(&mut self, info: ir::InstructionInfo) {
-        self.maybe_start_cpython_cfg_addop_block();
-        self.push_emitted_instruction(info);
+    fn cpython_cfg_builder_addop(&mut self, info: ir::InstructionInfo) -> CompileResult<()> {
+        self.maybe_start_cpython_cfg_addop_block()?;
+        self.push_emitted_instruction(info)
     }
 
-    fn push_emitted_instruction(&mut self, info: ir::InstructionInfo) {
-        self.current_code_info()
-            .addop_to_instr_sequence(info)
-            .expect("malformed instruction sequence emission");
-        self.current_code_info()
-            .addop_to_current_block(info)
-            .expect("malformed CFG emission");
+    fn push_emitted_instruction(&mut self, info: ir::InstructionInfo) -> CompileResult<()> {
+        #[cfg(test)]
+        if self.fail_emission_at.is_some_and(|(depth, opcode)| {
+            self.code_stack.len() == depth && info.instr.real_opcode() == Some(opcode)
+        }) {
+            return propagate_internal(self, Err(InternalError::AllocationFailed));
+        }
+        let result = self.current_code_info().addop_to_instr_sequence(info);
+        propagate_internal(self, result)?;
+        let result = self.current_code_info().addop_to_current_block(info);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
     fn push_emitted_instruction_with_target_label(
         &mut self,
         info: ir::InstructionInfo,
         target_label: ir::InstructionSequenceLabel,
-    ) {
-        self.current_code_info()
-            .addop_to_instr_sequence_with_target_label(info, target_label)
-            .expect("malformed instruction sequence emission");
-        self.current_code_info()
-            .addop_to_current_block(info)
-            .expect("malformed CFG emission");
+    ) -> CompileResult<()> {
+        let result = self
+            .current_code_info()
+            .addop_to_instr_sequence_with_target_label(info, target_label);
+        propagate_internal(self, result)?;
+        let result = self.current_code_info().addop_to_current_block(info);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
     fn last_emitted_instruction_mut(&mut self) -> Option<&mut ir::InstructionInfo> {
@@ -10974,7 +11069,12 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn _emit<I: Into<AnyInstruction>>(&mut self, instr: I, arg: OpArg, target: Option<BlockIdx>) {
+    fn _emit<I: Into<AnyInstruction>>(
+        &mut self,
+        instr: I,
+        arg: OpArg,
+        target: Option<BlockIdx>,
+    ) -> CompileResult<()> {
         let instr = instr.into();
         let opcode = AnyOpcode::from(instr);
         debug_assert!(
@@ -11003,7 +11103,9 @@ impl<'warnings> Compiler<'warnings> {
             except_handler,
             semantic_location: self.current_source_span.location,
             lineno_override: None,
-        });
+        })?;
+
+        Ok(())
     }
 
     /// CPython `codegen_addop_j()`: emit a HAS_TARGET instruction with a
@@ -11012,7 +11114,7 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         instr: I,
         target_label: ir::InstructionSequenceLabel,
-    ) {
+    ) -> CompileResult<()> {
         let instr = instr.into();
         debug_assert!(
             instr.has_target(),
@@ -11026,7 +11128,7 @@ impl<'warnings> Compiler<'warnings> {
         let source = self.source_file.to_source_code();
         let location = source.source_location(range.start(), PositionEncoding::Utf8);
         let end_location = source.source_location(range.end(), PositionEncoding::Utf8);
-        self.maybe_start_cpython_cfg_addop_block();
+        self.maybe_start_cpython_cfg_addop_block()?;
         self.push_emitted_instruction_with_target_label(
             ir::InstructionInfo {
                 instr,
@@ -11039,7 +11141,9 @@ impl<'warnings> Compiler<'warnings> {
                 lineno_override: None,
             },
             target_label,
-        );
+        )?;
+
+        Ok(())
     }
 
     /// Mark the last emitted instruction as having no source location.
@@ -11051,53 +11155,63 @@ impl<'warnings> Compiler<'warnings> {
     /// CPython `codegen_sync_comprehension_generator()` emits END_FOR/POP_ITER
     /// with NO_LOCATION and lets `flowgraph.c::propagate_line_numbers()` copy
     /// the FOR_ITER location onto the cleanup block.
-    fn emit_sync_comprehension_end_for(&mut self) {
-        emit!(self, Instruction::EndFor);
+    fn emit_sync_comprehension_end_for(&mut self) -> CompileResult<()> {
+        emit!(self, Instruction::EndFor)?;
         self.set_no_location();
-        emit!(self, Instruction::PopIter);
+        emit!(self, Instruction::PopIter)?;
         self.set_no_location();
+
+        Ok(())
     }
 
     /// The SETUP_CLEANUP part of `codegen_wrap_in_stopiteration_handler`.
-    fn insert_cpython_stopiteration_setup_cleanup(&mut self, handler_block: BlockIdx) {
+    fn insert_cpython_stopiteration_setup_cleanup(
+        &mut self,
+        handler_block: BlockIdx,
+    ) -> CompileResult<()> {
         let result = self
             .current_code_info()
             .insert_start_setup_cleanup(handler_block);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
-    fn emit_no_arg<I: Into<AnyInstruction>>(&mut self, ins: I) {
-        self._emit(ins, OpArg::NULL, None)
+    fn emit_no_arg<I: Into<AnyInstruction>>(&mut self, ins: I) -> CompileResult<()> {
+        self._emit(ins, OpArg::NULL, None)?;
+        Ok(())
     }
 
     fn emit_arg<A: OpArgType, T: EmitArg<A>, I: Into<AnyInstruction>>(
         &mut self,
         arg: T,
         f: impl FnOnce(OpArgMarker<A>) -> I,
-    ) {
+    ) -> CompileResult<()> {
         let (op, arg, target) = arg.emit(f);
-        self._emit(op, arg, target)
+        self._emit(op, arg, target)?;
+        Ok(())
     }
 
     // fn block_done()
 
-    fn arg_constant(&mut self, constant: ConstantData) -> oparg::ConstIdx {
-        let info = self.current_code_info();
-        if let ConstantData::Code { code } = &constant
-            && let Some(idx) = info.metadata.consts.iter().position(|existing| {
-                matches!(
-                    existing,
-                    ConstantData::Code {
-                        code: existing_code
-                    } if Self::code_objects_equivalent(existing_code, code)
-                )
-            })
-        {
-            return u32::try_from(idx)
-                .expect("constant table index overflow")
-                .into();
-        }
-        info.metadata.consts.insert_full(constant).0.to_u32().into()
+    fn arg_constant(&mut self, constant: ConstantData) -> CompileResult<oparg::ConstIdx> {
+        Ok({
+            let info = self.current_code_info();
+            if let ConstantData::Code { code } = &constant
+                && let Some(idx) = info.metadata.consts.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        ConstantData::Code {
+                            code: existing_code
+                        } if Self::code_objects_equivalent(existing_code, code)
+                    )
+                })
+            {
+                return Ok(idx.to_u32().into());
+            }
+            let result = info.metadata.consts.try_insert_full(constant);
+            propagate_internal(self, result)?.0.to_u32().into()
+        })
     }
 
     fn constants_equivalent(lhs: &ConstantData, rhs: &ConstantData) -> bool {
@@ -11606,16 +11720,17 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_match_pattern_expr(&mut self, expr: &ast::Expr) -> CompileResult<()> {
         if let Some(constant) = self.try_fold_match_pattern_const_expr(expr)? {
             self.set_source_node(expr.range(), expr.node_index());
-            self.emit_load_const(constant);
+            self.emit_load_const(constant)?;
         } else {
             self.compile_expression(expr)?;
         }
         Ok(())
     }
 
-    fn emit_load_const(&mut self, constant: ConstantData) {
-        let idx = self.arg_constant(constant);
-        self.emit_arg(idx, |consti| Instruction::LoadConst { consti })
+    fn emit_load_const(&mut self, constant: ConstantData) -> CompileResult<()> {
+        let idx = self.arg_constant(constant)?;
+        self.emit_arg(idx, |consti| Instruction::LoadConst { consti })?;
+        Ok(())
     }
 
     fn try_fold_constant_slice(
@@ -11665,73 +11780,83 @@ impl<'warnings> Compiler<'warnings> {
         }))
     }
 
-    fn emit_return_const(&mut self, constant: ConstantData) {
-        self.emit_load_const(constant);
-        emit!(self, Instruction::ReturnValue)
+    fn emit_return_const(&mut self, constant: ConstantData) -> CompileResult<()> {
+        self.emit_load_const(constant)?;
+        emit!(self, Instruction::ReturnValue)?;
+        Ok(())
     }
 
-    fn emit_return_const_no_location(&mut self, constant: ConstantData) {
-        self.emit_load_const(constant);
+    fn emit_return_const_no_location(&mut self, constant: ConstantData) -> CompileResult<()> {
+        self.emit_load_const(constant)?;
         self.set_no_location();
-        emit!(self, Instruction::ReturnValue);
+        emit!(self, Instruction::ReturnValue)?;
         self.set_no_location();
+
+        Ok(())
     }
 
-    fn emit_end_async_for(&mut self, send_target: BlockIdx) {
-        self._emit(Instruction::EndAsyncFor, OpArg::NULL, Some(send_target));
+    fn emit_end_async_for(&mut self, send_target: BlockIdx) -> CompileResult<()> {
+        self._emit(Instruction::EndAsyncFor, OpArg::NULL, Some(send_target))
     }
 
     /// Emit LOAD_ATTR for attribute access (method=false).
     /// Encodes: (name_idx << 1) | 0
-    fn emit_load_attr(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadAttr::new(name_idx, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_ATTR with method flag set (for method calls).
     /// Encodes: (name_idx << 1) | 1
-    fn emit_load_attr_method(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_attr_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadAttr::new(name_idx, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_GLOBAL.
     /// Encodes: (name_idx << 1) | push_null_bit
-    fn emit_load_global(&mut self, name_idx: oparg::NameIdx, push_null: bool) {
+    fn emit_load_global(&mut self, name_idx: oparg::NameIdx, push_null: bool) -> CompileResult<()> {
         let encoded = oparg::LoadGlobal::new(name_idx, push_null);
-        self.emit_arg(encoded, |namei| Instruction::LoadGlobal { namei });
+        self.emit_arg(encoded, |namei| Instruction::LoadGlobal { namei })
     }
 
     /// Emit LOAD_SUPER_ATTR for 2-arg super().attr access.
     /// Encodes: (name_idx << 2) | 0b10 (method=0, class=1)
-    fn emit_load_super_attr(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_super_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, false, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 2-arg super().method() call.
     /// Encodes: (name_idx << 2) | 0b11 (method=1, class=1)
-    fn emit_load_super_method(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_super_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, true, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 0-arg super().attr access.
     /// Encodes: (name_idx << 2) | 0b00 (method=0, class=0)
-    fn emit_load_zero_super_attr(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_zero_super_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, false, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 0-arg super().method() call.
     /// Encodes: (name_idx << 2) | 0b01 (method=1, class=0)
-    fn emit_load_zero_super_method(&mut self, name_idx: oparg::NameIdx) {
+    fn emit_load_zero_super_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, true, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
-    fn emit_return_value(&mut self) {
-        emit!(self, Instruction::ReturnValue)
+    fn emit_return_value(&mut self) -> CompileResult<()> {
+        emit!(self, Instruction::ReturnValue)?;
+        Ok(())
     }
 
     fn allows_top_level_await_in_current_context(&self) -> bool {
@@ -11768,7 +11893,7 @@ impl<'warnings> Compiler<'warnings> {
         let range = span.range;
         let prev_source_range = self.current_source_span;
         self.restore_source_span(span);
-        emit!(self, Instruction::Nop);
+        emit!(self, Instruction::Nop)?;
 
         let (mut unwind_loc, loop_fblock) = self.unwind_fblock_stack_with_loop(false, true)?;
         let Some(loop_fblock) = loop_fblock else {
@@ -11805,7 +11930,7 @@ impl<'warnings> Compiler<'warnings> {
                 delta: OpArgMarker::marker(),
             },
             target_label,
-        );
+        )?;
         if jump_is_artificial {
             self.set_no_location();
         }
@@ -11818,7 +11943,7 @@ impl<'warnings> Compiler<'warnings> {
     /// `cfg_builder_maybe_start_new_block()` before appending each instruction.
     /// That keeps any `IS_TERMINATOR_OPCODE` as the final instruction in its
     /// basicblock before `flowgraph.c::check_cfg()`.
-    fn maybe_start_cpython_cfg_addop_block(&mut self) {
+    fn maybe_start_cpython_cfg_addop_block(&mut self) -> CompileResult<()> {
         let code = self.current_code_info();
         let cur = code.current_block;
         if !code.blocks[cur.idx()]
@@ -11826,34 +11951,43 @@ impl<'warnings> Compiler<'warnings> {
             .last()
             .is_some_and(|instr| instr.instr.is_terminator())
         {
-            return;
+            return Ok(());
         }
 
         debug_assert_eq!(code.blocks[cur.idx()].next, None);
-        let block = self.cpython_cfg_builder_new_block();
+        let block = self.cpython_cfg_builder_new_block()?;
         self.cpython_cfg_builder_use_next_block(block);
+
+        Ok(())
     }
 
     /// CPython `codegen_funcbody()` emits `NEW_JUMP_TARGET_LABEL(start)` and
     /// `USE_LABEL(start)` after scope entry. That label is part of the
     /// instruction-sequence label map, but it does not become a CFG
     /// `basicblock.b_label` unless some emitted instruction targets it.
-    fn use_cpython_function_start_label(&mut self) -> ir::InstructionSequenceLabel {
-        let (label, result) = {
-            let code = self.current_code_info();
-            let label = code.new_instr_sequence_label();
-            let result = code.use_raw_instr_sequence_label(label);
-            (label, result)
-        };
-        unwrap_internal(self, result);
-        label
+    fn use_cpython_function_start_label(&mut self) -> CompileResult<ir::InstructionSequenceLabel> {
+        Ok({
+            let (label, result) = {
+                let code = self.current_code_info();
+                let label = code.new_instr_sequence_label();
+                let result = code.use_raw_instr_sequence_label(label);
+                (label, result)
+            };
+            propagate_internal(self, result)?;
+            label
+        })
     }
 
-    fn instr_sequence_label_for_block(&mut self, block: BlockIdx) -> ir::InstructionSequenceLabel {
-        let result = self
-            .current_code_info()
-            .instr_sequence_label_for_block(block);
-        unwrap_internal(self, result)
+    fn instr_sequence_label_for_block(
+        &mut self,
+        block: BlockIdx,
+    ) -> CompileResult<ir::InstructionSequenceLabel> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .instr_sequence_label_for_block(block);
+            propagate_internal(self, result)?
+        })
     }
 
     /// Switch to a block as CPython instruction-sequence labels would resolve.
@@ -11862,9 +11996,9 @@ impl<'warnings> Compiler<'warnings> {
     /// instruction offset before `_PyCfg_FromInstructionSequence()` builds a
     /// CFG. Reuse an empty current block even if it already carries a label so
     /// codegen CFG path preserves that aliasing.
-    fn use_cpython_label_block(&mut self, block: BlockIdx) {
+    fn use_cpython_label_block(&mut self, block: BlockIdx) -> CompileResult<()> {
         let result = self.current_code_info().use_instr_sequence_label(block);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
         let code = self.current_code_info();
         let block = code.resolve_instr_sequence_label(block);
         let cur = code.current_block;
@@ -11876,9 +12010,9 @@ impl<'warnings> Compiler<'warnings> {
 
         if !can_reuse_current {
             let result = code.instr_sequence_label_for_block(block);
-            unwrap_internal(self, result);
-            self.switch_to_block(block);
-            return;
+            propagate_internal(self, result)?;
+            self.switch_to_block(block)?;
+            return Ok(());
         }
 
         {
@@ -11891,46 +12025,52 @@ impl<'warnings> Compiler<'warnings> {
         // Reserve the canonical block's sequence label before aliasing this
         // target. The real CFG will get its labels from the sequence offsets.
         let result = code.instr_sequence_label_for_block(cur);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
 
         let result = self
             .current_code_info()
             .use_instr_sequence_label_at_block(block, cur);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
-    fn new_block(&mut self) -> BlockIdx {
-        let result = self
-            .current_code_info()
-            .blocks
-            .try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph);
-        unwrap_internal(self, result);
-        let code = self.current_code_info();
-        let idx = BlockIdx::new(code.blocks.len().to_u32());
-        code.blocks.push(Block::default());
-        let result = code.push_unmapped_instr_sequence_label();
-        unwrap_internal(self, result);
-        idx
+    fn new_block(&mut self) -> CompileResult<BlockIdx> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .blocks
+                .try_reserve(1)
+                .map_err(|_| InternalError::AllocationFailed);
+            propagate_internal(self, result)?;
+            let code = self.current_code_info();
+            let idx = BlockIdx::new(code.blocks.len().to_u32());
+            code.blocks.push(Block::default());
+            let result = code.push_unmapped_instr_sequence_label();
+            propagate_internal(self, result)?;
+            idx
+        })
     }
 
-    fn new_unlabeled_block(&mut self) -> BlockIdx {
-        let result = self
-            .current_code_info()
-            .blocks
-            .try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph);
-        unwrap_internal(self, result);
-        let code = self.current_code_info();
-        let idx = BlockIdx::new(code.blocks.len().to_u32());
-        code.blocks.push(Block::default());
-        let result = code.push_unlabeled_instr_sequence_block();
-        unwrap_internal(self, result);
-        idx
+    fn new_unlabeled_block(&mut self) -> CompileResult<BlockIdx> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .blocks
+                .try_reserve(1)
+                .map_err(|_| InternalError::AllocationFailed);
+            propagate_internal(self, result)?;
+            let code = self.current_code_info();
+            let idx = BlockIdx::new(code.blocks.len().to_u32());
+            code.blocks.push(Block::default());
+            let result = code.push_unlabeled_instr_sequence_block();
+            propagate_internal(self, result)?;
+            idx
+        })
     }
 
     /// flowgraph.c cfg_builder_new_block
-    fn cpython_cfg_builder_new_block(&mut self) -> BlockIdx {
+    fn cpython_cfg_builder_new_block(&mut self) -> CompileResult<BlockIdx> {
         self.new_unlabeled_block()
     }
 
@@ -11942,9 +12082,9 @@ impl<'warnings> Compiler<'warnings> {
         code.current_block = block;
     }
 
-    fn switch_to_block(&mut self, block: BlockIdx) {
+    fn switch_to_block(&mut self, block: BlockIdx) -> CompileResult<()> {
         let result = self.current_code_info().use_instr_sequence_label(block);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
         let code = self.current_code_info();
         let block = code.resolve_instr_sequence_label(block);
         let prev = code.current_block;
@@ -11960,6 +12100,8 @@ impl<'warnings> Compiler<'warnings> {
         );
         prev_block.next = Some(block);
         code.current_block = block;
+
+        Ok(())
     }
 
     fn node_span(&self, node: &(impl Ranged + HasNodeIndex)) -> CompilerSourceSpan {
@@ -12178,7 +12320,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             Some(fstring_range),
-        );
+        )?;
         Ok(())
     }
 
@@ -12196,29 +12338,29 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(span);
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
-            let join_idx = self.get_global_name_index("join");
-            self.emit_load_attr_method(join_idx);
-            emit!(self, Instruction::BuildList { count: 0 });
+            })?;
+            let join_idx = self.get_global_name_index("join")?;
+            self.emit_load_attr_method(join_idx)?;
+            emit!(self, Instruction::BuildList { count: 0 })?;
             for value in values {
                 self.compile_expression(value)?;
                 self.restore_source_span(span);
-                emit!(self, Instruction::ListAppend { i: 1 });
+                emit!(self, Instruction::ListAppend { i: 1 })?;
             }
             self.restore_source_span(span);
-            emit!(self, Instruction::Call { argc: 1 });
+            emit!(self, Instruction::Call { argc: 1 })?;
         } else {
             for value in values {
                 self.compile_expression(value)?;
             }
             if value_count > 1 {
                 self.restore_source_span(span);
-                emit!(self, Instruction::BuildString { count: value_count });
+                emit!(self, Instruction::BuildString { count: value_count })?;
             } else if value_count == 0 {
                 self.restore_source_span(span);
                 self.emit_load_const(ConstantData::Str {
                     value: Wtf8Buf::new(),
-                });
+                })?;
             }
         }
         Ok(())
@@ -12232,10 +12374,10 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(fstring_range);
         self.emit_load_const(ConstantData::Str {
             value: Wtf8Buf::new(),
-        });
-        let join_idx = self.get_global_name_index("join");
-        self.emit_load_attr_method(join_idx);
-        emit!(self, Instruction::BuildList { count: 0 });
+        })?;
+        let join_idx = self.get_global_name_index("join")?;
+        self.emit_load_attr_method(join_idx)?;
+        emit!(self, Instruction::BuildList { count: 0 })?;
 
         let mut element_count = 0;
         let mut pending_literal = None;
@@ -12257,7 +12399,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
     }
 
@@ -12306,14 +12448,14 @@ impl<'warnings> Compiler<'warnings> {
         mut pending_literal_no_location: bool,
         mut element_count: u32,
         fstring_range: Option<CompilerSourceSpan>,
-    ) {
+    ) -> CompileResult<()> {
         self.emit_pending_fstring_literal(
             &mut pending_literal,
             &mut pending_literal_range,
             &mut pending_literal_no_location,
             &mut element_count,
             None,
-        );
+        )?;
 
         if element_count == 0 {
             if let Some(fstring_range) = fstring_range {
@@ -12321,7 +12463,7 @@ impl<'warnings> Compiler<'warnings> {
             }
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
+            })?;
         } else if element_count > 1 {
             if let Some(fstring_range) = fstring_range {
                 self.restore_source_span(fstring_range);
@@ -12331,8 +12473,10 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BuildString {
                     count: element_count
                 }
-            );
+            )?;
         }
+
+        Ok(())
     }
 
     fn finish_fstring_join(
@@ -12342,16 +12486,16 @@ impl<'warnings> Compiler<'warnings> {
         mut pending_literal_no_location: bool,
         mut element_count: u32,
         fstring_range: CompilerSourceSpan,
-    ) {
+    ) -> CompileResult<()> {
         self.emit_pending_fstring_literal(
             &mut pending_literal,
             &mut pending_literal_range,
             &mut pending_literal_no_location,
             &mut element_count,
             Some(fstring_range),
-        );
+        )?;
         self.restore_source_span(fstring_range);
-        emit!(self, Instruction::Call { argc: 1 });
+        emit!(self, Instruction::Call { argc: 1 })
     }
 
     fn emit_pending_fstring_literal(
@@ -12361,9 +12505,9 @@ impl<'warnings> Compiler<'warnings> {
         pending_literal_no_location: &mut bool,
         element_count: &mut u32,
         join_append_range: Option<CompilerSourceSpan>,
-    ) {
+    ) -> CompileResult<()> {
         let Some(value) = pending_literal.take() else {
-            return;
+            return Ok(());
         };
         let range = pending_literal_range.take();
         let no_location = *pending_literal_no_location;
@@ -12373,21 +12517,23 @@ impl<'warnings> Compiler<'warnings> {
         // f-string left with no fragments at all still loads an empty string,
         // positioned at the whole f-string rather than at any one fragment.
         if value.is_empty() {
-            return;
+            return Ok(());
         }
 
         if let Some(range) = range {
             self.restore_source_span(range);
         }
-        self.emit_load_const(ConstantData::Str { value });
+        self.emit_load_const(ConstantData::Str { value })?;
         if no_location {
             self.set_no_location();
         }
         *element_count += 1;
         if let Some(join_append_range) = join_append_range {
             self.restore_source_span(join_append_range);
-            emit!(self, Instruction::ListAppend { i: 1 });
+            emit!(self, Instruction::ListAppend { i: 1 })?;
         }
+
+        Ok(())
     }
 
     fn extend_pending_literal_span(
@@ -12496,7 +12642,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
     }
 
@@ -12509,10 +12655,10 @@ impl<'warnings> Compiler<'warnings> {
         self.restore_source_span(fstring_range);
         self.emit_load_const(ConstantData::Str {
             value: Wtf8Buf::new(),
-        });
-        let join_idx = self.get_global_name_index("join");
-        self.emit_load_attr_method(join_idx);
-        emit!(self, Instruction::BuildList { count: 0 });
+        })?;
+        let join_idx = self.get_global_name_index("join")?;
+        self.emit_load_attr_method(join_idx)?;
+        emit!(self, Instruction::BuildList { count: 0 })?;
 
         let mut element_count = 0;
         let mut pending_literal: Option<Wtf8Buf> = None;
@@ -12532,7 +12678,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
     }
 
@@ -12647,7 +12793,7 @@ impl<'warnings> Compiler<'warnings> {
                         pending_literal_no_location,
                         element_count,
                         join_append_range,
-                    );
+                    )?;
 
                     self.compile_expression(&fstring_expr.expression)?;
 
@@ -12658,7 +12804,7 @@ impl<'warnings> Compiler<'warnings> {
                         | ConvertValueOparg::Repr
                         | ConvertValueOparg::Ascii => {
                             self.restore_source_span(formatted_value_span);
-                            emit!(self, Instruction::ConvertValue { oparg: conversion })
+                            emit!(self, Instruction::ConvertValue { oparg: conversion })?
                         }
                     }
 
@@ -12668,7 +12814,7 @@ impl<'warnings> Compiler<'warnings> {
                         self.compile_expression(format_spec)?;
 
                         self.restore_source_span(formatted_value_span);
-                        emit!(self, Instruction::FormatWithSpec);
+                        emit!(self, Instruction::FormatWithSpec)?;
                     } else {
                         match &fstring_expr.format_spec {
                             Some(format_spec) => {
@@ -12680,11 +12826,11 @@ impl<'warnings> Compiler<'warnings> {
                                 )?;
 
                                 self.restore_source_span(formatted_value_span);
-                                emit!(self, Instruction::FormatWithSpec);
+                                emit!(self, Instruction::FormatWithSpec)?;
                             }
                             None => {
                                 self.restore_source_span(formatted_value_span);
-                                emit!(self, Instruction::FormatSimple);
+                                emit!(self, Instruction::FormatSimple)?;
                             }
                         }
                     }
@@ -12692,7 +12838,7 @@ impl<'warnings> Compiler<'warnings> {
                     *element_count += 1;
                     if let Some(join_append_range) = join_append_range {
                         self.restore_source_span(join_append_range);
-                        emit!(self, Instruction::ListAppend { i: 1 });
+                        emit!(self, Instruction::ListAppend { i: 1 })?;
                     }
                 }
             }
@@ -12790,7 +12936,7 @@ impl<'warnings> Compiler<'warnings> {
             .expect("t-string string count overflowed");
         for (s, range) in &all_strings {
             self.restore_source_span(*range);
-            self.emit_load_const(ConstantData::Str { value: s.clone() });
+            self.emit_load_const(ConstantData::Str { value: s.clone() })?;
         }
         self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
         emit!(
@@ -12798,7 +12944,7 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::BuildTuple {
                 count: string_count
             }
-        );
+        )?;
 
         for tstring in tstring_value {
             self.compile_tstring_interpolations(tstring)?;
@@ -12810,11 +12956,9 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::BuildTuple {
                 count: interp_count
             }
-        );
+        )?;
         self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
-        emit!(self, Instruction::BuildTemplate);
-
-        Ok(())
+        emit!(self, Instruction::BuildTemplate)
     }
 
     fn compile_runtime_template_str(
@@ -12830,7 +12974,7 @@ impl<'warnings> Compiler<'warnings> {
                     self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
                     self.emit_load_const(ConstantData::Str {
                         value: Wtf8Buf::new(),
-                    });
+                    })?;
                     strings_len += 1;
                 }
                 last_was_interpolation = true;
@@ -12844,11 +12988,11 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
+            })?;
             strings_len += 1;
         }
         self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
-        emit!(self, Instruction::BuildTuple { count: strings_len });
+        emit!(self, Instruction::BuildTuple { count: strings_len })?;
 
         let mut interpolations_len = 0;
         for value in values {
@@ -12864,9 +13008,9 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::BuildTuple {
                 count: interpolations_len
             }
-        );
+        )?;
         self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
-        emit!(self, Instruction::BuildTemplate);
+        emit!(self, Instruction::BuildTemplate)?;
         Ok(())
     }
 
@@ -12912,7 +13056,7 @@ impl<'warnings> Compiler<'warnings> {
             .and_then(|locations| locations.wtf8_constant(interp.node_index.load().as_u32()?))
             .cloned()
             .unwrap_or_else(|| ast_constant_value_to_constant_data(str.clone()));
-        self.emit_load_const(str);
+        self.emit_load_const(str)?;
 
         let conversion = match interp.conversion {
             ast::ConversionFlag::None => 0,
@@ -12928,7 +13072,7 @@ impl<'warnings> Compiler<'warnings> {
 
         let format = 2 | (conversion << 2) | u32::from(has_format_spec);
         self.set_source_node(interp.range, &interp.node_index);
-        emit!(self, Instruction::BuildInterpolation { format });
+        emit!(self, Instruction::BuildInterpolation { format })?;
         Ok(())
     }
 
@@ -13034,7 +13178,7 @@ impl<'warnings> Compiler<'warnings> {
             self.set_source_node(interp.range, &interp.node_index);
             self.emit_load_const(ConstantData::Str {
                 value: expr_source.into(),
-            });
+            })?;
 
             let mut conversion: u32 = match interp.conversion {
                 ast::ConversionFlag::None => 0,
@@ -13061,7 +13205,7 @@ impl<'warnings> Compiler<'warnings> {
             // bit 0 for the optional format spec.
             let format = 2 | (conversion << 2) | u32::from(has_format_spec);
             self.set_source_node(interp.range, &interp.node_index);
-            emit!(self, Instruction::BuildInterpolation { format });
+            emit!(self, Instruction::BuildInterpolation { format })?;
         }
 
         Ok(())
@@ -13465,7 +13609,7 @@ mod tests {
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
         compiler.exit_scope().unwrap()
     }
@@ -13517,7 +13661,7 @@ mod tests {
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         match mode {
             Mode::Single => compiler.compile_program_single(&ast.body, symbol_table),
             _ => compiler.compile_program(&ast, symbol_table),
@@ -13712,7 +13856,7 @@ mod tests {
             Err(err) => return err.into_codegen_error(source_file.name().to_owned()),
         };
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap_err()
     }
 
@@ -14491,6 +14635,39 @@ match x:
         );
     }
 
+    #[test]
+    fn nested_emission_failure_in_with_propagates_without_leaving_the_wrong_scope() {
+        let source = "with manager:\n    def f():\n        return dependency\n";
+        for opcode in [Opcode::Resume, Opcode::LoadGlobal] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap();
+            let ast::Mod::Module(module) = parsed.into_syntax() else {
+                unreachable!()
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            )
+            .unwrap();
+            compiler.fail_emission_at = Some((2, opcode));
+            let error = compiler.compile_program(&module, symbols).unwrap_err();
+            assert!(
+                matches!(error.error, CodegenErrorType::MemoryError),
+                "{opcode:?}"
+            );
+            assert_eq!(compiler.code_stack.len(), 2);
+            assert_eq!(compiler.code_stack[0].in_conditional_block, 1);
+            assert_eq!(compiler.code_stack[1].in_conditional_block, 0);
+        }
+    }
+
     fn scan_program_symbol_table(source: &str) -> SymbolTable {
         let source_file = SourceFileBuilder::new("source_path", source).finish();
         let parsed = ruff_python_parser::parse(
@@ -14535,7 +14712,7 @@ match x:
             .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
             .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
         compiler.pop_symbol_table();
         let stack_top = compiler.code_stack.pop().unwrap();
@@ -14582,7 +14759,7 @@ match x:
         let range = function.range();
 
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.future_annotations = symbol_table.future_annotations;
         compiler.symbol_table_stack.push(symbol_table);
         compiler.set_source_range(range);
@@ -14604,11 +14781,13 @@ match x:
         };
         compiler.set_qualname();
         let (_, body) = compiler.split_doc_with_range(body).unwrap();
-        let start_label = compiler.use_cpython_function_start_label();
+        let start_label = compiler.use_cpython_function_start_label().unwrap();
         let is_gen = is_async || compiler.current_symbol_table().is_generator;
         let stop_iteration_block = if is_gen {
-            let handler_block = compiler.new_block();
-            compiler.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = compiler.new_block().unwrap();
+            compiler
+                .insert_cpython_stopiteration_setup_cleanup(handler_block)
+                .unwrap();
             compiler
                 .push_fblock_labels(
                     FBlockType::StopIteration,
@@ -14624,22 +14803,25 @@ match x:
         compiler.compile_statements(body).unwrap();
         match body.last() {
             Some(ast::Stmt::Return(_)) => {}
-            _ => compiler.emit_return_const_no_location(ConstantData::None),
+            _ => compiler
+                .emit_return_const_no_location(ConstantData::None)
+                .unwrap(),
         }
         if compiler.current_code_info().metadata.consts.is_empty() {
-            compiler.arg_constant(ConstantData::None);
+            compiler.arg_constant(ConstantData::None).unwrap();
         }
         if let Some(handler_block) = stop_iteration_block {
             compiler.pop_fblock_label(FBlockType::StopIteration, start_label);
-            compiler.use_cpython_label_block(handler_block);
+            compiler.use_cpython_label_block(handler_block).unwrap();
             emit!(
                 compiler,
                 Instruction::CallIntrinsic1 {
                     func: oparg::IntrinsicFunction1::StopIterationError
                 }
-            );
+            )
+            .unwrap();
             compiler.set_no_location();
-            emit!(compiler, Instruction::Reraise { depth: 1u32 });
+            emit!(compiler, Instruction::Reraise { depth: 1u32 }).unwrap();
             compiler.set_no_location();
         }
 
@@ -17527,7 +17709,8 @@ def f(self):
                 source_file,
                 "<module>",
                 None,
-            );
+            )
+            .unwrap();
             let label = compiler.current_code_info().new_instr_sequence_label();
             for _ in 0..active {
                 compiler
@@ -29746,7 +29929,7 @@ x = 1
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
 
         let jump_positions = compiler
