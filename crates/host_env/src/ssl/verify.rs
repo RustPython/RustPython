@@ -10,7 +10,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 use x509_parser::prelude::*;
 
 use super::cert::is_ca_certificate;
@@ -247,7 +247,7 @@ impl<'a> CertLoader<'a> {
     /// Load certificates from a file (supports both PEM and DER formats)
     ///
     /// Returns statistics about loaded certificates
-    pub fn load_from_file(&mut self, path: &str) -> Result<CertStats, std::io::Error> {
+    pub fn load_from_file(&mut self, path: impl AsRef<Path>) -> Result<CertStats, std::io::Error> {
         let contents = crate::fs::read(path)?;
         self.load_from_bytes(&contents)
     }
@@ -256,7 +256,10 @@ impl<'a> CertLoader<'a> {
     ///
     /// Reads OpenSSL-style hashed entries and attempts to parse them as certificates.
     /// Invalid entries are silently skipped (matches OpenSSL capath behavior).
-    pub fn load_from_dir(&mut self, dir_path: &str) -> Result<CertStats, std::io::Error> {
+    pub fn load_from_dir(
+        &mut self,
+        dir_path: impl AsRef<Path>,
+    ) -> Result<CertStats, std::io::Error> {
         let entries = crate::fs::read_dir(dir_path)?;
         let mut stats = CertStats::default();
         let mut paths = Vec::new();
@@ -762,8 +765,8 @@ impl core::error::Error for CertFileError {
 /// - Certificate or key cannot be parsed
 /// - Password is incorrect for encrypted key
 pub fn load_cert_chain_from_file(
-    cert_path: &str,
-    key_path: &str,
+    cert_path: &Path,
+    key_path: &Path,
     password: Option<&str>,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn core::error::Error>> {
     // Load certificate file - preserve io::Error for errno
