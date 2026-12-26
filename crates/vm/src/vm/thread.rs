@@ -561,7 +561,7 @@ fn ensure_thread_slot(vm: &VirtualMachine) -> CurrentFrameSlot {
             top_iframe: AtomicUsize::new(0),
             #[cfg(not(unix))]
             frames: parking_lot::Mutex::new(Vec::new()),
-            exception: crate::PyAtomicRef::from(None::<PyBaseExceptionRef>),
+            exception: crate::PyAtomicRef::from(None),
             trace_func: PyMutex::new(
                 vm.state
                     .global_trace_func
@@ -1284,7 +1284,7 @@ pub fn get_current_frame() -> *const InterpreterFrame {
 /// Update the current thread's exception slot atomically (no locks).
 /// Called from push_exception/pop_exception/set_exception.
 #[cfg(feature = "threading")]
-pub fn update_thread_exception(exc: Option<PyBaseExceptionRef>) {
+pub fn update_thread_exception(exc: Option<crate::PyRef<crate::builtins::PyBaseException>>) {
     // Release the TLS borrow before dropping either exception: traceback
     // locals can finalize another interpreter and re-enter this thread slot.
     let slot = current_thread_slot();
@@ -1301,7 +1301,12 @@ pub fn get_all_current_exceptions(vm: &VirtualMachine) -> Vec<(u64, Option<PyBas
     let registry = vm.state.thread_frames.lock();
     registry
         .iter()
-        .map(|(id, slot)| (*id, slot.exception.load_owned()))
+        .map(|(id, slot)| {
+            (
+                *id,
+                slot.exception.load_owned().map(PyBaseExceptionRef::new),
+            )
+        })
         .collect()
 }
 

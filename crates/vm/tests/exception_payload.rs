@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rustpython_vm::{
     AsObject, Interpreter, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-    builtins::{PyBaseException, PyType, PyValueError},
+    builtins::{PyType, PyValueError},
     class::{PyClassImpl, PySubclass},
     function::FuncArgs,
     object::{Traverse, TraverseFn},
@@ -127,7 +127,7 @@ fn context_cycle_destroys_owned_exception_payload() {
         let dropped = payload.dropped.clone();
         let exception = payload.into_ref_with_type(vm, class).unwrap();
         let base = exception.as_base().as_base().as_base();
-        base.set_context(Some(exception.clone().upcast::<PyBaseException>()));
+        base.set_context(Some(exception.clone().upcast()));
         assert!(base.__context__().unwrap().is(exception.as_object()));
         assert!(!dropped.load(Ordering::SeqCst));
         drop(exception);

@@ -70,11 +70,12 @@ impl PyObject {
     #[inline]
     pub fn try_index(&self, vm: &VirtualMachine) -> PyResult<PyIntRef> {
         self.try_index_opt(vm).transpose()?.ok_or_else(|| {
-            let name = self.class().slot_name();
-            let name = &name[..name.floor_char_boundary(name.len().min(200))];
-            vm.new_type_error(format!(
-                "'{name}' object cannot be interpreted as an integer"
-            ))
+            let cls = self.class().to_owned();
+            vm.new_type_error(move || {
+                let name = cls.slot_name();
+                let name = &name[..name.floor_char_boundary(name.len().min(200))];
+                ["'", name, "' object cannot be interpreted as an integer"].concat()
+            })
         })
     }
 

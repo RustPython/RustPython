@@ -84,10 +84,8 @@ impl PyObject {
         if mapping.check() {
             Ok(mapping)
         } else {
-            Err(vm.new_type_error(format!(
-                "{} is not a mapping object",
-                self.class().slot_name()
-            )))
+            let cls = self.class().to_owned();
+            Err(vm.new_type_error(move || [&*cls.slot_name(), " is not a mapping object"].concat()))
         }
     }
 }

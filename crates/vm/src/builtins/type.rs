@@ -42,7 +42,7 @@ use core::{
 use indexmap::{IndexMap, map::Entry};
 use itertools::Itertools;
 use num_traits::ToPrimitive;
-use rustpython_common::wtf8::{Wtf8, Wtf8Buf, wtf8_concat};
+use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 use std::collections::HashSet;
 
 pub(crate) type PyTypeTupleRef = PyRef<PyTuple<PyTypeRef>>;
@@ -3098,18 +3098,21 @@ impl GetAttr for PyType {
         #[cold]
         fn attribute_error(
             zelf: &Py<PyType>,
-            name: &Wtf8,
+            name: &Py<PyStr>,
             vm: &VirtualMachine,
         ) -> PyBaseExceptionRef {
-            vm.new_attribute_error(format!(
-                "type object '{}' has no attribute '{}'",
-                zelf.slot_name(),
-                name,
-            ))
+            let (zelf, name) = (zelf.to_owned(), name.to_owned());
+            vm.new_attribute_error(move || {
+                format!(
+                    "type object '{}' has no attribute '{}'",
+                    zelf.slot_name(),
+                    name,
+                )
+            })
         }
 
         let Some(name) = vm.ctx.interned_str(name_str) else {
-            return Err(attribute_error(zelf, name_str.as_wtf8(), vm));
+            return Err(attribute_error(zelf, name_str, vm));
         };
         vm_trace!("type.__getattribute__({:?}, {:?})", zelf, name);
         let mcl = zelf.class();
@@ -3143,7 +3146,7 @@ impl GetAttr for PyType {
         } else if let Some(attr) = mcl_attr {
             vm.call_if_get_descriptor(&attr, zelf.to_owned().into())
         } else {
-            Err(attribute_error(zelf, name_str.as_wtf8(), vm))
+            Err(attribute_error(zelf, name_str, vm))
         }
     }
 }

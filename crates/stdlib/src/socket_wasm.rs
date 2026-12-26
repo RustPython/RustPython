@@ -10,7 +10,7 @@ pub(crate) use _socket::module_def;
 #[pymodule]
 mod _socket {
     use rustpython_vm::{
-        Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+        Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{PyType, PyTypeRef, PyUtf8StrRef},
         common::lock::PyMutex,
         function::{ArgBytesLike, ArgIntoFloat, OptionalArg},
@@ -34,10 +34,7 @@ mod _socket {
 
     static DEFAULT_TIMEOUT: AtomicU64 = AtomicU64::new(f64::to_bits(-1.0));
 
-    fn unsupported(
-        vm: &VirtualMachine,
-        op: &str,
-    ) -> PyRef<rustpython_vm::builtins::PyBaseException> {
+    fn unsupported(vm: &VirtualMachine, op: &str) -> rustpython_vm::builtins::PyBaseExceptionRef {
         vm.new_os_error(format!("{op} is not available"))
     }
 

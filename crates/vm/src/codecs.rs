@@ -1594,7 +1594,7 @@ where
         encoding: s_encoding.as_str(),
         data: &s,
         pos: StrSize::default(),
-        exception: OnceCell::from(err.downcast().unwrap()),
+        exception: OnceCell::from(PyBaseExceptionRef::new(err.downcast().unwrap())),
     };
     let mut iter = s.as_wtf8().code_point_indices();
     let start = StrSize {
@@ -1633,7 +1633,7 @@ where
         encoding: s_encoding.as_str(),
         data: PyDecodeData::Original(s.borrow_buf()),
         pos: 0,
-        exception: OnceCell::from(err.downcast().unwrap()),
+        exception: OnceCell::from(PyBaseExceptionRef::new(err.downcast().unwrap())),
     };
     let (replace, restart) = handler.handle_decode_error(&mut ctx, range, None)?;
     Ok((replace.into(), restart))
@@ -1656,7 +1656,7 @@ where
         encoding: "",
         data: &s,
         pos: StrSize::default(),
-        exception: OnceCell::from(err.downcast().unwrap()),
+        exception: OnceCell::from(PyBaseExceptionRef::new(err.downcast().unwrap())),
     };
     let mut iter = s.as_wtf8().code_point_indices();
     let start = StrSize {
@@ -1728,9 +1728,10 @@ fn bad_err_type(err: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
 }
 
 fn strict_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-    Err(err
-        .downcast()
-        .unwrap_or_else(|_| vm.new_type_error("codec must pass exception instance")))
+    Err(err.downcast().map_or_else(
+        |_| vm.new_type_error("codec must pass exception instance"),
+        PyBaseExceptionRef::new,
+    ))
 }
 
 fn ignore_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyObjectRef, usize)> {

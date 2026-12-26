@@ -2,7 +2,6 @@ use crate::util::CStrExt;
 use crate::util::FfiPtrExt;
 use crate::{PyObject, pystate::with_vm};
 use core::ffi::{c_char, c_int};
-use rustpython_vm::AsObject;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyMapping_Check(obj: *mut PyObject) -> c_int {

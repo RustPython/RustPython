@@ -28,6 +28,7 @@ use crate::{
     function::{
         FuncArgs, IntoPyNativeFn, PyMethodFlags, arity_message, unexpected_keyword_message,
     },
+    lazy_exception::ExceptionMessage,
     scope::Scope,
     set_attrs,
     types::{Constructor, Initializer},
@@ -43,9 +44,11 @@ macro_rules! define_exception_fn {
                     stringify!($python_repr),
                     " object.\nUseful for raising errors from python functions implemented in rust."
                 )]
-        pub fn $fn_name(&self, msg: impl Into<Wtf8Buf>) -> $crate::builtins::PyBaseExceptionRef {
-            let err = self.ctx.exceptions.$attr.to_owned();
-            self.new_simple_exception(err, vec![self.ctx.new_str(msg.into()).into()])
+        pub fn $fn_name(&self, msg: impl ExceptionMessage) -> $crate::builtins::PyBaseExceptionRef {
+            let typ = self.ctx.exceptions.$attr;
+            msg.into_exception(typ, self, move |msg, vm| {
+                vm.build_simple_exception(typ.to_owned(), vec![vm.ctx.new_str(msg).into()])
+            })
         }
     };
 }
@@ -214,6 +217,14 @@ impl VirtualMachine {
         exc_type: PyTypeRef,
         args: Vec<PyObjectRef>,
     ) -> PyBaseExceptionRef {
+        PyBaseExceptionRef::new(self.build_simple_exception(exc_type, args))
+    }
+
+    fn build_simple_exception(
+        &self,
+        exc_type: PyTypeRef,
+        args: Vec<PyObjectRef>,
+    ) -> PyRef<PyBaseException> {
         debug_assert_eq!(
             exc_type.slots.basicsize,
             crate::object::SIZEOF_PYOBJECT_HEAD + core::mem::size_of::<PyBaseException>(),
@@ -257,7 +268,13 @@ impl VirtualMachine {
             core::any::type_name::<T>(),
             cls.name()
         );
-        let obj = T::slot_new(cls, args.clone(), self)?;
+        // Copying an empty keyword map is not free.
+        let new_args = if args.kwargs.is_empty() {
+            args.args.clone().into()
+        } else {
+            args.clone()
+        };
+        let obj = T::slot_new(cls, new_args, self)?;
         T::slot_init(&obj, args, self)?;
         obj.downcast().map_err(|obj| {
             self.new_type_error(format!(
@@ -267,7 +284,7 @@ impl VirtualMachine {
         })
     }
 
-    pub fn new_os_error(&self, msg: impl ToPyObject) -> PyRef<PyBaseException> {
+    pub fn new_os_error(&self, msg: impl ToPyObject) -> PyBaseExceptionRef {
         self.new_os_subtype_error(self.ctx.exceptions.os_error.to_owned(), None, msg)
             .upcast()
     }
@@ -319,23 +336,25 @@ impl VirtualMachine {
         let payload = PyBaseException::new(vec![self.ctx.new_str(msg).into()], self);
         // SAFETY: just checked that exc_type adds no native payload to
         // BaseException.
-        unsafe { PyRef::new_ref(payload, exc_type, Some(dict)) }
+        PyBaseExceptionRef::new(unsafe { PyRef::new_ref(payload, exc_type, Some(dict)) })
     }
 
     pub fn new_no_attribute_error(&self, obj: PyObjectRef, name: PyStrRef) -> PyBaseExceptionRef {
-        let class = obj.class().slot_name();
-        let msg = match name.to_str() {
-            // One allocation, and none of the machinery of `format!`.
-            Some(name) => ["'", &class, "' object has no attribute '", name, "'"].concat(),
-            None => format!("'{class}' object has no attribute '{name}'"),
-        };
-        drop(class);
-        let attribute_error = self.new_attribute_error(msg);
+        PyBaseExceptionRef::lazy(self.ctx.exceptions.attribute_error, move |vm| {
+            let class = obj.class().slot_name();
+            let msg = match name.to_str() {
+                // One allocation, and none of the machinery of `format!`.
+                Some(name) => ["'", &class, "' object has no attribute '", name, "'"].concat(),
+                None => format!("'{class}' object has no attribute '{name}'"),
+            };
+            drop(class);
+            let attribute_error = vm.build_attribute_error(msg.into());
 
-        // Use existing set_attribute_error_context function
-        self.set_attribute_error_context(&attribute_error, obj, name);
+            // Use existing set_attribute_error_context function
+            vm.set_attribute_error_context(&attribute_error, obj, name);
 
-        attribute_error
+            attribute_error
+        })
     }
 
     pub fn new_name_error(&self, msg: impl Into<Wtf8Buf>, name: PyStrRef) -> PyBaseExceptionRef {
@@ -488,8 +507,14 @@ impl VirtualMachine {
 
     // TODO: don't take ownership should make the success path faster
     pub fn new_key_error(&self, obj: PyObjectRef) -> PyBaseExceptionRef {
-        let key_error = self.ctx.exceptions.key_error.to_owned();
-        self.new_simple_exception(key_error, vec![obj])
+        self.new_simple_exception(self.ctx.exceptions.key_error.to_owned(), vec![obj])
+    }
+
+    /// A `KeyError` for a lookup whose native callers mostly catch and drop it.
+    pub(crate) fn new_lazy_key_error(&self, obj: PyObjectRef) -> PyBaseExceptionRef {
+        PyBaseExceptionRef::lazy(self.ctx.exceptions.key_error, move |vm| {
+            vm.build_simple_exception(vm.ctx.exceptions.key_error.to_owned(), vec![obj])
+        })
     }
 
     #[cfg(any(feature = "parser", feature = "compiler"))]
@@ -973,16 +998,10 @@ impl VirtualMachine {
     pub fn new_stop_iteration(&self, value: Option<PyObjectRef>) -> PyBaseExceptionRef {
         // None (or omitted) is PyErr_SetNone: args stay empty so
         // format_exception_only prints "StopIteration" not "StopIteration: None".
-        let args: FuncArgs = match value {
-            Some(v) if !self.is_none(&v) => vec![v].into(),
-            _ => Vec::<PyObjectRef>::new().into(),
-        };
-        self.new_payload_exception::<PyStopIteration>(
-            self.ctx.exceptions.stop_iteration.to_owned(),
-            args,
-        )
-        .expect("StopIteration construction from internal args is infallible")
-        .upcast()
+        PyStopIteration::with_value(value, self)
+            .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.stop_iteration.to_owned())
+            .expect("StopIteration has its own payload")
+            .upcast()
     }
 
     fn new_downcast_error(
@@ -992,19 +1011,31 @@ impl VirtualMachine {
         class: &Py<PyType>,
         obj: &PyObject, // the impl Borrow allows to pass PyObjectRef or &PyObject
     ) -> PyBaseExceptionRef {
-        let actual_class = obj.class();
-        let actual_type = &*actual_class.name();
-        let expected_type = &*class.name();
-        let msg = format!("Expected {msg} '{expected_type}' but '{actual_type}' found.");
-        #[cfg(debug_assertions)]
-        let msg = if class.get_id() == actual_class.get_id() {
-            let mut msg = msg;
-            msg += " It might mean this type doesn't support subclassing very well. e.g. Did you forget to add `#[pyclass(with(Constructor))]`?";
-            msg
-        } else {
-            msg
-        };
-        self.new_exception_msg(error_type.to_owned(), msg.into())
+        let class = class.to_owned();
+        let actual_class = obj.class().to_owned();
+        PyBaseExceptionRef::lazy(error_type, move |vm| {
+            let actual_type = &*actual_class.name();
+            let expected_type = &*class.name();
+            let msg = [
+                "Expected ",
+                msg,
+                " '",
+                expected_type,
+                "' but '",
+                actual_type,
+                "' found.",
+            ]
+            .concat();
+            #[cfg(debug_assertions)]
+            let msg = if class.get_id() == actual_class.get_id() {
+                let mut msg = msg;
+                msg += " It might mean this type doesn't support subclassing very well. e.g. Did you forget to add `#[pyclass(with(Constructor))]`?";
+                msg
+            } else {
+                msg
+            };
+            vm.build_simple_exception(error_type.to_owned(), vec![vm.ctx.new_str(msg).into()])
+        })
     }
 
     pub(crate) fn new_downcast_runtime_error(
@@ -1043,19 +1074,25 @@ impl VirtualMachine {
             .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.memory_error.to_owned())
             .expect("MemoryError is a static type whose payload size matches PyMemoryError")
             .into();
-        exc.downcast()
-            .expect("PyMemoryError payload downcasts to PyBaseException")
+        PyBaseExceptionRef::new(
+            exc.downcast()
+                .expect("PyMemoryError payload downcasts to PyBaseException"),
+        )
     }
 
     define_exception_fn!(fn new_lookup_error, lookup_error, LookupError);
     define_exception_fn!(fn new_eof_error, eof_error, EOFError);
-    pub fn new_attribute_error(&self, msg: impl Into<Wtf8Buf>) -> PyBaseExceptionRef {
-        self.new_payload_exception::<PyAttributeError>(
-            self.ctx.exceptions.attribute_error.to_owned(),
-            vec![self.ctx.new_str(msg.into()).into()].into(),
-        )
-        .expect("AttributeError construction from internal args is infallible")
-        .upcast()
+    pub fn new_attribute_error(&self, msg: impl ExceptionMessage) -> PyBaseExceptionRef {
+        msg.into_exception(self.ctx.exceptions.attribute_error, self, |msg, vm| {
+            vm.build_attribute_error(msg)
+        })
+    }
+
+    fn build_attribute_error(&self, msg: Wtf8Buf) -> PyRef<PyBaseException> {
+        PyAttributeError::with_message(self.ctx.new_str(msg).into(), self)
+            .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.attribute_error.to_owned())
+            .expect("AttributeError has its own payload")
+            .upcast()
     }
 
     define_exception_fn!(fn new_type_error, type_error, TypeError);

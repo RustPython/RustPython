@@ -29,7 +29,7 @@ mod winreg {
     fn os_error_from_windows_code(
         vm: &VirtualMachine,
         code: i32,
-    ) -> crate::PyRef<crate::builtins::PyBaseException> {
+    ) -> crate::builtins::PyBaseExceptionRef {
         std::io::Error::from_raw_os_error(code).to_pyexception(vm)
     }
 

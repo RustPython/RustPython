@@ -208,7 +208,8 @@ struct ExceptionStack {
     /// Linked list of handled-exception slots (`_PyErr_StackItem` chain).
     /// Bottom element is the thread's base slot; generator/coroutine resume
     /// pushes an additional slot.  Normal frame calls do **not** push/pop.
-    stack: Vec<Option<PyBaseExceptionRef>>,
+    /// A handled exception has reached Python, so it is always built.
+    stack: Vec<Option<PyRef<PyBaseException>>>,
 }
 
 impl Default for ExceptionStack {
@@ -1228,7 +1229,7 @@ pub(crate) struct GenFrameLink {
 pub(crate) struct IframeEntryState {
     pub(crate) iframe_ptr: *const crate::frame::InterpreterFrame,
     pub(crate) old_chain: *const crate::frame::InterpreterFrame,
-    pub(crate) saved_exc: Option<PyBaseExceptionRef>,
+    pub(crate) saved_exc: Option<PyRef<PyBaseException>>,
     pub(crate) save_exc: bool,
 }
 
@@ -3178,7 +3179,7 @@ impl VirtualMachine {
         }
         let save_exc = frame.iframe().code().has_exc_handling;
         let saved_exc = if save_exc {
-            self.current_exception()
+            self.handled_exception()
         } else {
             None
         };
@@ -3282,7 +3283,7 @@ impl VirtualMachine {
         }
         let save_exc = iframe.code().has_exc_handling;
         let saved_exc = if save_exc {
-            self.current_exception()
+            self.handled_exception()
         } else {
             None
         };
@@ -3405,7 +3406,7 @@ impl VirtualMachine {
     pub(crate) fn gen_frame_link(
         &self,
         frame: &Py<FrameObject>,
-        exc: Option<PyBaseExceptionRef>,
+        exc: Option<PyRef<PyBaseException>>,
     ) -> PyResult<GenFrameLink> {
         self.check_recursive_call("")?;
         if self.check_c_stack_overflow() {
@@ -3479,7 +3480,7 @@ impl VirtualMachine {
         exc: Option<PyBaseExceptionRef>,
         f: F,
     ) -> PyResult<R> {
-        let link = self.gen_frame_link(frame, exc)?;
+        let link = self.gen_frame_link(frame, exc.map(PyBaseExceptionRef::into_exact))?;
         // Guard only the recursion-depth decrement against a panic unwinding
         // through Python code (matches `with_frame`); the state restored
         // below (owner/previous/exc slot/current-frame) is not similarly
@@ -4099,12 +4100,36 @@ impl VirtualMachine {
         {
             module.getattr_inner(attr_name, true, self).map(Some)
         } else {
-            obj.get_attr_inner(attr_name, self).map(Some)
+            getattro(obj, attr_name, self).map(Some)
         };
         match result {
             Ok(attr) => Ok(attr),
             Err(e) if e.fast_isinstance(self.ctx.exceptions.attribute_error) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Fills in the `name` and `obj` of an `AttributeError`, when it is built.
+    pub(crate) fn with_attribute_error_context(
+        &self,
+        exc: PyBaseExceptionRef,
+        obj: &PyObject,
+        name: &Py<PyStr>,
+    ) -> PyBaseExceptionRef {
+        let attribute_error = self.ctx.exceptions.attribute_error;
+        if !exc.class().is(attribute_error) {
+            return exc;
+        }
+        let (obj, name) = (obj.to_owned(), name.to_owned());
+        if exc.is_unbuilt() {
+            PyBaseExceptionRef::lazy(attribute_error, move |vm| {
+                let exc = exc.into_built(vm);
+                vm.set_attribute_error_context(&exc, obj, name);
+                exc
+            })
+        } else {
+            self.set_attribute_error_context(&exc, obj, name);
+            exc
         }
     }
 
@@ -4114,15 +4139,12 @@ impl VirtualMachine {
         obj: PyObjectRef,
         name: PyStrRef,
     ) {
-        if exc.class().is(self.ctx.exceptions.attribute_error) {
-            let exc = exc.as_object();
-            // Check if this exception was already augmented
-            let already_set = exc.get_attr("name", self).is_ok_and(|v| !self.is_none(&v));
-            if already_set {
-                return;
-            }
-            exc.set_attr("name", name, self).unwrap();
-            exc.set_attr("obj", obj, self).unwrap();
+        if exc.class().is(self.ctx.exceptions.attribute_error)
+            && let Some(exc) = exc
+                .as_object()
+                .downcast_ref::<crate::builtins::PyAttributeError>()
+        {
+            exc.set_context(obj, name.into(), self);
         }
     }
 
@@ -4238,7 +4260,7 @@ impl VirtualMachine {
     /// returns -- the thread-local mirror update (TLS lookup + atomic ref
     /// swap) is safe to skip in that common case (e.g. resuming a
     /// generator with no saved exception state).
-    pub(crate) fn push_exception(&self, exc: Option<PyBaseExceptionRef>) {
+    pub(crate) fn push_exception(&self, exc: Option<PyRef<PyBaseException>>) {
         #[cfg(feature = "threading")]
         let may_change_top = exc.is_some();
         self.exceptions.borrow_mut().stack.push(exc);
@@ -4254,7 +4276,7 @@ impl VirtualMachine {
     /// what `topmost_exception()` reports (it was already skipped while
     /// searching down the stack), so the thread-local mirror update is
     /// skipped in that case.
-    pub(crate) fn pop_exception(&self) -> Option<PyBaseExceptionRef> {
+    pub(crate) fn pop_exception(&self) -> Option<PyRef<PyBaseException>> {
         let exc = self
             .exceptions
             .borrow_mut()
@@ -4269,11 +4291,19 @@ impl VirtualMachine {
     }
 
     pub fn current_exception(&self) -> Option<PyBaseExceptionRef> {
+        self.handled_exception().map(PyBaseExceptionRef::new)
+    }
+
+    pub(crate) fn handled_exception(&self) -> Option<PyRef<PyBaseException>> {
         self.exceptions.borrow().stack.last().cloned().flatten()
     }
 
     /// Set the current exc_info slot value (PUSH_EXC_INFO / POP_EXCEPT).
     pub fn set_exception(&self, exc: Option<PyBaseExceptionRef>) {
+        self.set_handled_exception(exc.map(PyBaseExceptionRef::into_exact));
+    }
+
+    pub(crate) fn set_handled_exception(&self, exc: Option<PyRef<PyBaseException>>) {
         // don't be holding the RefCell guard while __del__ is called
         let mut excs = self.exceptions.borrow_mut();
         debug_assert!(
@@ -4297,7 +4327,7 @@ impl VirtualMachine {
     /// its address reused while the frame ran; pointer identity therefore
     /// proves the slot still holds the same value and both the store and the
     /// thread-exception mirror update would be no-ops.
-    pub(crate) fn restore_exception(&self, saved: Option<PyBaseExceptionRef>) {
+    pub(crate) fn restore_exception(&self, saved: Option<PyRef<PyBaseException>>) {
         let excs = self.exceptions.borrow();
         let unchanged = match (excs.stack.last(), &saved) {
             (Some(Some(current)), Some(saved)) => current.is(saved),
@@ -4306,7 +4336,7 @@ impl VirtualMachine {
         };
         drop(excs);
         if !unchanged {
-            self.set_exception(saved);
+            self.set_handled_exception(saved);
         }
     }
 
@@ -4336,7 +4366,7 @@ impl VirtualMachine {
     /// set that handled exception as `__context__` of `exception`. A vacant
     /// current slot must not walk to an outer frame's exception.
     pub(crate) fn chain_stack_item(&self, exception: &Py<PyBaseException>) {
-        if self.current_exception().is_some() {
+        if self.handled_exception().is_some() {
             self.contextualize_exception(exception);
         }
     }
@@ -4347,8 +4377,8 @@ impl VirtualMachine {
         {
             // Traverse the context chain to find `exception` and break cycles
             // Uses Floyd's cycle detection: o moves every step, slow_o every other step
-            let mut o = context_exc.clone();
-            let mut slow_o = context_exc.clone();
+            let mut o = PyBaseExceptionRef::new(context_exc.clone());
+            let mut slow_o = o.clone();
             let mut slow_update_toggle = false;
             while let Some(context) = o.__context__() {
                 if context.is(exception) {
@@ -4365,11 +4395,11 @@ impl VirtualMachine {
                 }
                 slow_update_toggle = !slow_update_toggle;
             }
-            exception.set_context(Some(context_exc))
+            exception.set_context(Some(PyBaseExceptionRef::new(context_exc)))
         }
     }
 
-    pub(crate) fn topmost_exception(&self) -> Option<PyBaseExceptionRef> {
+    pub(crate) fn topmost_exception(&self) -> Option<PyRef<PyBaseException>> {
         let excs = self.exceptions.borrow();
         excs.stack.iter().rev().find_map(|e| e.clone())
     }
