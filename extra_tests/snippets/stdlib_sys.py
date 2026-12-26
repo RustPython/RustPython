@@ -1071,6 +1071,66 @@ def check_bound_ex_monitoring():
 check_bound_ex_monitoring()
 
 
+def check_ex_keyword_monitoring():
+    def keyword_only():
+        return round(**{"number": 1.25})
+
+    def non_string_key():
+        return round(**{1: 2})
+
+    def non_string_key_with_positional():
+        return round(*(1.25,), **{1: 2})
+
+    def duplicate_key():
+        return round(**{"number": 1.25}, **{"number": 2.5})
+
+    event = monitoring.events
+    missing = monitoring.MISSING
+    monitoring.use_tool_id(2, "unpacked-keywords")
+    try:
+        for func, expected, error in (
+            (keyword_only, [("CALL", missing), ("C_RETURN", missing)], None),
+            (
+                non_string_key,
+                [("CALL", missing), ("C_RAISE", missing)],
+                "keywords must be strings",
+            ),
+            (
+                non_string_key_with_positional,
+                [("CALL", 1.25), ("C_RAISE", 1.25)],
+                "keywords must be strings",
+            ),
+            (duplicate_key, [], "multiple values for keyword argument"),
+        ):
+            events = []
+            for name in ("CALL", "C_RETURN", "C_RAISE"):
+
+                def callback(code, offset, callee, arg, name=name):
+                    if code is func.__code__ and callee is round:
+                        events.append((name, arg))
+
+                monitoring.register_callback(2, getattr(event, name), callback)
+            monitoring.set_local_events(2, func.__code__, event.CALL)
+            try:
+                if error is None:
+                    assert func() == 1
+                else:
+                    try:
+                        func()
+                    except TypeError as exc:
+                        assert error in str(exc), exc
+                    else:
+                        raise AssertionError("call must reject invalid keywords")
+                assert events == expected, (func.__name__, events)
+            finally:
+                monitoring.set_local_events(2, func.__code__, 0)
+    finally:
+        monitoring.free_tool_id(2)
+
+
+check_ex_keyword_monitoring()
+
+
 # setswitchinterval converts its argument like PyFloat_AsDouble
 def check_setswitchinterval_float_conversion():
     from decimal import Decimal
