@@ -1246,8 +1246,11 @@ mod _io {
         }
 
         fn raw_tell(&mut self, raw: &RawCell, vm: &VirtualMachine) -> PyResult<Offset> {
-            let raw_obj = self.check_init(raw, vm)?;
-            let ret = vm.call_method(raw_obj, "tell", ())?;
+            self.cache_raw_position(self.check_init(raw, vm)?, vm)
+        }
+
+        fn cache_raw_position(&mut self, raw: &PyObject, vm: &VirtualMachine) -> PyResult<Offset> {
+            let ret = vm.call_method(raw, "tell", ())?;
             let offset = get_offset(&ret, vm)?;
             if offset < 0 {
                 return Err(
@@ -1978,6 +1981,10 @@ mod _io {
             let buffer_size = buffer_size as usize;
 
             data.buffer = vm.new_zeroed_bytes(buffer_size)?;
+
+            // CPython's _buffered_init seeds the absolute position if the
+            // raw stream can tell, without making that a condition of init.
+            let _ = data.cache_raw_position(&raw, vm);
 
             if Self::READABLE {
                 data.reset_read();

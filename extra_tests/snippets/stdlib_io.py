@@ -862,6 +862,40 @@ def test_buffered_stream_capabilities():
             assert str(error.exception) == "raw stream has been detached"
 
 
+def test_buffered_initial_raw_position():
+    from io import BufferedRandom, BufferedReader, BufferedWriter
+
+    class Raw(BytesIO):
+        def __init__(self, fail_tell=False):
+            super().__init__(b"0123456789abcdef")
+            self.seek(8)
+            self.fail_tell = fail_tell
+            self.tell_calls = 0
+
+        def tell(self):
+            self.tell_calls += 1
+            if self.fail_tell:
+                raise OSError("position unavailable")
+            return super().tell()
+
+    for cls in (BufferedReader, BufferedRandom):
+        with cls(Raw(), 4) as stream:
+            assert stream.read(1) == b"8"
+            assert stream.seek(1) == 1
+            assert stream.read(1) == b"1"
+            assert stream.raw.tell_calls == 1
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        raw = Raw(fail_tell=True)
+        with cls(raw, 4) as stream:
+            assert raw.tell_calls == 1
+            raw.fail_tell = False
+            assert stream.tell() == 8
+
+
+test_buffered_initial_raw_position()
+
+
 def test_buffered_constructor_capabilities():
     from io import BufferedRandom, BufferedRWPair, BufferedWriter, UnsupportedOperation
 
