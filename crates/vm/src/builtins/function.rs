@@ -16,6 +16,7 @@ use crate::{
     common::wtf8::{Wtf8Buf, wtf8_concat},
     frame::{FrameObject, FrameObjectRef},
     function::{Either, FuncArgs, OptionalArg, PyComparisonValue, PySetterValue},
+    protocol::AttrLookupResult,
     scope::Scope,
     types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, PyComparisonOp},
 };
@@ -1525,15 +1526,15 @@ impl Comparable for PyBoundMethod {
 }
 
 impl GetAttr for PyBoundMethod {
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         let class_attr = vm
             .ctx
             .interned_str(name)
             .and_then(|attr_name| zelf.get_class_attr(attr_name));
         if let Some(obj) = class_attr {
-            return vm.call_if_get_descriptor(&obj, zelf.to_owned().into());
+            return Ok(vm.call_if_get_descriptor(&obj, zelf.to_owned().into())?);
         }
-        zelf.function.get_attr(name, vm)
+        Ok(zelf.function.get_attr(name, vm)?)
     }
 }
 

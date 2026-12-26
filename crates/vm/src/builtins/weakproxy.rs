@@ -5,7 +5,10 @@ use crate::{
     atomic_func,
     class::PyClassImpl,
     function::{Either, FuncArgs, PyArithmeticValue, PyComparisonValue, PySetterValue},
-    protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
+    protocol::{
+        AttrLookupResult, PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods,
+        PySequenceMethods,
+    },
     types::{
         AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, GetAttr, IterNext,
         Iterable, PyComparisonOp, SetAttr,
@@ -229,9 +232,9 @@ fn new_reference_error(vm: &VirtualMachine) -> PyRef<super::PyBaseException> {
 
 impl GetAttr for PyWeakProxy {
     // TODO: callbacks
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         let obj = zelf.try_upgrade(vm)?;
-        obj.get_attr(name, vm)
+        Ok(obj.get_attr(name, vm)?)
     }
 }
 

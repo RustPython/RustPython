@@ -31,6 +31,7 @@ pub(crate) mod _thread {
             OptionalArg, Param, ParamKind, PySetterValue,
         },
         object::{Traverse, TraverseFn},
+        protocol::{AttrLookupResult, MissingAttr},
         stdlib::time::pytime,
         types::{Constructor, GetAttr, PyStructSequence, SetAttr},
     };
@@ -1447,19 +1448,21 @@ pub(crate) mod _thread {
     }
 
     impl GetAttr for Local {
-        fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+        fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
             let l_dict = Self::l_dict(zelf, vm)?;
             if attr.as_bytes() == b"__dict__" {
                 Ok(l_dict.into())
             } else {
                 zelf.as_object()
-                    .generic_getattr_opt(attr, Some(l_dict), vm)?
-                    .ok_or_else(|| {
-                        vm.new_attribute_error(format!(
-                            "{} has no attribute '{}'",
-                            zelf.class().name(),
-                            attr
-                        ))
+                    .generic_getattro(attr, Some(l_dict), vm)
+                    .map_err(|err| {
+                        err.or_missing(&MissingAttr(|zelf, attr, vm| {
+                            vm.new_attribute_error(format!(
+                                "{} has no attribute '{}'",
+                                zelf.class().name(),
+                                attr
+                            ))
+                        }))
                     })
             }
         }

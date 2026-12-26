@@ -11,7 +11,7 @@ use crate::{
     convert::ToPyObject,
     dict_inner::DictKey,
     function::{Either, FuncArgs, PyArithmeticValue, PySetterValue},
-    protocol::PyIter,
+    protocol::{AttrLookup, AttrLookupError, AttrLookupResult, MissingAttr, PyIter},
     types::{Constructor, HashFunc, PyComparisonOp, PyTypeFlags},
 };
 
@@ -164,9 +164,11 @@ impl PyObject {
     pub(crate) fn get_attr_inner(&self, attr_name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         vm_trace!("object.__getattribute__: {:?} {:?}", self, attr_name);
         let getattro = self.class().slots().getattro.load().unwrap();
-        getattro(self, attr_name, vm).inspect_err(|exc| {
-            vm.set_attribute_error_context(exc, self.to_owned(), attr_name.to_owned());
-        })
+        getattro(self, attr_name, vm)
+            .or_raise(self, attr_name, vm)
+            .inspect_err(|exc| {
+                vm.set_attribute_error_context(exc, self.to_owned(), attr_name.to_owned());
+            })
     }
 
     pub fn call_set_attr(
@@ -287,17 +289,17 @@ impl PyObject {
     }
 
     pub fn generic_getattr(&self, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
-        self.generic_getattr_opt(name, None, vm)?
-            .ok_or_else(|| vm.new_no_attribute_error(self.to_owned(), name.to_owned()))
+        self.generic_getattro(name, None, vm)
+            .or_raise(self, name, vm)
     }
 
     /// CPython _PyObject_GenericGetAttrWithDict
-    pub fn generic_getattr_opt(
+    pub fn generic_getattro(
         &self,
         name_str: &Py<PyStr>,
         dict: Option<PyDictRef>,
         vm: &VirtualMachine,
-    ) -> PyResult<Option<PyObjectRef>> {
+    ) -> AttrLookupResult {
         let obj_cls = self.class();
         let cls_attr_name = vm.ctx.interned_str(name_str);
         let cls_attr = match cls_attr_name.and_then(|name| obj_cls.get_attr(name)) {
@@ -308,7 +310,7 @@ impl PyObject {
                     && descr_cls.slots.descr_set.load().is_some()
                 {
                     return descr_get(descr.as_object(), Some(self), Some(obj_cls.as_object()), vm)
-                        .map(Some);
+                        .map_err(Into::into);
                 }
                 Some((descr, descr_get))
             }
@@ -338,16 +340,19 @@ impl PyObject {
         };
 
         if let Some(obj_attr) = attr {
-            Ok(Some(obj_attr))
+            Ok(obj_attr)
         } else if let Some((attr, descr_get)) = cls_attr {
             match descr_get {
                 Some(descr_get) => {
-                    descr_get(attr.as_object(), Some(self), Some(obj_cls.as_object()), vm).map(Some)
+                    descr_get(attr.as_object(), Some(self), Some(obj_cls.as_object()), vm)
+                        .map_err(Into::into)
                 }
-                None => Ok(Some(attr)),
+                None => Ok(attr),
             }
         } else {
-            Ok(None)
+            Err(AttrLookupError::missing(&MissingAttr(|obj, name, vm| {
+                vm.new_no_attribute_error(obj.to_owned(), name.to_owned())
+            })))
         }
     }
 
