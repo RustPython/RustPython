@@ -2000,15 +2000,23 @@ mod _io {
             whence: WhenceArg,
             vm: &VirtualMachine,
         ) -> PyResult<Offset> {
-            let mut data = zelf.lock(vm)?;
-            let raw_obj = data.check_init(zelf.raw_cell(), vm)?;
+            // Like CPython, call the raw capability hooks and convert the
+            // target before entering the buffered I/O lock.
+            let raw = zelf.get_raw_unlocked(vm)?;
             let whence = whence.whence;
             if !validate_whence(whence) {
                 return Err(vm.new_value_error(format!("whence value {whence} unsupported")));
             }
-            ensure_unclosed(raw_obj, "seek of closed file", vm)?;
-            check_stream_capability(raw_obj, "seekable", vm)?;
+            ensure_unclosed(&raw, "seek of closed file", vm)?;
+            check_stream_capability(&raw, "seekable", vm)?;
             let target = get_offset(&target, vm)?;
+
+            let mut data = zelf.lock(vm)?;
+            // Callbacks can detach or reinitialize the buffer. Do not apply
+            // a seek checked against one raw stream to a replacement stream.
+            if !raw.is(data.check_init(zelf.raw_cell(), vm)?) {
+                return Err(vm.new_runtime_error("raw stream changed while preparing seek"));
+            }
             data.seek(zelf.raw_cell(), target, whence, vm)
         }
 
