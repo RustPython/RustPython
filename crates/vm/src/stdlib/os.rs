@@ -1991,8 +1991,7 @@ pub(super) mod _os {
 
         let command = command.command;
         let cstr = command.to_cstring(vm)?;
-        let x = crate::host_env::os::system(cstr.as_c_str());
-        Ok(x)
+        Ok(vm.allow_threads(|| crate::host_env::os::system(cstr.as_c_str())))
     }
 
     #[derive(FromArgs)]
