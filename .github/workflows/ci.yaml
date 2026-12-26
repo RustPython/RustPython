@@ -714,11 +714,12 @@ jobs:
           --dest "$env:RUNNER_TEMP\rustpython-pip-smoke"
           six
 
-      - if: runner.os != 'Windows'
-        name: Check if pip inside venv is functional
+      - name: Check if pip inside venv is functional
+        shell: bash
         run: |
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
           target/release/rustpython -m venv testvenv
-          testvenv/bin/rustpython -m pip install wheel
+          "testvenv/$bin/rustpython" -m pip install wheel
 
       - name: Check whats_left is not broken
         shell: bash
