@@ -225,6 +225,52 @@ def test_monitored_bound_methods():
 
 test_monitored_bound_methods()
 
+
+def test_monitored_keyword_values():
+    first = object()
+    second = object()
+
+    def keyword_values(*, later, earlier):
+        return later, earlier
+
+    def mixed_values(value, *, option):
+        return value, option
+
+    cases = (
+        (lambda: keyword_values(earlier=first, later=second), keyword_values, ()),
+        (lambda: mixed_values(first, option=second), mixed_values, ()),
+        (lambda: mixed_values(value=first, option=second), mixed_values, ()),
+        (lambda: dict(value=first), dict, ("C_RETURN",)),
+        (lambda: round(number=first), round, ("C_RAISE",)),
+    )
+    seen = []
+
+    monitoring.use_tool_id(2, "keyword-values")
+    try:
+        for name in ("CALL", "C_RETURN", "C_RAISE"):
+
+            def callback(code, offset, func, arg, name=name):
+                seen.append((name, func, arg))
+
+            monitoring.register_callback(2, getattr(monitoring.events, name), callback)
+        for invoke, func, returns in cases:
+            seen.clear()
+            monitoring.set_local_events(2, invoke.__code__, monitoring.events.CALL)
+            try:
+                if returns == ("C_RAISE",):
+                    with assert_raises(TypeError):
+                        invoke()
+                else:
+                    invoke()
+            finally:
+                monitoring.set_local_events(2, invoke.__code__, 0)
+            assert seen == [(name, func, first) for name in ("CALL", *returns)], seen
+    finally:
+        monitoring.free_tool_id(2)
+
+
+test_monitored_keyword_values()
+
 # A loop body large enough to require EXTENDED_ARG on its jump targets.
 namespace = {}
 exec(
