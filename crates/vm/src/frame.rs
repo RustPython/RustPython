@@ -2831,6 +2831,10 @@ pub(crate) fn trampoline_handle_exception(
     // existing unwind position.
     let idx = call_index.unwrap_or_else(|| exec.lasti().saturating_sub(1)) as usize;
 
+    // After unlinking an inlined callee, CPython restores the caller's CALL
+    // pointer and reports next_instr - 1 to the monitoring callbacks.
+    let event_offset = call_index.map_or(idx as u32, |call| call.saturating_sub(1)) * 2;
+
     // Add traceback entry at the call site.
     if let Some((loc, _end_loc)) = exec.code.locations.get(idx) {
         let next = exception.traceback();
@@ -2842,9 +2846,8 @@ pub(crate) fn trampoline_handle_exception(
     let exception = {
         let mon_events = vm.state.monitoring_events.load();
         if mon_events & MonitoringEvent::Raise.mask() != 0 {
-            let offset = idx as u32 * 2;
             let exc_obj: PyObjectRef = exception.to_owned().into();
-            match monitoring::fire_raise(vm, exec.code, offset, &exc_obj) {
+            match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
                 Ok(()) => exception.to_owned(),
                 Err(monitor_exc) => monitor_exc,
             }
@@ -2853,13 +2856,24 @@ pub(crate) fn trampoline_handle_exception(
         }
     };
 
-    exec.unwind_blocks(
+    let result = exec.unwind_blocks(
         vm,
         UnwindReason::Raising {
             exception,
             offset: idx as u32,
         },
-    )
+    );
+    match result {
+        Err(exception) if call_index.is_some() => {
+            monitoring::reset_reraise_pending();
+            if vm.state.monitoring_events.load() & MonitoringEvent::PyUnwind.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.clone().into();
+                monitoring::fire_py_unwind(vm, exec.code, event_offset, &exc_obj)?;
+            }
+            Err(exception)
+        }
+        result => result,
+    }
 }
 
 /// Borrow an `InterpreterFrame` as an `ExecutingFrame`.
