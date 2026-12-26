@@ -69,6 +69,10 @@ static MEMORY_ERROR_FREELIST: Mutex<[Option<MemoryErrorHusk>; MEMORY_ERROR_FREEL
     Mutex::new([const { None }; MEMORY_ERROR_FREELIST_SIZE]);
 
 impl PyPayload for PyBaseException {
+    // The fields drop in the order that `clear` takes them out. Leave `clear` to
+    // the cycle collector, so that an ordinary drop needs no `Vec`.
+    const CLEAR_ON_DEALLOC: bool = false;
+
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.exceptions.base_exception_type
