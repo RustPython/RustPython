@@ -7276,8 +7276,11 @@ mod fileio {
             let fd = &fd;
             Ok(self.seekable.load().unwrap_or_else(|| {
                 let seekable = host_io::is_seekable(fd);
-                self.seekable.store(Some(seekable));
-                seekable
+                self.seekable
+                    .compare_exchange(None, Some(seekable))
+                    .err()
+                    .flatten()
+                    .unwrap_or(seekable)
             }))
         }
 
@@ -7289,7 +7292,11 @@ mod fileio {
             let fd = &fd;
             let offset = get_offset(&pos, vm)?;
 
-            host_io::seek(fd, offset, how).map_err(|e| e.into_pyexception(vm))
+            let result = host_io::seek(fd, offset, how);
+            // Like portable_lseek(), let the first position probe establish
+            // seekability so a following seekable() need not repeat it.
+            let _ = self.seekable.compare_exchange(None, Some(result.is_ok()));
+            result.map_err(|e| e.into_pyexception(vm))
         }
 
         #[pymethod]
@@ -7297,7 +7304,9 @@ mod fileio {
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
-            host_io::tell(fd).map_err(|e| e.into_pyexception(vm))
+            let result = host_io::tell(fd);
+            let _ = self.seekable.compare_exchange(None, Some(result.is_ok()));
+            result.map_err(|e| e.into_pyexception(vm))
         }
 
         #[pymethod]
