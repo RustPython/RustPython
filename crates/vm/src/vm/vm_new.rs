@@ -268,7 +268,13 @@ impl VirtualMachine {
             core::any::type_name::<T>(),
             cls.name()
         );
-        let obj = T::slot_new(cls, args.clone(), self)?;
+        // Copying an empty keyword map is not free.
+        let new_args = if args.kwargs.is_empty() {
+            args.args.clone().into()
+        } else {
+            args.clone()
+        };
+        let obj = T::slot_new(cls, new_args, self)?;
         T::slot_init(&obj, args, self)?;
         obj.downcast().map_err(|obj| {
             self.new_type_error(format!(
@@ -992,16 +998,10 @@ impl VirtualMachine {
     pub fn new_stop_iteration(&self, value: Option<PyObjectRef>) -> PyBaseExceptionRef {
         // None (or omitted) is PyErr_SetNone: args stay empty so
         // format_exception_only prints "StopIteration" not "StopIteration: None".
-        let args: FuncArgs = match value {
-            Some(v) if !self.is_none(&v) => vec![v].into(),
-            _ => Vec::<PyObjectRef>::new().into(),
-        };
-        self.new_payload_exception::<PyStopIteration>(
-            self.ctx.exceptions.stop_iteration.to_owned(),
-            args,
-        )
-        .expect("StopIteration construction from internal args is infallible")
-        .upcast()
+        PyStopIteration::with_value(value, self)
+            .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.stop_iteration.to_owned())
+            .expect("StopIteration has its own payload")
+            .upcast()
     }
 
     fn new_downcast_error(

@@ -2148,6 +2148,19 @@ pub(super) mod types {
         }
     }
 
+    impl PyStopIteration {
+        /// `StopIteration(value)`, or `StopIteration()` for `None`, without the
+        /// argument handling of a call.
+        pub(crate) fn with_value(value: Option<PyObjectRef>, vm: &VirtualMachine) -> Self {
+            let value = value.filter(|value| !vm.is_none(value));
+            let args = value.iter().cloned().collect();
+            Self {
+                base: PyException(PyBaseException::new(args, vm)),
+                value: Some(value.unwrap_or_else(|| vm.ctx.none())).into(),
+            }
+        }
+    }
+
     impl Constructor for PyStopIteration {
         type Args = FuncArgs;
 
