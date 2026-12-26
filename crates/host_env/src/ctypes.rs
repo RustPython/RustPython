@@ -2327,8 +2327,8 @@ pub struct CallOptions {
 pub enum CallValue {
     /// Void return.
     Void,
-    /// Raw return-register image, native endian (register-sized: 8 bytes on
-    /// 64-bit). Decode with [`decode_type_code`].
+    /// Bytes of the returned value, native endian, as many as its type code has
+    /// (a long double is returned as a double). Decode with [`decode_type_code`].
     Scalar(Vec<u8>),
     /// Pointer-valued return.
     Pointer(usize),
@@ -2358,6 +2358,30 @@ pub enum CallError {
         expected: usize,
         got: usize,
     },
+}
+
+/// Take the bytes of a returned scalar out of the storage libffi wrote it to.
+///
+/// libffi widens an integer narrower than `ffi_arg` to a whole `ffi_arg`, so on
+/// a big-endian machine its bytes are the last ones. A float is not widened.
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ),
+    not(any(target_env = "musl", target_env = "sgx"))
+))]
+fn scalar_result_bytes(code: &str, storage: u64) -> Vec<u8> {
+    let bytes = storage.to_ne_bytes();
+    let size = simple_type_size(code).map_or(bytes.len(), |size| size.min(bytes.len()));
+    let start = if cfg!(target_endian = "big") && code != "f" {
+        core::mem::size_of::<low::ffi_arg>().saturating_sub(size)
+    } else {
+        0
+    };
+    bytes[start..start + size].to_vec()
 }
 
 /// Perform a foreign call: handles scalar, pointer, and by-value aggregate
@@ -2479,8 +2503,8 @@ pub fn call(
                 // Capture a full register (`u64`), not `low::ffi_arg`: the
                 // `libffi_sys` binding types `ffi_arg` as `c_ulong`, which is
                 // 4 bytes under LLP64 (Windows x64) and would truncate 8-byte
-                // returns (`q`/`Q`/`d`). `decode_type_code` reads the leading
-                // bytes the type code needs.
+                // returns (`q`/`Q`/`d`). `scalar_result_bytes` takes the bytes of
+                // the type code out of it.
                 RawResult::Scalar(unsafe { cif.call::<u64>(code_ptr, &ffi_args) })
             }
             CallRet::Pointer => {
@@ -2512,7 +2536,13 @@ pub fn call(
     let result = match raw {
         RawResult::Void => CallValue::Void,
         RawResult::Pointer(ptr) => CallValue::Pointer(ptr),
-        RawResult::Scalar(value) => CallValue::Scalar(value.to_ne_bytes().to_vec()),
+        RawResult::Scalar(value) => {
+            let code = match ret {
+                CallRet::Code(code) => code,
+                _ => "",
+            };
+            CallValue::Scalar(scalar_result_bytes(code, value))
+        }
         RawResult::Aggregate => {
             let size = match ret {
                 CallRet::Aggregate(layout) => layout.size(),
@@ -3696,6 +3726,61 @@ mod tests {
                 }
                 _ => panic!("expected Float return"),
             }
+        }
+
+        #[test]
+        fn narrow_scalar_results_are_decoded() {
+            extern "C" fn char_result() -> i8 {
+                -2
+            }
+            extern "C" fn byte_result() -> u8 {
+                0xfe
+            }
+            extern "C" fn short_result() -> i16 {
+                -300
+            }
+            extern "C" fn ushort_result() -> u16 {
+                0xfedc
+            }
+            extern "C" fn int_result() -> i32 {
+                -70000
+            }
+            extern "C" fn uint_result() -> u32 {
+                0xfedc_ba98
+            }
+            extern "C" fn longlong_result() -> i64 {
+                -5_000_000_000
+            }
+            extern "C" fn float_result() -> f32 {
+                -1.5
+            }
+            let decode = |addr: *const (), code| {
+                let result = call(
+                    addr as usize,
+                    &[],
+                    CallRet::Code(code),
+                    CallOptions::default(),
+                )
+                .unwrap();
+                let bytes = scalar_bytes(&result);
+                assert_eq!(Some(bytes.len()), simple_type_size(code), "{code}");
+                match decode_type_code(code, bytes) {
+                    DecodedValue::Signed(value) => value as f64,
+                    DecodedValue::Unsigned(value) => value as f64,
+                    DecodedValue::Float(value) => value,
+                    DecodedValue::Bool(value) => f64::from(u8::from(value)),
+                    _ => panic!("unexpected value for {code}"),
+                }
+            };
+            assert_eq!(decode(char_result as *const (), "b"), -2.0);
+            assert_eq!(decode(byte_result as *const (), "B"), 254.0);
+            assert_eq!(decode(byte_result as *const (), "?"), 1.0);
+            assert_eq!(decode(short_result as *const (), "h"), -300.0);
+            assert_eq!(decode(ushort_result as *const (), "H"), 65244.0);
+            assert_eq!(decode(int_result as *const (), "i"), -70000.0);
+            assert_eq!(decode(uint_result as *const (), "I"), 4275878552.0);
+            assert_eq!(decode(longlong_result as *const (), "q"), -5e9);
+            assert_eq!(decode(float_result as *const (), "f"), -1.5);
         }
 
         #[test]

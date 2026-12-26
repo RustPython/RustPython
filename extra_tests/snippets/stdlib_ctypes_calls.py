@@ -75,4 +75,10 @@ for bad in (1.5, 0.0, 1e300):
 assert libc.abs(-3) == 3
 assert libc.abs(True) == 1
 
+# 8. A restype class that is not a ctypes type is a callable: it is called with
+#    the C int result, even if it has a `_type_`.
+for code in "bhqPd":
+    libc.abs.restype = type("Result", (int,), {"_type_": code})
+    assert libc.abs(-70000) == 70000, (code, libc.abs(-70000))
+
 print("OK")
