@@ -491,7 +491,7 @@ mod _tokenize {
                     let default_line = if extra_tokens {
                         ""
                     } else {
-                        non_extra_eof_line(tokens, source, line_index)
+                        non_extra_eof_line(tokens, source, line_index, line_count)
                     };
                     let (pos, dedent_line) = next_non_dedent_info(
                         tokens,
@@ -648,7 +648,7 @@ mod _tokenize {
             (
                 last_line,
                 -1,
-                non_extra_eof_line(tokens, source, line_index),
+                non_extra_eof_line(tokens, source, line_index, line_count),
             )
         };
 
@@ -928,6 +928,7 @@ mod _tokenize {
         tokens: &[Token],
         source: &'a str,
         line_index: &LineIndex,
+        line_count: usize,
     ) -> &'a str {
         let Some(last) = last_non_dedent_token(tokens) else {
             return "";
@@ -939,7 +940,7 @@ mod _tokenize {
             .line_column(last.range().start(), source)
             .line
             .get()
-            != source.lines().count()
+            != line_count
         {
             // Ignored trailing lines never populated the non-extra line cache.
             ""
