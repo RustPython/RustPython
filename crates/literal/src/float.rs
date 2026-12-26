@@ -3,6 +3,22 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::{String, ToString};
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
+pub use rustpython_bigint::true_div;
+
+/// Convert an integer to a finite float, or return None when it overflows.
+#[inline(always)]
+#[must_use]
+pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
+    use num_traits::{One, ToPrimitive};
+
+    // malachite-bigint's ToPrimitive returns None when the input exceeds
+    // the largest finite magnitude, even when nearest rounding is finite.
+    let value = int
+        .to_f64()
+        .unwrap_or_else(|| true_div(int, &BigInt::one()));
+    value.is_finite().then_some(value)
+}
 
 #[must_use]
 pub fn parse_str(literal: &str) -> Option<f64> {
@@ -418,8 +434,51 @@ pub fn to_hex(value: f64) -> String {
     }
 }
 
+// Canonical (floordiv, mod) for floats matching CPython's _float_div_mod
+// (Objects/floatobject.c). `mod_` and `floordiv` delegate here so that
+// `divmod(a, b) == (a // b, a % b)` holds by construction.
+#[must_use]
+pub fn divmod(v1: f64, v2: f64) -> Option<(f64, f64)> {
+    if v2 == 0.0 {
+        return None;
+    }
+    let mut m = v1 % v2;
+    let mut d = (v1 - m) / v2;
+    if m != 0.0 {
+        // Non-zero remainder must have the sign of the divisor.
+        if v2.is_sign_negative() != m.is_sign_negative() {
+            m += v2;
+            d -= 1.0;
+        }
+    } else {
+        // Zero remainder: sign matches divisor (IEEE 754 / CPython contract).
+        m = (0.0_f64).copysign(v2);
+    }
+    let d = if d != 0.0 {
+        let f = num_traits::float::FloatCore::floor(d);
+        // Snap up if (v1 - m) / v2 undershot the true integer quotient by
+        // more than half an ULP (mirrors CPython's `if (div - *floordiv > 0.5)`).
+        if d - f > 0.5 { f + 1.0 } else { f }
+    } else {
+        // Zero quotient: take the sign of the true quotient v1 / v2.
+        (0.0_f64).copysign(v1 / v2)
+    };
+    Some((d, m))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_to_float_checks_the_halfway_overflow_boundary() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        assert_eq!(bigint_to_finite_float(&just_below), Some(f64::MAX));
+        assert_eq!(bigint_to_finite_float(&-&just_below), Some(-f64::MAX));
+        assert_eq!(bigint_to_finite_float(&halfway), None);
+        assert_eq!(bigint_to_finite_float(&-&halfway), None);
+    }
+
     use super::*;
 
     #[test]

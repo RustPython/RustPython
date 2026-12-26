@@ -235,6 +235,18 @@ macro_rules! define_opcodes {
             $instr_vis fn stack_effect(&self, oparg: u32) -> i32 {
                 self.as_opcode().stack_effect(oparg)
             }
+
+            /// Returns `true` if `oparg` converts to this instruction's argument
+            /// type, so that [`Arg::get`] does not panic on it.
+            #[must_use]
+            $instr_vis fn accepts_oparg(&self, oparg: OpArg) -> bool {
+                match self {
+                    $(
+                        Self::$op_name $({ $arg_name })? =>
+                            true $(&& $arg_name.try_get(oparg).is_ok())?,
+                    )*
+                }
+            }
         }
 
         impl From<$instr_name> for $opcode_name {
@@ -444,7 +456,7 @@ define_opcodes!(
             namei: Arg<oparg::NameIdx>,
         } = 71,
         ImportName {
-            namei: Arg<oparg::NameIdx>,
+            namei: Arg<oparg::ImportName>,
         } = 72,
         IsOp {
             invert: Arg<oparg::Invert>,
@@ -501,7 +513,7 @@ define_opcodes!(
             i: Arg<oparg::NameIdx>,
         } = 90,
         LoadGlobal {
-            namei: Arg<oparg::NameIdx>,
+            namei: Arg<oparg::LoadGlobal>,
         } = 91,
         LoadName {
             namei: Arg<oparg::NameIdx>,
@@ -680,7 +692,6 @@ define_opcodes!(
         UnpackSequenceList = 216,
         UnpackSequenceTuple = 217,
         UnpackSequenceTwoTuple = 218,
-        BuildListFromArg = 219,
         InstrumentedEndFor = 233,
         InstrumentedPopIter = 234,
         InstrumentedEndSend = 235,
@@ -717,12 +728,12 @@ define_opcodes!(
         JumpIfFalse { delta: Arg<oparg::Label> } = 258,
         JumpIfTrue { delta: Arg<oparg::Label> } = 259,
         JumpNoInterrupt { delta: Arg<oparg::Label> } = 260,
-        LoadClosure { i: Arg<oparg::NameIdx> } = 261,
+        LoadClosure { i: Arg<oparg::VarNum> } = 261,
         PopBlock = 262,
         SetupCleanup { delta: Arg<oparg::Label> } = 263,
         SetupFinally { delta: Arg<oparg::Label> } = 264,
         SetupWith { delta: Arg<oparg::Label> } = 265,
-        StoreFastMaybeNull { var_num: Arg<oparg::NameIdx> } = 266,
+        StoreFastMaybeNull { var_num: Arg<oparg::VarNum> } = 266,
     }
 );
 

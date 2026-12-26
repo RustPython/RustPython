@@ -154,6 +154,20 @@ impl MonitoringState {
 /// Lives in PyGlobalState alongside the PyMutex<MonitoringState>.
 pub(crate) type MonitoringEventsMask = AtomicCell<u32>;
 
+/// Drop every tool, callback and sentinel, and stop firing events.
+pub(crate) fn clear(vm: &VirtualMachine) {
+    let old = {
+        let mut state = vm.state.monitoring.lock();
+        let old = core::mem::take(&mut *state);
+        if old.combined_events() != 0 {
+            update_events_mask(vm, &state);
+        }
+        old
+    };
+    // A callback's finalizer may use the monitoring state.
+    drop(old);
+}
+
 /// Get the MISSING sentinel, creating it if necessary.
 pub(crate) fn get_missing(vm: &VirtualMachine) -> PyObjectRef {
     let mut state = vm.state.monitoring.lock();
@@ -593,6 +607,19 @@ pub(crate) fn instrument_code(code: &Py<PyCode>, events: u32) {
     }
 }
 
+// Serialize the stale check, rewrite, and publication with event updates.
+// Two threads that observed the same stale code must not both rewrite it:
+// the second would temporarily expose uninstrumented bytecode to the first.
+pub(crate) fn refresh_code_instrumentation(vm: &VirtualMachine, code: &Py<PyCode>) {
+    let state = vm.state.monitoring.lock();
+    let version = vm.state.instrumentation_version.load(Ordering::Acquire);
+    if code.instrumentation_version.load(Ordering::Acquire) != version {
+        instrument_code(code, state.events_for_code(code.get_id()));
+        code.instrumentation_version
+            .store(version, Ordering::Release);
+    }
+}
+
 /// Update the global monitoring_events atomic mask from current state.
 fn update_events_mask(vm: &VirtualMachine, state: &MonitoringState) {
     let events = state.combined_events();
@@ -695,7 +722,7 @@ fn register_callback(
 
     vm.audit("sys.monitoring.register_callback", || (func.clone(),))?;
 
-    let (prev, displaced) = {
+    let (prev, _displaced) = {
         let mut state = vm.state.monitoring.lock();
         let prev = state
             .callbacks
@@ -723,7 +750,6 @@ fn register_callback(
         }
         (prev, displaced)
     };
-    drop(displaced);
     Ok(prev)
 }
 
@@ -1030,9 +1056,7 @@ fn call_instrument(
     let disable_sentinel = vm.state.monitoring.lock().disable.clone();
     FIRING.with(|f| f.set(true));
     vm.enter_tracing();
-    let old_what = vm.what_event.replace(Some(event));
-    let result = callback.call(args, vm);
-    vm.what_event.set(old_what);
+    let result = vm.with_what_event(event, || callback.call(args, vm));
     vm.leave_tracing();
     FIRING.with(|f| f.set(false));
     let result = result?;
@@ -1367,26 +1391,29 @@ pub(super) mod sys_monitoring {
     #[pyclass]
     impl MonitoringSentinel {}
 
-    #[pyattr(name = "DEBUGGER_ID")]
+    #[pyattr]
     const DEBUGGER_ID: u8 = 0;
-    #[pyattr(name = "COVERAGE_ID")]
+    #[pyattr]
     const COVERAGE_ID: u8 = 1;
-    #[pyattr(name = "PROFILER_ID")]
+    #[pyattr]
     const PROFILER_ID: u8 = 2;
-    #[pyattr(name = "OPTIMIZER_ID")]
+    #[pyattr]
     const OPTIMIZER_ID: u8 = 5;
 
-    #[pyattr(once, name = "DISABLE")]
+    // These accessors already cache in the current interpreter. A static
+    // pyattr cache would publish the first interpreter's objects in every
+    // sys.monitoring module, while event dispatch uses the current VM's.
+    #[pyattr(name = "DISABLE")]
     fn disable(vm: &VirtualMachine) -> PyObjectRef {
         super::get_disable(vm)
     }
 
-    #[pyattr(once, name = "MISSING")]
+    #[pyattr(name = "MISSING")]
     fn missing(vm: &VirtualMachine) -> PyObjectRef {
         super::get_missing(vm)
     }
 
-    #[pyattr(once)]
+    #[pyattr]
     fn events(vm: &VirtualMachine) -> PyRef<PyNamespace> {
         let events = PyNamespace::default().into_ref(&vm.ctx);
         for (event_id, event_name) in EVENT_NAMES.iter().enumerate() {

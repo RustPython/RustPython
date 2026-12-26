@@ -12,11 +12,11 @@ use crate::{
     iter::PyExactSizeIterator,
     protocol::{PyMappingMethods, PySequenceMethods},
     sliceable::{NameTuple, SequenceIndex, SliceableSequenceOp},
-    types::PyComparisonOp,
+    types::{PyComparisonOp, PyTypeSlots},
     vm::Context,
 };
 
-const DEFAULT_STRUCTSEQ_REDUCE: PyMethodDef = PyMethodDef::new_const(
+const DEFAULT_STRUCTSEQ_REDUCE: PyMethodDef = PyMethodDef::new_method_const(
     "__reduce__",
     |zelf: PyRef<PyTuple>, vm: &VirtualMachine| -> PyTupleRef {
         vm.new_tuple((
@@ -271,6 +271,14 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
         )
     }
 
+    fn extend_slots(slots: &mut PyTypeSlots) {
+        slots.as_sequence.copy_from(&STRUCT_SEQUENCE_AS_SEQUENCE);
+        slots.as_mapping.copy_from(&STRUCT_SEQUENCE_AS_MAPPING);
+        slots.iter.store(Some(struct_sequence_iter));
+        slots.hash.store(Some(struct_sequence_hash));
+        slots.richcompare.store(Some(struct_sequence_richcompare));
+    }
+
     /// Convert a Data struct into a PyStructSequence instance.
     fn from_data(data: Self::Data, vm: &VirtualMachine) -> PyTupleRef {
         let tuple =
@@ -372,11 +380,11 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
     }
 
     #[pymethod]
-    fn __getitem__(zelf: PyRef<PyTuple>, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+    fn __getitem__(zelf: PyRef<PyTuple>, key: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         let n_seq = get_visible_len(zelf.as_ref(), vm)?;
         let visible_elements = &zelf.as_slice()[..n_seq];
 
-        match SequenceIndex::try_from_borrowed_object::<NameTuple>(vm, &needle)? {
+        match SequenceIndex::try_from_borrowed_object::<NameTuple>(vm, &key)? {
             SequenceIndex::Int(i) => visible_elements.getitem_by_index(vm, i),
             SequenceIndex::Slice(slice) => visible_elements
                 .getitem_by_slice(vm, slice)
@@ -438,37 +446,12 @@ pub trait PyStructSequence: StaticType + PyClassImpl + Sized + 'static {
             ctx.new_int(n_unnamed_fields).into(),
         );
 
-        // Override as_sequence and as_mapping slots to use visible length
-        class
-            .slots
-            .as_sequence
-            .copy_from(&STRUCT_SEQUENCE_AS_SEQUENCE);
-        class
-            .slots
-            .as_mapping
-            .copy_from(&STRUCT_SEQUENCE_AS_MAPPING);
-
-        // Override iter slot to return only visible elements
-        class.slots.iter.store(Some(struct_sequence_iter));
-
-        // Override hash slot to hash only visible elements
-        class.slots.hash.store(Some(struct_sequence_hash));
-
-        // Override richcompare slot to compare only visible elements
-        class
-            .slots
-            .richcompare
-            .store(Some(struct_sequence_richcompare));
-
-        // Default __reduce__: only set if not already overridden by the impl's extend_class.
-        // This allows struct sequences like sched_param to provide a custom __reduce__
-        // (equivalent to METH_COEXIST in structseq.c).
-        if !class.attributes.contains(ctx.intern_str("__reduce__")) {
-            class.set_attr(
-                ctx.intern_str("__reduce__"),
-                DEFAULT_STRUCTSEQ_REDUCE.to_proper_method(class, ctx),
-            );
-        }
+        // An impl's own __reduce__ method replaces this default, because method
+        // definitions are installed after class extension.
+        class.set_attr(
+            ctx.intern_str("__reduce__"),
+            DEFAULT_STRUCTSEQ_REDUCE.to_proper_method(class, ctx),
+        );
     }
 }
 
@@ -530,5 +513,4 @@ fn struct_sequence_richcompare(
         .iter()
         .map(|o| &**o)
         .richcompare(other_visible.iter().map(|o| &**o), op, vm)
-        .map(|v| Either::B(PyComparisonValue::Implemented(v)))
 }

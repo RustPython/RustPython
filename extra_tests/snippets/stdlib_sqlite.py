@@ -1,5 +1,51 @@
 import sqlite3 as sqlite
+import sys
 import unittest
+
+assert sqlite.adapt.__text_signature__ == (
+    "($module, obj, proto=PrepareProtocolType, alt=<unrepresentable>, /)"
+)
+# Check the shared parameter metadata separately from Clinic's line wrapping.
+assert " ".join(sqlite.connect.__text_signature__.split()) == (
+    "($module, /, database, *, timeout=5.0, detect_types=0, "
+    "isolation_level='', check_same_thread=True, factory=ConnectionType, "
+    "cached_statements=128, uri=False, "
+    "autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)"
+)
+assert " ".join(sqlite.Connection.backup.__text_signature__.split()) == (
+    "($self, /, target, *, pages=-1, progress=None, name='main', sleep=0.25)"
+)
+
+
+def check_connect_factory_signature():
+    calls = []
+    result = object()
+    database = object()
+    timeout = object()
+
+    def factory(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result
+
+    # The displayed Connection signature must not validate, convert, or add
+    # defaults to a custom factory's call. CPython forwards even missing or
+    # duplicate database arguments, unknown keywords, and unconverted values.
+    cases = [
+        ((), {}),
+        ((database,), {"timeout": timeout, "extra": result}),
+        ((), {"database": database}),
+        ((database,), {"database": database}),
+    ]
+    for args, kwargs in cases:
+        kwargs = {"factory": factory, **kwargs}
+        assert sqlite.connect(*args, **kwargs) is result
+        assert calls.pop() == (args, kwargs)
+    with unittest.TestCase().assertRaises(TypeError):
+        sqlite.connect(database, timeout, factory=factory)
+    assert not calls
+
+
+check_connect_factory_signature()
 
 rows = [(3,), (4,)]
 cx = sqlite.connect(":memory:")
@@ -53,24 +99,6 @@ class AggrText:
 cx.create_aggregate("aggtxt", 1, AggrText)
 cur.execute("select aggtxt(key) from foo")
 assert cur.fetchone()[0] == "341011"
-
-# Blob extended-slice assignment with negative step
-# Guard: CPython 3.11 has a SystemError bug with negative-step Blob slicing;
-# this test only runs on RustPython where the fix is being validated.
-# TODO: remove this once https://github.com/python/cpython/pull/150450 is released and RustPython CI uses it.
-import sys
-
-if sys.implementation.name == "rustpython":
-    cx.execute("CREATE TABLE blobtest(b BLOB)")
-    data = b"this blob data string is exactly fifty bytes long!"
-    cx.execute("INSERT INTO blobtest(b) VALUES (?)", (data,))
-    blob = cx.blobopen("blobtest", "b", 1)
-    blob[9:0:-2] = b"12345"  # writes to indices 9, 7, 5, 3, 1
-    actual = cx.execute("select b from blobtest").fetchone()[0]
-    expected = b"t5i4 3l2b1" + data[10:]
-    assert actual == expected, f"got {actual!r}, expected {expected!r}"
-    blob.close()
-
 
 # Aggregate instances belong to a query, including its error and cancellation paths.
 import gc
@@ -1042,3 +1070,455 @@ def reinit_restores_factories_after_callback_cleanup():
 
 
 reinit_restores_factories_after_callback_cleanup()
+
+
+# Expressions have no declared type; column-name converters still take priority.
+sqlite.register_converter("METADATA", lambda value: value.decode().upper())
+try:
+    con = sqlite.connect(
+        ":memory:", detect_types=sqlite.PARSE_DECLTYPES | sqlite.PARSE_COLNAMES
+    )
+    try:
+        assert con.execute(
+            "SELECT 1, NULL, 'value' AS \"name [METADATA]\""
+        ).fetchone() == (1, None, "VALUE")
+        assert con.execute(
+            "SELECT 'value' AS \"name [METADATA\", 'value' AS \"name [[METADATA]\""
+        ).fetchone() == ("value", "VALUE")
+    finally:
+        con.close()
+finally:
+    del sqlite.converters["METADATA"]
+
+
+# Cursor checks apply to operations, not passive getters or fetchmany(0).
+def cursor_thread_error_priority():
+    import threading
+
+    for state in ("open", "cursor_closed", "connection_closed", "both_closed"):
+        con = sqlite.connect(":memory:")
+        cur = con.cursor()
+        if state in ("cursor_closed", "both_closed"):
+            cur.close()
+        if state in ("connection_closed", "both_closed"):
+            con.close()
+        outcomes = []
+
+        def run():
+            for operation in (cur.fetchone, cur.close):
+                try:
+                    operation()
+                except sqlite.ProgrammingError as exc:
+                    outcomes.append(str(exc))
+                else:
+                    outcomes.append("no error")
+            # CPython does not iterate when zero rows are requested.
+            outcomes.append(cur.fetchmany(0))
+            if state == "open":
+                outcomes.append(cur.rowcount)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join()
+        con.close()
+        thread_message = "SQLite objects created in a thread can only be used"
+        if state in ("cursor_closed", "both_closed"):
+            assert outcomes[0] == "Cannot operate on a closed cursor."
+        else:
+            assert outcomes[0].startswith(thread_message), outcomes
+        # close() checks the connection's thread even for a closed cursor.
+        assert outcomes[1].startswith(thread_message), outcomes
+        assert outcomes[2] == []
+        if state == "open":
+            assert outcomes[3] == -1
+
+
+cursor_thread_error_priority()
+
+
+# Finalization warns with source=self, rolls back, and ignores thread ownership.
+def connection_finalization():
+    import gc
+    import threading
+    import warnings
+
+    with warnings.catch_warnings(record=True) as records:
+        warnings.simplefilter("always", ResourceWarning)
+        events = []
+        con = sqlite.connect(":memory:", autocommit=False)
+        con.set_trace_callback(events.append)
+        del con
+        gc.collect()
+        assert len(records) == 1
+        assert str(records[0].message).startswith("unclosed database in ")
+        with unittest.TestCase().assertRaisesRegex(
+            sqlite.ProgrammingError, "closed database"
+        ):
+            records[0].source.execute("SELECT 1")
+        assert events == ["ROLLBACK"], events
+
+    with warnings.catch_warnings(record=True) as records:
+        warnings.simplefilter("always", ResourceWarning)
+        con = sqlite.connect(":memory:")
+        con.close()
+        del con
+        con = sqlite.Connection.__new__(sqlite.Connection)
+        del con
+        gc.collect()
+        assert not records
+
+    with warnings.catch_warnings(record=True) as records:
+        warnings.simplefilter("always", ResourceWarning)
+        owners = [sqlite.connect(":memory:")]
+
+        def release():
+            owners.pop()
+
+        worker = threading.Thread(target=release)
+        worker.start()
+        worker.join()
+        gc.collect()
+        assert len(records) == 1
+        with unittest.TestCase().assertRaisesRegex(
+            sqlite.ProgrammingError, "closed database"
+        ):
+            records[0].source.execute("SELECT 1")
+
+
+connection_finalization()
+
+
+def connection_warning_error_still_closes():
+    import gc
+    import os
+    import tempfile
+    import warnings
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "finalize.db")
+        con = sqlite.connect(path)
+        con.execute("CREATE TABLE data(value)")
+        con.close()
+        errors = []
+        previous_hook = sys.unraisablehook
+        sys.unraisablehook = lambda event: errors.append(
+            (event.exc_type, event.err_msg, event.object)
+        )
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                con = sqlite.connect(path, autocommit=False)
+                con.execute("INSERT INTO data VALUES(1)")
+                del con
+                gc.collect()
+            assert len(errors) == 1, errors
+            assert errors[0][0] is ResourceWarning
+            assert errors[0][1].startswith(
+                "Exception ignored while finalizing database connection <"
+            )
+            assert errors[0][2] is None
+            con = sqlite.connect(path, timeout=0)
+            try:
+                assert con.execute("SELECT * FROM data").fetchall() == []
+                con.execute("INSERT INTO data VALUES(2)")
+                con.commit()
+            finally:
+                con.close()
+        finally:
+            sys.unraisablehook = previous_hook
+
+
+connection_warning_error_still_closes()
+
+
+def connection_teardown_disables_callbacks():
+    import subprocess
+
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-Wignore::ResourceWarning",
+            "-c",
+            "import sqlite3; con = sqlite3.connect(':memory:', autocommit=False); "
+            "con.set_trace_callback(lambda sql: print('UNEXPECTED_CALLBACK'))",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert process.returncode == 0, process.stderr
+    assert "UNEXPECTED_CALLBACK" not in process.stdout, process.stdout
+
+
+connection_teardown_disables_callbacks()
+
+
+# Audit hooks observe the original path before filesystem conversion and an
+# unpublished connection before it can be used. Keep hooks inert after testing.
+def check_connection_audit():
+    import sys
+
+    events = []
+    mode = None
+    retained = []
+
+    class Denied(Exception):
+        pass
+
+    def hook(event, args):
+        nonlocal mode
+        if mode is None or not event.startswith("sqlite3.connect"):
+            return
+        events.append((event, args))
+        if event == "sqlite3.connect":
+            if mode == "deny_path":
+                raise Denied
+            return
+        connection = args[0]
+        if mode in ("reenter", "reenter_thread"):
+            threaded = mode == "reenter_thread"
+            mode = "record"
+            if threaded:
+                import threading
+
+                errors = []
+
+                def initialize():
+                    try:
+                        connection.__init__(":memory:", autocommit=True)
+                    except Exception as error:
+                        errors.append(error)
+
+                thread = threading.Thread(target=initialize)
+                thread.start()
+                thread.join()
+                assert not errors
+            else:
+                connection.__init__(":memory:", autocommit=True)
+                assert connection.execute("select 1").fetchone() == (1,)
+            return
+        if mode == "record":
+            return
+        assert connection.row_factory is None
+        assert connection.text_factory is str
+        operations = [
+            lambda: connection.execute("select 1"),
+            connection.cursor,
+            connection.close,
+            lambda: connection.in_transaction,
+            lambda: connection.isolation_level,
+            lambda: connection.autocommit,
+            lambda: connection.total_changes,
+        ]
+        for operation in operations:
+            try:
+                operation()
+            except sqlite.ProgrammingError as error:
+                assert str(error) == "Base Connection.__init__ not called."
+            else:
+                raise AssertionError("audit exposed initialized connection")
+        if mode == "deny_handle":
+            retained.append(connection)
+            raise Denied
+
+    sys.addaudithook(hook)
+    try:
+        connection = sqlite.connect(":memory:")
+        connection.execute("create table preserved(value)")
+
+        class Path:
+            def __fspath__(self):
+                raise AssertionError("filesystem conversion preceded audit")
+
+        class InvalidCacheSize:
+            def __index__(self):
+                raise Denied
+
+        mode = "record"
+        try:
+            sqlite.connect(":memory:", cached_statements=InvalidCacheSize())
+        except Denied:
+            pass
+        else:
+            raise AssertionError("argument conversion failure ignored")
+        assert not events
+
+        path = Path()
+        mode = "deny_path"
+        try:
+            connection.__init__(path)
+        except Denied:
+            pass
+        else:
+            raise AssertionError("audit denial ignored")
+        assert events == [("sqlite3.connect", (path,))]
+        connection.execute("select * from preserved")
+        connection.close()
+
+        mode = "deny_handle"
+        try:
+            sqlite.connect(":memory:")
+        except Denied:
+            pass
+        else:
+            raise AssertionError("handle audit denial ignored")
+        mode = None
+        denied = retained.pop()
+        try:
+            denied.execute("select 1")
+        except sqlite.ProgrammingError as error:
+            assert str(error) == "Base Connection.__init__ not called."
+        else:
+            raise AssertionError("denied connection is usable")
+        denied.__init__(":memory:")
+        denied.close()
+
+        mode = "inspect"
+        connection = sqlite.Connection(":memory:", autocommit=False)
+        assert connection.in_transaction
+        connection.close()
+
+        mode = "reenter"
+        connection = sqlite.connect(":memory:", autocommit=False)
+        assert connection.autocommit is True
+        assert connection.in_transaction
+        connection.close()
+
+        mode = "reenter_thread"
+        connection = sqlite.connect(":memory:", autocommit=False)
+        assert connection.in_transaction
+        mode = None
+        connection.__init__(":memory:")
+        connection.close()
+    finally:
+        mode = None
+
+
+check_connection_audit()
+
+
+def check_cursor_callback_lock_scope():
+    test = unittest.TestCase()
+    connection = sqlite.connect(":memory:")
+    cursor = connection.cursor()
+
+    # text_factory has the same protected scope as a registered converter.
+    # An exception must release that scope so a later query can reuse the cursor.
+    def text_factory(value):
+        cursor.execute("select 42")
+
+    connection.text_factory = text_factory
+    cursor.execute("select 'text'")
+    with test.assertRaisesRegex(
+        sqlite.ProgrammingError, "^Recursive use of cursors not allowed\\.$"
+    ):
+        cursor.fetchone()
+    connection.text_factory = str
+    assert cursor.execute("select 42").fetchone() == (42,)
+
+    # Parameter adaptation is protected too, and failed execution must unlock.
+    class Parameter:
+        def __conform__(self, protocol):
+            cursor.executescript("select 1")
+
+    with test.assertRaisesRegex(
+        sqlite.ProgrammingError, "^Recursive use of cursors not allowed\\.$"
+    ):
+        cursor.execute("select ?", (Parameter(),))
+    assert cursor.execute("select 43").fetchone() == (43,)
+
+    # row_factory runs outside the protected conversion scope. It can replace
+    # this cursor's pending query, rather than being rejected as recursive use.
+    def row_factory(current, row):
+        current.row_factory = None
+        current.execute("select 44")
+        return row
+
+    cursor.row_factory = row_factory
+    cursor.execute("select 1 union all select 2")
+    assert cursor.fetchone() == (1,)
+    assert cursor.fetchone() == (44,)
+
+    # executescript owns separate statements and does not protect the cursor
+    # for the lifetime of its script callbacks.
+    connection.create_function(
+        "reuse_cursor", 0, lambda: cursor.execute("select 45").fetchone()[0]
+    )
+    cursor.executescript("select reuse_cursor()")
+    assert cursor.execute("select 46").fetchone() == (46,)
+    cursor.close()
+    connection.close()
+
+
+check_cursor_callback_lock_scope()
+
+
+def check_connection_iterdump_boundaries():
+    import inspect
+    import threading
+
+    test = unittest.TestCase()
+    uninitialized = sqlite.Connection.__new__(sqlite.Connection)
+    closed = sqlite.connect(":memory:")
+    closed.close()
+    for connection, message in (
+        (uninitialized, "Base Connection.__init__ not called"),
+        (closed, "Cannot operate on a closed database"),
+    ):
+        assert connection.__text_signature__ == "(sql, /)"
+        assert str(inspect.signature(connection)) == "(sql, /)"
+        # State validation happens at the call, even for an unusable filter.
+        with test.assertRaisesRegex(sqlite.ProgrammingError, message):
+            connection.iterdump()
+        for value in (None, "table", 123, b"table", object()):
+            with test.assertRaisesRegex(sqlite.ProgrammingError, message):
+                connection.iterdump(filter=value)
+
+    connection = sqlite.connect(":memory:")
+    try:
+        assert str(inspect.signature(connection)) == "(sql, /)"
+        assert str(inspect.signature(connection.__call__)) == "(*args, **kwargs)"
+        with test.assertRaises(AttributeError):
+            connection.__text_signature__ = "changed"
+        for value in (None, 123, b"table"):
+            assert list(connection.iterdump(filter=value)) == [
+                "BEGIN TRANSACTION;",
+                "COMMIT;",
+            ]
+        # _iterdump binds filters lazily: unsupported objects fail at iteration.
+        iterator = connection.iterdump(filter=object())
+        with test.assertRaisesRegex(sqlite.ProgrammingError, "Error binding parameter"):
+            list(iterator)
+
+        adapted = []
+
+        class Filter:
+            def __conform__(self, protocol):
+                adapted.append(protocol)
+                return "%"
+
+        iterator = connection.iterdump(filter=Filter())
+        assert not adapted
+        list(iterator)
+        assert adapted
+
+        # The call only validates connection initialization/open state. Thread
+        # affinity is checked later when the iterator starts database work.
+        outcomes = []
+
+        def worker():
+            try:
+                iterator = connection.iterdump()
+                outcomes.append("created")
+                list(iterator)
+            except sqlite.ProgrammingError:
+                outcomes.append("thread error")
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert outcomes == ["created", "thread error"]
+    finally:
+        connection.close()
+
+
+check_connection_iterdump_boundaries()

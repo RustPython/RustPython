@@ -40,7 +40,10 @@ mod json;
 
 #[cfg(all(
     feature = "host_env",
-    not(any(target_os = "ios", target_arch = "wasm32"))
+    any(
+        target_os = "wasi",
+        not(any(target_os = "ios", target_arch = "wasm32"))
+    )
 ))]
 mod locale;
 
@@ -66,7 +69,9 @@ mod statistics;
 mod suggestions;
 
 // TODO: maybe make this an extension module, if we ever get those
-// mod re;
+#[cfg(false)]
+mod re;
+
 #[cfg(all(
     feature = "host_env",
     not(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "wasi"))
@@ -91,12 +96,7 @@ mod fcntl;
 #[cfg(all(feature = "host_env", not(target_arch = "wasm32")))]
 mod multiprocessing;
 
-#[cfg(all(
-    feature = "host_env",
-    unix,
-    not(target_os = "redox"),
-    not(target_os = "android")
-))]
+#[cfg(all(feature = "host_env", unix, not(target_os = "android")))]
 mod posixshmem;
 
 #[cfg(all(feature = "host_env", unix))]
@@ -174,7 +174,6 @@ mod termios;
     not(any(
         target_os = "android",
         target_os = "ios",
-        target_os = "windows",
         target_arch = "wasm32",
         target_os = "redox",
     ))
@@ -227,7 +226,10 @@ pub fn stdlib_module_defs(ctx: &Context) -> Vec<&'static builtins::PyModuleDef> 
         json::module_def(ctx),
         #[cfg(all(
             feature = "host_env",
-            not(any(target_os = "ios", target_arch = "wasm32"))
+            any(
+                target_os = "wasi",
+                not(any(target_os = "ios", target_arch = "wasm32"))
+            )
         ))]
         locale::module_def(ctx),
         lzma::module_def(ctx),
@@ -250,12 +252,7 @@ pub fn stdlib_module_defs(ctx: &Context) -> Vec<&'static builtins::PyModuleDef> 
         overlapped::module_def(ctx),
         #[cfg(all(feature = "host_env", unix))]
         posixsubprocess::module_def(ctx),
-        #[cfg(all(
-            feature = "host_env",
-            unix,
-            not(target_os = "redox"),
-            not(target_os = "android")
-        ))]
+        #[cfg(all(feature = "host_env", unix, not(target_os = "android")))]
         posixshmem::module_def(ctx),
         pickle::module_def(ctx),
         pyexpat::module_def(ctx),
@@ -318,7 +315,6 @@ pub fn stdlib_module_defs(ctx: &Context) -> Vec<&'static builtins::PyModuleDef> 
             not(any(
                 target_os = "android",
                 target_os = "ios",
-                target_os = "windows",
                 target_arch = "wasm32",
                 target_os = "redox"
             ))

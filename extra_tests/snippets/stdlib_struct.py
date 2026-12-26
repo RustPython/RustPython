@@ -1,4 +1,5 @@
 import struct
+import sys
 
 from testutils import assert_raises
 
@@ -41,6 +42,15 @@ data = struct.pack("B1B", 65, 66)
 
 with assert_raises(Exception):
     struct.pack("<IH", "14", 12)
+
+with assert_raises(struct.error):
+    struct.pack("d", "a")
+
+with assert_raises(struct.error):
+    struct.pack("<f", None)
+
+with assert_raises(struct.error):
+    struct.pack("e", "a")
 
 assert struct.calcsize("B") == 1
 # assert struct.calcsize("<L4B") == 12
@@ -92,6 +102,18 @@ with assert_raises(ValueError):
 with assert_raises(ValueError):
     struct.Struct(b"\xff")
 
+with assert_raises(struct.error):
+    struct.pack_into("Z", bytearray(4), 10**100)
+
+with assert_raises(struct.error):
+    struct.unpack_from("Z", b"", 10**100)
+
+with assert_raises(struct.error):
+    struct.unpack("Z", 5)
+
+with assert_raises(struct.error):
+    struct.iter_unpack("Z", 5)
+
 
 # A value the format has no room for names the format and the range it holds.
 for fmt, message in (
@@ -99,7 +121,7 @@ for fmt, message in (
     ("b", "'b' format requires -128 <= number <= 127"),
     (">H", "'H' format requires 0 <= number <= 65535"),
     (">i", "'i' format requires -2147483648 <= number <= 2147483647"),
-    ("N", "'N' format requires 0 <= number <= 18446744073709551615"),
+    ("N", f"'N' format requires 0 <= number <= {2 ** (8 * struct.calcsize('N')) - 1}"),
     ("P", "int too large to convert"),
 ):
     try:
@@ -159,9 +181,46 @@ for call in (
 
 
 # The buffer a format asks for is sized by the format: one too large to
-# allocate must raise instead of aborting.
-with assert_raises(MemoryError):
+# allocate must raise instead of aborting; an unrepresentable size fails earlier.
+with assert_raises(MemoryError if sys.maxsize >= 2**60 else struct.error):
     struct.pack("%dx" % (2**60))
+
+
+# The module cache keeps the actual string key and uses its hash, but
+# bytes keys are converted to text before lookup.
+class FormatCacheKey(str):
+    def __hash__(self):
+        self.hashed = True
+        return super().__hash__()
+
+
+class BytesFormatCacheKey(bytes):
+    def __hash__(self):
+        raise AssertionError("bytes format was not normalized")
+
+
+def check_format_cache():
+    from _weakref import ref
+    from gc import collect
+
+    struct._clearcache()
+    key = FormatCacheKey(">H")
+    key.hashed = False
+    assert struct.calcsize(key) == 2
+    assert key.hashed
+    assert struct.unpack(BytesFormatCacheKey(b">H"), b"\x00\x2a") == (42,)
+    key_ref = ref(key)
+    del key
+    for padding in range(99):
+        assert struct.calcsize(f"{padding}x") == padding
+    collect()
+    assert key_ref() is not None
+    assert struct.calcsize("99x") == 99
+    collect()
+    assert key_ref() is None
+
+
+check_format_cache()
 
 
 # Clearing or evicting cached formats must not invalidate a live iterator.

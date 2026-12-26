@@ -3,15 +3,15 @@
 */
 
 use super::{PyAnyDict, PyAsyncGen, PyCode, PyCoroutine, PyGenerator, PyIntRef};
+#[cfg(feature = "threading")]
+use crate::frame::with_stopped_world;
 use crate::{
     AsObject, Context, Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     class::PyClassImpl,
     frame::{FrameObject, FrameOwner},
     function::PySetterValue,
-    types::Representable,
 };
 use core::sync::atomic::Ordering::Relaxed;
-use num_traits::Zero;
 #[allow(unused_imports)]
 use rustpython_common::atomic::Radium;
 use rustpython_compiler_core::bytecode::{self, Constant, Instruction, StackEffect};
@@ -445,7 +445,7 @@ pub(crate) fn init(context: &'static Context) {
     FrameObject::extend_class(context, context.types.frame_type);
 }
 
-impl Representable for FrameObject {
+impl FrameObject {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
         let code = zelf.iframe().code();
         let file_repr = code.source_path().to_owned().as_object().repr(vm)?;
@@ -495,18 +495,72 @@ impl FrameObject {
         let val = if !live.is_null() {
             unsafe { (*live).lasti.load(Relaxed) }
         } else {
-            self.lasti()
+            self.cross_thread_live_lasti()
+                .unwrap_or_else(|| self.lasti())
         };
         if val == 0 { 0 } else { (val - 1) * 2 }
+    }
+
+    /// Live instruction index of a frame still running on another thread.
+    ///
+    /// `find_live_source_iframe` only walks this thread's TLS chain, so a
+    /// reader that did not materialize the frame itself would otherwise keep
+    /// the `lasti` copied at materialize time. The source pointer is only
+    /// followed with the world stopped and `attached_tid` still set: the
+    /// owner clears both in `detach()` before freeing the iframe.
+    #[cfg(feature = "threading")]
+    fn cross_thread_live_lasti(&self) -> Option<u32> {
+        let attached = self.iframe().attached_tid();
+        if attached == 0 || attached == crate::frame::current_thread_ident() {
+            return None;
+        }
+        let src = self.iframe().cold_opt()?.source_iframe.load(Relaxed);
+        if src == 0 {
+            return None;
+        }
+        crate::vm::thread::try_with_current_vm(|vm| {
+            with_stopped_world(vm, || {
+                if self.iframe().attached_tid() == 0 {
+                    return None;
+                }
+                let src = self.iframe().cold_opt()?.source_iframe.load(Relaxed);
+                if src == 0 {
+                    return None;
+                }
+                Some(unsafe {
+                    (*(src as *const crate::frame::InterpreterFrame))
+                        .lasti
+                        .load(Relaxed)
+                })
+            })
+        })
+        .flatten()
+    }
+
+    #[cfg(not(feature = "threading"))]
+    fn cross_thread_live_lasti(&self) -> Option<u32> {
+        None
     }
 }
 
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION),
-    with(Py, Representable)
+    with(Py )
 )]
-impl FrameObject {}
+impl FrameObject {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &::rustpython_vm::PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)?))
+    }
+}
 
 #[pyclass]
 impl Py<FrameObject> {
@@ -593,6 +647,12 @@ impl Py<FrameObject> {
 
     #[pygetset]
     pub fn f_locals(&self, vm: &VirtualMachine) -> PyResult {
+        // A frame still running on another thread has empty fast locals on
+        // this object; copy the owner's slots with the world stopped.
+        #[cfg(feature = "threading")]
+        if self.is_executing_on_other_thread() {
+            return self.snapshot_other_thread_locals(vm).map(Into::into);
+        }
         if self.uses_locals_proxy(vm)? {
             let proxy = crate::builtins::FrameLocalsProxy::new(self.to_owned());
             Ok(proxy.into_ref(&vm.ctx).into())
@@ -632,6 +692,13 @@ impl Py<FrameObject> {
                 if let Some(frame) = retained {
                     return Some(frame);
                 }
+                #[cfg(feature = "threading")]
+                {
+                    let attached = self.iframe().attached_tid();
+                    if attached != 0 && attached != crate::frame::current_thread_ident() {
+                        return f_back_from_attached_thread(self, vm, attached);
+                    }
+                }
                 return None;
             }
         }
@@ -666,14 +733,16 @@ impl Py<FrameObject> {
         // safely materialize the cross-thread frame chain.
         #[cfg(feature = "threading")]
         {
-            // Enter STW before dereferencing `prev` — the owning thread may
+            // Enter STW before dereferencing the caller — the owning thread may
             // return and free the stack-allocated iframe at any time.
             vm.state.stop_the_world.stop_the_world(&vm.state);
             scopeguard::defer! { vm.state.stop_the_world.start_the_world(&vm.state); }
+            // `prev` was read while the owning thread was running, which may
+            // have unlinked this frame and freed the caller since.
             // SAFETY: the world is stopped, preserving the live chain.
-            let prev = unsafe { crate::frame::first_complete_iframe(prev) };
+            let prev = unsafe { crate::frame::first_complete_iframe(self.previous_iframe()) };
             if prev.is_null() {
-                return None;
+                return self.iframe().cold().retained_back.lock().clone();
             }
             let prev_ref = unsafe { &*prev };
             // Fast path: already materialized.
@@ -682,7 +751,9 @@ impl Py<FrameObject> {
             }
             // Slow path: copy the whole chain, linked through retained_back.
             // SAFETY: the world is stopped, so the owning thread is parked.
-            let fo = unsafe { prev_ref.materialize_complete_detached_chain(vm) };
+            let fo = unsafe {
+                prev_ref.materialize_complete_detached_chain(vm, self.iframe().attached_tid())
+            };
             return Some(fo);
         }
 
@@ -772,6 +843,27 @@ impl Py<FrameObject> {
             }
         }
 
+        // The iframe to change: the live one if this frame is executing.
+        let live = self.find_live_source_iframe();
+        let target = if !live.is_null() {
+            unsafe { &*live }
+        } else {
+            self.iframe()
+        };
+        let fired_event = core::ptr::from_ref(target) as usize == vm.what_event_frame.get();
+        if !fired_event {
+            // Only the frame that fired the event finishes the jump. A frame
+            // further out is in the middle of an instruction. Resuming a
+            // suspended frame pushes the value sent to it, and throwing into
+            // it looks up the handler of the instruction before the target.
+            if !live.is_null() || self.is_executing_on_other_thread() {
+                return Err(vm.new_value_error("can't jump during a call"));
+            }
+            if FrameOwner::from_i8(self.iframe().owner.load(Relaxed)) == FrameOwner::Generator {
+                return Err(vm.new_value_error("f_lineno can only be set in a trace function"));
+            }
+        }
+
         let first_line = self
             .iframe()
             .code()
@@ -804,14 +896,9 @@ impl Py<FrameObject> {
         // instruction that triggered this trace event, which is the current
         // evaluation stack.  Read from the live iframe when available so the
         // value reflects the actual execution position.
-        let live = self.find_live_source_iframe();
-        let current_lasti = if !live.is_null() {
-            (unsafe { (*live).lasti.load(Relaxed) }) as usize
-        } else {
-            self.lasti() as usize
-        };
+        let current_lasti = target.lasti.load(Relaxed) as usize;
         let start_idx = current_lasti.saturating_sub(1);
-        let mut start_stack = if start_idx < stacks.len() {
+        let start_stack = if start_idx < stacks.len() {
             stacks[start_idx]
         } else {
             OVERFLOWED
@@ -847,18 +934,6 @@ impl Py<FrameObject> {
             return Err(vm.new_value_error(msg.to_owned()));
         }
 
-        // Yield leaves the yielded value on the modeled stack; the eval
-        // loop has already popped it for a suspended generator.
-        let is_suspended = live.is_null()
-            && current_lasti > 0
-            && matches!(
-                FrameOwner::from_i8(self.iframe().owner.load(Relaxed)),
-                FrameOwner::Generator
-            );
-        if is_suspended {
-            start_stack = pop_value(start_stack);
-        }
-
         // Count how many entries to pop
         let mut pop_count = 0usize;
         {
@@ -869,22 +944,11 @@ impl Py<FrameObject> {
             }
         }
 
-        // Store the pending unwind and new lasti. When this frame is backed
-        // by a live stack-allocated iframe, write to the live iframe so the
-        // execution loop picks up the jump target.  Reuse `live` from above.
-        let target = if !live.is_null() {
-            unsafe { &*live }
-        } else {
-            self.iframe()
-        };
-        target
-            .cold()
-            .pending_stack_pops
-            .store(pop_count as u32, Relaxed);
-        target
-            .cold()
-            .pending_unwind_from_stack
-            .store(start_stack, Relaxed);
+        // The model does not tell what an object on the stack is.
+        if fired_event && !target.stack_allows_jump(best_addr as usize, pop_count, vm) {
+            return Err(vm.new_value_error("incompatible stacks"));
+        }
+
         // Bind None into any NULL localsplus slots the jump target may
         // assume exist, rather than leaving LOAD_FAST to raise later.
         let unbound = {
@@ -916,6 +980,11 @@ impl Py<FrameObject> {
             }
         }
 
+        // Store the pending unwind and new lasti together: the warning above can
+        // raise, and an earlier callback can have requested a jump already.
+        let cold = target.cold();
+        cold.pending_stack_pops.store(pop_count as u32, Relaxed);
+        cold.pending_unwind_from_stack.store(start_stack, Relaxed);
         target.lasti.store(best_addr as u32, Relaxed);
         Ok(())
     }
@@ -967,17 +1036,22 @@ impl Py<FrameObject> {
         let was_unset = canonical.cold().trace.lock().is_none();
 
         // Set on the materialized FrameObject.
-        (*self.iframe().cold().trace.lock()).clone_from(&trace);
+        // Keep replaced traces alive until both copies are updated and no
+        // trace lock is held: their finalizers can access this frame again.
+        let previous = core::mem::replace(&mut *self.iframe().cold().trace.lock(), trace.clone());
         // Also propagate to the live source iframe if this is a
         // materialized copy of a stack-allocated frame, so pdb's
         // f_trace assignment takes effect on the executing frame.
-        if !live.is_null() {
-            *unsafe { &*live }.cold().trace.lock() = trace;
-        }
+        let previous_live = if !live.is_null() {
+            core::mem::replace(&mut *unsafe { &*live }.cold().trace.lock(), trace)
+        } else {
+            None
+        };
 
         if was_unset && trace_is_some {
             canonical.sync_prev_line_from_lasti();
         }
+        drop((previous, previous_live));
     }
 
     #[pygetset]
@@ -990,11 +1064,10 @@ impl Py<FrameObject> {
     fn set_f_trace_opcodes(&self, value: PySetterValue, vm: &VirtualMachine) -> PyResult<()> {
         match value {
             PySetterValue::Assign(value) => {
-                let value: PyIntRef = value
-                    .downcast()
-                    .map_err(|_| vm.new_type_error("attribute value type must be bool"))?;
-
-                let val = !value.as_bigint().is_zero();
+                if !value.class().is(vm.ctx.types.bool_type) {
+                    return Err(vm.new_type_error("attribute value type must be bool"));
+                }
+                let val = value.is(&vm.ctx.true_value);
                 *self.iframe().cold().trace_opcodes.lock() = val;
                 // Propagate to live source iframe.
                 let live = self.find_live_source_iframe();
@@ -1006,7 +1079,39 @@ impl Py<FrameObject> {
 
                 Ok(())
             }
-            PySetterValue::Delete => Err(vm.new_type_error("can't delete numeric/char attribute")),
+            PySetterValue::Delete => Err(vm.new_attribute_error(
+                "attribute 'f_trace_opcodes' of 'frame' objects cannot be deleted",
+            )),
         }
     }
+}
+
+/// `f_back` for a frame whose source iframe is still running on `owner_tid`.
+/// The world is stopped before the source pointer is followed.
+#[cfg(feature = "threading")]
+fn f_back_from_attached_thread(
+    zelf: &Py<FrameObject>,
+    vm: &VirtualMachine,
+    owner_tid: u64,
+) -> Option<PyRef<FrameObject>> {
+    with_stopped_world(vm, || {
+        if zelf.iframe().attached_tid() == 0 {
+            return None;
+        }
+        let src = zelf.iframe().cold_opt()?.source_iframe.load(Relaxed);
+        if src == 0 {
+            return None;
+        }
+        let prev = unsafe { (*(src as *const crate::frame::InterpreterFrame)).previous() };
+        // SAFETY: the world is stopped, preserving the live chain.
+        let prev = unsafe { crate::frame::first_complete_iframe(prev) };
+        if prev.is_null() {
+            return None;
+        }
+        let prev_ref = unsafe { &*prev };
+        if let Some(fo) = prev_ref.frame_obj() {
+            return Some(fo.to_owned());
+        }
+        Some(unsafe { prev_ref.materialize_complete_detached_chain(vm, owner_tid) })
+    })
 }

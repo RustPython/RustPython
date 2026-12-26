@@ -38,3 +38,28 @@ pub fn set_file_times_at(
     .check_libc_neg()?;
     Ok(())
 }
+
+pub fn check_access_raw(
+    dir_fd: Option<i32>,
+    path: &CStr,
+    mode: libc::c_int,
+    effective_ids: bool,
+    follow_symlinks: bool,
+) -> bool {
+    // Keep the descriptor raw: libc reports inaccessible or invalid paths and
+    // descriptors in the same way, and os.access returns false for all of them.
+    let result = unsafe {
+        if dir_fd.is_none() && !effective_ids && follow_symlinks {
+            libc::access(path.as_ptr(), mode)
+        } else {
+            let flags = if effective_ids { libc::AT_EACCESS } else { 0 }
+                | if follow_symlinks {
+                    0
+                } else {
+                    libc::AT_SYMLINK_NOFOLLOW
+                };
+            libc::faccessat(dir_fd.unwrap_or(libc::AT_FDCWD), path.as_ptr(), mode, flags)
+        }
+    };
+    result == 0
+}

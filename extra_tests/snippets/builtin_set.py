@@ -359,6 +359,10 @@ assert frozenset([1, 2]).__sub__(set([2, 3])) == frozenset([1])
 assert frozenset([1, 2]).__rsub__(set([2, 3])) == set([3])
 assert set([1, 2]).__sub__(frozenset([2, 3])) == set([1])
 assert set([1, 2]).__rsub__(frozenset([2, 3])) == frozenset([3])
+assert type(set([1, 2]).__rsub__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__rand__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__rxor__(frozenset([2, 3]))) is frozenset
+assert type(set([1, 2]).__ror__(frozenset([2, 3]))) is frozenset
 
 assert frozenset([1, 2, 3]).symmetric_difference(set([1, 2])) == frozenset([3])
 assert set([1, 2, 3]).symmetric_difference(frozenset([1, 2])) == set([3])
@@ -447,6 +451,10 @@ class FS(frozenset):
 
 assert repr(FS()) == "FS()"
 assert repr(FS([1, 2, 3])) == "FS({1, 2, 3})"
+assert type(set.__rsub__(set(), FS())) is frozenset
+assert type(set.__rand__(set(), FS())) is frozenset
+assert type(set.__rxor__(set(), FS())) is frozenset
+assert type(set.__ror__(set(), FS())) is frozenset
 
 
 class StoredHashKey:
@@ -496,6 +504,56 @@ for set_type in (set, frozenset):
     empty_subclass = IteratorOverride()
     assert empty_subclass.isdisjoint(empty_subclass)
     assert_raises(RuntimeError, set_type([3]).isdisjoint, subclass)
+
+
+# A disabled iterator does not disable the predicates' native set paths.
+for set_type in (set, frozenset):
+
+    class DisabledIterator(set_type):
+        __iter__ = None
+
+    subclass = DisabledIterator([1])
+    assert set_type([1]).issubset(subclass)
+    assert set_type([1, 2]).issuperset(subclass)
+    assert not subclass.isdisjoint(subclass)
+    empty_subclass = DisabledIterator()
+    assert empty_subclass.isdisjoint(empty_subclass)
+    assert_raises(TypeError, set_type([2]).isdisjoint, subclass)
+
+
+class InvalidPredicateIterator:
+    def __iter__(self):
+        return []
+
+
+# Typed bindings must preserve both binder errors and GetIter validation.
+with assert_raises(TypeError) as invalid_iterator:
+    iter(InvalidPredicateIterator())
+for set_type in (set, frozenset):
+    for method_name in ("issubset", "issuperset", "isdisjoint"):
+        predicate = getattr(set_type([1]), method_name)
+        with assert_raises(TypeError) as rejected_keyword:
+            predicate(42, unexpected=True)
+        assert "takes no keyword arguments" in str(rejected_keyword.exception)
+        with assert_raises(TypeError) as rejected_iterator:
+            predicate(InvalidPredicateIterator())
+        assert str(rejected_iterator.exception) == str(invalid_iterator.exception)
+
+
+# A temporary source remains alive through issubset's final size comparison.
+subset_target = {1}
+
+
+class TemporarySubsetSource:
+    def __iter__(self):
+        return iter([1])
+
+    def __del__(self):
+        subset_target.clear()
+
+
+assert subset_target.issubset(TemporarySubsetSource())
+assert subset_target == set()
 
 
 # Intersections retain the key from the smaller operand, or RHS on a tie.
@@ -728,3 +786,22 @@ for method, operation, expected in (
 for predicate in (set().issuperset, frozenset().isdisjoint):
     with assert_raises(TypeError):
         predicate([{1}])
+
+
+# A subclass named like the builtin still needs the subclass repr wrapper.
+SetNamedSet = type("set", (set,), {})
+assert repr(SetNamedSet([1])) == "set({1})"
+assert repr(SetNamedSet()) == "set()"
+assert repr({1}) == "{1}"
+
+
+class RenamedSet(set):
+    pass
+
+
+renamed_set = RenamedSet([1])
+assert repr(renamed_set) == "RenamedSet({1})"
+RenamedSet.__name__ = "set"
+assert repr(renamed_set) == "set({1})"
+RenamedSet.__name__ = "RenamedAgain"
+assert repr(renamed_set) == "RenamedAgain({1})"

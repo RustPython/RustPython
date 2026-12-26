@@ -19,6 +19,7 @@ pub mod complexobject;
 pub mod critical_section;
 pub mod descrobject;
 pub mod dictobject;
+pub mod fileobject;
 pub mod floatobject;
 pub mod genericaliasobject;
 pub mod import;
@@ -44,6 +45,7 @@ pub mod refcount;
 pub mod setobject;
 pub mod sliceobject;
 pub mod slots;
+pub mod sysmodule;
 pub mod traceback;
 pub mod tupleobject;
 pub mod unicodeobject;
@@ -89,9 +91,8 @@ pub fn run_main_interpreter(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             MAIN_INTERP_PTR.store(core::ptr::null_mut(), Ordering::Release);
-            let interpreter = registered.take();
+            let _interpreter = registered.take();
             drop(registered);
-            drop(interpreter);
         }
     }
     let _registration = RegistrationGuard;

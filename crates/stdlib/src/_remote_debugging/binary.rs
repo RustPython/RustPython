@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -29,6 +29,7 @@ pub(crate) enum Error {
     Io(io::Error),
     Value(String),
     Overflow(&'static str),
+    Limit(&'static str),
     Memory,
     Runtime(&'static str),
 }
@@ -38,6 +39,13 @@ pub(crate) type Result<T> = core::result::Result<T, Error>;
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+fn format_table_limit(error: Error) -> Error {
+    match error {
+        Error::Overflow(message) => Error::Limit(message),
+        error => error,
     }
 }
 
@@ -202,7 +210,7 @@ struct WriterThread {
 
 #[derive(Debug)]
 pub(crate) struct Writer {
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     buffer: Vec<u8>,
     strings: Vec<String>,
     string_indices: HashMap<String, u32>,
@@ -237,14 +245,9 @@ impl Writer {
         if !(-1..=31).contains(&features) {
             return Err(invalid("invalid capture features"));
         }
-        if compression == 1 {
-            return Err(Error::Runtime(
-                "zstd compression requested but not available (HAVE_ZSTD not defined)",
-            ));
-        }
         let mut buffer = Vec::new();
         reserve(&mut buffer, WRITE_BUFFER_SIZE)?;
-        let mut file = rustpython_host_env::fs::create(path)?;
+        let mut file = BufWriter::new(rustpython_host_env::fs::create(path)?);
         file.write_all(&[0; HEADER_SIZE])?;
         Ok(Self {
             file: Some(file),
@@ -266,7 +269,7 @@ impl Writer {
         })
     }
 
-    fn file(&mut self) -> Result<&mut File> {
+    fn file(&mut self) -> Result<&mut BufWriter<File>> {
         self.file
             .as_mut()
             .ok_or_else(|| invalid("Writer is closed"))
@@ -301,14 +304,12 @@ impl Writer {
             return Ok(*index);
         }
         if self.strings.len() >= u32::MAX as usize {
-            return Err(Error::Overflow("too many strings for binary format"));
+            return Err(Error::Limit("too many strings for binary format"));
         }
         if value.len() > u32::MAX as usize {
-            return Err(Error::Overflow(
-                "string length exceeds binary format maximum",
-            ));
+            return Err(Error::Limit("string length exceeds binary format maximum"));
         }
-        reserve(&mut self.strings, 1)?;
+        reserve(&mut self.strings, 1).map_err(format_table_limit)?;
         self.string_indices
             .try_reserve(1)
             .map_err(|_| Error::Memory)?;
@@ -331,12 +332,12 @@ impl Writer {
             return Ok(*index);
         }
         if self.frames.len() >= u32::MAX as usize {
-            return Err(Error::Overflow("too many frames for binary format"));
+            return Err(Error::Limit("too many frames for binary format"));
         }
         // Reject unrepresentable deltas before adding a frame to the table.
         location_delta(entry.location[0], entry.location[1])?;
         location_delta(entry.location[2], entry.location[3])?;
-        reserve(&mut self.frames, 1)?;
+        reserve(&mut self.frames, 1).map_err(format_table_limit)?;
         self.frame_indices
             .try_reserve(1)
             .map_err(|_| Error::Memory)?;
@@ -352,9 +353,9 @@ impl Writer {
             return Ok(*index);
         }
         if self.threads.len() >= u32::MAX as usize {
-            return Err(Error::Overflow("too many threads for binary format"));
+            return Err(Error::Limit("too many threads for binary format"));
         }
-        reserve(&mut self.threads, 1)?;
+        reserve(&mut self.threads, 1).map_err(format_table_limit)?;
         self.thread_indices
             .try_reserve(1)
             .map_err(|_| Error::Memory)?;
@@ -397,6 +398,9 @@ impl Writer {
 
     pub(crate) fn write_sample(&mut self, sample: &Sample) -> Result<()> {
         self.file()?;
+        if self.stats.total_samples == u64::MAX {
+            return Err(Error::Limit("too many samples for binary format"));
+        }
         let mut stack = [0; STACK_LIMIT];
         let depth = sample.frames.len().min(STACK_LIMIT);
         for (slot, frame) in stack.iter_mut().zip(sample.frames.iter()).take(depth) {
@@ -738,6 +742,10 @@ impl Reader {
             reserve(&mut data, count)?;
             data.extend_from_slice(&chunk[..count]);
         }
+        Self::parse(data)
+    }
+
+    fn parse(data: Vec<u8>) -> Result<Self> {
         if data.len() < HEADER_SIZE {
             return Err(invalid("File too small for header"));
         }
@@ -1210,7 +1218,7 @@ impl Replay {
         let thread = &mut self.threads[repeat.thread];
         let mut timestamps = Vec::new();
         let mut batch_status = None;
-        while repeat.remaining > 0 {
+        while repeat.remaining > 0 && timestamps.len() < 8192 {
             let previous = cursor.offset;
             let delta = cursor
                 .varint()
@@ -1308,5 +1316,75 @@ fn validate_depth(depth: u64) -> Result<()> {
         )))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(samples: &[u8], count: u64) -> Vec<u8> {
+        let mut bytes = vec![0; HEADER_SIZE];
+        bytes[..4].copy_from_slice(&0x54414348u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[28..36].copy_from_slice(&count.to_le_bytes());
+        bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+        let table = (HEADER_SIZE + samples.len()) as u64;
+        bytes[40..48].copy_from_slice(&table.to_le_bytes());
+        bytes[48..56].copy_from_slice(&table.to_le_bytes());
+        bytes.extend_from_slice(samples);
+        bytes.extend_from_slice(&[0; FOOTER_SIZE]);
+        bytes
+    }
+
+    fn sample_header(encoding: u8) -> Vec<u8> {
+        let mut bytes = vec![0; 13];
+        bytes[12] = encoding;
+        bytes
+    }
+
+    #[test]
+    fn varint_rejects_overflow_and_truncation() {
+        let mut encoded = Vec::new();
+        push_varint(&mut encoded, u64::MAX).unwrap();
+        let mut cursor = Cursor::new(&encoded);
+        assert_eq!(cursor.varint().unwrap(), u64::MAX);
+        encoded[9] = 2;
+        let mut cursor = Cursor::new(&encoded);
+        assert!(cursor.varint().is_err());
+        let mut cursor = Cursor::new(&[128]);
+        assert!(cursor.varint().is_err());
+    }
+
+    #[test]
+    fn full_stack_depth_is_bounded_before_allocation() {
+        let mut bytes = sample_header(1);
+        bytes.extend_from_slice(&[0, 0]);
+        push_varint(&mut bytes, 257).unwrap();
+        let reader = Arc::new(Reader::parse(file(&bytes, 1)).unwrap());
+        assert!(
+            matches!(reader.replay().next_batch(), Err(Error::Value(message)) if message == "Stack depth 257 exceeds capacity 256")
+        );
+    }
+
+    #[test]
+    fn repeat_count_is_bounded_by_remaining_bytes() {
+        let mut bytes = sample_header(0);
+        push_varint(&mut bytes, u32::MAX as u64).unwrap();
+        let reader = Arc::new(Reader::parse(file(&bytes, 1)).unwrap());
+        assert!(
+            matches!(reader.replay().next_batch(), Err(Error::Value(message)) if message == "Invalid RLE count 4294967295 exceeds maximum possible 0")
+        );
+    }
+
+    #[test]
+    fn empty_repeat_records_do_not_recurse() {
+        let mut bytes = sample_header(0);
+        bytes.push(0);
+        let reader = Arc::new(Reader::parse(file(&bytes.repeat(10_000), 0)).unwrap());
+        let mut replay = reader.replay();
+        assert!(replay.next_batch().unwrap().is_none());
+        assert_eq!(replay.stats.repeat_records, 10_000);
+        assert_eq!(replay.stats.total_samples, 0);
     }
 }

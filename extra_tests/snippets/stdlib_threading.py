@@ -1,7 +1,11 @@
 import multiprocessing
 import os
+import signal
+import sys
 import threading
 import time
+
+from testutils import assert_raises
 
 
 def import_in_thread(module_name):
@@ -102,8 +106,48 @@ def thread_exit_without_join():
     assert "main done" in output, output
 
 
+def dict_removal_while_compacting():
+    # Reinserting a deleted key compacts the dict. A removal in another thread
+    # must not take the key that compaction moved to the slots it looked up.
+    class Key:
+        def __hash__(self):
+            return 1
+
+    first, a, b = Key(), Key(), Key()
+    d = {first: "first", a: "a", b: "b"}
+    del d[first]
+    barrier = threading.Barrier(2)
+    errors = []
+    finished = []
+
+    def churn(key, value):
+        barrier.wait()
+        for _ in range(200_000):
+            if (removed := d.pop(key, None)) != value:
+                errors.append((value, removed))
+                return
+            d[key] = value
+        finished.append(value)
+
+    threads = [
+        threading.Thread(target=churn, args=args) for args in ((a, "a"), (b, "b"))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert sorted(finished) == ["a", "b"]
+    assert sorted(d.values()) == ["a", "b"]
+
+
 thread_join_ordering()
 thread_exit_without_join()
+# WASI has no real threads: each one runs to its end inside start(), so the first
+# would wait at the barrier forever.
+if sys.platform != "wasi":
+    for _ in range(3):
+        dict_removal_while_compacting()
 
 import_in_thread("functools")
 import_in_thread("tempfile")
@@ -118,3 +162,53 @@ assert scope["namedtuple"].__name__ == "namedtuple"
 
 scope = run_exec("module = __import__('multiprocessing.connection', fromlist=['*'])")
 assert scope["module"].__name__ == "multiprocessing.connection"
+
+
+class LocalWithProperty(threading.local):
+    def __init__(self, value):
+        self.name = value
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._name = value
+
+
+local_with_property = LocalWithProperty("main")
+assert local_with_property.name == "main"
+assert "name" not in local_with_property.__dict__
+assert local_with_property.__dict__["_name"] == "main"
+
+local_property_results = []
+local_property_thread = threading.Thread(
+    target=lambda: local_property_results.append(local_with_property.name)
+)
+local_property_thread.start()
+local_property_thread.join()
+assert local_property_results == ["main"]
+
+
+if hasattr(signal, "setitimer"):
+    # A signal handler runs while join() waits, and its exception ends the wait.
+    def interrupt(signum, frame):
+        assert waiting_thread.is_alive()
+        raise KeyboardInterrupt
+
+    release_waiting_thread = threading.Event()
+    waiting_thread = threading.Thread(target=release_waiting_thread.wait, args=(30,))
+    waiting_thread.start()
+    previous_handler = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        for join_timeout in (None, 30):
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            with assert_raises(KeyboardInterrupt):
+                waiting_thread.join(join_timeout)
+            assert waiting_thread.is_alive()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        release_waiting_thread.set()
+        waiting_thread.join()

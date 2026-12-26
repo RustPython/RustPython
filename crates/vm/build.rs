@@ -3,7 +3,7 @@
     reason = "build scripts cannot use rustpython-host_env"
 )]
 
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use std::{
     env, io,
     process::Command,
@@ -11,6 +11,13 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(native_host_io)");
+    if cfg!(feature = "host_io")
+        && !cfg!(feature = "host_env")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32")
+    {
+        println!("cargo:rustc-cfg=native_host_io");
+    }
     let frozen_libs = if cfg!(feature = "freeze-stdlib") {
         "Lib/*/*.py"
     } else {
@@ -115,9 +122,9 @@ fn get_git_timestamp_raw() -> Option<Timestamp> {
     Timestamp::from_second(git_timestamp).ok()
 }
 
-fn get_git_timestamp_datetime() -> Zoned {
-    get_git_timestamp_raw().map_or_else(Zoned::now, |timestamp| {
-        Zoned::new(timestamp, TimeZone::system())
+fn get_git_timestamp_datetime() -> ZonedDateTime {
+    get_git_timestamp_raw().map_or_else(ZonedDateTime::now, |timestamp| {
+        ZonedDateTime::new(timestamp, TimeZone::system())
     })
 }
 

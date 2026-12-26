@@ -26,6 +26,10 @@ use syn::punctuated::Punctuated;
 ///   `OptionalArg<T>` is converted only when the argument is missing:
 ///   `<FieldTy as TryFromObject>::try_from_object(vm, ToPyObject::to_pyobject(LIT, vm))?`.
 ///   A byte-string literal becomes a Python `bytes` object.
+///   `default = None` on `Option<T>`, including `Option<PyObjectRef>`, stores
+///   Rust `None` and displays `None` in the signature without `py_default`.
+///   It does not construct Python's None object for an unwrapped field or
+///   mean `OptionalArg::Missing`.
 /// - `default = ::NAME`: `NAME` is one identifier. The signature copies that
 ///   name, and the missing argument stores `Into::into(NAME)` (the leading
 ///   `::` is not Rust syntax for a local constant). A longer `::` path is a
@@ -40,6 +44,14 @@ use syn::punctuated::Punctuated;
 ///   when a missing argument is a distinct state, or give the default's type a
 ///   real `py_default()`.
 /// - `error_msg = "..."`: type-error text when conversion fails.
+///
+/// A complete shared argument spec can use
+/// `#[from_args(text_signature = "(sub[, start[, end]], /)")]`.
+/// This checked display-only override is inherited by functions sharing the
+/// type, like a Clinic clone. It has no receiver; the item macro supplies one.
+/// It must be the function's only Python argument spec. It does not change
+/// binding, defaults, conversions, or the stored docstring body.
+///
 /// # Signature default
 /// An explicit `py_default` is used as written. Otherwise:
 /// - a literal, a negative literal, or the path `None` becomes a typed default
@@ -80,6 +92,47 @@ use syn::punctuated::Punctuated;
 /// | `Option<T>` | `None` or a value. A missing argument and an explicit `None` are the same | `= None` | `None` |
 /// | `OptionalOption<T>` (`OptionalArg<Option<T>>`) | missing, `None`, and a value are all distinct | `= NULL`, and `None` is accepted | `<unrepresentable>` |
 ///
+/// # Borrowed arguments
+/// `#[from_args(borrowed)]` selects borrowing with the same strict Clinic rules:
+///
+/// ```rust,ignore
+/// #[derive(FromArgs)]
+/// #[from_args(borrowed)]
+/// struct CallArgs<'a> {
+///     #[pyarg(any)]
+///     object: &'a PyObject,
+///     #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "False")]
+///     flag: ArgIntoBool,
+/// }
+///
+/// #[pyfunction]
+/// fn call(args: CallArgs<'_>, vm: &VirtualMachine) -> PyResult { /* ... */ }
+/// ```
+///
+/// Binding uses stack slots and `TryFromBorrowedObject`, leaving the native
+/// call's original owners alive through the implementation and return conversion.
+/// It adds no owning copies or heap allocation. All Clinic binding errors are
+/// checked before converting fields in declaration order. `OptionalArg<&Py<T>>`
+/// distinguishes omission from an explicitly supplied value without constructing
+/// a default Python object. Rust converter constants can supply scalar defaults.
+/// A borrowed `py_default` requires `optional` or `default` omission handling.
+///
+/// Borrowed structs currently support fixed fields, one lifetime, and no other
+/// generic parameters. Flattened and legacy bindings remain owned. A borrowed
+/// struct is passed as the sole arguments struct followed by `&VirtualMachine`.
+///
+/// # `#[from_args(legacy, fname = "...")]`
+/// Bind arguments the way `PyArg_ParseTupleAndKeywords` does: convert each
+/// supplied value in parameter order, then report a missing argument, a leftover
+/// keyword, or a name given both by position and by keyword. `fname` is the name
+/// those messages use. `PARAMS` and `arity()` are still generated, so
+/// `__text_signature__` and docs keep working.
+///
+/// Both `legacy` and `fname` are required. An unknown key is rejected.
+/// A `legacy` struct may not contain `positional` or `flatten` fields, a
+/// required field after an optional one, or a non-keyword-only field after a
+/// keyword-only (`named`) field.
+///
 /// Keep `py_default` when the expression needs `vm` (so it is not const), or
 /// when an `OptionalArg` is missing in the body and the shown default is a
 /// concrete value the Rust type cannot store.
@@ -101,7 +154,7 @@ use syn::punctuated::Punctuated;
 ///     file: Option<PyObjectRef>,
 /// }
 /// ```
-#[proc_macro_derive(FromArgs, attributes(pyarg))]
+#[proc_macro_derive(FromArgs, attributes(pyarg, from_args))]
 pub fn derive_from_args(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input);
     derive_impl::derive_from_args(input).into()
@@ -145,12 +198,23 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 ///    ...
 /// }
 /// ```
+/// A constructor or initializer argument spec can use `#[from_args(text_signature = "(...)")]`
+/// for an explicit class display signature. The receiverless override is checked
+/// against that spec and composed with the existing class documentation.
 /// ## Docstrings
 /// A `///` doc comment on the struct, or on a `#[pymethod]` / `#[pyclassmethod]` /
 /// `#[pystaticmethod]` / `#[pygetset]` / `#[pymember]` item, is the Python
 /// docstring and overrides the stored documentation. The stored documentation
 /// is used only when that item has no `///` comment. Use `//` for developer notes.
 /// ## Inner markers
+/// Write these by their plain names. `#[vm::pymethod]` is a compile error, because
+/// a macro cannot tell what `vm` refers to.
+///
+/// With `with(Callable)`, `instance_text_signature` opts in to a read-only
+/// `__text_signature__` on instances, generated from `Callable::Args` metadata.
+/// This is separate from the constructor signature on the class. The argument
+/// type must provide `FromArgs::PARAMS`; no receiver is included in the result.
+///
 /// ### pymethod/pyclassmethod/pystaticmethod
 /// `pymethod` is used to mark a method of the Python class.
 /// `pyclassmethod` is used to mark a class method.
@@ -169,6 +233,14 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 /// - `name`: the name of the method in Python,
 ///   by default it is the same as the Rust method, or surrounded by double underscores if magic is present.
 ///   This overrides `magic` and the default name and cannot be used with `magic` to prevent ambiguity.
+/// - `text_signature = "(...)"`: an explicit checked display signature, checked
+///   at compile time against binding metadata. Supports positional parameters,
+///   `/`, literal defaults, `**kwargs`, and nested trailing optional groups
+///   such as `($self, sub[, start[, end]], /)`. Display-only aliases for
+///   positional parameters and literal defaults do not change argument parsing.
+///   Optional positional parameters may be documented as keyword-capable when
+///   a legacy wrapper accepts and forwards arbitrary keywords; the name must
+///   match the binding metadata. Unknown binders are rejected.
 /// ### pygetset
 /// This is used to mark a getter/setter pair.
 /// #### Arguments
@@ -240,6 +312,8 @@ pub fn derive_from_args(input: TokenStream) -> TokenStream {
 /// - `audit_read`: audit `object.__getattr__` before the load.
 /// - `name`: Python attribute name. Defaults to the field name.
 /// - `path`: subfield of the annotated field (`value` with `path = "re"`).
+/// - `transparent`: `path` names a subfield of the type that the annotated field
+///   wraps, for a wrapper that implements `MemberWrapper`.
 /// - `doc`: only `doc = false`, which stores no docstring. Otherwise the
 ///   docstring is the field's `///` comment when present, and the stored
 ///   attribute documentation when the field has no `///` comment. Every
@@ -313,6 +387,9 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 /// - `with`: declare the list of submodules that this module contains (see `sub` for example).
 /// ## Inner markers
+/// Write these by their plain names. `#[vm::pyfunction]` is a compile error, because
+/// a macro cannot tell what `vm` refers to.
+///
 /// ### pyattr
 /// `pyattr` is a multipurpose marker that can be used in a pymodule.
 /// The most common use is to mark a function or class as a part of the module.
@@ -321,7 +398,7 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// If applied to a function not marked with `pyfunction`,
 /// it will also be added to the module as an attribute but the value is the result of the function.
 /// If `#[pyattr(once)]` is used in this case, the function will be called once
-/// and the result will be stored using a `static_cell`.
+/// in each interpreter and the result will be stored using an `InterpreterCell`.
 /// #### Examples
 /// ```rust, ignore
 /// #[pymodule]
@@ -333,8 +410,8 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///       Ok(42)
 ///    }
 ///   #[pyattr(once)]
-///   fn once() -> PyResult<i32> {
-///     // This will only be called once and the result will be stored.
+///   fn once(_vm: &VirtualMachine) -> PyResult<i32> {
+///     // This will only be called once in each interpreter and the result will be stored.
 ///     Ok(2 ** 24)
 ///  }
 ///
@@ -346,8 +423,27 @@ pub fn pyexception(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// }
 /// ```
 /// ### pyfunction
+///
+/// `#[pyfunction(text_signature = "(...)")]` supports the same checked explicit
+/// display overrides as `pymethod`. It cannot be combined with
+/// `signature_from_flags`.
+///
+/// `#[pyfunction(signature_from_flags)]` displays CPython's non-Clinic
+/// `METH_NOARGS` / `METH_O` signature (`$self`, and `object` for one argument).
+/// Compilation rejects anything other than zero or one required positional-only
+/// argument. It changes only the generated text, not module ownership or calls.
+/// Use this only where CPython derives the signature from its method flags;
+/// ordinary functions retain their generated Clinic-style signature.
+///
 /// This is used to create a python function.
 /// #### Function signature
+/// A leading `&Py<PyModule>` receives the defining module, outside the Python
+/// argument list. No attribute option is needed. Qualified paths are supported,
+/// but type aliases are not resolved; a leading `PyRef<PyModule>` is rejected.
+/// Use the canonical form for module receivers. To
+/// accept a Python-visible module as the first argument, declare the
+/// defining-module receiver first and the target module second.
+///
 /// The last argument can optionally be of the type `&VirtualMachine` to access the VM.
 /// Refer to the `pymethod` documentation (located in the `pyclass` macro documentation)
 /// for more information on what regular argument types are permitted.

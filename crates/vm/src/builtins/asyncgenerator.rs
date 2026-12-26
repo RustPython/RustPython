@@ -1,3 +1,4 @@
+use rustpython_common::wtf8::wtf8_concat;
 // spell-checker: ignore AGEN
 
 use super::{PyCode, PyGenericAlias, PyStrRef, PyType, PyTypeRef};
@@ -11,7 +12,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, Representable, SelfIter},
+    types::{Destructor, IterNext, Iterable, SelfIter},
 };
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -124,9 +125,18 @@ impl PyAsyncGen {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(PyRef, Representable, Destructor)
+    with(PyRef , Destructor)
 )]
 impl Py<PyAsyncGen> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyAsyncGen>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyAsyncGen::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __name__(&self) -> PyStrRef {
         self.inner.name()
@@ -149,7 +159,7 @@ impl Py<PyAsyncGen> {
 
     #[pygetset]
     fn ag_await(&self, _vm: &VirtualMachine) -> Option<PyObjectRef> {
-        self.inner.frame_opt().and_then(|f| f.yield_from_target())
+        self.inner.yield_from_target()
     }
     #[pygetset]
     fn ag_frame(&self, _vm: &VirtualMachine) -> Option<FrameObjectRef> {
@@ -252,10 +262,10 @@ impl PyRef<PyAsyncGen> {
     }
 }
 
-impl Representable for PyAsyncGen {
+impl PyAsyncGen {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 
@@ -351,8 +361,11 @@ impl PyAsyncGenASend {
 
 #[pyclass(with(IterNext, Iterable, Destructor))]
 impl Py<PyAsyncGenASend> {
-    #[pymethod(name = "__await__")]
-    const fn r#await(zelf: PyRef<PyAsyncGenASend>, _vm: &VirtualMachine) -> PyRef<PyAsyncGenASend> {
+    #[pymethod]
+    const fn __await__(
+        zelf: PyRef<PyAsyncGenASend>,
+        _vm: &VirtualMachine,
+    ) -> PyRef<PyAsyncGenASend> {
         zelf
     }
 
@@ -523,8 +536,8 @@ impl PyAsyncGenAThrow {
 
 #[pyclass(with(IterNext, Iterable, Destructor))]
 impl Py<PyAsyncGenAThrow> {
-    #[pymethod(name = "__await__")]
-    const fn r#await(
+    #[pymethod]
+    const fn __await__(
         zelf: PyRef<PyAsyncGenAThrow>,
         _vm: &VirtualMachine,
     ) -> PyRef<PyAsyncGenAThrow> {
@@ -740,8 +753,8 @@ impl PyAnextAwaitable {
             let coro_await = vm.call_method(&awaitable, "__await__", ())?;
             // Check that __await__ returned an iterator
             if !PyIter::check(&coro_await) {
-                return Err(vm.new_type_error(format!(
-                    "anext_awaitable.__await__() must return an iterable, not {}",
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "anext_awaitable.__await__() must return an iterable, not ",
                     coro_await.class().fully_qualified_name(vm)?
                 )));
             }
@@ -765,8 +778,8 @@ impl PyAnextAwaitable {
 
 #[pyclass(with(IterNext, Iterable))]
 impl Py<PyAnextAwaitable> {
-    #[pymethod(name = "__await__")]
-    fn r#await(zelf: PyRef<PyAnextAwaitable>, _vm: &VirtualMachine) -> PyRef<PyAnextAwaitable> {
+    #[pymethod]
+    fn __await__(zelf: PyRef<PyAnextAwaitable>, _vm: &VirtualMachine) -> PyRef<PyAnextAwaitable> {
         zelf
     }
 

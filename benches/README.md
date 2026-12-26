@@ -5,7 +5,7 @@ These are some files to determine performance of rustpython.
 ## Usage
 
 Running `cargo bench` from the root of the repository will start the benchmarks. Once done there will be a graphical
-report under `target/criterion/report/index.html` that you can use use to view the results.
+report under `target/criterion/report/index.html` that you can use to view the results.
 
 `cargo bench` supports name matching to run a subset of the benchmarks. To
 run only the sorted microbenchmark, you can run:
@@ -53,6 +53,9 @@ in two ways:
 
 1. The time to parse the file to AST
 2. The time it takes to execute the file
+
+Parsing stops at an AST in both implementations. The CPython reference uses
+`compile(..., flags=ast.PyCF_ONLY_AST)` without compiling bytecode.
 
 Execution includes compilation and runs each iteration with a fresh namespace whose `__name__`
 is `"__main__"`, so script entry points run in both RustPython and CPython.

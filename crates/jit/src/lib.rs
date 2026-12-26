@@ -71,7 +71,7 @@ impl Jit {
 
         let id = self.module.declare_function(
             &format!("jit_{}", bytecode.obj_name.as_ref()),
-            Linkage::Export,
+            Linkage::Local,
             &self.ctx.func.signature,
         )?;
 
@@ -99,12 +99,92 @@ impl Jit {
         builder.seal_all_blocks();
         builder.finalize(self.module.target_config());
 
+        // Copy the final jitted function signature including
+        // any inferred return type.
+        let body_sig = self.ctx.func.signature.clone();
+
         self.module.define_function(id, &mut self.ctx)?;
 
         self.module.clear_context(&mut self.ctx);
 
-        Ok((id, sig))
+        let entry = self.build_entry(bytecode.obj_name.as_ref(), id, &body_sig, &sig)?;
+
+        Ok((entry, sig))
     }
+
+    /// Builds the function Rust calls, `entry(args, out)`: it loads each
+    /// argument from its slot in `args`, calls the body with its native
+    /// signature, and stores each result in its slot in `out`.
+    fn build_entry(
+        &mut self,
+        name: &str,
+        body: FuncId,
+        body_sig: &Signature,
+        sig: &JitSig,
+    ) -> Result<FuncId, JitCompileError> {
+        let ptr_ty = self.module.target_config().pointer_type();
+        let mut entry_sig = self.module.make_signature();
+        entry_sig.params.push(AbiParam::new(ptr_ty));
+        entry_sig.params.push(AbiParam::new(ptr_ty));
+
+        let id = self.module.declare_function(
+            &format!("jit_{name}_entry"),
+            Linkage::Export,
+            &entry_sig,
+        )?;
+
+        self.ctx.func.signature = entry_sig;
+        let body_ref = self.module.declare_func_in_func(body, &mut self.ctx.func);
+
+        let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_context);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        let (args_ptr, out_ptr) = match *builder.block_params(block) {
+            [args_ptr, out_ptr] => (args_ptr, out_ptr),
+            _ => unreachable!("the entry signature must have two parameters"),
+        };
+
+        let mut args = Vec::with_capacity(sig.args.len());
+        for (i, ty) in sig.args.iter().enumerate() {
+            let ty = ty.to_cranelift().ok_or(JitCompileError::NotSupported)?;
+            let offset = slot_offset(i)?;
+            args.push(
+                builder
+                    .ins()
+                    .load(ty, MemFlagsData::trusted(), args_ptr, offset),
+            );
+        }
+
+        let body_sig_ref = builder.import_signature(body_sig.clone());
+        let callee = builder.ins().func_addr(ptr_ty, body_ref);
+        let call = builder.ins().call_indirect(body_sig_ref, callee, &args);
+
+        let results = builder.inst_results(call).to_vec();
+        for (j, result) in results.into_iter().enumerate() {
+            let offset = slot_offset(j)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), result, out_ptr, offset);
+        }
+        builder.ins().return_(&[]);
+
+        builder.seal_all_blocks();
+        builder.finalize(self.module.target_config());
+
+        self.module.define_function(id, &mut self.ctx)?;
+        self.module.clear_context(&mut self.ctx);
+
+        Ok(id)
+    }
+}
+
+/// The byte offset of slot `idx` in an argument or result array.
+fn slot_offset(idx: usize) -> Result<i32, JitCompileError> {
+    i32::try_from(idx)
+        .ok()
+        .and_then(|idx| idx.checked_mul(SLOT_SIZE))
+        .ok_or(JitCompileError::NotSupported)
 }
 
 pub fn compile<C: bytecode::Constant>(
@@ -126,8 +206,17 @@ pub fn compile<C: bytecode::Constant>(
     })
 }
 
+/// How compiled code is entered: `args` points at one slot per argument, in
+/// order, and `out` at one slot per result.
+type JitEntry = unsafe extern "C" fn(args: *const UnTypedAbiValue, out: *mut UnTypedAbiValue);
+
+/// The size of one argument or result slot, a `UnTypedAbiValue`.
+const SLOT_SIZE: i32 = 8;
+const _: () = assert!(core::mem::size_of::<UnTypedAbiValue>() == SLOT_SIZE as usize);
+
 pub struct CompiledCode {
     sig: JitSig,
+    /// The entry wrapper, a `JitEntry`.
     code: *const u8,
     module: ManuallyDrop<JITModule>,
 }
@@ -142,28 +231,32 @@ impl CompiledCode {
             return Err(JitArgumentError::WrongNumberOfArguments);
         }
 
-        let cif_args = self
+        let slots = self
             .sig
             .args
             .iter()
             .zip(args.iter())
-            .map(|(ty, val)| type_check(ty, val).map(|_| val))
-            .map(|v| v.map(AbiValue::to_libffi_arg))
+            .map(|(ty, val)| type_check(ty, val).map(|_| UnTypedAbiValue::from_typed(val)))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(unsafe { self.invoke_raw(&cif_args) })
+        Ok(unsafe { self.invoke_raw(&slots) })
     }
 
-    unsafe fn invoke_raw(&self, cif_args: &[libffi::middle::Arg<'_>]) -> Option<AbiValue> {
-        unsafe {
-            let cif = self.sig.to_cif();
-            let value = cif.call::<UnTypedAbiValue>(
-                libffi::middle::CodePtr::from_ptr(self.code as *const _),
-                cif_args,
-            );
-            match self.sig.ret.as_ref() {
-                Some(JitType::None) | None => None,
-                Some(ty) => Some(value.to_typed(ty)),
-            }
+    /// # Safety
+    ///
+    /// `args` must hold one slot per argument, each of the argument's type.
+    unsafe fn invoke_raw(&self, args: &[UnTypedAbiValue]) -> Option<AbiValue> {
+        debug_assert_eq!(args.len(), self.sig.args.len());
+        // SAFETY: `code` is the entry wrapper `build_entry` generated, which has
+        // the `JitEntry` signature.
+        let entry = unsafe { core::mem::transmute::<*const u8, JitEntry>(self.code) };
+        let mut out = [UnTypedAbiValue { int: 0 }];
+        // SAFETY: the entry reads one slot per argument, which the caller
+        // provides, and writes at most one result, for which `out` has room.
+        unsafe { entry(args.as_ptr(), out.as_mut_ptr()) };
+        match self.sig.ret.as_ref() {
+            Some(JitType::None) | None => None,
+            // SAFETY: the entry stored a value of the return type in `out[0]`.
+            Some(ty) => Some(unsafe { out[0].to_typed(ty) }),
         }
     }
 }
@@ -171,16 +264,6 @@ impl CompiledCode {
 struct JitSig {
     args: Vec<JitType>,
     ret: Option<JitType>,
-}
-
-impl JitSig {
-    fn to_cif(&self) -> libffi::middle::Cif {
-        let ret = match self.ret {
-            Some(ref ty) => ty.to_libffi(),
-            None => libffi::middle::Type::void(),
-        };
-        libffi::middle::Cif::new(self.args.iter().map(JitType::to_libffi), ret)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,15 +284,6 @@ impl JitType {
             Self::None => None,
         }
     }
-
-    fn to_libffi(&self) -> libffi::middle::Type {
-        match self {
-            Self::Int => libffi::middle::Type::i64(),
-            Self::Float => libffi::middle::Type::f64(),
-            Self::Bool => libffi::middle::Type::u8(),
-            Self::None => libffi::middle::Type::void(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,16 +292,6 @@ pub enum AbiValue {
     Float(f64),
     Int(i64),
     Bool(bool),
-}
-
-impl AbiValue {
-    fn to_libffi_arg(&self) -> libffi::middle::Arg<'_> {
-        match self {
-            Self::Int(i) => libffi::middle::Arg::new(i),
-            Self::Float(f) => libffi::middle::Arg::new(f),
-            Self::Bool(b) => libffi::middle::Arg::new(b),
-        }
-    }
 }
 
 impl From<i64> for AbiValue {
@@ -290,15 +354,27 @@ fn type_check(ty: &JitType, val: &AbiValue) -> Result<(), JitArgumentError> {
     }
 }
 
+/// One argument or result slot. A `bool` occupies byte 0 of its slot, which is
+/// where compiled code loads and stores it as an `i8`.
 #[derive(Copy, Clone)]
+#[repr(C)]
 union UnTypedAbiValue {
     float: f64,
     int: i64,
     boolean: u8,
-    _void: (),
 }
 
 impl UnTypedAbiValue {
+    fn from_typed(value: &AbiValue) -> Self {
+        match *value {
+            AbiValue::Int(int) => Self { int },
+            AbiValue::Float(float) => Self { float },
+            AbiValue::Bool(b) => Self {
+                boolean: u8::from(b),
+            },
+        }
+    }
+
     unsafe fn to_typed(self, ty: &JitType) -> AbiValue {
         unsafe {
             match ty {
@@ -375,7 +451,13 @@ pub struct Args<'a> {
 impl Args<'_> {
     #[must_use]
     pub fn invoke(&self) -> Option<AbiValue> {
-        let cif_args: Vec<_> = self.values.iter().map(AbiValue::to_libffi_arg).collect();
-        unsafe { self.code.invoke_raw(&cif_args) }
+        let slots: Vec<_> = self
+            .values
+            .iter()
+            .map(UnTypedAbiValue::from_typed)
+            .collect();
+        // SAFETY: `ArgsBuilder::set` checked every value against its argument's
+        // type, and `into_args` that all of them are set.
+        unsafe { self.code.invoke_raw(&slots) }
     }
 }

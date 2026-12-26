@@ -54,11 +54,104 @@ for _ in range(5):
 client.do_handshake()
 server.do_handshake()
 
+
+def test_failed_server_handshake_sends_one_alert():
+    # Once initialization sends its fatal alert, the caller must not enqueue
+    # another alert or replace the original TLS failure with a send failure.
+    rejecting_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    rejecting_context.minimum_version = ssl.TLSVersion.TLSv1_3
+    rejecting_context.load_cert_chain(str(CERT))
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    peer_in, peer_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    peer = client_context.wrap_bio(peer_in, peer_out)
+    rejecting = rejecting_context.wrap_bio(incoming, outgoing, server_side=True)
+    try:
+        peer.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    incoming.write(peer_out.read())
+    try:
+        rejecting.do_handshake()
+    except ssl.SSLError:
+        pass
+    else:
+        raise AssertionError("TLS 1.2 client connected to TLS 1.3-only server")
+    # One fatal protocol_version alert, not a second generic handshake_failure.
+    assert outgoing.read() == b"\x15\x03\x03\x00\x02\x02\x46"
+
+
+test_failed_server_handshake_sends_one_alert()
+
+
+def test_certificate_public_bytes(connection):
+    import _ssl
+    import inspect
+
+    cert = connection._sslobj.get_unverified_chain()[0]
+    assert _ssl.Certificate.public_bytes.__text_signature__ == (
+        "($self, /, format=Encoding.PEM)"
+    )
+    # Encoding is not exported by _ssl, so inspect cannot resolve this default
+    # in CPython either. Do not substitute a different public default spelling.
+    try:
+        inspect.signature(_ssl.Certificate.public_bytes)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("symbolic Encoding.PEM unexpectedly resolved")
+
+    pem = cert.public_bytes()
+    der = cert.public_bytes(_ssl.ENCODING_DER)
+    assert cert.public_bytes(format=_ssl.ENCODING_PEM) == pem
+    assert cert.public_bytes(format=_ssl.ENCODING_DER) == der
+    assert ssl.PEM_cert_to_DER_cert(pem) == der
+
+    class Format:
+        calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return _ssl.ENCODING_DER
+
+    format = Format()
+    assert cert.public_bytes(format=format) == der
+    assert format.calls == 1
+
+    for args, kwargs, error in (
+        ((), {"format": None}, TypeError),
+        ((), {"format": 1 << 40}, OverflowError),
+        ((), {"format": 0}, ValueError),
+        ((format,), {"format": format}, TypeError),
+        ((format, format), {}, TypeError),
+        ((), {"unknown": format}, TypeError),
+    ):
+        format.calls = 0
+        try:
+            cert.public_bytes(*args, **kwargs)
+        except error:
+            pass
+        else:
+            raise AssertionError((args, kwargs, error))
+        assert format.calls == 0, "invalid call shape must precede conversion"
+
+
+test_certificate_public_bytes(client)
+
 # OpenSSL retries require the original content and length. Never retry with
 # the mutated exporter: behavior for an invalid retry is not a parity claim.
 assert client.write(saved_write) == len(saved_write)
 server_in.write(client_out.read())
 assert server.read(len(saved_write)) == saved_write
+
+# SSLObject writes complete the input even when rustls has a smaller internal
+# record buffer. Exposing partial writes makes asyncio copy large suffixes.
+payload = b"bio complete write" * 4096
+assert client.write(payload) == len(payload)
+server_in.write(client_out.read())
+received = bytearray()
+while len(received) < len(payload):
+    received.extend(server.read(len(payload) - len(received)))
+assert received == payload
 
 try:
     server.unwrap()

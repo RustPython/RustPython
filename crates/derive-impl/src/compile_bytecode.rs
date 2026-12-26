@@ -12,13 +12,14 @@
 //!     module_name = "frozen",
 //! )
 //! ```
+//! With a directory source, an explicit module name prefixes the frozen entries.
 
 use crate::Diagnostic;
+use alloc::collections::BTreeMap;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use rustpython_compiler_core::{Mode, bytecode::CodeObject, frozen};
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -36,6 +37,8 @@ enum CompilationSourceKind {
     /// Source is a directory
     Dir { base: PathBuf, rel_path: PathBuf },
 }
+
+const DEFAULT_MODULE_NAME: &str = "frozen";
 
 struct CompiledModule {
     code: CodeObject,
@@ -86,21 +89,26 @@ impl CompilationSource {
     fn compile(
         &self,
         mode: Mode,
-        module_name: &str,
+        module_name: Option<&str>,
         compiler: &dyn Compiler,
-    ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
+    ) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
         match &self.kind {
             CompilationSourceKind::Dir { base, rel_path } => {
-                self.compile_dir(base, &base.join(rel_path), "", mode, compiler)
+                // An explicit name treats this directory as a package root.
+                let prefix = module_name.unwrap_or_default();
+                self.compile_dir(base, &base.join(rel_path), prefix, mode, compiler)
             }
-            _ => Ok(core::iter::once((
-                module_name.to_string(),
-                CompiledModule {
-                    code: self.compile_single(mode, module_name, compiler)?,
-                    package: false,
-                },
-            ))
-            .collect()),
+            _ => {
+                let module_name = module_name.unwrap_or(DEFAULT_MODULE_NAME);
+                Ok(core::iter::once((
+                    module_name.to_owned(),
+                    CompiledModule {
+                        code: self.compile_single(mode, module_name, compiler)?,
+                        package: false,
+                    },
+                ))
+                .collect())
+            }
         }
     }
 
@@ -141,8 +149,10 @@ impl CompilationSource {
         parent: &str,
         mode: Mode,
         compiler: &dyn Compiler,
-    ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
-        let mut code_map = HashMap::new();
+    ) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
+        // Sorted by module name, so that every build of the same source freezes
+        // the same bytes. `read_dir` has no fixed order.
+        let mut code_map = BTreeMap::new();
         let paths = fs::read_dir(path)
             .or_else(|e| {
                 // Without symlink support git checks a symlink out as a text file
@@ -327,7 +337,7 @@ impl PyCompileArgs {
         Ok(Self {
             source,
             mode: mode.unwrap_or(Mode::Exec),
-            module_name: module_name.unwrap_or_else(|| "frozen".to_owned()),
+            module_name,
             crate_name: crate_name.unwrap_or_else(|| syn::parse_quote!(::rustpython_vm)),
         })
     }
@@ -347,7 +357,7 @@ fn parse_str(input: ParseStream<'_>) -> ParseResult<LitStr> {
 struct PyCompileArgs {
     source: CompilationSource,
     mode: Mode,
-    module_name: String,
+    module_name: Option<String>,
     crate_name: syn::Path,
 }
 
@@ -358,9 +368,11 @@ pub(crate) fn impl_py_compile(
     let args = PyCompileArgs::parse(input, false)?;
 
     let crate_name = args.crate_name;
-    let code = args
-        .source
-        .compile_single(args.mode, &args.module_name, compiler)?;
+    let code = args.source.compile_single(
+        args.mode,
+        args.module_name.as_deref().unwrap_or(DEFAULT_MODULE_NAME),
+        compiler,
+    )?;
 
     let frozen = frozen::FrozenCodeObject::encode(&code);
     let bytes = LitByteStr::new(&frozen.bytes, Span::call_site());
@@ -381,7 +393,7 @@ pub(crate) fn impl_py_freeze(
     let crate_name = args.crate_name;
     let code_map = args
         .source
-        .compile(args.mode, &args.module_name, compiler)?;
+        .compile(args.mode, args.module_name.as_deref(), compiler)?;
 
     let data = frozen::FrozenLib::encode(code_map.iter().map(|(k, v)| {
         let v = frozen::FrozenModule {

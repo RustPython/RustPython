@@ -15,7 +15,7 @@ pub(crate) mod _ast {
         types::{Constructor, Initializer},
         warn,
     };
-    use rustpython_common::wtf8::Wtf8Buf;
+    use rustpython_common::wtf8::wtf8_concat;
 
     #[pyattr]
     #[pyclass(module = "ast", name = "AST")]
@@ -24,19 +24,19 @@ pub(crate) mod _ast {
 
     #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_DICT))]
     impl NodeAst {
+        fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
+            slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
+            slots.repr.store(Some(ast_repr));
+        }
+
         #[extend_class]
         fn extend_class(ctx: &Context, class: &'static Py<PyType>) {
-            // AST types are mutable (heap types, not IMMUTABLETYPE).
-            class
-                .slots
-                .flags
-                .remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
             let empty_tuple = ctx.empty_tuple.clone();
             class.set_str_attr("_fields", empty_tuple.clone(), ctx);
             class.set_str_attr("_attributes", empty_tuple.clone(), ctx);
             class.set_str_attr("__match_args__", empty_tuple, ctx);
 
-            const AST_DEEPCOPY: PyMethodDef = PyMethodDef::new_const(
+            const AST_DEEPCOPY: PyMethodDef = PyMethodDef::new_method_const(
                 "__deepcopy__",
                 |zelf: PyObjectRef, memo: PyObjectRef, vm: &VirtualMachine| -> PyResult {
                     ast_deepcopy(&zelf, &memo, vm)
@@ -50,7 +50,6 @@ pub(crate) mod _ast {
                 AST_DEEPCOPY.to_proper_method(class, ctx),
                 ctx,
             );
-            class.slots.repr.store(Some(ast_repr));
         }
 
         #[pyattr]
@@ -169,7 +168,7 @@ pub(crate) mod _ast {
         obj.set_attr(&name, value, vm)
     }
 
-    pub(crate) const AST_REPLACE: PyMethodDef = PyMethodDef::new_const(
+    pub(crate) const AST_REPLACE: PyMethodDef = PyMethodDef::new_method_const(
         "__replace__",
         |zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine| -> PyResult {
             ast_replace(&zelf, args, vm)
@@ -225,21 +224,13 @@ pub(crate) mod _ast {
             return Ok(existing);
         }
 
-        let cls = zelf.class();
-        let copied_dict = if cls
-            .slots
-            .flags
-            .has_feature(crate::types::PyTypeFlags::HAS_DICT)
-        {
-            Some(vm.ctx.new_dict())
-        } else {
-            None
-        };
-        let copied = vm.ctx.new_base_object(cls.to_owned(), copied_dict.clone());
+        let copied: PyObjectRef = NodeAst
+            .into_ref_with_type(vm, zelf.class().to_owned())?
+            .into();
 
         memo_dict.set_item(&*memo_key, copied.clone(), vm)?;
 
-        if let (Some(src_dict), Some(dst_dict)) = (zelf.as_object().dict(), copied_dict) {
+        if let (Some(src_dict), Some(dst_dict)) = (zelf.as_object().dict(), copied.dict()) {
             let deepcopy = vm.import("copy", 0)?.get_attr("deepcopy", vm)?;
             for (key, value) in src_dict.items_vec() {
                 let copied_value = deepcopy.call((value, memo.to_owned()), vm)?;
@@ -273,9 +264,9 @@ pub(crate) mod _ast {
         ]
     }
 
-    #[pyfunction]
-    fn _is_abstract(cls: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
-        is_abstract(&cls, vm)
+    #[pyfunction(signature_from_flags)]
+    fn _is_abstract(object: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        is_abstract(&object, vm)
     }
 
     fn is_abstract(cls: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
@@ -284,10 +275,12 @@ pub(crate) mod _ast {
         let hash = match cls.hash(vm) {
             Ok(hash) => hash,
             Err(err) if err.class().is(vm.ctx.exceptions.type_error) => {
-                return Err(vm.new_type_error(format!(
-                    "cannot use '{}' as a set element ({})",
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "cannot use '",
                     cls.class().fully_qualified_name(vm)?,
-                    err.as_object().str(vm)?
+                    "' as a set element (",
+                    err.as_object().str(vm)?.as_wtf8(),
+                    ")"
                 )));
             }
             Err(err) => return Err(err),
@@ -313,18 +306,7 @@ pub(crate) mod _ast {
             // Returning the cached singleton here makes user-added attributes
             // like `parent` leak across unrelated trees and breaks deepcopy.
             // AST nodes accept extra arguments (unlike object.__new__).
-            let dict = if cls
-                .slots
-                .flags
-                .has_feature(crate::types::PyTypeFlags::HAS_DICT)
-            {
-                Some(vm.ctx.new_dict())
-            } else {
-                None
-            };
-            let zelf = vm.ctx.new_base_object(cls, dict);
-
-            Ok(zelf)
+            Ok(Self.into_ref_with_type(vm, cls)?.into())
         }
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
@@ -337,10 +319,10 @@ pub(crate) mod _ast {
 
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             if is_abstract(zelf.class().as_object(), vm)? {
-                let message = vm.ctx.new_str(format!(
-                    "Instantiating abstract AST node class {} is deprecated. \
-This will become an error in Python 3.20",
-                    zelf.class().fully_qualified_name(vm)?
+                let message = vm.ctx.new_str(wtf8_concat!(
+                    "Instantiating abstract AST node class ",
+                    zelf.class().fully_qualified_name(vm)?,
+                    " is deprecated. This will become an error in Python 3.20"
                 ));
                 warn::warn(
                     message.into(),
@@ -392,10 +374,10 @@ This will become an error in Python 3.20",
                 let contains = fields_seq.contains(&key_obj, vm)?;
                 if contains {
                     if !ast_replace_set_discard(&remaining_fields, &key_obj, vm)? {
-                        return Err(vm.new_type_error(format!(
-                            "{} got multiple values for argument {}",
+                        return Err(vm.new_type_error(wtf8_concat!(
                             zelf.class().fully_qualified_name(vm)?,
-                            key_obj.repr(vm)?
+                            " got multiple values for argument ",
+                            key_obj.repr(vm)?.as_wtf8()
                         )));
                     }
                 } else {
@@ -415,10 +397,10 @@ This will become an error in Python 3.20",
                         attributes.as_deref().unwrap()
                     };
                     if !attrs.sequence_unchecked().contains(&key_obj, vm)? {
-                        return Err(vm.new_type_error(format!(
-                            "{}.__init__ got an unexpected keyword argument {}",
+                        return Err(vm.new_type_error(wtf8_concat!(
                             zelf.class().fully_qualified_name(vm)?,
-                            key_obj.repr(vm)?
+                            ".__init__ got an unexpected keyword argument ",
+                            key_obj.repr(vm)?.as_wtf8()
                         )));
                     }
                 }
@@ -440,10 +422,12 @@ This will become an error in Python 3.20",
 
                 for field in remaining_fields.elements() {
                     let Some(ftype) = ft_dict.get_item_opt(&*field, vm)? else {
-                        return Err(vm.new_type_error(format!(
-                            "Field {} is missing from {}._field_types",
-                            field.repr(vm)?,
-                            zelf.class().fully_qualified_name(vm)?
+                        return Err(vm.new_type_error(wtf8_concat!(
+                            "Field ",
+                            field.repr(vm)?.as_wtf8(),
+                            " is missing from ",
+                            zelf.class().fully_qualified_name(vm)?,
+                            "._field_types"
                         )));
                     };
                     if ftype.fast_isinstance(vm.ctx.types.union_type) {
@@ -468,12 +452,14 @@ This will become an error in Python 3.20",
                 let count = missing_names.elements().len();
                 if count > 0 {
                     // Match constructor order and preserve non-UTF-8 field names.
-                    let mut message = Wtf8Buf::from(format!(
-                        "{}.__init__ missing {} required positional argument{}: ",
+                    let mut message = wtf8_concat!(
                         zelf.class().fully_qualified_name(vm)?,
+                        ".__init__ missing ",
                         count,
+                        " required positional argument",
                         if count == 1 { "" } else { "s" },
-                    ));
+                        ": "
+                    );
                     let mut num_left = count as isize;
                     for i in 0..numfields {
                         let field = fields_seq.get_item(i as isize, vm)?;
@@ -570,7 +556,7 @@ This will become an error in Python 3.20",
             set_empty_annotations(typ);
         }
 
-        const AST_REDUCE: PyMethodDef = PyMethodDef::new_const(
+        const AST_REDUCE: PyMethodDef = PyMethodDef::new_method_const(
             "__reduce__",
             |zelf: PyObjectRef, vm: &VirtualMachine| -> PyResult<PyTupleRef> {
                 ast_reduce(&zelf, vm)
@@ -601,7 +587,7 @@ This will become an error in Python 3.20",
      | Set(expr* elts)\n\
      | ListComp(expr elt, comprehension* generators)\n\
      | SetComp(expr elt, comprehension* generators)\n\
-     | DictComp(expr key, expr value, comprehension* generators)\n\
+     | DictComp(expr key, expr? value, comprehension* generators)\n\
      | GeneratorExp(expr elt, comprehension* generators)\n\
      | Await(expr value)\n\
      | Yield(expr? value)\n\

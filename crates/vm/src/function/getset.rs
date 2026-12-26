@@ -1,10 +1,16 @@
 //! Python `attribute` descriptor class. (PyGetSet)
+use core::marker::PhantomData;
+
 use crate::{
     Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
     convert::ToPyResult,
-    function::{BorrowedParam, OwnedParam, RefParam},
+    function::{BorrowedParam, OwnedParam},
     object::PyThreadingConstraint,
 };
+
+// Keep payload-only accessors supported by the independent descriptor API.
+#[doc(hidden)]
+pub struct PayloadParam<T>(PhantomData<T>);
 
 #[derive(result_like::OptionLike, is_macro::Is, Debug)]
 pub enum PySetterValue<T = PyObjectRef> {
@@ -84,7 +90,7 @@ where
     }
 }
 
-impl<F, S, R> IntoPyGetterFunc<(RefParam<S>, R, VirtualMachine)> for F
+impl<F, S, R> IntoPyGetterFunc<(PayloadParam<S>, R, VirtualMachine)> for F
 where
     F: Fn(&S, &VirtualMachine) -> R + 'static + Send + Sync,
     S: PyPayload,
@@ -120,7 +126,7 @@ where
     }
 }
 
-impl<F, S, R> IntoPyGetterFunc<(RefParam<S>, R)> for F
+impl<F, S, R> IntoPyGetterFunc<(PayloadParam<S>, R)> for F
 where
     F: Fn(&S) -> R + 'static + Send + Sync,
     S: PyPayload,
@@ -185,7 +191,7 @@ where
     }
 }
 
-impl<F, S, V, R> IntoPySetterFunc<(RefParam<S>, V, R, VirtualMachine)> for F
+impl<F, S, V, R> IntoPySetterFunc<(PayloadParam<S>, V, R, VirtualMachine)> for F
 where
     F: Fn(&S, V, &VirtualMachine) -> R + 'static + Send + Sync,
     S: PyPayload,
@@ -227,7 +233,7 @@ where
     }
 }
 
-impl<F, S, V, R> IntoPySetterFunc<(RefParam<S>, V, R)> for F
+impl<F, S, V, R> IntoPySetterFunc<(PayloadParam<S>, V, R)> for F
 where
     F: Fn(&S, V) -> R + 'static + Send + Sync,
     S: PyPayload,

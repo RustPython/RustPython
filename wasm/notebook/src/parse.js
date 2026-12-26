@@ -24,15 +24,11 @@ export function iomdParser(fullIomd) {
     let evalFlags = [];
     let currentChunkStartLine = 1;
 
+    const hashCounts = new Map();
     const newChunkId = (str) => {
         const hash = hashCode(str);
-        let hashNum = '0';
-        for (const chunk of chunks) {
-            const [prevHash, prevHashNum] = chunk.chunkId.split('_');
-            if (hash === prevHash) {
-                hashNum = (parseInt(prevHashNum, 10) + 1).toString();
-            }
-        }
+        const hashNum = hashCounts.get(hash) || 0;
+        hashCounts.set(hash, hashNum + 1);
         return `${hash}_${hashNum}`;
     };
 

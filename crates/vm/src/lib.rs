@@ -60,6 +60,7 @@ pub mod convert;
 mod coroutine;
 pub mod datastack;
 mod dict_inner;
+mod unicode_names;
 
 #[cfg(feature = "rustpython-compiler")]
 pub mod eval;
@@ -131,3 +132,6 @@ pub use rustpython_literal as literal;
 pub mod __exports {
     pub use paste;
 }
+
+#[cfg(native_host_io)]
+mod native_host_io;

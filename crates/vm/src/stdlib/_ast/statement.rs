@@ -26,24 +26,6 @@ fn lower_runtime_decorator_list(values: Vec<Option<ast::Decorator>>) -> Vec<ast:
         .collect()
 }
 
-fn definition_range_from_name(
-    source_file: &AstSourceContext,
-    name_start: TextSize,
-    end: TextSize,
-    keyword: &str,
-) -> TextRange {
-    let source_code = source_file.to_source_code();
-    let line = source_code.line_index(name_start);
-    let line_start = source_code.line_start(line);
-    let keyword_start = source_code
-        .slice(TextRange::new(line_start, name_start))
-        .rfind(keyword)
-        .map_or(line_start, |offset| {
-            line_start + TextSize::new(offset as u32)
-        });
-    TextRange::new(keyword_start, end)
-}
-
 fn runtime_stmt_type_comment(
     vm: &VirtualMachine,
     type_comment: Option<PyObjectRef>,
@@ -400,10 +382,10 @@ impl Node for ast::StmtFunctionDef {
             runtime_type_comment_bytes,
             runtime_body,
         } = self;
-        let range = definition_range_from_name(
+        let range = rustpython_codegen::decorated_definition_range(
             source_file,
-            name.range.start(),
-            range.end(),
+            range,
+            &decorator_list,
             if is_async { "async" } else { "def" },
         );
 
@@ -519,8 +501,12 @@ impl Node for ast::StmtClassDef {
             runtime_body,
         } = self;
         let (bases, keywords) = split_class_def_args(arguments);
-        let range =
-            definition_range_from_name(source_file, name.range.start(), range.end(), "class");
+        let range = rustpython_codegen::decorated_definition_range(
+            source_file,
+            range,
+            &decorator_list,
+            "class",
+        );
         let node = NodeAst
             .into_ref_with_type(vm, pyast::NodeStmtClassDef::static_type().to_owned())
             .unwrap();

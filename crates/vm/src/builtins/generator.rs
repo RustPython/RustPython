@@ -11,7 +11,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, Representable, SelfIter},
+    types::{Destructor, IterNext, Iterable, SelfIter},
 };
 
 #[pyclass(module = false, name = "generator", traverse = "manual")]
@@ -54,9 +54,18 @@ impl PyGenerator {
 #[pyclass(
     itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Py, IterNext, Iterable, Representable, Destructor)
+    with(Py, IterNext, Iterable , Destructor)
 )]
-impl PyGenerator {}
+impl PyGenerator {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+}
 
 #[pyclass]
 impl Py<PyGenerator> {
@@ -142,7 +151,7 @@ impl Py<PyGenerator> {
 
     #[pygetset]
     fn gi_yieldfrom(&self, _vm: &VirtualMachine) -> Option<PyObjectRef> {
-        self.inner.frame_opt().and_then(|f| f.yield_from_target())
+        self.inner.yield_from_target()
     }
 
     #[pygetset]
@@ -160,10 +169,10 @@ impl Py<PyGenerator> {
     }
 }
 
-impl Representable for PyGenerator {
+impl PyGenerator {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        Ok(zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm))
+    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> String {
+        zelf.inner.repr(zelf.as_object(), zelf.get_id(), vm)
     }
 }
 

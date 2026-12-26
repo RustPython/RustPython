@@ -25,6 +25,8 @@ impl<B: AsRef<[u8]>> FrozenCodeObject<B> {
             .expect("deserialize frozen CodeObject failed");
         marshal::deserialize_code(&mut &decompressed[..], bag)
             .expect("deserializing frozen CodeObject failed")
+            .verify()
+            .expect("frozen CodeObject failed verification")
     }
 }
 

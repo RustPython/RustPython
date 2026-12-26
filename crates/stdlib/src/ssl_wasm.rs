@@ -22,9 +22,12 @@ mod _ssl {
             AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
             VirtualMachine,
             builtins::{PyBytesRef, PyType, PyUtf8StrRef},
-            function::{ArgBytesLike, FuncArgs, OptionalArg, PyComparisonValue, PySetterValue},
+            function::{
+                ArgBytesLike, ArgIntoBool, ArgIntoFloat, ArgStrOrBytesLike, FuncArgs, OptionalArg,
+                PyComparisonValue, PySetterValue,
+            },
             stdlib::_warnings,
-            types::{Comparable, Constructor, PyComparisonOp, Representable},
+            types::{Comparable, Constructor, PyComparisonOp},
         },
     };
     use rustpython_host_env::ssl::oid;
@@ -213,15 +216,28 @@ mod _ssl {
         keylog_filename: PyRwLock<Option<PyObjectRef>>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySSLContext {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLContext>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLContext::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn check_hostname(zelf: &Py<Self>) -> bool {
             *zelf.check_hostname.read()
         }
 
         #[pygetset(setter)]
-        fn set_check_hostname(zelf: &Py<Self>, value: bool) {
+        fn set_check_hostname(zelf: &Py<Self>, value: ArgIntoBool) {
+            let value = value.into_bool();
             *zelf.check_hostname.write() = value;
             if value && *zelf.verify_mode.read() == CERT_NONE {
                 *zelf.verify_mode.write() = CERT_REQUIRED;
@@ -278,7 +294,8 @@ mod _ssl {
         }
 
         #[pygetset(setter)]
-        fn set_post_handshake_auth(zelf: &Py<Self>, value: bool) {
+        fn set_post_handshake_auth(zelf: &Py<Self>, value: ArgIntoBool) {
+            let value = value.into_bool();
             *zelf.post_handshake_auth.write() = value;
         }
 
@@ -572,16 +589,17 @@ mod _ssl {
             args: WrapBioArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyObjectRef> {
+            let server_side = args.server_side.map_or(false, ArgIntoBool::into_bool);
             if let Some(hostname) = args.server_hostname {
                 validate_hostname(hostname.as_str(), vm)?;
             }
-            if args.server_side.unwrap_or(false) && zelf.protocol == PROTOCOL_TLS_CLIENT {
+            if server_side && zelf.protocol == PROTOCOL_TLS_CLIENT {
                 return ssl_error(
                     vm,
                     "Cannot create a server socket with a PROTOCOL_TLS_CLIENT context",
                 );
             }
-            if !args.server_side.unwrap_or(false) && zelf.protocol == PROTOCOL_TLS_SERVER {
+            if !server_side && zelf.protocol == PROTOCOL_TLS_SERVER {
                 return ssl_error(
                     vm,
                     "Cannot create a client socket with a PROTOCOL_TLS_SERVER context",
@@ -591,7 +609,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLContext {
+    impl PySSLContext {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok(format!("<SSLContext(protocol={})>", zelf.protocol))
@@ -669,7 +687,7 @@ mod _ssl {
     #[derive(FromArgs)]
     struct GetCertArgs {
         #[pyarg(any, optional)]
-        binary_form: OptionalArg<bool>,
+        binary_form: OptionalArg<ArgIntoBool>,
     }
 
     #[derive(FromArgs)]
@@ -689,7 +707,7 @@ mod _ssl {
         #[allow(dead_code)]
         outgoing: PyRef<PyMemoryBIO>,
         #[pyarg(named, optional)]
-        server_side: OptionalArg<bool>,
+        server_side: OptionalArg<ArgIntoBool>,
         #[pyarg(named, optional)]
         server_hostname: Option<PyUtf8StrRef>,
         #[pyarg(named, optional)]
@@ -707,8 +725,20 @@ mod _ssl {
         inner: PyMutex<rustpython_host_env::ssl::MemoryBio>,
     }
 
-    #[pyclass(with(Constructor, Representable), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PyMemoryBIO {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyMemoryBIO>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyMemoryBIO::repr_str(zelf, vm)?))
+        }
+
         #[pymethod]
         fn read(
             zelf: &Py<Self>,
@@ -759,7 +789,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PyMemoryBIO {
+    impl PyMemoryBIO {
         #[inline]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<MemoryBIO>".to_owned())
@@ -785,8 +815,20 @@ mod _ssl {
         has_ticket: bool,
     }
 
-    #[pyclass(flags(BASETYPE), with(Comparable, Representable))]
+    #[pyclass(flags(BASETYPE), with(Comparable))]
     impl PySSLSession {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLSession>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLSession::repr_str(zelf, vm)?))
+        }
+
         #[pygetset]
         fn time(_zelf: &Py<Self>) -> i64 {
             0
@@ -830,7 +872,7 @@ mod _ssl {
         }
     }
 
-    impl Representable for PySSLSession {
+    impl PySSLSession {
         #[inline]
         fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             Ok("<SSLSession>".to_owned())
@@ -901,7 +943,7 @@ mod _ssl {
     }
 
     #[pyfunction]
-    fn RAND_add(_string: PyObjectRef, _entropy: f64) {}
+    fn RAND_add(_string: ArgStrOrBytesLike, _entropy: ArgIntoFloat) {}
 
     #[pyfunction]
     fn RAND_bytes(n: i32, vm: &VirtualMachine) -> PyResult<PyBytesRef> {

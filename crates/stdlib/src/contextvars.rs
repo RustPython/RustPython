@@ -7,7 +7,7 @@ mod _contextvars {
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
         atomic_func,
         builtins::{PyGenericAlias, PyList, PyStr, PyStrRef, PyType, PyTypeRef},
-        class::StaticType,
+        class::{PyClassImpl, StaticType},
         class_or_notimplemented,
         common::{
             hash::PyHash,
@@ -16,12 +16,9 @@ mod _contextvars {
         },
         function::{FuncArgs, OptionalArg, PyComparisonValue},
         protocol::{PyMappingMethods, PySequenceMethods},
-        types::{
-            AsMapping, AsSequence, Comparable, Constructor, Hashable, Iterable, PyComparisonOp,
-            Representable,
-        },
+        types::{AsMapping, AsSequence, Comparable, Constructor, Iterable, PyComparisonOp},
     };
-    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use indexmap::IndexMap;
 
     // TODO: Real hamt implementation
@@ -44,20 +41,8 @@ mod _contextvars {
         }
     }
 
-    // Unlike an object address, a cache identity must not be reused after a
-    // context is destroyed. Zero disables cache hits if the counter is exhausted.
-    static CONTEXT_CACHE_ID: AtomicUsize = AtomicUsize::new(0);
-
-    fn next_context_cache_id() -> usize {
-        CONTEXT_CACHE_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_or(0, |id| id + 1)
-    }
-
     #[derive(Debug)]
     struct ContextInner {
-        cache_id: usize,
-        idx: AtomicUsize,
         vars: PyRef<HamtObject>,
         // PyObject *ctx_weakreflist;
         entered: AtomicBool,
@@ -83,8 +68,6 @@ mod _contextvars {
         fn empty(vm: &VirtualMachine) -> Self {
             Self {
                 inner: ContextInner {
-                    cache_id: next_context_cache_id(),
-                    idx: AtomicUsize::new(usize::MAX),
                     vars: HamtObject::default().into_ref(&vm.ctx),
                     entered: AtomicBool::new(false),
                 },
@@ -115,7 +98,6 @@ mod _contextvars {
             }
 
             let mut ctxs = vm.context_stack.borrow_mut();
-            zelf.inner.idx.store(ctxs.len(), Ordering::Relaxed);
             ctxs.push(zelf.to_owned().into());
 
             Ok(())
@@ -146,7 +128,6 @@ mod _contextvars {
                 ctx.clone().downcast::<Self>().unwrap()
             } else {
                 let ctx = Self::empty(vm);
-                ctx.inner.idx.store(0, Ordering::Relaxed);
                 ctx.inner.entered.store(true, Ordering::Release);
                 let ctx = ctx.into_ref(&vm.ctx);
                 ctxs.push(ctx.clone().into());
@@ -178,7 +159,10 @@ mod _contextvars {
         }
     }
 
-    #[pyclass(with(Constructor, AsMapping, AsSequence, Iterable, Comparable))]
+    #[pyclass(
+        with(Constructor, AsMapping, AsSequence, Iterable, Comparable),
+        flags(IMMUTABLETYPE)
+    )]
     impl PyContext {
         #[pymethod]
         fn run(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
@@ -204,8 +188,6 @@ mod _contextvars {
             };
             Self {
                 inner: ContextInner {
-                    cache_id: next_context_cache_id(),
-                    idx: AtomicUsize::new(usize::MAX),
                     vars: vars_copy.into_ref(&vm.ctx),
                     entered: AtomicBool::new(false),
                 },
@@ -367,11 +349,7 @@ mod _contextvars {
         name: PyStrRef,
         default: Option<PyObjectRef>,
         #[pytraverse(skip)]
-        cached: PyMutex<Option<ContextVarCache>>,
-        #[pytraverse(skip)]
-        cached_id: AtomicUsize, // non-reused Context cache identity
-        #[pytraverse(skip)]
-        hash: AtomicI64,
+        hash: AtomicIsize,
     }
 
     impl core::fmt::Debug for ContextVar {
@@ -387,17 +365,8 @@ mod _contextvars {
     }
     impl Eq for ContextVar {}
 
-    #[derive(Debug)]
-    struct ContextVarCache {
-        object: PyObjectRef, // value; cached in CPython
-        idx: usize,          // Context index; cached_tsver in CPython
-    }
-
     impl ContextVar {
         fn delete(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            let cached = zelf.cached.lock().take();
-            drop(cached);
-
             let ctx = PyContext::current(vm);
 
             let removed = ctx.borrow_vars_mut().swap_remove(zelf);
@@ -416,19 +385,7 @@ mod _contextvars {
         fn set_inner(zelf: &Py<Self>, value: PyObjectRef, vm: &VirtualMachine) {
             let ctx = PyContext::current(vm);
 
-            let replaced = ctx.borrow_vars_mut().insert(zelf.to_owned(), value.clone());
-            drop(replaced);
-
-            // cached and cached_id are one snapshot: another thread's get()
-            // must not observe a new id with an old value, or the reverse.
-            let cache = ContextVarCache {
-                object: value,
-                idx: ctx.inner.idx.load(Ordering::Relaxed),
-            };
-            let mut cached = zelf.cached.lock();
-            zelf.cached_id.store(ctx.inner.cache_id, Ordering::SeqCst);
-            let replaced = cached.replace(cache);
-            drop(cached);
+            let replaced = ctx.borrow_vars_mut().insert(zelf.to_owned(), value);
             drop(replaced);
         }
 
@@ -439,43 +396,38 @@ mod _contextvars {
         }
     }
 
-    #[pyclass(with(Constructor, Hashable, Representable))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl ContextVar {
+        #[pymethod]
+        #[inline]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            Ok(zelf.hash.load(Ordering::Relaxed))
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn get(
             zelf: &Py<Self>,
             default: OptionalArg<PyObjectRef>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyObjectRef>> {
-            // The replaced cache entry comes back out so that dropping it, which
-            // can run a __del__ that calls back in, happens with no lock held.
-            let (found, replaced) = (|| {
-                let ctxs = vm.context_stack.borrow();
-                let Some(ctx_obj) = ctxs.last() else {
-                    return (None, None);
-                };
+            // Free-threaded CPython reads the context directly. A cache with
+            // its own strong reference would outlive the context binding.
+            let found = vm.context_stack.borrow().last().and_then(|ctx_obj| {
                 let ctx = ctx_obj.downcast_ref::<PyContext>().unwrap();
-                let mut cached = zelf.cached.lock();
-                if let Some(cached) = &*cached
-                    && ctx.inner.cache_id != 0
-                    && zelf.cached_id.load(Ordering::SeqCst) == ctx.inner.cache_id
-                    && cached.idx + 1 == ctxs.len()
-                {
-                    return (Some(cached.object.clone()), None);
-                }
-                let Some(obj) = ctx.borrow_vars().get(zelf).map(|obj| obj.to_owned()) else {
-                    return (None, None);
-                };
-                zelf.cached_id.store(ctx.inner.cache_id, Ordering::SeqCst);
-
-                let replaced = cached.replace(ContextVarCache {
-                    object: obj.clone(),
-                    idx: ctxs.len() - 1,
-                });
-
-                (Some(obj), replaced)
-            })();
-            drop(replaced);
+                ctx.borrow_vars().get(zelf).cloned()
+            });
 
             let value = if let Some(value) = found {
                 value
@@ -578,9 +530,7 @@ mod _contextvars {
             let var = Self {
                 name,
                 default,
-                cached_id: 0.into(),
-                cached: PyMutex::new(None),
-                hash: AtomicI64::new(0),
+                hash: AtomicIsize::new(0),
             };
             let py_var = var.into_ref_with_type(vm, cls)?;
             let hash = Self::generate_hash(&py_var, name_hash);
@@ -600,14 +550,7 @@ mod _contextvars {
         }
     }
 
-    impl Hashable for ContextVar {
-        #[inline]
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            Ok(zelf.hash.load(Ordering::Relaxed))
-        }
-    }
-
-    impl Representable for ContextVar {
+    impl ContextVar {
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let name = zelf.name.as_object().repr(vm)?;
             let id = zelf.get_id();
@@ -633,8 +576,22 @@ mod _contextvars {
         used: AtomicBool,
     }
 
-    #[pyclass(with(Constructor, Representable))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl ContextToken {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+
+        #[pyattr(name = "MISSING")]
+        fn missing(_ctx: &crate::vm::Context) -> PyObjectRef {
+            ContextTokenMissing::make_static_type().into()
+        }
+
         #[pygetset]
         fn var(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyRef<ContextVar> {
             zelf.var.clone()
@@ -686,7 +643,7 @@ mod _contextvars {
         }
     }
 
-    impl Representable for ContextToken {
+    impl ContextToken {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let used = if zelf.used.load(Ordering::Acquire) {
@@ -694,7 +651,7 @@ mod _contextvars {
             } else {
                 ""
             };
-            let var = Representable::repr_wtf8(&zelf.var, vm)?;
+            let var = ContextVar::repr_wtf8(&zelf.var, vm)?;
             let ptr = zelf.as_object().get_id() as *const u8;
             let mut result = Wtf8Buf::from(format!("<Token{used} var="));
             result.push_wtf8(&var);
@@ -707,30 +664,26 @@ mod _contextvars {
     #[derive(Debug, PyPayload)]
     pub(super) struct ContextTokenMissing {}
 
-    #[pyclass(with(Representable))]
-    impl ContextTokenMissing {}
+    #[pyclass]
+    impl ContextTokenMissing {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+    }
 
-    impl Representable for ContextTokenMissing {
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("<Token.MISSING>".to_owned())
+    impl ContextTokenMissing {
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "<Token.MISSING>".to_owned()
         }
     }
 
     #[pyfunction]
     fn copy_context(vm: &VirtualMachine) -> PyContext {
         PyContext::copy(&PyContext::current(vm), vm)
-    }
-
-    // Set Token.MISSING attribute
-    pub(crate) fn module_exec(
-        vm: &VirtualMachine,
-        module: &Py<crate::vm::builtins::PyModule>,
-    ) -> PyResult<()> {
-        __module_exec(vm, module);
-
-        let token_type = module.get_attr("Token", vm)?;
-        token_type.set_attr("MISSING", ContextTokenMissing::static_type().to_owned(), vm)?;
-
-        Ok(())
     }
 }

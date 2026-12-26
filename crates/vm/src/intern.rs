@@ -56,7 +56,6 @@ impl StringPool {
             let cache = CachedPyStrRef { inner: s };
             let mut inner = zelf.inner.write();
             if inner.insert(cache.clone()) {
-                drop(inner);
                 let interned = unsafe { cache.as_interned_str() };
                 // `mark_intern` also makes the object immortal: the pool
                 // never gives an entry up and its refcount could already never
@@ -65,6 +64,7 @@ impl StringPool {
                 // read-modify-write off every incref and decref of an
                 // attribute name, a dict key or a docstring.
                 unsafe { interned.as_object().mark_intern() };
+                // Publish the interned flag before another lookup can return this entry.
                 interned
             } else {
                 unsafe {
@@ -271,8 +271,8 @@ impl InternableString for String {
     type Interned = str;
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 
@@ -289,8 +289,8 @@ impl InternableString for Wtf8Buf {
     type Interned = Wtf8;
 
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 

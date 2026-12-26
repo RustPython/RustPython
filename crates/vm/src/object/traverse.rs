@@ -67,6 +67,37 @@ unsafe impl<T: PyObjectPayload> Traverse for PyRef<T> {
     }
 }
 
+macro_rules! trace_nothing {
+    ($($t:ty),* $(,)?) => {
+        $(
+            unsafe impl Traverse for $t {
+                fn traverse(&self, _traverse_fn: &mut TraverseFn<'_>) {}
+            }
+        )*
+    };
+}
+
+trace_nothing!(
+    bool,
+    char,
+    f32,
+    f64,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    String,
+    &'static str,
+);
+
 unsafe impl Traverse for () {
     fn traverse(&self, _traverse_fn: &mut TraverseFn<'_>) {}
 }

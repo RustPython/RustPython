@@ -1,5 +1,7 @@
+#[cfg(feature = "parser")]
 use crate::bytecode;
 
+#[cfg(feature = "parser")]
 /// `Py_single_input` / `Py_file_input` / `Py_eval_input` / `Py_func_type_input`.
 #[repr(i32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -10,6 +12,7 @@ pub(crate) enum CompileStart {
     FuncType = 345,
 }
 
+#[cfg(feature = "rustpython-compiler")]
 impl CompileStart {
     pub(crate) const fn from_i32(v: i32) -> Option<Self> {
         match v {
@@ -56,6 +59,7 @@ bitflags::bitflags! {
     }
 }
 
+#[cfg(feature = "parser")]
 impl CompilerFlags {
     const FUTURE_MASK: Self = Self::FUTURE_DIVISION
         .union(Self::FUTURE_ABSOLUTE_IMPORT)
@@ -88,6 +92,7 @@ pub(crate) const PY_CF_ALLOW_TOP_LEVEL_AWAIT: i32 = CompilerFlags::ALLOW_TOP_LEV
 pub(crate) const PY_CF_ALLOW_INCOMPLETE_INPUT: i32 = CompilerFlags::ALLOW_INCOMPLETE_INPUT.bits();
 pub(crate) const PY_CF_OPTIMIZED_AST: i32 = CompilerFlags::OPTIMIZED_AST.bits();
 
+#[cfg(feature = "parser")]
 pub(crate) fn compile_future_features_from_flags(flags: i32) -> bytecode::CodeFlags {
     bytecode::CodeFlags::from_bits_truncate(flags as u32 & bytecode::CodeFlags::FUTURE_MASK.bits())
 }

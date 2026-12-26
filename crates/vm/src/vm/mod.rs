@@ -3,14 +3,21 @@
 //! See also:
 //!   <https://github.com/ProgVal/pythonvm-rust/blob/master/src/processor/mod.rs>
 
+mod async_exception;
 #[cfg(feature = "rustpython-compiler")]
 mod compile;
+#[cfg(feature = "ast")]
 pub(crate) mod compile_mode;
+macro_rules! vm_eprintln {
+    ($vm:expr, $($arg:tt)*) => { $vm.write_stderr_fmt(format_args!("{}\n", format_args!($($arg)*))) };
+}
 #[cfg(feature = "rustpython-compiler")]
 pub use compile::VmCompileError;
 mod context;
 pub mod crossinterp;
+mod filesystem;
 mod interpreter;
+mod interpreter_cell;
 mod method;
 #[cfg(feature = "rustpython-compiler")]
 mod python_run;
@@ -29,8 +36,7 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
         self, PyAnyDict, PyBaseExceptionRef, PyBaseObject, PyDict, PyFrozenSet, PyInt, PyList,
-        PyModule, PySet, PyStr, PyStrInterned, PyStrRef, PyTypeRef, PyUtf8Str, PyUtf8StrInterned,
-        PyWeak,
+        PyModule, PySet, PyStr, PyStrInterned, PyStrRef, PyTypeRef, PyUtf8Str, PyWeak,
         code::PyCode,
         dict::{PyDictItems, PyDictKeys, PyDictValues},
         pystr::AsPyStr,
@@ -51,23 +57,28 @@ use crate::{
     types::{GetAttr, GetattroFunc, fn_addr},
     warn::WarningsState,
 };
-use alloc::{borrow::Cow, collections::BTreeMap};
+use alloc::collections::BTreeMap;
+#[cfg(feature = "threading")]
+use alloc::sync::Arc;
 #[cfg(all(not(unix), feature = "threading"))]
 use core::ptr::NonNull;
+#[cfg(feature = "rustpython-compiler")]
+use core::sync::atomic::AtomicUsize;
 use core::{
-    cell::{Cell, OnceCell, RefCell},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
+use parking_lot::lock_api::{RawMutex as _, RawRwLock as _};
+#[cfg(feature = "threading")]
 use std::collections::HashMap;
-use std::{
-    collections::HashSet,
-    ffi::{OsStr, OsString},
-};
+use std::collections::HashSet;
 
 pub use context::Context;
 pub use interpreter::{Interpreter, InterpreterBuilder};
+pub use interpreter_cell::InterpreterCell;
+pub(crate) use interpreter_cell::{InterpreterCells, SegmentedTable};
 pub(crate) use method::PyMethod;
 pub use runtime::{
     InterpFeatureFlags, InterpreterConfig, InterpreterGil, InterpreterInfo, InterpreterWhence,
@@ -89,6 +100,8 @@ pub const MAX_MEMORY_SIZE: usize = isize::MAX as usize;
 ///
 /// To construct the main VM of an interpreter, use [`Interpreter`].
 pub struct VirtualMachine {
+    #[cfg(feature = "threading")]
+    pub(crate) thread_factory: Option<alloc::sync::Arc<thread::InterpreterThreadFactory>>,
     pub builtins: PyRef<PyModule>,
     pub sys_module: PyRef<PyModule>,
     pub ctx: PyRc<Context>,
@@ -106,9 +119,10 @@ pub struct VirtualMachine {
     /// Event currently being monitored (`tstate->what_event`).
     /// `None` when not in a monitoring callback.
     pub(crate) what_event: Cell<Option<crate::stdlib::sys::monitoring::MonitoringEvent>>,
+    /// Address of the `InterpreterFrame` that fired `what_event`.
+    pub(crate) what_event_frame: Cell<usize>,
     tracing_depth: Cell<usize>,
     pub recursion_limit: Cell<usize>,
-    pub(crate) signal_handlers: OnceCell<SignalHandlers>,
     pub(crate) signal_rx: Option<signal::UserSignalReceiver>,
     pub repr_guards: RefCell<HashSet<usize>>,
     pub(crate) lazy_imports_resolving: RefCell<HashSet<usize>>,
@@ -118,9 +132,9 @@ pub struct VirtualMachine {
     startup_error: Option<PyBaseExceptionRef>,
     recursion_depth: Cell<usize>,
     /// Depth of native recursion that pushes no Python frame, counted only
-    /// where the stack pointer cannot be read. Everywhere else the native
-    /// stack itself answers, and nothing needs counting.
-    #[cfg(any(miri, target_env = "musl"))]
+    /// where the stack pointer cannot measure every stack in use. Wasm has
+    /// a separate engine call stack in addition to its linear-memory stack.
+    #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
     native_recursion_depth: Cell<usize>,
     /// C stack soft limit for detecting stack overflow (like c_stack_soft_limit)
     #[cfg_attr(any(miri, target_env = "musl"), allow(dead_code))]
@@ -158,6 +172,9 @@ pub struct VirtualMachine {
     /// UnsafeCell because the VM is per-thread and no reference into the Vec
     /// is held across anything that could push to it.
     trampoline_stack: core::cell::UnsafeCell<Vec<SuspendedFrame>>,
+    // Keep the closed state alive through the release of every other VM root.
+    // A callback during field destruction must not reserve another exception.
+    async_exception: async_exception::PendingAsyncException,
 }
 
 /// Non-owning frame pointer for the non-unix threading frames stack.
@@ -204,82 +221,136 @@ impl Default for ExceptionStack {
     }
 }
 
-/// Serializes complete stop/restart transactions across interpreters.
-/// A collector holds one permit while stopping every interpreter; other callers
-/// transfer their permit to the stopped state until the matching restart.
+/// `stoptheworld_mutex`: held shared by a stop of one interpreter, and exclusive
+/// by a stop of all of them.
+///
+/// Every stop takes its locks in this order and keeps them until its restart:
+///
+/// 1. `STW_LOCK`;
+/// 2. for a stop of one interpreter, [`StopTheWorldState::mutex`] of that
+///    interpreter; for a stop of all, the admission gate in `runtime`.
+///
+/// A thread waits for the first two detached, so the stop it waits for can park
+/// it, and owns neither if it hangs when it attaches again. Everything locked
+/// after them, such as the thread registry and the GC lists, is held by running
+/// threads for a bounded time only.
+///
+/// A waiting exclusive request keeps new shared ones out, so it only waits for
+/// the stops already in progress.
 #[cfg(feature = "threading")]
-pub(crate) struct StopTheWorldTransaction {
-    _private: (),
-}
-
-#[cfg(feature = "threading")]
-static STW_TRANSACTION: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "threading")]
-static NEXT_STW_REQUESTER: AtomicU64 = AtomicU64::new(1);
+static STW_LOCK: parking_lot::RawRwLock = parking_lot::RawRwLock::INIT;
 
 #[cfg(feature = "threading")]
 thread_local! {
-    // OS thread IDs can be reused after a requester exits, even while another
-    // thread still owes its matching restart. Logical IDs are never reused.
-    static STW_REQUESTER: u64 = NEXT_STW_REQUESTER
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .expect("stop-the-world requester IDs exhausted");
+    /// Whether this thread requested a stop that is still in progress. Shared
+    /// with the permit, because another thread may restart the world.
+    static STW_REQUESTER: Arc<AtomicBool> = Arc::default();
+}
+
+/// The locks of one stop-the-world, from the request to the restart.
+#[cfg(feature = "threading")]
+pub(crate) struct StopTheWorldPermit {
+    exclusive: bool,
+    requester: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "threading")]
-impl StopTheWorldTransaction {
-    pub(crate) fn acquire() -> Self {
-        let requester = STW_REQUESTER.with(|id| *id);
-        loop {
-            match STW_TRANSACTION.compare_exchange(
-                0,
-                requester,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Self { _private: () },
-                Err(owner) => assert_ne!(
-                    owner, requester,
-                    "stop-the-world transactions cannot be nested on the same thread"
-                ),
-            }
-            let wait = || {
-                while STW_TRANSACTION.load(Ordering::Acquire) != 0 {
-                    std::thread::yield_now();
-                }
+impl StopTheWorldPermit {
+    /// The permit to stop every interpreter.
+    pub(crate) fn acquire_all() -> Self {
+        Self::acquire(true, None)
+    }
+
+    /// Take `STW_LOCK`, and then `state`'s mutex. Whoever drops the permit
+    /// unlocks that mutex first.
+    fn acquire(exclusive: bool, state: Option<&StopTheWorldState>) -> Self {
+        // Thread locals may be gone already in a thread that is exiting.
+        let requester = STW_REQUESTER.try_with(Arc::clone).unwrap_or_default();
+        assert!(
+            !requester.swap(true, Ordering::Relaxed),
+            "stop-the-world requests cannot be nested on the same thread"
+        );
+
+        let try_lock = || {
+            let locked = if exclusive {
+                STW_LOCK.try_lock_exclusive()
+            } else {
+                STW_LOCK.try_lock_shared()
             };
-            // Wait detached from the CURRENT interpreter, not the interpreter
-            // we intend to stop. Reattach without owning the permit, then retry:
-            // a suspended or shutting-down waiter must not strand ownership.
-            if thread::try_with_current_vm(|vm| vm.allow_threads(wait)).is_none() {
-                wait();
+            if locked && state.is_some_and(|state| !state.mutex.try_lock()) {
+                // SAFETY: locked in this mode just above.
+                unsafe { Self::unlock(exclusive) };
+                return false;
+            }
+            locked
+        };
+        let lock = || {
+            if exclusive {
+                STW_LOCK.lock_exclusive();
+            } else {
+                STW_LOCK.lock_shared();
+            }
+            if let Some(state) = state {
+                state.mutex.lock();
+            }
+        };
+        // SAFETY: only called when `lock` has returned.
+        let unlock = || unsafe {
+            if let Some(state) = state {
+                state.mutex.unlock();
+            }
+            Self::unlock(exclusive);
+        };
+        if !try_lock() {
+            thread::acquire_detached(lock, unlock);
+        }
+        Self {
+            exclusive,
+            requester,
+        }
+    }
+
+    /// # Safety
+    /// `STW_LOCK` must be held in this mode, on behalf of the caller.
+    unsafe fn unlock(exclusive: bool) {
+        unsafe {
+            if exclusive {
+                STW_LOCK.unlock_exclusive();
+            } else {
+                STW_LOCK.unlock_shared();
             }
         }
     }
 }
 
 #[cfg(feature = "threading")]
-impl Drop for StopTheWorldTransaction {
+impl Drop for StopTheWorldPermit {
     fn drop(&mut self) {
-        STW_TRANSACTION.store(0, Ordering::Release);
+        self.requester.store(false, Ordering::Relaxed);
+        // SAFETY: a permit exists only while it holds the lock.
+        unsafe { Self::unlock(self.exclusive) };
     }
 }
 
-/// Stop-the-world state for fork safety. Before `fork()`, the requester
-/// stops all other Python threads so they are not holding internal locks.
+/// Stop-the-world state of one interpreter. A requester stops all its other
+/// threads, to read what they change without synchronization, or before `fork()`
+/// so that they are not holding internal locks.
 #[cfg(feature = "threading")]
 pub struct StopTheWorldState {
+    /// Serializes the stops of this interpreter alone (`stw->mutex`). Taken after
+    /// `STW_LOCK`; a stop of all interpreters excludes them there and does not
+    /// take it.
+    mutex: parking_lot::RawMutex,
+    /// The permit of a stop of this interpreter alone, which its restart drops,
+    /// possibly on another thread. While it is here, `mutex` is locked. A stop
+    /// of all interpreters keeps its permit to itself.
+    permit: parking_lot::Mutex<Option<StopTheWorldPermit>>,
     /// Fast-path flag checked in the bytecode loop (like `_PY_EVAL_PLEASE_STOP_BIT`)
     pub(crate) requested: AtomicBool,
     /// Whether the world is currently stopped (`stw->world_stopped`).
     world_stopped: AtomicBool,
     /// Ident of the thread that requested the stop (like `stw->requester`)
     requester: AtomicU64,
-    /// Ownership transferred by a successful public stop. GC retains its
-    /// transaction externally and leaves this false. Only a matching restart
-    /// or the forking owner's child reset may release this ownership.
-    exclusion: AtomicBool,
     /// Signaled by suspending threads when their state transitions to SUSPENDED
     notify_mutex: std::sync::Mutex<()>,
     notify_cv: std::sync::Condvar,
@@ -335,10 +406,11 @@ impl StopTheWorldState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            mutex: parking_lot::RawMutex::INIT,
+            permit: parking_lot::Mutex::new(None),
             requested: AtomicBool::new(false),
             world_stopped: AtomicBool::new(false),
             requester: AtomicU64::new(0),
-            exclusion: AtomicBool::new(false),
             notify_mutex: std::sync::Mutex::new(()),
             notify_cv: std::sync::Condvar::new(),
             thread_countdown: AtomicI64::new(0),
@@ -477,40 +549,47 @@ impl StopTheWorldState {
         forced_parks != 0 && self.thread_countdown.load(Ordering::Acquire) == 0
     }
 
-    /// Release only a transaction owned by this state, after every wake/clear.
-    fn release_exclusion(&self) {
-        if self.exclusion.swap(false, Ordering::AcqRel) {
-            drop(StopTheWorldTransaction { _private: () });
+    /// End a stop of this interpreter alone, after every wake/clear. No-op for a
+    /// stop of all interpreters.
+    fn release_permit(&self) {
+        let permit = self.permit.lock().take();
+        if let Some(permit) = permit {
+            // SAFETY: `mutex` stays locked while the permit is stored.
+            unsafe { self.mutex.unlock() };
+            drop(permit);
         }
     }
 
-    /// Stop all non-requester threads (`stop_the_world`).
+    /// Stop all non-requester threads of this interpreter (`stop_the_world`).
     ///
     /// 1. Sets `requested`, marking the requester thread.
     /// 2. CAS detached threads to SUSPENDED.
     /// 3. Waits (polling with 1 ms condvar timeout) for attached threads
     ///    to self-suspend in `check_signals`.
     ///
-    /// Public calls own one process-wide transaction until the matching start.
+    /// Other interpreters keep running and can be stopped at the same time. Only
+    /// a requester attached to another interpreter excludes every other stop:
+    /// two threads stopping each other's interpreter would each wait for the
+    /// other to park.
+    ///
     /// The caller must finish stop before invoking start, including when those
     /// calls occur on different threads; concurrent duplicate starts are invalid.
-    /// Transactions are non-reentrant: a nested stop on the requesting thread
-    /// panics before changing any stop state or releasing the outer transaction.
+    /// Stops do not nest: requesting one on a thread whose last stop has not been
+    /// restarted panics, before changing any stop state.
     pub fn stop_the_world(&self, state: &PyGlobalState) {
-        let transaction = StopTheWorldTransaction::acquire();
-        self.stop_with_transaction(state, &transaction);
-        self.exclusion.store(true, Ordering::Release);
-        core::mem::forget(transaction);
+        let foreign = thread::try_with_current_vm(|vm| !core::ptr::eq(&*vm.state, state));
+        let permit = StopTheWorldPermit::acquire(foreign.unwrap_or(false), Some(self));
+        *self.permit.lock() = Some(permit);
+        let release = scopeguard::guard((), |()| self.release_permit());
+        self.stop_threads(state);
+        scopeguard::ScopeGuard::into_inner(release);
     }
 
-    /// Stop one state within a transaction retained by the caller (notably GC).
-    pub(crate) fn stop_with_transaction(
-        &self,
-        state: &PyGlobalState,
-        _transaction: &StopTheWorldTransaction,
-    ) {
+    /// Stop this interpreter's threads. The caller holds the permit, for this
+    /// interpreter or for all of them, until it has resumed them.
+    pub(crate) fn stop_threads(&self, state: &PyGlobalState) {
         // A partial stop must clear requests and wake parked slots before its
-        // caller releases the transaction or rolls back previously stopped VMs.
+        // caller releases the permit or rolls back previously stopped VMs.
         let rollback = scopeguard::guard((), |_| self.resume_threads(state, false));
         let start = std::time::Instant::now();
         let requester_ident = crate::stdlib::_thread::get_ident();
@@ -547,7 +626,6 @@ impl StopTheWorldState {
             // a thread may have suspended and notified right before we enter wait.
             let guard = self.notify_mutex.lock().unwrap();
             if self.all_non_requester_suspended(state) {
-                drop(guard);
                 break;
             }
             let _ = self
@@ -586,7 +664,7 @@ impl StopTheWorldState {
     /// Resume all suspended threads (`start_the_world`).
     pub fn start_the_world(&self, state: &PyGlobalState) {
         self.resume_threads(state, true);
-        self.release_exclusion();
+        self.release_permit();
     }
 
     /// Rollback also permits threads that never reached SUSPENDED.
@@ -653,16 +731,23 @@ impl StopTheWorldState {
         // Only one thread survives fork; any stop-the-world bit inherited
         // from the parent is stale.
         crate::signal::clear_stop_bit();
-        // A single-state stop owns the transaction through this flag. A fork
-        // group instead retains its shared transaction through child repair;
-        // its member states do not own exclusion and must not release it here.
-        self.release_exclusion();
+        // A fork stops every interpreter, which waits for the stops of single
+        // ones: no thread that is gone left a permit here, and the fork keeps
+        // its own through child repair.
+        self.release_permit();
         stw_trace(format_args!("reset-after-fork"));
     }
 
     #[inline]
     pub(crate) fn requester_ident(&self) -> u64 {
         self.requester.load(Ordering::Relaxed)
+    }
+
+    /// True when this thread requested a stop that has already completed.
+    #[inline]
+    pub(crate) fn stopped_by_current_thread(&self) -> bool {
+        self.world_stopped.load(Ordering::Acquire)
+            && self.requester.load(Ordering::Relaxed) == crate::stdlib::_thread::get_ident()
     }
 
     #[inline]
@@ -859,8 +944,10 @@ pub(crate) struct CallableCache {
 ///
 /// Not process-global: each [`Interpreter`] (main or subinterpreter) owns its own
 /// `PyGlobalState`. Process-wide pieces live elsewhere (`Context::genesis`,
-/// GC, the interpreter registry in [`runtime`]).
+/// the interpreter registry in [`runtime`]).
 pub struct PyGlobalState {
+    #[cfg(native_host_io)]
+    pub(crate) host_io: crate::native_host_io::HostIo,
     /// Unique process-global interpreter id (main is [`MAIN_INTERPRETER_ID`]).
     pub interpreter_id: i64,
     /// Top-level interpreter whose runtime owns this interpreter.
@@ -875,7 +962,13 @@ pub struct PyGlobalState {
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
+    #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
+    // Core extension reload state belongs to the interpreter, not a thread or
+    // the process-wide native module definitions.
+    pub(crate) modules: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) builtins_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
+    pub(crate) sysdict_copy: crate::common::lock::OnceCell<PyRef<PyDict>>,
     pub module_defs: BTreeMap<&'static str, &'static builtins::PyModuleDef>,
     pub frozen: FrozenModuleRegistry,
     pub stacksize: AtomicCell<usize>,
@@ -886,17 +979,36 @@ pub struct PyGlobalState {
     pub atexit_funcs: PyMutex<Vec<PyRc<(PyObjectRef, FuncArgs)>>>,
     /// `sys.addaudithook` hooks, shared by all threads of this interpreter.
     pub(crate) audit_hooks: PyMutex<Vec<PyObjectRef>>,
+    pub(crate) signal_handlers: SignalHandlers,
     pub codec_registry: CodecsRegistry,
+    pub(crate) filesystem_codec_ready: AtomicBool,
+    pub(crate) unicode_names_loaded: AtomicBool,
     pub(crate) import_time_header: AtomicBool,
     pub(crate) lazy_imports: crate::lazy_import::LazyImportsState,
     pub struct_format_cache: crate::buffer::FormatSpecCache,
+    #[cfg(all(
+        feature = "host_env",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ),
+        not(any(target_env = "musl", target_env = "sgx"))
+    ))]
+    pub(crate) ctypes_buffer_views: alloc::sync::Arc<stdlib::_ctypes::BufferViewRegistry>,
     /// Placeholder identity shared by all threads and fresh imports in this interpreter.
     pub(crate) functools_placeholder: crate::common::lock::OnceCell<PyObjectRef>,
+    /// The values of every [`InterpreterCell`] in this interpreter.
+    pub(crate) cells: InterpreterCells,
+    /// The `_pycodecs` module the `_codecs` functions delegate to.
+    pub(crate) pycodecs: crate::common::lock::OnceCell<PyObjectRef>,
     pub finalizing: AtomicBool,
     /// The thread performing finalization, which need not be the process main thread.
     #[cfg(feature = "threading")]
     pub(crate) finalizing_thread_ident: AtomicCell<u64>,
-    pub warnings: WarningsState,
+    /// Set once this interpreter is current, so that it owns the objects inside.
+    warnings: crate::common::lock::OnceCell<WarningsState>,
     pub override_frozen_modules: AtomicCell<isize>,
     pub before_forkers: PyMutex<Vec<PyObjectRef>>,
     pub after_forkers_child: PyMutex<Vec<PyObjectRef>>,
@@ -910,7 +1022,8 @@ pub struct PyGlobalState {
     /// Global type mutation/versioning mutex for CPython-style FT type operations.
     pub type_mutex: PyMutex<()>,
     /// Object-owned descriptors shared by heap types in this interpreter.
-    pub(crate) common_type_descriptors: builtins::type_::CommonTypeDescriptors,
+    /// Set once this interpreter is current, so that it owns them.
+    common_type_descriptors: crate::common::lock::OnceCell<builtins::type_::CommonTypeDescriptors>,
     /// Main thread identifier (pthread_self on Unix)
     #[cfg(feature = "threading")]
     pub main_thread_ident: AtomicCell<u64>,
@@ -933,7 +1046,8 @@ pub struct PyGlobalState {
     /// Stop-the-world state for pre-fork thread suspension
     #[cfg(feature = "threading")]
     pub stop_the_world: StopTheWorldState,
-    /// This interpreter's garbage collector policy and results.
+    /// This interpreter's garbage collector: the objects it tracks, the policy
+    /// applied to them and the results.
     pub gc: crate::gc_state::GcInterpreterState,
     /// Isolated-interpreter feature flags (PEP 684 / PEP 734 config).
     pub feature_flags: runtime::InterpFeatureFlags,
@@ -947,9 +1061,28 @@ pub struct PyGlobalState {
     pub id_refcount: AtomicI64,
     /// When true, dropping the last ID ref destroys the interpreter.
     pub require_idref: AtomicBool,
+    /// Per-interpreter subclass lists, `tp_dict`, and `tp_weaklist` for static types.
+    /// Analog of `managed_static_type_state`. Last so the bucket table
+    /// outlives other interpreter-owned objects that can still run Python
+    /// while this state is dropped.
+    pub(crate) types: builtins::type_::StaticTypesState,
 }
 
 impl PyGlobalState {
+    #[inline]
+    pub fn warnings(&self) -> &WarningsState {
+        self.warnings
+            .get()
+            .expect("the warnings state is set once the interpreter is current")
+    }
+
+    #[inline]
+    pub(crate) fn common_type_descriptors(&self) -> &builtins::type_::CommonTypeDescriptors {
+        self.common_type_descriptors
+            .get()
+            .expect("the common descriptors are set once the interpreter is current")
+    }
+
     #[inline]
     #[must_use]
     pub fn is_main_interpreter(&self) -> bool {
@@ -1335,18 +1468,38 @@ impl VirtualMachine {
         }
     }
 
+    // Native imports keep the interpreter's original registry. Rebinding the
+    // Python-visible sys.modules does not replace this dictionary.
+    pub(crate) fn sys_modules(&self) -> PyObjectRef {
+        self.state
+            .modules
+            .get()
+            .expect("initialized module registry")
+            .clone()
+            .into()
+    }
+
     /// Create a new `VirtualMachine` structure.
     pub(crate) fn new(ctx: PyRc<Context>, state: PyRc<PyGlobalState>) -> Self {
         flame_guard!("new VirtualMachine");
 
         // make a new module without access to the vm; doesn't
-        // set __spec__, __loader__, etc. attributes
+        // set __spec__, __loader__, etc. attributes. No interpreter owns it
+        // until `init_core_modules` tracks it.
         let new_module = |def| {
-            PyRef::new_ref(
-                PyModule::from_def(def),
-                ctx.types.module_type.to_owned(),
-                Some(ctx.new_dict()),
-            )
+            // SAFETY: both classes are the ones of their payload types.
+            unsafe {
+                let dict = PyRef::new_ref_untracked(
+                    PyDict::default(),
+                    ctx.types.dict_type.to_owned(),
+                    None,
+                );
+                PyRef::new_ref_untracked(
+                    PyModule::from_def(def),
+                    ctx.types.module_type.to_owned(),
+                    Some(dict),
+                )
+            }
         };
 
         // Hard-core modules:
@@ -1357,9 +1510,8 @@ impl VirtualMachine {
         let importlib = ctx.none();
         let profile_func = RefCell::new(ctx.none());
         let trace_func = RefCell::new(ctx.none());
-        let signal_handlers = OnceCell::from(SignalHandlers::default());
 
-        let vm = Self {
+        Self {
             builtins,
             sys_module,
             ctx,
@@ -1373,9 +1525,11 @@ impl VirtualMachine {
             trace_func,
             use_tracing: Cell::new(false),
             what_event: Cell::new(None),
+            what_event_frame: Cell::new(0),
             tracing_depth: Cell::new(0),
+            #[cfg(feature = "threading")]
+            thread_factory: None,
             recursion_limit: Cell::new(if cfg!(debug_assertions) { 256 } else { 1000 }),
-            signal_handlers,
             signal_rx: None,
             repr_guards: RefCell::default(),
             lazy_imports_resolving: RefCell::default(),
@@ -1384,7 +1538,7 @@ impl VirtualMachine {
             import_bootstrap_complete: false,
             startup_error: None,
             recursion_depth: Cell::new(0),
-            #[cfg(any(miri, target_env = "musl"))]
+            #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
             native_recursion_depth: Cell::new(0),
             c_stack_soft_limit: Cell::new(Self::calculate_c_stack_soft_limit()),
             async_gen_firstiter: RefCell::new(None),
@@ -1397,22 +1551,36 @@ impl VirtualMachine {
             pending_tailcall_owner: core::cell::UnsafeCell::new(None),
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
-        };
+            async_exception: async_exception::PendingAsyncException::default(),
+        }
+    }
 
-        vm.builtins.init_dict(
-            vm.ctx.intern_str("builtins"),
-            crate::function::plain_doc(stdlib::builtins::DOC)
-                .map(|doc| vm.ctx.intern_str(doc).to_owned()),
-            &vm,
-        );
-        vm.sys_module.init_dict(
-            vm.ctx.intern_str("sys"),
-            crate::function::plain_doc(stdlib::sys::DOC)
-                .map(|doc| vm.ctx.intern_str(doc).to_owned()),
-            &vm,
-        );
-        // let name = vm.sys_module.get_attr("__name__", &vm).unwrap();
-        vm
+    /// Track `builtins` and `sys` under this interpreter, which must be current,
+    /// and fill in their dictionaries.
+    pub(crate) fn init_core_modules(&self) {
+        for module in [&self.builtins, &self.sys_module] {
+            for obj in [module.dict().as_object(), module.as_object()] {
+                // SAFETY: `new` allocated both untracked, and no other thread
+                // can reach them yet.
+                unsafe { crate::gc_state::track_object(core::ptr::NonNull::from(obj)) };
+            }
+        }
+        self.builtins
+            .init_dict(
+                self.ctx.intern_str("builtins"),
+                crate::function::plain_doc(stdlib::builtins::DOC)
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
+            )
+            .expect("Failed to initialize the fresh builtins dictionary");
+        self.sys_module
+            .init_dict(
+                self.ctx.intern_str("sys"),
+                crate::function::plain_doc(stdlib::sys::DOC)
+                    .map(|doc| self.ctx.intern_str(doc).as_object()),
+                self,
+            )
+            .expect("Failed to initialize the fresh sys dictionary");
     }
 
     /// set up the encodings search function
@@ -1423,11 +1591,11 @@ impl VirtualMachine {
             if self.state.config.settings.home.is_some() {
                 return import_err;
             }
-            let rustpythonpath_env = crate::host_env::os::var("RUSTPYTHONPATH").ok();
-            let pythonpath_env = crate::host_env::os::var("PYTHONPATH").ok();
+            let rustpythonpath_env = crate::host_env::os::var_os("RUSTPYTHONPATH");
+            let pythonpath_env = crate::host_env::os::var_os("PYTHONPATH");
             let env_set = rustpythonpath_env.as_ref().is_some() || pythonpath_env.as_ref().is_some();
             let path_contains_env = self.state.config.paths.module_search_paths.iter().any(|s| {
-                Some(s.as_str()) == rustpythonpath_env.as_deref() || Some(s.as_str()) == pythonpath_env.as_deref()
+                Some(s.as_os_str()) == rustpythonpath_env.as_deref() || Some(s.as_os_str()) == pythonpath_env.as_deref()
             });
 
             let guide_message = if cfg!(feature = "freeze-stdlib") {
@@ -1475,7 +1643,7 @@ impl VirtualMachine {
         // __import__("encodings.ascii") returns top-level "encodings", so
         // look up the actual submodule in sys.modules.
         self.import(ascii_module_name, 0)?;
-        let sys_modules = self.sys_module.get_attr(identifier!(self, modules), self)?;
+        let sys_modules = self.sys_modules();
         let ascii_module = sys_modules.get_item(ascii_module_name, self)?;
         let getregentry = ascii_module.get_attr("getregentry", self)?;
         let codec_info = getregentry.call((), self)?;
@@ -1512,6 +1680,187 @@ impl VirtualMachine {
         Ok(())
     }
 
+    // PyUnicode_InitEncodings completes filesystem setup before creating stdio.
+    pub(crate) fn write_stderr_fmt(&self, args: core::fmt::Arguments<'_>) {
+        #[cfg(native_host_io)]
+        self.state.host_io.write_stderr(self, args);
+        #[cfg(not(native_host_io))]
+        eprint!("{args}");
+    }
+
+    fn init_stdio(&self) -> PyResult<()> {
+        let io = import::import_builtin(self, "_io")?;
+
+        // CPython normalizes configured stdio encodings to CodecInfo.name.
+        #[cfg(all(any(feature = "host_env", native_host_io), feature = "stdio"))]
+        let stdio_encoding: PyRef<PyUtf8Str> = {
+            let configured_encoding = self.state.config.settings.stdio_encoding.as_deref();
+            #[cfg(all(feature = "host_env", windows))]
+            let console_encoding = if configured_encoding.is_none()
+                && self.state.config.settings.legacy_windows_stdio
+            {
+                rustpython_host_env::os::console_output_encoding()
+            } else {
+                None
+            };
+            #[cfg(all(feature = "host_env", windows))]
+            let configured_encoding = configured_encoding.or(console_encoding.as_deref());
+            let encoding = match configured_encoding {
+                Some(encoding) => self.ctx.new_utf8_str(encoding),
+                None => {
+                    #[cfg(native_host_io)]
+                    {
+                        self.ctx.new_utf8_str("utf-8")
+                    }
+                    #[cfg(not(native_host_io))]
+                    {
+                        crate::stdlib::_io::default_text_encoding(self)?
+                    }
+                }
+            };
+            self.state
+                .codec_registry
+                .lookup(encoding.as_str(), self)?
+                .as_tuple()
+                .as_object()
+                .get_attr("name", self)?
+                .try_into_value(self)?
+        };
+
+        // Full stdio: FileIO → BufferedWriter → TextIOWrapper
+        #[cfg(all(any(feature = "host_env", native_host_io), feature = "stdio"))]
+        let make_stdio = |name: &str, fd: i32, write: bool| -> PyResult<PyObjectRef> {
+            if self.state.config.settings.closed_stdio[fd as usize] {
+                return Ok(self.ctx.none());
+            }
+            #[cfg(native_host_io)]
+            if !self.state.host_io.contains(fd) {
+                return Ok(self.ctx.none());
+            }
+            #[cfg(all(
+                not(native_host_io),
+                any(not(target_arch = "wasm32"), target_os = "wasi")
+            ))]
+            if !rustpython_host_env::fileutils::is_valid_fd(fd) {
+                return Ok(self.ctx.none());
+            }
+
+            let result = (|| {
+                let buffered_stdio = self.state.config.settings.buffered_stdio;
+                let unbuffered = write && !buffered_stdio;
+                let buf = crate::stdlib::_io::open(
+                    self.ctx.new_int(fd).into(),
+                    Some(if write { "wb" } else { "rb" }),
+                    crate::stdlib::_io::OpenArgs {
+                        buffering: if unbuffered { 0 } else { -1 },
+                        closefd: false,
+                        ..Default::default()
+                    },
+                    self,
+                )?;
+                let raw = if unbuffered {
+                    buf.clone()
+                } else {
+                    buf.get_attr("raw", self)?
+                };
+                raw.set_attr("name", self.ctx.new_str(format!("<{name}>")), self)?;
+                let isatty = self.call_method(&raw, "isatty", ())?.is_true(self)?;
+                let write_through = !buffered_stdio;
+                let line_buffering = buffered_stdio && (isatty || fd == 2);
+
+                let newline = if cfg!(windows) { None } else { Some("\n") };
+                let encoding = stdio_encoding.clone();
+                #[cfg(all(feature = "host_env", windows))]
+                let encoding = if crate::stdlib::_io::raw_windows_console_fd(&raw).is_some() {
+                    self.ctx.new_utf8_str("utf-8")
+                } else {
+                    encoding
+                };
+                // stderr always uses backslashreplace (ignores stdio_errors)
+                let errors = if fd == 2 {
+                    Some("backslashreplace")
+                } else {
+                    self.state
+                        .config
+                        .settings
+                        .stdio_errors
+                        .as_deref()
+                        .or_else(|| {
+                            Some(if self.state.config.settings.stdio_encoding.is_some() {
+                                "strict"
+                            } else {
+                                "surrogateescape"
+                            })
+                        })
+                };
+
+                let stdio = self.call_method(
+                    &io,
+                    "TextIOWrapper",
+                    (
+                        buf,
+                        encoding,
+                        errors,
+                        newline,
+                        line_buffering,
+                        write_through,
+                    ),
+                )?;
+                let mode = if write { "w" } else { "r" };
+                stdio.set_attr("mode", self.ctx.new_str(mode), self)?;
+                Ok::<_, self::PyBaseExceptionRef>(stdio)
+            })();
+
+            #[cfg(all(
+                not(native_host_io),
+                any(not(target_arch = "wasm32"), target_os = "wasi")
+            ))]
+            if let Err(ref exc) = result
+                && exc.fast_isinstance(self.ctx.exceptions.os_error)
+                && !rustpython_host_env::fileutils::is_valid_fd(fd)
+            {
+                return Ok(self.ctx.none());
+            }
+            result
+        };
+
+        // Sandbox stdio: lightweight wrapper using Rust's std::io directly
+        #[cfg(all(not(feature = "host_env"), not(native_host_io), feature = "stdio"))]
+        let make_stdio = |name: &str, fd: i32, write: bool| {
+            let mode = if write { "w" } else { "r" };
+            let stdio = stdlib::sys::SandboxStdio {
+                fd,
+                name: format!("<{name}>"),
+                mode: mode.to_owned(),
+            }
+            .into_ref(&self.ctx);
+            Ok(stdio.into())
+        };
+
+        // No stdio: set to None (embedding use case)
+        #[cfg(not(feature = "stdio"))]
+        let make_stdio = |_name: &str, _fd: i32, _write: bool| Ok(self.ctx.none());
+
+        let set_stdio = |name, fd, write| {
+            let stdio: PyObjectRef = make_stdio(name, fd, write)?;
+            let dunder_name = self.ctx.intern_str(format!("__{name}__"));
+            self.sys_module.set_attr(
+                dunder_name, // e.g. __stdin__
+                stdio.clone(),
+                self,
+            )?;
+            self.sys_module.set_attr(name, stdio, self)?;
+            Ok(())
+        };
+        set_stdio("stdin", 0, false)?;
+        set_stdio("stdout", 1, true)?;
+        set_stdio("stderr", 2, true)?;
+
+        let io_open = io.get_attr("open", self)?;
+        self.builtins.set_attr("open", io_open, self)?;
+        Ok(())
+    }
+
     fn initialize(&mut self) {
         flame_guard!("init VirtualMachine");
 
@@ -1530,6 +1879,10 @@ impl VirtualMachine {
         drop(prewarmed_memory_errors);
 
         stdlib::builtins::init_module(self, &self.builtins);
+        let _ = self
+            .state
+            .builtins_copy
+            .set(self.builtins.dict().copy().into_ref(&self.ctx));
         // Explicit lazy imports can occur in frozen startup code.
         let lazy_callback = self.builtins.get_attr("__lazy_import__", self);
         let lazy_callback =
@@ -1537,7 +1890,14 @@ impl VirtualMachine {
         let _ = self.state.lazy_imports.default_callback.set(lazy_callback);
         let callable_cache_init = self.init_callable_cache();
         self.expect_pyresult(callable_cache_init, "failed to initialize callable cache");
-        stdlib::sys::init_module(self, &self.sys_module, &self.builtins);
+        if let Err(error) = self.check_filesystem_config() {
+            self.startup_error = Some(error);
+            return;
+        }
+        if let Err(error) = stdlib::sys::init_module(self, &self.sys_module, &self.builtins) {
+            self.startup_error = Some(error);
+            return;
+        }
         self.expect_pyresult(
             stdlib::sys::set_bootstrap_stderr(self),
             "failed to initialize bootstrap stderr",
@@ -1554,112 +1914,17 @@ impl VirtualMachine {
             let importlib = import::init_importlib_base(self)?;
             self.import_ascii_utf8_encodings()?;
 
-            {
-                let io = import::import_builtin(self, "_io")?;
-
-                // Full stdio: FileIO → BufferedWriter → TextIOWrapper
-                #[cfg(all(feature = "host_env", feature = "stdio"))]
-                let make_stdio = |name: &str, fd: i32, write: bool| -> PyResult<PyObjectRef> {
-                    let buffered_stdio = self.state.config.settings.buffered_stdio;
-                    let unbuffered = write && !buffered_stdio;
-                    let buf = crate::stdlib::_io::open(
-                        self.ctx.new_int(fd).into(),
-                        Some(if write { "wb" } else { "rb" }),
-                        crate::stdlib::_io::OpenArgs {
-                            buffering: if unbuffered { 0 } else { -1 },
-                            closefd: false,
-                            ..Default::default()
-                        },
-                        self,
-                    )?;
-                    let raw = if unbuffered {
-                        buf.clone()
-                    } else {
-                        buf.get_attr("raw", self)?
-                    };
-                    raw.set_attr("name", self.ctx.new_str(format!("<{name}>")), self)?;
-                    let isatty = self.call_method(&raw, "isatty", ())?.is_true(self)?;
-                    let write_through = !buffered_stdio;
-                    let line_buffering = buffered_stdio && (isatty || fd == 2);
-
-                    let newline = if cfg!(windows) { None } else { Some("\n") };
-                    let encoding = self.state.config.settings.stdio_encoding.as_deref();
-                    // stderr always uses backslashreplace (ignores stdio_errors)
-                    let errors = if fd == 2 {
-                        Some("backslashreplace")
-                    } else {
-                        self.state
-                            .config
-                            .settings
-                            .stdio_errors
-                            .as_deref()
-                            .or_else(|| {
-                                Some(if self.state.config.settings.stdio_encoding.is_some() {
-                                    "strict"
-                                } else {
-                                    "surrogateescape"
-                                })
-                            })
-                    };
-
-                    let stdio = self.call_method(
-                        &io,
-                        "TextIOWrapper",
-                        (
-                            buf,
-                            encoding,
-                            errors,
-                            newline,
-                            line_buffering,
-                            write_through,
-                        ),
-                    )?;
-                    let mode = if write { "w" } else { "r" };
-                    stdio.set_attr("mode", self.ctx.new_str(mode), self)?;
-                    Ok::<_, self::PyBaseExceptionRef>(stdio)
-                };
-
-                // Sandbox stdio: lightweight wrapper using Rust's std::io directly
-                #[cfg(all(not(feature = "host_env"), feature = "stdio"))]
-                let make_stdio = |name: &str, fd: i32, write: bool| {
-                    let mode = if write { "w" } else { "r" };
-                    let stdio = stdlib::sys::SandboxStdio {
-                        fd,
-                        name: format!("<{name}>"),
-                        mode: mode.to_owned(),
-                    }
-                    .into_ref(&self.ctx);
-                    Ok(stdio.into())
-                };
-
-                // No stdio: set to None (embedding use case)
-                #[cfg(not(feature = "stdio"))]
-                let make_stdio = |_name: &str, _fd: i32, _write: bool| Ok(self.ctx.none());
-
-                let set_stdio = |name, fd, write| {
-                    let stdio: PyObjectRef = make_stdio(name, fd, write)?;
-                    let dunder_name = self.ctx.intern_str(format!("__{name}__"));
-                    self.sys_module.set_attr(
-                        dunder_name, // e.g. __stdin__
-                        stdio.clone(),
-                        self,
-                    )?;
-                    self.sys_module.set_attr(name, stdio, self)?;
-                    Ok(())
-                };
-                set_stdio("stdin", 0, false)?;
-                set_stdio("stdout", 1, true)?;
-                set_stdio("stderr", 2, true)?;
-
-                let io_open = io.get_attr("open", self)?;
-                self.builtins.set_attr("open", io_open, self)?;
-            }
-
             Ok(importlib)
         };
 
         let res = essential_init();
-        let importlib = self.expect_pyresult(res, "essential initialization failed");
+        let importlib = match res {
+            Ok(importlib) => importlib,
+            Err(error) => {
+                self.startup_error = Some(error);
+                return;
+            }
+        };
         self.import_bootstrap_complete = true;
 
         #[cfg(feature = "host_env")]
@@ -1667,7 +1932,8 @@ impl VirtualMachine {
             && cfg!(feature = "rustpython-compiler")
             && let Err(e) = import::init_importlib_package(self, &importlib)
         {
-            eprintln!(
+            vm_eprintln!(
+                self,
                 "importlib initialization failed. This is critical for many complicated packages."
             );
             self.print_exception(&e);
@@ -1685,7 +1951,8 @@ impl VirtualMachine {
                 if self.state.config.settings.home.is_some() {
                     self.startup_error = Some(e);
                 } else {
-                    eprintln!(
+                    vm_eprintln!(
+                        self,
                         "encodings initialization failed. Only utf-8 encoding will be supported."
                     );
                     self.print_exception(&e);
@@ -1694,18 +1961,33 @@ impl VirtualMachine {
         } else {
             // Here may not be the best place to give general `path_list` advice,
             // but bare rustpython_vm::VirtualMachine users skipped proper settings must hit here while properly setup vm never enters here.
-            eprintln!(
+            vm_eprintln!(
+                self,
                 "feature `encodings` is enabled but `paths.module_search_paths` is empty. \
                 Please add the library path to `settings.path_list`. If you intended to disable the entire standard library (including the `encodings` feature), please also make sure to disable the `encodings` feature.\n\
                 Tip: You may also want to add `\"\"` to `settings.path_list` in order to enable importing from the current working directory."
             );
         }
 
+        if let Err(error) = self.init_filesystem_codec() {
+            self.startup_error = Some(error);
+            return;
+        }
+        if let Err(error) = self.init_stdio() {
+            self.startup_error = Some(error);
+            return;
+        }
         self.initialized = true;
     }
 
+    /// Check initialization without printing diagnostics or exiting the process.
+    /// Embedding applications should call this before executing Python code.
+    pub fn check_initialization(&self) -> PyResult<()> {
+        self.startup_error.clone().map_or(Ok(()), Err)
+    }
+
     /// Report an invalid explicit standard-library configuration to a command-line
-    /// host. Embedding applications may continue using the bootstrap codecs without calling this.
+    /// host. Embedding applications can use `check_initialization` without diagnostics.
     pub fn check_stdlib_initialization(&self) -> PyResult<()> {
         let Some(error) = &self.startup_error else {
             return Ok(());
@@ -1718,28 +2000,37 @@ impl VirtualMachine {
                 .repr(self)
                 .unwrap_or_else(|_| "?".to_owned())
         };
-        eprintln!("Python path configuration:");
-        eprintln!(
+        vm_eprintln!(self, "Python path configuration:");
+        vm_eprintln!(
+            self,
             "  PYTHONHOME = {}",
             settings
                 .home
                 .as_deref()
                 .map_or_else(|| "(not set)".to_owned(), repr)
         );
-        eprintln!("  isolated = {}", u8::from(settings.isolated));
-        eprintln!("  environment = {}", u8::from(!settings.ignore_environment));
-        eprintln!("  sys.executable = {}", repr(&paths.executable));
-        eprintln!("  sys.prefix = {}", repr(&paths.prefix));
-        eprintln!("  sys.exec_prefix = {}", repr(&paths.exec_prefix));
-        eprintln!("  sys.path = [");
+        vm_eprintln!(self, "  isolated = {}", u8::from(settings.isolated));
+        vm_eprintln!(
+            self,
+            "  environment = {}",
+            u8::from(!settings.ignore_environment)
+        );
+        vm_eprintln!(self, "  sys.executable = {}", repr(&paths.executable));
+        vm_eprintln!(self, "  sys.prefix = {}", repr(&paths.prefix));
+        vm_eprintln!(self, "  sys.exec_prefix = {}", repr(&paths.exec_prefix));
+        vm_eprintln!(self, "  sys.path = [");
         for path in &paths.module_search_paths {
-            eprintln!("    {},", repr(path));
+            let value = self
+                .fsdecode(path.clone())
+                .and_then(|path| path.repr(self))
+                .unwrap_or_else(|_| "?".to_owned());
+            vm_eprintln!(self, "    {value},");
         }
-        eprintln!("  ]");
+        vm_eprintln!(self, "  ]");
         // A startup import failure is fatal even if the imported module raised
         // SystemExit(0) or SystemExit(None). Keep its exception as the cause,
         // without passing its exit code to ordinary user-code finalization.
-        let startup_error = self.new_runtime_error("Failed to import encodings module");
+        let startup_error = self.new_runtime_error("Failed to initialize interpreter");
         startup_error.set_cause(Some(error.clone()));
         Err(startup_error)
     }
@@ -1787,7 +2078,7 @@ impl VirtualMachine {
     /// ```
     pub fn run_pyc_bytes(&self, pyc_bytes: &[u8], scope: Scope) -> PyResult<()> {
         let code = PyCode::from_pyc(pyc_bytes, Some("<pyc_bytes>"), None, None, self)?;
-        self.with_simple_run("<source>", |_module_dict| {
+        self.with_simple_run(&self.ctx.new_str("<source>"), |_module_dict| {
             self.run_code_obj(code, scope)?;
             Ok(())
         })
@@ -1816,19 +2107,18 @@ impl VirtualMachine {
 
     #[cold]
     pub fn run_unraisable(&self, e: PyBaseExceptionRef, msg: Option<String>, object: PyObjectRef) {
-        let msg = msg.map(|msg| self.ctx.new_str(msg));
+        self.run_unraisable_with_message(e, msg.map(|msg| self.ctx.new_str(msg)), object);
+    }
+
+    #[cold]
+    pub(crate) fn run_unraisable_with_message(
+        &self,
+        e: PyBaseExceptionRef,
+        msg: Option<PyStrRef>,
+        object: PyObjectRef,
+    ) {
         let write_original = || {
-            let msg = msg.as_ref().map(|msg| msg.to_string_lossy());
-            self.write_unraisable_to_stderr(&e, msg.as_deref(), &object);
-        };
-        // During finalization the hook may no longer exist.
-        if self.state.finalizing.load(Ordering::Acquire) {
-            write_original();
-            return;
-        }
-        let Some(unraisablehook) = self.sys_module.get_attr("unraisablehook", self).ok() else {
-            write_original();
-            return;
+            self.write_unraisable_to_stderr(&e, msg.clone(), &object);
         };
         let args = stdlib::sys::UnraisableHookArgsData {
             exc_type: e.class().to_owned(),
@@ -1838,12 +2128,27 @@ impl VirtualMachine {
             object: object.clone(),
         }
         .to_pyobject(self);
+        let unraisablehook = match self.sys_module.dict().get_item_opt("unraisablehook", self) {
+            Ok(Some(hook)) => hook,
+            Ok(None) => {
+                write_original();
+                return;
+            }
+            Err(error) => {
+                self.write_unraisable_to_stderr(
+                    &error,
+                    Some(self.ctx.new_str("Exception ignored in sys.unraisablehook")),
+                    &self.ctx.none(),
+                );
+                return;
+            }
+        };
         if let Err(error) = self.audit("sys.unraisablehook", || {
             (unraisablehook.clone(), args.clone())
         }) {
             self.write_unraisable_to_stderr(
                 &error,
-                Some("Exception ignored in audit hook"),
+                Some(self.ctx.new_str("Exception ignored in audit hook")),
                 &self.ctx.none(),
             );
             return;
@@ -1855,7 +2160,7 @@ impl VirtualMachine {
         if let Err(error) = unraisablehook.call((args,), self) {
             self.write_unraisable_to_stderr(
                 &error,
-                Some("Exception ignored in sys.unraisablehook"),
+                Some(self.ctx.new_str("Exception ignored in sys.unraisablehook")),
                 &unraisablehook,
             );
         }
@@ -1866,67 +2171,17 @@ impl VirtualMachine {
     fn write_unraisable_to_stderr(
         &self,
         e: &Py<PyBaseException>,
-        msg: Option<&str>,
+        msg: Option<PyStrRef>,
         object: &PyObject,
     ) {
-        // Get stderr once and reuse it
-        let stderr = crate::stdlib::sys::get_stderr(self).ok();
-
-        let write_to_stderr = |s: &str, stderr: &Option<PyObjectRef>, vm: &Self| {
-            if let Some(stderr) = stderr {
-                let _ = vm.call_method(stderr, "write", (s.to_owned(),));
-            } else {
-                eprint!("{s}");
-            }
+        let args = stdlib::sys::UnraisableHookArgsData {
+            exc_type: e.class().to_owned(),
+            exc_value: e.to_owned().into(),
+            exc_traceback: e.traceback().to_pyobject(self),
+            err_msg: msg.to_pyobject(self),
+            object: object.to_owned(),
         };
-
-        if self.is_none(object) {
-            if let Some(msg) = msg {
-                write_to_stderr(&format!("{msg}:\n"), &stderr, self);
-            }
-        } else {
-            let msg_str = if let Some(msg) = msg {
-                format!("{msg}: ")
-            } else {
-                "Exception ignored in: ".to_owned()
-            };
-            write_to_stderr(&msg_str, &stderr, self);
-
-            let repr_result = object.repr(self);
-            let repr_wtf8 = repr_result
-                .as_ref()
-                .map_or_else(|_| "<object repr failed>".as_ref(), |s| s.as_wtf8());
-            write_to_stderr(&format!("{repr_wtf8}\n"), &stderr, self);
-        }
-
-        // Print the existing traceback without importing Python modules;
-        // this path must also work while the interpreter is finalizing.
-        if let Some(traceback) = e.traceback() {
-            if let Some(stderr) = &stderr {
-                let mut writer = crate::py_io::PyWriter(stderr.clone(), self);
-                let _ = crate::exceptions::write_traceback(&mut writer, &traceback);
-            } else {
-                let mut writer = crate::py_io::IoWriter(std::io::stderr());
-                let _ = crate::exceptions::write_traceback(&mut writer, &traceback);
-            }
-        }
-        let exc_type_name = e
-            .class()
-            .fully_qualified_name(self)
-            .unwrap_or_else(|_| e.class().name().to_string());
-        let message = match e.as_object().str(self) {
-            Ok(value) if !value.as_wtf8().is_empty() => {
-                format!("{exc_type_name}: {}\n", value.as_wtf8())
-            }
-            Ok(_) => format!("{exc_type_name}\n"),
-            Err(_) => format!("{exc_type_name}: <exception str() failed>\n"),
-        };
-        write_to_stderr(&message, &stderr, self);
-
-        // Flush stderr to ensure output is visible
-        if let Some(ref stderr) = stderr {
-            let _ = self.call_method(stderr, "flush", ());
-        }
+        let _ = stdlib::sys::sys::write_unraisable(args, self);
     }
 
     /// Store a callee frame pointer for the trampoline to pick up after
@@ -2430,7 +2685,7 @@ impl VirtualMachine {
         }
     }
 
-    pub fn run_frame(&self, frame: FrameObjectRef) -> PyResult {
+    pub fn run_frame(&self, frame: &Py<FrameObject>) -> PyResult {
         // Only ordinary (datastack) call frames reach `run_frame`; generator
         // and coroutine frames are resumed through `resume_gen_frame`. A
         // datastack frame is created untracked and is tracked lazily only when
@@ -2449,7 +2704,7 @@ impl VirtualMachine {
     /// Run `run` with main scope.
     fn with_simple_run(
         &self,
-        path: &str,
+        path: &Py<PyStr>,
         run: impl FnOnce(&Py<PyDict>) -> PyResult<()>,
     ) -> PyResult<()> {
         let module_dict = self.add_main_module()?.dict();
@@ -2457,11 +2712,7 @@ impl VirtualMachine {
         // Track whether we set __file__ (for cleanup)
         let set_file_name = !module_dict.contains_key(identifier!(self, __file__), self);
         if set_file_name {
-            module_dict.set_item(
-                identifier!(self, __file__),
-                self.ctx.new_str(path).into(),
-                self,
-            )?;
+            module_dict.set_item(identifier!(self, __file__), path.to_owned().into(), self)?;
         }
 
         let result = run(&module_dict);
@@ -2517,6 +2768,10 @@ impl VirtualMachine {
 
         // Phase 7: Clear sys and builtins dicts last
         self.finalize_clear_sys_builtins_dict();
+        self.state.lazy_imports.clear_bookkeeping();
+
+        // Modules are here only if a destructor imported them.
+        self.finalize_clear_modules_dict();
     }
 
     /// Phase 1: Set special sys attributes to None and restore stdio.
@@ -2565,10 +2820,7 @@ impl VirtualMachine {
     fn finalize_remove_modules(&self) -> Vec<(String, PyRef<PyWeak>)> {
         let mut module_weakrefs = Vec::new();
 
-        let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self) else {
-            return module_weakrefs;
-        };
-        let Some(modules_dict) = modules.downcast_ref::<PyDict>() else {
+        let Some(modules_dict) = self.state.modules.get() else {
             return module_weakrefs;
         };
 
@@ -2578,8 +2830,7 @@ impl VirtualMachine {
         for (key, value) in items {
             let name = key
                 .downcast_ref::<PyUtf8Str>()
-                .map(|s| s.as_str().to_owned())
-                .unwrap_or_default();
+                .map_or_default(|s| s.as_str().to_owned());
 
             // Save weakref to module (for later dict clearing)
             if value.downcast_ref::<PyModule>().is_some()
@@ -2597,10 +2848,8 @@ impl VirtualMachine {
 
     /// Phase 3: Clear sys.modules dict.
     fn finalize_clear_modules_dict(&self) {
-        if let Ok(modules) = self.sys_module.get_attr(identifier!(self, modules), self)
-            && let Some(modules_dict) = modules.downcast_ref::<PyDict>()
-        {
-            modules_dict.clear();
+        if let Some(modules) = self.state.modules.get() {
+            modules.clear();
         }
     }
 
@@ -2609,6 +2858,7 @@ impl VirtualMachine {
     fn finalize_clear_module_dicts(&self, module_weakrefs: &[(String, PyRef<PyWeak>)]) {
         let builtins_dict = self.builtins.dict();
         let sys_dict = self.sys_module.dict();
+        let pycodecs_dict = self.pycodecs_dict();
 
         for (_name, weakref) in module_weakrefs.iter().rev() {
             let Some(module_obj) = weakref.upgrade() else {
@@ -2619,13 +2869,23 @@ impl VirtualMachine {
             };
 
             let dict = module.dict();
-            // Skip builtins and sys — they are cleared last
-            if dict.is(&builtins_dict) || dict.is(&sys_dict) {
+            // Skip builtins and sys — they are cleared last. So is `_pycodecs`:
+            // finalizers can still call the `_codecs` functions that use it.
+            if dict.is(&builtins_dict)
+                || dict.is(&sys_dict)
+                || pycodecs_dict.as_ref().is_some_and(|other| dict.is(other))
+            {
                 continue;
             }
 
             Self::module_clear_dict(&dict, self);
         }
+    }
+
+    /// The namespace of the `_pycodecs` module, once a `_codecs` function used it.
+    pub(crate) fn pycodecs_dict(&self) -> Option<PyRef<PyDict>> {
+        let module = self.state.pycodecs.get()?.downcast_ref::<PyModule>()?;
+        Some(module.dict())
     }
 
     /// 2-pass module dict clearing (_PyModule_ClearDict algorithm).
@@ -2683,9 +2943,16 @@ impl VirtualMachine {
     /// (`Py_C_RECURSION_LIMIT`). A native step costs far more stack than a
     /// Python one and debug builds cost more again, so this sits well under
     /// what a default stack holds rather than at what it would just fit.
-    #[cfg(any(miri, target_env = "musl"))]
-    const NATIVE_RECURSION_LIMIT_UNMEASURED: usize =
-        if cfg!(debug_assertions) { 500 } else { 1500 };
+    #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
+    const NATIVE_RECURSION_LIMIT_UNMEASURED: usize = if cfg!(target_arch = "wasm32") {
+        // The engine call stack cannot be measured by psm's linear-memory
+        // stack pointer. Keep headroom for calls between successive guards.
+        if cfg!(debug_assertions) { 64 } else { 128 }
+    } else if cfg!(debug_assertions) {
+        500
+    } else {
+        1500
+    };
 
     /// Get the stack boundaries using platform-specific APIs.
     /// Returns (base, top) where base is the lowest address and top is the highest.
@@ -2787,17 +3054,17 @@ impl VirtualMachine {
 
     /// Enter a native-recursion section equivalent to `Py_EnterRecursiveCall`.
     pub fn enter_recursive_call(&self, _where: &str) -> PyResult<()> {
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let counted_too_deep =
             self.native_recursion_depth.get() >= Self::NATIVE_RECURSION_LIMIT_UNMEASURED;
-        #[cfg(not(any(miri, target_env = "musl")))]
+        #[cfg(not(any(miri, target_env = "musl", target_arch = "wasm32")))]
         let counted_too_deep = false;
 
         if counted_too_deep || self.check_c_stack_overflow() {
             return Err(self.new_recursion_depth_error(_where));
         }
 
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         self.native_recursion_depth.update(|d| d + 1);
 
         Ok(())
@@ -2806,7 +3073,7 @@ impl VirtualMachine {
     /// Leave a native-recursion section equivalent to
     /// `Py_LeaveRecursiveCall`.
     pub fn leave_recursive_call(&self) {
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         self.native_recursion_depth.update(|d| d.saturating_sub(1));
     }
 
@@ -2817,21 +3084,34 @@ impl VirtualMachine {
     /// frame, against the native stack. That is a separate budget from the
     /// frame limit `sys.setrecursionlimit()` sets, so nesting counted here does
     /// not come out of what Python code has left to call with.
-    pub fn with_recursion<R, F: FnOnce() -> PyResult<R>>(&self, _where: &str, f: F) -> PyResult<R> {
-        // `check_c_stack_overflow()` answers no unconditionally where the stack
-        // pointer cannot be read, which would leave this guard with nothing to
-        // stop. A count of the nesting stands in for the measurement there.
-        #[cfg(any(miri, target_env = "musl"))]
+    pub fn with_recursion<R, F: FnOnce() -> PyResult<R>>(
+        &self,
+        context: &str,
+        f: F,
+    ) -> PyResult<R> {
+        self.with_recursion_context(|| context, f)
+    }
+
+    #[inline]
+    pub(crate) fn with_recursion_context<'a, R, F: FnOnce() -> PyResult<R>>(
+        &self,
+        context: impl FnOnce() -> &'a str,
+        f: F,
+    ) -> PyResult<R> {
+        // Count nesting where the stack pointer is unavailable or cannot
+        // measure the engine call stack, as on Wasm. Keep the linear-memory
+        // stack probe enabled there as an independent guard.
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let counted_too_deep =
             self.native_recursion_depth.get() >= Self::NATIVE_RECURSION_LIMIT_UNMEASURED;
-        #[cfg(not(any(miri, target_env = "musl")))]
+        #[cfg(not(any(miri, target_env = "musl", target_arch = "wasm32")))]
         let counted_too_deep = false;
 
         if counted_too_deep || self.check_c_stack_overflow() {
-            return Err(self.new_recursion_depth_error(_where));
+            return Err(self.new_recursion_depth_error(context()));
         }
 
-        #[cfg(any(miri, target_env = "musl"))]
+        #[cfg(any(miri, target_env = "musl", target_arch = "wasm32"))]
         let _native_depth_guard = {
             self.native_recursion_depth.update(|d| d + 1);
             scopeguard::guard((), |()| {
@@ -2844,7 +3124,7 @@ impl VirtualMachine {
 
     pub fn with_frame<R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.with_frame_impl::<true, R, F>(frame, f)
@@ -2855,7 +3135,7 @@ impl VirtualMachine {
     /// `previous = NULL`.
     pub(crate) fn with_generator_frame<R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.with_frame_impl::<false, R, F>(frame, f)
@@ -2863,7 +3143,7 @@ impl VirtualMachine {
 
     fn with_frame_impl<const RETAIN_BACK: bool, R, F: FnOnce(FrameObjectRef) -> PyResult<R>>(
         &self,
-        frame: FrameObjectRef,
+        frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
         self.check_recursive_call("")?;
@@ -2885,7 +3165,7 @@ impl VirtualMachine {
         });
 
         #[cfg(all(not(unix), feature = "threading"))]
-        crate::vm::thread::push_thread_frame(FramePtr(NonNull::from(&*frame)));
+        crate::vm::thread::push_thread_frame(FramePtr(NonNull::from(frame)));
         let iframe = frame.iframe() as *const crate::frame::InterpreterFrame;
         let old_chain = crate::vm::thread::set_current_frame(iframe);
         {
@@ -2907,27 +3187,29 @@ impl VirtualMachine {
             core::sync::atomic::Ordering::AcqRel,
         );
 
-        let result = self.dispatch_traced_frame(&frame, |frame| f(frame.to_owned()));
+        let result = self.dispatch_traced_frame(frame, |frame| f(frame.to_owned()));
 
         // Capture f_back before clearing previous so code holding a
         // reference to this FrameObject can walk the chain after return.
         if RETAIN_BACK && !old_chain.is_null() {
+            // `frame` is borrowed from the caller, so its own reference is
+            // the only one unless the frame escaped.
             let strong = frame.as_object().strong_count();
-            // Only set retained_back if someone else holds a reference (escaped)
-            // AND the caller already has a FrameObject. Materializing the caller
-            // here would add refcounts on its local variables, preventing timely
-            // __del__ / ResourceWarning on dealloc. If the caller hasn't been
-            // materialized, f_back will resolve via the TLS chain while the
-            // caller is still executing, or return None after it returns.
+            // Only set retained_back if someone else holds a reference (escaped).
+            // Materialize the caller so f_back is the same FrameObject
+            // sys._getframe() would return in that caller. When that caller
+            // later returns, its own escaped-frame block fills the next link.
             if strong > 1 {
-                let mut guard = frame.iframe().cold().retained_back.lock();
-                if guard.is_none() {
+                let needs_back = frame.iframe().cold().retained_back.lock().is_none();
+                if needs_back {
                     // SAFETY: old_chain remains live until this synchronous entry exits.
                     let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
-                    if let Some(prev_iframe) = unsafe { visible.as_ref() }
-                        && let Some(fo) = prev_iframe.frame_obj()
-                    {
-                        *guard = Some(fo.to_owned());
+                    if let Some(prev_iframe) = unsafe { visible.as_ref() } {
+                        let back_fo = prev_iframe.materialize(self).to_owned();
+                        let mut guard = frame.iframe().cold().retained_back.lock();
+                        if guard.is_none() {
+                            *guard = Some(back_fo);
+                        }
                     }
                 }
             }
@@ -3052,11 +3334,15 @@ impl VirtualMachine {
                 // The slots above are the last write this thread makes into
                 // the frame object, so it is now readable from anywhere.
                 fo.iframe().detach();
-                // SAFETY: old_chain belongs to this still-active thread chain.
-                let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
-                if let Some(prev_iframe) = unsafe { visible.as_ref() } {
-                    let back_fo = prev_iframe.materialize_chain(self);
-                    *fo.iframe().cold().retained_back.lock() = Some(back_fo);
+                // `temporary_refs` holds one reference; any other means the
+                // frame object outlives this frame and needs its caller.
+                if fo.as_object().strong_count() > 1 {
+                    // SAFETY: old_chain belongs to this still-active thread chain.
+                    let visible = unsafe { crate::frame::first_complete_iframe(old_chain) };
+                    if let Some(prev_iframe) = unsafe { visible.as_ref() } {
+                        let back_fo = prev_iframe.materialize(self).to_owned();
+                        *fo.iframe().cold().retained_back.lock() = Some(back_fo);
+                    }
                 }
                 fo.iframe().owner.store(
                     crate::frame::FrameOwner::FrameObject as i8,
@@ -3092,10 +3378,7 @@ impl VirtualMachine {
             if mat_ptr != 0 {
                 let fo = unsafe { &*(mat_ptr as *const crate::Py<crate::frame::FrameObject>) };
                 unsafe {
-                    crate::gc_state::gc_state().track_object(
-                        core::ptr::NonNull::from(fo.as_object()),
-                        crate::gc_state::current_owner(),
-                    );
+                    crate::gc_state::track_object(core::ptr::NonNull::from(fo.as_object()));
                     let live_iframe = &*iframe_ptr;
                     live_iframe.cold().temporary_refs.lock().clear();
                 }
@@ -3179,6 +3462,12 @@ impl VirtualMachine {
         #[cfg(all(not(unix), feature = "threading"))]
         crate::vm::thread::pop_thread_frame();
         self.recursion_depth.update(|d| d - 1);
+        // A thread that inspected the running chain may have linked `f_back`
+        // through a strong reference. The caller is not this frame's caller
+        // any more, and would stay alive as long as the generator.
+        if let Some(cold) = frame.iframe().cold_opt() {
+            let _back = cold.retained_back.lock().take();
+        }
     }
 
     /// FrameObject execution for generator/coroutine resume.
@@ -3267,6 +3556,21 @@ impl VirtualMachine {
         result
     }
 
+    /// Run the callback `f` for an `event` that the current frame fires.
+    pub(crate) fn with_what_event<R>(
+        &self,
+        event: crate::stdlib::sys::monitoring::MonitoringEvent,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let frame = crate::vm::thread::get_current_frame() as usize;
+        let old_event = self.what_event.replace(Some(event));
+        let old_frame = self.what_event_frame.replace(frame);
+        let result = f();
+        self.what_event_frame.set(old_frame);
+        self.what_event.set(old_event);
+        result
+    }
+
     /// Returns a basic CompileOpts instance with options accurate to the vm. Used
     /// as the CompileOpts for `vm.compile()`.
     #[cfg(feature = "rustpython-codegen")]
@@ -3279,8 +3583,18 @@ impl VirtualMachine {
             future_features: crate::bytecode::CodeFlags::empty(),
             dont_imply_dedent: false,
             recursion_limit: self.recursion_limit.get(),
-            build_list_from_arg: false,
         }
+    }
+
+    // _PyCode_New drops columns after assembly and constant-cache merging.
+    // A VM that will do that compaction needs the complete assembler table.
+    #[cfg(feature = "rustpython-codegen")]
+    pub(crate) fn prepare_code_compile_opts(
+        &self,
+        mut opts: crate::compiler::CompileOpts,
+    ) -> crate::compiler::CompileOpts {
+        opts.debug_ranges |= !self.state.config.settings.code_debug_ranges;
+        opts
     }
 
     /// `PySys_Audit`: raise audit `event` to the registered hooks. `args` is only built when a hook
@@ -3313,6 +3627,27 @@ impl VirtualMachine {
     #[inline]
     pub(crate) fn tracing_is_suppressed(&self) -> bool {
         self.tracing_depth.get() != 0
+    }
+
+    pub(crate) fn update_use_tracing(&self) {
+        let trace = !self.is_none(&self.trace_func.borrow());
+        let profile = !self.is_none(&self.profile_func.borrow());
+        self.use_tracing.set(trace || profile);
+    }
+
+    // _PyEval_CallTracing: suspend callback recursion suppression for an
+    // explicit call, then restore the surrounding callback's tracing state.
+    pub(crate) fn with_tracing_enabled(&self, f: impl FnOnce() -> PyResult) -> PyResult {
+        let depth = self.tracing_depth.replace(0);
+        let enabled =
+            !self.is_none(&self.trace_func.borrow()) || !self.is_none(&self.profile_func.borrow());
+        let previous_enabled = self.use_tracing.replace(enabled);
+        let result = f();
+        self.tracing_depth.set(depth);
+        if depth != 0 {
+            self.use_tracing.set(previous_enabled);
+        }
+        result
     }
 
     /// `where_` is empty, or a suffix that already includes the leading space.
@@ -3503,11 +3838,14 @@ impl VirtualMachine {
         let Some(name_str) = module.to_str() else {
             return Ok(None);
         };
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
+        let sys_modules = self.sys_modules();
         let Ok(found) = sys_modules.get_item(name_str, self) else {
             return Ok(None);
         };
         if self.is_none(&found) || import::is_module_initializing(&found, self)? {
+            return Ok(None);
+        }
+        if !import::is_cached_module(&sys_modules, module, &found, self)? {
             return Ok(None);
         }
         crate::lazy_import::clear_submodule(module, true, self)?;
@@ -3663,6 +4001,12 @@ impl VirtualMachine {
     where
         F: FnMut(PyObjectRef) -> PyResult<R>,
     {
+        // A subclass may override __iter__, so only the exact types are read
+        // directly.
+        let cls = obj.class();
+        if !cls.is(self.ctx.types.list_type) && !cls.is(self.ctx.types.tuple_type) {
+            return Ok(self.map_py_iter(obj, hint, f));
+        }
         match_class!(match obj {
             ref l @ PyList => {
                 let mut i: usize = 0;
@@ -3825,13 +4169,19 @@ impl VirtualMachine {
     /// `check_signals` and never park, so `stop_the_world` waits forever.
     #[inline]
     pub(crate) fn eval_breaker_tripped(&self) -> bool {
+        if self.async_exception.is_pending() {
+            return true;
+        }
         #[cfg(feature = "threading")]
-        if thread::stop_requested_for_current_thread() || self.state.gc.collection_ready() {
+        if thread::stop_requested_for_current_thread() || self.state.gc.work_ready() {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::signal::eval_breaker_pending()
+            self.signal_rx
+                .as_ref()
+                .is_some_and(signal::UserSignalReceiver::is_pending)
+                || crate::signal::eval_breaker_pending()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -3870,16 +4220,15 @@ impl VirtualMachine {
         Ok(())
     }
 
-    /// Run an automatic collection scheduled by `maybe_collect`, if any.
+    /// Run the automatic collection and the buffer releases scheduled for this
+    /// interpreter, if any.
     ///
     /// Called only from the bytecode-loop safepoint, where no interpreter
     /// locks are held, so the stop-the-world it performs cannot deadlock
     /// against a thread blocked on a lock this thread would otherwise hold.
     #[cfg(feature = "threading")]
     pub(crate) fn run_scheduled_gc(&self) {
-        if self.state.gc.collection_ready() {
-            self.state.gc.collect(0);
-        }
+        self.state.gc.run_scheduled();
     }
 
     /// Push a new exc_info slot (for generator/coroutine resume).
@@ -3932,9 +4281,8 @@ impl VirtualMachine {
             "set_exception called with empty exception stack"
         );
         if let Some(top) = excs.stack.last_mut() {
-            let prev = core::mem::replace(top, exc);
+            let _prev = core::mem::replace(top, exc);
             drop(excs);
-            drop(prev);
         } else {
             excs.stack.push(exc);
             drop(excs);
@@ -3976,9 +4324,8 @@ impl VirtualMachine {
     }
 
     pub fn set_raised_exception(&self, exc: Option<PyBaseExceptionRef>) {
-        let previous = core::mem::replace(&mut self.exceptions.borrow_mut().raised, exc);
+        let _previous = core::mem::replace(&mut self.exceptions.borrow_mut().raised, exc);
         // Release the RefCell borrow before dropping a potentially final reference.
-        drop(previous);
     }
 
     pub fn take_raised_exception(&self) -> Option<PyBaseExceptionRef> {
@@ -4124,55 +4471,6 @@ impl VirtualMachine {
         let run_module_as_main = runpy.get_attr("_run_module_as_main", self)?;
         run_module_as_main.call((module,), self)?;
         Ok(())
-    }
-
-    pub fn fs_encoding(&self) -> &'static PyStrInterned {
-        identifier!(self, utf_8)
-    }
-
-    pub fn fs_encode_errors(&self) -> &'static PyUtf8StrInterned {
-        if cfg!(windows) {
-            identifier_utf8!(self, surrogatepass)
-        } else {
-            identifier_utf8!(self, surrogateescape)
-        }
-    }
-
-    pub fn fsdecode(&self, s: impl Into<OsString>) -> PyStrRef {
-        match s.into().into_string() {
-            Ok(s) => self.ctx.new_str(s),
-            Err(s) => {
-                let bytes = self.ctx.new_bytes(s.into_encoded_bytes());
-                let errors = self.fs_encode_errors().to_owned();
-                let res = self.state.codec_registry.decode_text(
-                    bytes.into(),
-                    "utf-8",
-                    Some(errors),
-                    self,
-                );
-                self.expect_pyresult(res, "fsdecode should be lossless and never fail")
-            }
-        }
-    }
-
-    pub fn fsencode<'a>(&self, s: &'a Py<PyStr>) -> PyResult<Cow<'a, OsStr>> {
-        if cfg!(windows) || s.is_utf8() {
-            // XXX: this is sketchy on windows; it's not guaranteed that the
-            //      OsStr encoding will always be compatible with WTF-8.
-            let s = unsafe { OsStr::from_encoded_bytes_unchecked(s.as_bytes()) };
-            return Ok(Cow::Borrowed(s));
-        }
-        let errors = self.fs_encode_errors().to_owned();
-        let bytes = self
-            .state
-            .codec_registry
-            .encode_text(s.to_owned(), "utf-8", Some(errors), self)?
-            .as_bytes()
-            .to_vec();
-        // XXX: this is sketchy on windows; it's not guaranteed that the
-        //      OsStr encoding will always be compatible with WTF-8.
-        let s = unsafe { OsString::from_encoded_bytes_unchecked(bytes) };
-        Ok(Cow::Owned(s))
     }
 }
 

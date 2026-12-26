@@ -2,43 +2,37 @@
    See also: https://docs.python.org/3/library/unicodedata.html
 */
 
-// spell-checker:ignore nfkc unistr unidata
+// spell-checker:ignore nfkc unistr unidata ucnhash
 
 pub(crate) use unicodedata::module_def;
 
 use rustpython_unicode::{self as unicode_core, NormalizeForm};
 
-use crate::vm::{
-    Py, PyObject, PyResult, VirtualMachine, builtins::PyStr, convert::TryFromBorrowedObject,
-};
+use crate::vm::{Py, PyResult, VirtualMachine, builtins::PyStr};
 
-struct NormalizeFormArg(NormalizeForm);
-
-impl<'a> TryFromBorrowedObject<'a> for NormalizeFormArg {
-    fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
-        obj.try_value_with(
-            |form: &Py<PyStr>| match form.as_bytes() {
-                b"NFC" => Ok(Self(NormalizeForm::Nfc)),
-                b"NFKC" => Ok(Self(NormalizeForm::Nfkc)),
-                b"NFD" => Ok(Self(NormalizeForm::Nfd)),
-                b"NFKD" => Ok(Self(NormalizeForm::Nfkd)),
-                _ => Err(vm.new_value_error("invalid normalization form")),
-            },
-            vm,
-        )
+fn normalize_form(form: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<NormalizeForm> {
+    match form.as_bytes() {
+        b"NFC" => Ok(NormalizeForm::Nfc),
+        b"NFKC" => Ok(NormalizeForm::Nfkc),
+        b"NFD" => Ok(NormalizeForm::Nfd),
+        b"NFKD" => Ok(NormalizeForm::Nfkd),
+        _ => Err(vm.new_value_error("invalid normalization form")),
     }
 }
 
 #[pymodule]
 mod unicodedata {
-    use super::{NormalizeFormArg, unicode_core};
+    use alloc::ffi::CString;
+    use rustpython_unicode::{UNICODE_VERSION, UNICODE_VERSION_LEGACY};
+
+    use super::{normalize_form, unicode_core};
     use crate::vm::{
-        Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-        builtins::{PyModule, PyStr, PyStrRef},
+        Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+        builtins::{PyBytes, PyModule, PyStr, PyStrRef, PyUtf8Str},
         common::lock::PyMutex,
         function::OptionalArg,
         protocol::PyIterReturn,
-        types::{IterNext, Iterable, Representable, SelfIter},
+        types::{IterNext, Iterable, SelfIter},
     };
     use itertools::Itertools;
     use rustpython_common::wtf8::{CodePoint, Wtf8Buf};
@@ -50,6 +44,56 @@ mod unicodedata {
             .code_points()
             .exactly_one()
             .map_err(|_| vm.new_type_error("argument must be a unicode character, not str"))
+    }
+
+    fn property_char(
+        character: &PyObject,
+        function: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<CodePoint> {
+        let Some(character_str) = character.downcast_ref::<PyStr>() else {
+            let kind = if vm.is_none(character) {
+                "None".to_owned()
+            } else {
+                character.class().slot_name().to_string()
+            };
+            let kind = &kind[..kind.floor_char_boundary(50.min(kind.len()))];
+            return Err(vm.new_type_error(format!(
+                "{function}() argument must be a unicode character, not {kind}"
+            )));
+        };
+        character_str
+            .as_wtf8()
+            .code_points()
+            .exactly_one()
+            .map_err(|_| {
+                vm.new_type_error(format!(
+                    "{function}(): argument must be a unicode character, not a string of length {}",
+                    character_str.char_len()
+                ))
+            })
+    }
+
+    /// Return True if the character has the XID_Start property, else False.
+    #[pyfunction]
+    fn isxidstart(chr: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(property_char(&chr, "isxidstart", vm)?
+            .to_char()
+            .is_some_and(unicode_core::identifier::is_xid_start))
+    }
+
+    /// Return True if the character has the XID_Continue property, else False.
+    #[pyfunction]
+    fn isxidcontinue(chr: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(property_char(&chr, "isxidcontinue", vm)?
+            .to_char()
+            .is_some_and(unicode_core::identifier::is_xid_continue))
+    }
+
+    /// Return block assigned to the character chr.
+    #[pyfunction]
+    fn block(chr: PyObjectRef, vm: &VirtualMachine) -> PyResult<&'static str> {
+        property_char(&chr, "block", vm).map(unicode_core::data::block)
     }
 
     #[pyfunction]
@@ -79,8 +123,17 @@ mod unicodedata {
         bytes: core::ops::Range<usize>,
     }
 
-    #[pyclass(with(Representable), flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
     impl Segment {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+        }
+
         #[pygetset]
         fn start(zelf: &Py<Self>) -> usize {
             zelf.start
@@ -97,10 +150,10 @@ mod unicodedata {
         }
     }
 
-    impl Representable for Segment {
+    impl Segment {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("<Segment {}:{}>", zelf.start, zelf.end))
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            format!("<Segment {}:{}>", zelf.start, zelf.end)
         }
     }
 
@@ -173,13 +226,22 @@ mod unicodedata {
         }
     }
 
+    #[derive(FromArgs)]
+    struct IterGraphemesArgs {
+        #[pyarg(positional)]
+        unistr: PyStrRef,
+        #[pyarg(positional, optional, py_default = "0")]
+        start: OptionalArg<PyObjectRef>,
+        #[pyarg(positional, optional, py_default = "sys.maxsize")]
+        end: OptionalArg<PyObjectRef>,
+    }
+
     #[pyfunction]
     fn iter_graphemes(
-        unistr: PyStrRef,
-        start: OptionalArg<PyObjectRef>,
-        end: OptionalArg<PyObjectRef>,
+        args: IterGraphemesArgs,
         vm: &VirtualMachine,
     ) -> PyResult<crate::vm::PyRef<GraphemeBreakIterator>> {
+        let IterGraphemesArgs { unistr, start, end } = args;
         // Convert in argument order, including overflow, before adjusting bounds.
         let index = |arg: OptionalArg<PyObjectRef>, default| -> PyResult<isize> {
             match arg {
@@ -253,23 +315,25 @@ mod unicodedata {
         inner: unicode_core::Ucd,
         /// Owns the bytes `unidata_version` points at.
         #[expect(dead_code, reason = "keeps the version string alive")]
-        version_owner: alloc::ffi::CString,
+        version_owner: CString,
         #[pymember]
         unidata_version: crate::vm::builtins::descriptor::CStrMember,
     }
 
     impl Ucd {
         pub(super) fn new(modern: bool) -> Self {
+            let inner = unicode_core::Ucd::new(modern);
             let text = if modern {
-                unicode_core::unicode_version()
+                UNICODE_VERSION
             } else {
-                "3.2.0".to_owned()
+                UNICODE_VERSION_LEGACY
             };
-            let version_owner = alloc::ffi::CString::new(text).unwrap_or_default();
+            let version_owner = CString::new(text)
+                .expect("Embedded Unicode version string should never have internal NULs");
             let unidata_version =
                 crate::vm::builtins::descriptor::CStrMember::new(version_owner.as_ptr());
             Self {
-                inner: unicode_core::Ucd::new(modern),
+                inner,
                 version_owner,
                 unidata_version,
             }
@@ -292,8 +356,17 @@ mod unicodedata {
         }
 
         #[pymethod]
-        fn lookup(zelf: &Py<Self>, name: PyStrRef, vm: &VirtualMachine) -> PyResult<String> {
-            if let Some(name_str) = name.to_str()
+        fn lookup(zelf: &Py<Self>, name: PyObjectRef, vm: &VirtualMachine) -> PyResult<String> {
+            let name_bytes = if let Some(bytes) = name.downcast_ref::<PyBytes>() {
+                bytes.as_bytes()
+            } else {
+                name.try_downcast_ref::<PyUtf8Str>(vm)?.as_bytes()
+            };
+            // CPython's generated Unicode name database limits names to 256 bytes.
+            if name_bytes.len() > 256 {
+                return Err(vm.new_key_error(vm.ctx.new_str("name too long").into()));
+            }
+            if let Ok(name_str) = core::str::from_utf8(name_bytes)
                 && let Some(found) = zelf.inner.lookup(name_str)
             {
                 return Ok(match found {
@@ -301,9 +374,15 @@ mod unicodedata {
                     unicode_core::LookupResult::Sequence(seq) => seq.to_string(),
                 });
             }
+            // CPython formats the failed name as a NUL-terminated UTF-8 string.
+            let prefix = name_bytes
+                .split(|&byte| byte == 0)
+                .next()
+                .unwrap_or_default();
+            let display = String::from_utf8_lossy(prefix);
             Err(vm.new_key_error(
                 vm.ctx
-                    .new_str(format!("undefined character name '{name}'"))
+                    .new_str(format!("undefined character name '{display}'"))
                     .into(),
             ))
         }
@@ -347,13 +426,31 @@ mod unicodedata {
         }
 
         #[pymethod]
-        fn normalize(_zelf: &Py<Self>, form: NormalizeFormArg, unistr: PyStrRef) -> Wtf8Buf {
-            unicode_core::normalize(form.0, unistr.as_wtf8())
+        fn normalize(
+            zelf: &Py<Self>,
+            form: PyStrRef,
+            unistr: PyStrRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<Wtf8Buf> {
+            if unistr.is_empty() {
+                return Ok(Wtf8Buf::new());
+            }
+            let form = normalize_form(&form, vm)?;
+            Ok(zelf.inner.normalize(form, unistr.as_wtf8()))
         }
 
         #[pymethod]
-        fn is_normalized(_zelf: &Py<Self>, form: NormalizeFormArg, unistr: PyStrRef) -> bool {
-            unicode_core::is_normalized(form.0, unistr.as_wtf8())
+        fn is_normalized(
+            zelf: &Py<Self>,
+            form: PyStrRef,
+            unistr: PyStrRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<bool> {
+            if unistr.is_empty() {
+                return Ok(true);
+            }
+            let form = normalize_form(&form, vm)?;
+            Ok(zelf.inner.is_normalized(form, unistr.as_wtf8()))
         }
 
         #[pymethod]
@@ -428,7 +525,13 @@ mod unicodedata {
     }
 
     #[pyattr]
+    #[allow(non_snake_case)]
+    fn _ucnhash_CAPI(vm: &VirtualMachine) -> crate::vm::PyRef<crate::vm::builtins::PyCapsule> {
+        vm.new_unicode_name_capsule()
+    }
+
+    #[pyattr]
     fn unidata_version(_vm: &VirtualMachine) -> String {
-        unicode_core::unicode_version()
+        UNICODE_VERSION.into()
     }
 }

@@ -19,7 +19,11 @@ use icu_properties::props::{
 };
 use rustpython_wtf8::CodePoint;
 
+pub const UNICODE_VERSION: &str = env!("UNICODE_VERSION");
+pub const UNICODE_VERSION_LEGACY: &str = "3.2.0";
+
 // Latest Unicode
+include!(concat!(env!("OUT_DIR"), "/generated/blocks.rs"));
 include!(concat!(env!("OUT_DIR"), "/generated/algo_names.rs"));
 include!(concat!(env!("OUT_DIR"), "/generated/name_lookups.rs"));
 include!(concat!(env!("OUT_DIR"), "/generated/decomp.rs"));
@@ -49,7 +53,7 @@ const BIDI_CLASS_DIFF: &[(u32, u32, BidiClass)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
 const BIDI_MIRRORED: &[(u32, u32)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
-const COMBINING_CLASS: &[(u32, u32, CanonicalCombiningClass)] = &[];
+const COMBINING_CLASS: &[(u32, u32, u8)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
 const EAST_ASIAN_WIDTH: &[(u32, u32, EastAsianWidth)] = &[];
 #[cfg(not(feature = "ucd_3_2_0"))]
@@ -123,25 +127,21 @@ impl AlgorithmicName {
     fn check_name(search_name: &str) -> Option<char> {
         // CPython compares derived-name prefixes case-insensitively
         // (`PyOS_strnicmp` in `_getcode`).
-        let folded: String = search_name
-            .chars()
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        if let Some(without_base) = folded.strip_prefix(Self::TangutIdeograph.name_base()) {
-            // `parse_hex_code` does not skip spaces around the digits.
-            let hex = without_base.strip_prefix('-')?;
-            // `_getcode` / `parse_hex_code`: 4–6 digits, no leading zero.
-            if hex.len() < 4 || hex.len() > 6 || hex.starts_with('0') {
-                return None;
-            }
-            let cp = u32::from_str_radix(hex, 16).ok()?;
-            let ch = char::from_u32(cp)?;
-            if lookup_table(ALGO_NAMES, ch)? == Self::TangutIdeograph {
-                return Some(ch);
-            }
+        let tangut = Self::TangutIdeograph.name_base();
+        let (head, tail) = search_name.split_at_checked(tangut.len())?;
+        if !head.eq_ignore_ascii_case(tangut) {
+            return None;
         }
 
-        None
+        // `parse_hex_code` does not skip spaces around the digits.
+        let hex = tail.strip_prefix('-')?;
+        // `_getcode` / `parse_hex_code`: 4–6 digits, no leading zero.
+        if hex.len() < 4 || hex.len() > 6 || hex.starts_with(['0', '+']) {
+            return None;
+        }
+        let cp = u32::from_str_radix(hex, 16).ok()?;
+        let ch = char::from_u32(cp)?;
+        (lookup_table(ALGO_NAMES, ch)? == Self::TangutIdeograph).then_some(ch)
     }
 }
 
@@ -155,22 +155,40 @@ pub enum LookupResult {
     Sequence(&'static str),
 }
 
-fn fold_lookup_name(name: &str) -> String {
-    name.chars().map(|c| c.to_ascii_uppercase()).collect()
+fn cmp_caseless(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|b| b.to_ascii_uppercase())
+        .cmp(b.bytes().map(|b| b.to_ascii_uppercase()))
+}
+
+/// Name used by `namereplace`, including CPython's private alias and sequence
+/// records. Unlike `unicodedata.name`, this consults two private-use ranges
+/// populated in UCD source-file order by CPython's database generator.
+#[must_use]
+pub fn name_for_namereplace(code: u32) -> Option<String> {
+    let name = code
+        .checked_sub(0xF0000)
+        .and_then(|i| CAPI_ALIAS_NAMES.get(i as usize))
+        .or_else(|| {
+            code.checked_sub(0xF0200)
+                .and_then(|i| CAPI_SEQUENCE_NAMES.get(i as usize))
+        });
+    if let Some(name) = name {
+        return Some(String::from(*name));
+    }
+    char::from_u32(code).and_then(character_name)
 }
 
 fn lookup_alias(name: &str) -> Option<char> {
-    let key = fold_lookup_name(name);
     NAME_ALIASES
-        .binary_search_by_key(&key.as_str(), |(n, _)| *n)
+        .binary_search_by(|(a, _)| cmp_caseless(a, name))
         .ok()
         .map(|i| NAME_ALIASES[i].1)
 }
 
 fn lookup_named_sequence(name: &str) -> Option<&'static str> {
-    let key = fold_lookup_name(name);
     NAMED_SEQUENCES
-        .binary_search_by_key(&key.as_str(), |(n, _)| *n)
+        .binary_search_by(|(a, _)| cmp_caseless(a, name))
         .ok()
         .map(|i| NAMED_SEQUENCES[i].1)
 }
@@ -191,6 +209,38 @@ fn lookup_table<T: Copy>(table: &[(u32, u32, T)], ch: char) -> Option<T> {
         .map(|i| table[i].2)
 }
 
+fn lookup_table_range(table: &[(u32, u16, u16)], ch: char) -> Option<u16> {
+    let ch = ch as u32;
+    table
+        .binary_search_by(|&(start, offset, _)| {
+            let end = start + offset as u32;
+            if ch > end {
+                Ordering::Less
+            } else if ch < start {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .ok()
+        .map(|i| table[i].2)
+}
+
+fn lookup_numeric_value(ch: char, modern: bool) -> Option<f64> {
+    let i = if modern {
+        lookup_table_range(NUMERIC_RANGES, ch)
+    } else {
+        cold_path();
+        lookup_table_range(NUMERIC_VALUES_DIFF, ch).or_else(|| {
+            membership_3_2(ch as u32)
+                .then(|| lookup_table_range(NUMERIC_RANGES, ch))
+                .flatten()
+        })
+    }?;
+
+    Some(NUMERIC_VALUES[i as usize])
+}
+
 #[cold]
 #[inline(never)]
 #[must_use]
@@ -206,36 +256,6 @@ pub fn membership_3_2(ch: u32) -> bool {
             }
         })
         .is_ok()
-}
-
-fn lookup_property_diff<T: Copy>(
-    table: &[(u32, u32, T)],
-    diff: &[(u32, u32, T)],
-    ch: char,
-    modern: bool,
-) -> Option<T> {
-    if modern {
-        lookup_table(table, ch)
-    } else {
-        cold_path();
-        lookup_table(diff, ch).or_else(|| {
-            membership_3_2(ch as u32)
-                .then(|| lookup_table(table, ch))
-                .flatten()
-        })
-    }
-}
-
-/// The version string of the latest Unicode database bundled with the standard
-/// library (`unicodedata.unidata_version`).
-#[must_use]
-pub fn unicode_version() -> String {
-    format!(
-        "{}.{}.{}",
-        char::UNICODE_VERSION.0,
-        char::UNICODE_VERSION.1,
-        char::UNICODE_VERSION.2
-    )
 }
 
 /// Look up a name in the latest UCD (`unicodedata.lookup`).
@@ -266,13 +286,30 @@ pub fn character_name(ch: char) -> Option<String> {
         .or_else(|| lookup_table(ALGO_NAMES, ch).map(|v| v.to_name(ch)))
 }
 
+/// Unicode block name, including ranges containing surrogates or unassigned points.
+#[must_use]
+pub fn block(c: CodePoint) -> &'static str {
+    let c = c.to_u32();
+    BLOCKS
+        .binary_search_by(|&(start, end, _)| {
+            if c > end {
+                Ordering::Less
+            } else if c < start {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .map_or("No_Block", |i| BLOCKS[i].2)
+}
+
 /// A view over the Unicode character database at a fixed version.
 ///
 /// `modern` selects the latest bundled UCD; otherwise the Unicode 3.2.0 tables
 /// used by `unicodedata.ucd_3_2_0` are consulted.
 #[derive(Debug, Clone, Copy)]
 pub struct Ucd {
-    modern: bool,
+    pub(crate) modern: bool,
 }
 
 impl Ucd {
@@ -299,16 +336,15 @@ impl Ucd {
     #[must_use]
     pub fn lookup(self, search_name: &str) -> Option<LookupResult> {
         if let Some(ch) = unicode_names2::character(search_name)
+            .filter(|&ch| {
+                character_name(ch).is_some_and(|name| name.eq_ignore_ascii_case(search_name))
+            })
             .or_else(|| AlgorithmicName::check_name(search_name))
         {
             if self.modern {
                 return Some(LookupResult::Character(ch));
             }
             cold_path();
-
-            if !self.membership(ch) {
-                return None;
-            }
 
             // 3.2.0 doesn't have aliases but unicode_names2 supports aliases so reject them.
             if lookup_alias(search_name).is_some() {
@@ -342,38 +378,30 @@ impl Ucd {
 
     #[must_use]
     pub fn bidirectional(&self, c: CodePoint) -> &'static str {
-        c.to_char()
-            .and_then(|c| {
-                if self.modern {
-                    Some(BidiClass::for_char(c))
-                } else {
-                    cold_path();
-                    lookup_table(BIDI_CLASS_DIFF, c)
-                        .or_else(|| membership_3_2(c as u32).then(|| BidiClass::for_char(c)))
-                }
-            })
-            .as_ref()
-            .map(BidiClass::short_name)
-            .unwrap_or_default()
+        let Some(c) = c.to_char() else {
+            // Surrogates have bidi class L in both the current and 3.2 UCD.
+            return "L";
+        };
+        let class = if self.modern {
+            Some(BidiClass::for_char(c))
+        } else {
+            cold_path();
+            lookup_table(BIDI_CLASS_DIFF, c)
+                .or_else(|| membership_3_2(c as u32).then(|| BidiClass::for_char(c)))
+        };
+        class.as_ref().map_or_default(BidiClass::short_name)
     }
 
     #[must_use]
     pub fn east_asian_width(&self, c: CodePoint) -> &'static str {
         c.to_char()
             .and_then(|c| {
-                if self.modern {
+                if self.modern || GeneralCategory::for_char(c) == GeneralCategory::Unassigned {
                     Some(EastAsianWidth::for_char(c))
                 } else {
                     cold_path();
-                    // CPython overrides characters in the PUA for 3.2.0.
-                    // Basic Multilingual Plane:
-                    // https://en.wikipedia.org/wiki/Plane_(Unicode)#Basic_Multilingual_Plane
-                    // https://en.wikipedia.org/wiki/Private_Use_Areas
-                    // https://www.unicode.org/reports/tr11/tr11-10.html
-                    // https://www.unicode.org/reports/tr11/
-                    //
-                    // Currently, this implementation is incomplete because I can't figure
-                    // out what CPython is doing.
+                    // CPython keeps modern width defaults for still-unassigned characters.
+                    // Assigned characters use their 3.2 width, or Neutral if new since 3.2.
                     lookup_table(EAST_ASIAN_WIDTH, c)
                 }
             })
@@ -406,17 +434,16 @@ impl Ucd {
 
     #[must_use]
     pub fn combining(&self, c: CodePoint) -> u8 {
-        c.to_char()
-            .and_then(|c| {
-                if self.modern {
-                    Some(CanonicalCombiningClass::for_char(c))
-                } else {
-                    cold_path();
-                    lookup_table(COMBINING_CLASS, c)
-                }
-            })
-            .unwrap_or(CanonicalCombiningClass::NotReordered)
-            .to_icu4c_value()
+        let Some(c) = c.to_char() else {
+            return 0;
+        };
+        if self.modern {
+            // ICU exposes this one-byte property through its common u16 conversion.
+            u16::from(CanonicalCombiningClass::for_char(c)) as u8
+        } else {
+            cold_path();
+            lookup_table(COMBINING_CLASS, c).unwrap_or(0)
+        }
     }
 
     #[must_use]
@@ -425,30 +452,32 @@ impl Ucd {
             return String::new();
         };
 
-        // Decomposition is remarkable stable according to the normalization file,
-        // so the updates slice is very small - only about four char pairs. Linearly searching
-        // it is very fast. The file lists the original, incorrect decomp and the fixed char.
-        // For 3.2.0, we use the original decomp for compatibility while ignoring the update.
-        //
-        // Finally, we don't have to do anything for the latest UCD as it's already updated.
-        if self.modern
-            && let Some((_, original)) = DECOMP_UPDATES
-                .iter()
-                .find(|&&(codep, _original)| codep == ch as u32)
-        {
-            format!("{original:04X}")
-        } else if let Ok(i) =
-            DECOMP_COMPAT.binary_search_by_key(&(ch as u32), |&(codep, _, _)| codep)
-        {
+        if !self.membership(ch) {
+            return String::new();
+        }
+
+        // CPython exposes the full Hangul L/V/T decomposition, not ICU's
+        // non-recursive LV/T decomposition.
+        let code = ch as u32;
+        if (0xAC00..0xD7A4).contains(&code) {
+            let index = code - 0xAC00;
+            let leading = 0x1100 + index / (21 * 28);
+            let vowel = 0x1161 + (index % (21 * 28)) / 28;
+            let trailing = index % 28;
+            return if trailing == 0 {
+                format!("{leading:04X} {vowel:04X}")
+            } else {
+                format!("{leading:04X} {vowel:04X} {:04X}", 0x11A7 + trailing)
+            };
+        }
+
+        if let Ok(i) = DECOMP_COMPAT.binary_search_by_key(&(ch as u32), |&(codep, _, _)| codep) {
             // Compatibility decomposition
             // `icu4x` doesn't expose a non-recursive, compatibility decomposer so we
             // have to do it manually for now.
             let tag = DECOMP_COMPAT[i].1.type_tag();
             let end = DECOMP_COMPAT[i].2;
-            let start = i
-                .checked_sub(1)
-                .map(|i| DECOMP_COMPAT[i].2)
-                .unwrap_or_default();
+            let start = i.checked_sub(1).map_or_default(|i| DECOMP_COMPAT[i].2);
 
             let decomp = &DECOMP_RANGE[start..end];
             let cap = decomp.len() * 10 + decomp.len() + tag.len() + 1;
@@ -489,7 +518,7 @@ impl Ucd {
     pub fn digit(&self, c: CodePoint) -> Option<u64> {
         let expected = [NumericType::Decimal, NumericType::Digit];
         self.numeric_type_matches(c, &expected).and_then(|ch| {
-            let value = lookup_property_diff(NUMERIC_VALUES, &[], ch, true)?;
+            let value = lookup_numeric_value(ch, true)?;
             let int = value as u64;
             (int as f64 == value).then_some(int)
         })
@@ -500,7 +529,7 @@ impl Ucd {
     pub fn decimal(&self, c: CodePoint) -> Option<u64> {
         let expected = [NumericType::Decimal];
         self.numeric_type_matches(c, &expected).and_then(|ch| {
-            let value = lookup_property_diff(NUMERIC_VALUES, NUMERIC_VALUES_DIFF, ch, self.modern)?;
+            let value = lookup_numeric_value(ch, self.modern)?;
             let int = value as u64;
             (int as f64 == value).then_some(int)
         })
@@ -509,18 +538,21 @@ impl Ucd {
     /// The numeric value of `c` (`unicodedata.numeric`), if it has one.
     #[must_use]
     pub fn numeric(&self, c: CodePoint) -> Option<f64> {
-        let expected = &NumericType::ALL_VALUES[1..];
-        self.numeric_type_matches(c, expected).and_then(|ch| {
-            lookup_property_diff(NUMERIC_VALUES, NUMERIC_VALUES_DIFF, ch, self.modern)
-        })
+        let expected = [
+            NumericType::Decimal,
+            NumericType::Digit,
+            NumericType::Numeric,
+        ];
+        self.numeric_type_matches(c, &expected)
+            .and_then(|ch| lookup_numeric_value(ch, self.modern))
     }
 
     #[must_use]
     pub fn unidata_version(&self) -> String {
         if self.modern {
-            unicode_version()
+            UNICODE_VERSION.into()
         } else {
-            "3.2.0".into()
+            UNICODE_VERSION_LEGACY.into()
         }
     }
 }
@@ -529,10 +561,41 @@ impl Ucd {
 mod tests {
     use rustpython_wtf8::CodePoint;
 
-    use super::{LookupResult, Ucd, character_name, lookup_character, lookup_name};
+    use super::{
+        CAPI_ALIAS_NAMES, CAPI_SEQUENCE_NAMES, Ucd, character_name, lookup_character,
+        name_for_namereplace,
+    };
+    #[cfg(feature = "ucd_3_2_0")]
+    use super::{LookupResult, lookup_name};
 
     fn cp(ch: char) -> CodePoint {
         CodePoint::from(ch)
+    }
+
+    #[test]
+    fn private_name_records_follow_ucd_file_order() {
+        for (start, names) in [(0xF0000, CAPI_ALIAS_NAMES), (0xF0200, CAPI_SEQUENCE_NAMES)] {
+            assert_eq!(name_for_namereplace(start - 1), None);
+            assert_eq!(name_for_namereplace(start + names.len() as u32), None);
+            for (index, &name) in names.iter().enumerate() {
+                let code = start + index as u32;
+                assert_eq!(name_for_namereplace(code).as_deref(), Some(name));
+                assert_eq!(char::from_u32(code).and_then(character_name), None);
+            }
+        }
+        assert_eq!(name_for_namereplace(0xF0000).as_deref(), Some("NULL"));
+        assert_eq!(name_for_namereplace(0xD800), None);
+        assert_eq!(name_for_namereplace(0x110000), None);
+        assert_eq!(
+            name_for_namereplace(0x41).as_deref(),
+            Some("LATIN CAPITAL LETTER A")
+        );
+    }
+
+    #[test]
+    fn version_matches_vendored_database() {
+        assert_eq!(super::UNICODE_VERSION, "17.0.0");
+        assert_eq!(Ucd::new(true).unidata_version(), "17.0.0");
     }
 
     #[test]

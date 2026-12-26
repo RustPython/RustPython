@@ -11,14 +11,14 @@ use crate::{
     protocol::{PyNumberBinaryFunc, PyNumberTernaryFunc, PyNumberUnaryFunc},
     types::{
         Callable, Comparable, DelFunc, DescrGetFunc, DescrSetFunc, GenericMethod, GetDescriptor,
-        GetattroFunc, HashFunc, Hashable, InitFunc, IterFunc, IterNextFunc, MapAssSubscriptFunc,
-        MapLenFunc, MapSubscriptFunc, PyComparisonOp, Representable, RichCompareFunc,
-        SeqAssItemFunc, SeqConcatFunc, SeqContainsFunc, SeqItemFunc, SeqLenFunc, SeqRepeatFunc,
-        SetattroFunc, StringifyFunc,
+        GetattroFunc, HashFunc, InitFunc, IterFunc, IterNextFunc, MapAssSubscriptFunc, MapLenFunc,
+        MapSubscriptFunc, PyComparisonOp, RichCompareFunc, SeqAssItemFunc, SeqConcatFunc,
+        SeqContainsFunc, SeqItemFunc, SeqLenFunc, SeqRepeatFunc, SetattroFunc, StringifyFunc,
     },
 };
 use core::mem::{align_of, size_of};
 use rustpython_common::lock::PyRwLock;
+use rustpython_common::wtf8::wtf8_concat;
 
 #[derive(Debug)]
 pub struct PyDescriptor {
@@ -111,16 +111,15 @@ impl GetDescriptor for PyMethodDescriptor {
 impl Callable for PyMethodDescriptor {
     type Args = FuncArgs;
     #[inline]
-    fn call(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+    fn call(zelf: &Py<Self>, mut args: FuncArgs, vm: &VirtualMachine) -> PyResult {
         method_descr_check_self(zelf, args.args.first().map(|obj| &**obj), vm)?;
         if !args.kwargs.is_empty() && !zelf.method.flags.contains(PyMethodFlags::KEYWORDS) {
             return Err(method_descr_no_keywords_error(zelf, vm));
         }
-        (zelf.method.func)(
-            vm,
-            args,
-            Callee::named(zelf.method.name).with_instance_arg(true),
-        )
+        let receiver = args
+            .take_positional()
+            .expect("descriptor receiver was checked");
+        (zelf.method.func)(vm, Some(&receiver), args, Callee::named(zelf.method.name))
     }
 }
 
@@ -132,10 +131,22 @@ impl PyMethodDescriptor {
 }
 
 #[pyclass(
-    with(GetDescriptor, Callable, Representable),
+    with(GetDescriptor, Callable),
     flags(METHOD_DESCRIPTOR, DISALLOW_INSTANTIATION)
 )]
 impl Py<PyMethodDescriptor> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMethodDescriptor>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMethodDescriptor::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __qualname__(&self) -> String {
         format!("{}.{}", self.common.typ.name(), self.common.name)
@@ -165,14 +176,14 @@ impl Py<PyMethodDescriptor> {
     }
 }
 
-impl Representable for PyMethodDescriptor {
+impl PyMethodDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method '{}' of '{}' objects>",
             zelf.method.name,
-            zelf.common.typ.name()
-        ))
+            zelf.common.typ.slot_name()
+        )
     }
 }
 
@@ -282,11 +293,20 @@ impl Callable for PyClassMethodDescriptor {
     }
 }
 
-#[pyclass(
-    with(GetDescriptor, Callable, Representable),
-    flags(DISALLOW_INSTANTIATION)
-)]
+#[pyclass(with(GetDescriptor, Callable), flags(DISALLOW_INSTANTIATION))]
 impl Py<PyClassMethodDescriptor> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyClassMethodDescriptor>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyClassMethodDescriptor::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __qualname__(&self) -> String {
         format!("{}.{}", self.common.typ.name(), self.common.name)
@@ -304,14 +324,14 @@ impl Py<PyClassMethodDescriptor> {
     }
 }
 
-impl Representable for PyClassMethodDescriptor {
+impl PyClassMethodDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method '{}' of '{}' objects>",
             zelf.method.name,
             zelf.common.typ.name()
-        ))
+        )
     }
 }
 
@@ -416,6 +436,15 @@ pub trait MemberLayout {
 /// Writable `#[pymember]` field. Only an atomic cell may change after publication.
 #[doc(hidden)]
 pub trait MemberCell: MemberLayout {}
+
+/// Field type whose subfields a `#[pymember(path = ..., transparent)]` names.
+///
+/// # Safety
+/// The implementing type must be `repr(transparent)` over [`Self::Inner`].
+#[doc(hidden)]
+pub unsafe trait MemberWrapper: core::ops::Deref<Target = Self::Inner> {
+    type Inner;
+}
 
 /// `KIND` of the field named by `probe`. `probe` is not called.
 #[doc(hidden)]
@@ -735,7 +764,7 @@ impl PyMemberSpec {
 }
 
 // = PyMemberDescrObject
-#[pyclass(name = "member_descriptor", module = false)]
+#[pyclass(name = "member_descriptor", module = false, traverse = "manual")]
 #[derive(Debug)]
 pub struct PyMemberDescriptor {
     #[pymember(name = "__objclass__", path = "typ")]
@@ -743,6 +772,14 @@ pub struct PyMemberDescriptor {
     pub common: PyDescriptorOwned,
     pub member: PyMemberDef,
     pub access: MemberAccess,
+}
+
+// SAFETY: common.typ is the only owned Python reference in this payload.
+// It is visited once; the name is interned and the remaining fields are native.
+unsafe impl crate::object::Traverse for PyMemberDescriptor {
+    fn traverse(&self, tracer_fn: &mut crate::object::TraverseFn<'_>) {
+        self.common.typ.traverse(tracer_fn);
+    }
 }
 
 impl PyMemberDescriptor {
@@ -827,8 +864,20 @@ fn calculate_qualname(descr: &PyDescriptorOwned, vm: &VirtualMachine) -> PyResul
     }
 }
 
-#[pyclass(with(GetDescriptor, Representable), flags(DISALLOW_INSTANTIATION))]
+#[pyclass(with(GetDescriptor), flags(DISALLOW_INSTANTIATION))]
 impl Py<PyMemberDescriptor> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMemberDescriptor>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMemberDescriptor::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __doc__(&self) -> Option<&'static str> {
         plain_doc(self.member.doc)
@@ -872,16 +921,7 @@ impl Py<PyMemberDescriptor> {
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let zelf = PyMemberDescriptor::_as_pyref(zelf, vm)?;
-
-        if !obj.class().fast_issubclass(&zelf.common.typ) {
-            return Err(vm.new_type_error(format!(
-                "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-                zelf.common.name,
-                zelf.common.typ.name(),
-                obj.class().name()
-            )));
-        }
-
+        descr_check(&zelf.common.typ, zelf.common.name, &obj, vm)?;
         zelf.set(obj, value, vm)
     }
 }
@@ -1107,7 +1147,7 @@ fn member_uint_value(
 ) -> PyResult<(u32, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         // Keeps the low 32 bits whether `c_long` is 32 or 64 bits wide.
@@ -1134,10 +1174,12 @@ fn member_get_one(
         MemberKind::ObjectEx => match obj.get_slot(offset) {
             Some(value) => value,
             None => {
-                return Err(vm.new_attribute_error(format!(
-                    "'{}' object has no attribute '{}'",
+                return Err(vm.new_attribute_error(wtf8_concat!(
+                    "'",
                     obj.class().fully_qualified_name(vm)?,
-                    member.name
+                    "' object has no attribute '",
+                    member.name,
+                    "'"
                 )));
             }
         },
@@ -1274,10 +1316,9 @@ fn member_set_one(
         MemberKind::ObjectEx => match value {
             PySetterValue::Assign(v) => obj.set_slot(offset, Some(v)),
             PySetterValue::Delete => {
-                if obj.get_slot(offset).is_none() {
+                if obj.take_slot(offset).is_none() {
                     return Err(vm.new_attribute_error(member.name.clone()));
                 }
-                obj.set_slot(offset, None);
             }
         },
         MemberKind::Bool => {
@@ -1467,7 +1508,7 @@ fn member_ulong_value(
 ) -> PyResult<(core::ffi::c_ulong, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         return Ok((
@@ -1486,7 +1527,7 @@ fn member_ulonglong_value(
 ) -> PyResult<(u64, Option<&'static str>)> {
     let int_obj = value.try_index(vm)?;
     let big = int_obj.as_bigint();
-    if big.sign() == malachite_bigint::Sign::Minus {
+    if big.sign() == rustpython_bigint::Sign::Minus {
         let long_val = core::ffi::c_long::try_from(big)
             .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
         return Ok((
@@ -1500,14 +1541,14 @@ fn member_ulonglong_value(
     Ok((stored, None))
 }
 
-impl Representable for PyMemberDescriptor {
+impl PyMemberDescriptor {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<member '{}' of '{}' objects>",
             zelf.common.name,
             zelf.common.typ.slot_name(),
-        ))
+        )
     }
 }
 
@@ -1521,19 +1562,43 @@ impl GetDescriptor for PyMemberDescriptor {
         let descr = Self::_as_pyref(zelf, vm)?;
         match obj {
             Some(x) => {
-                if !x.class().fast_issubclass(&descr.common.typ) {
-                    return Err(vm.new_type_error(format!(
-                        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-                        descr.common.name,
-                        descr.common.typ.name(),
-                        x.class().name()
-                    )));
-                }
+                descr_check(&descr.common.typ, descr.common.name, x, vm)?;
                 descr.get(x.to_owned(), vm)
             }
             None => Ok(zelf.to_owned()),
         }
     }
+}
+
+/// `descr_check`. `obj` must be an instance of the type that defines the
+/// descriptor (`d_type`).
+#[inline]
+pub(crate) fn descr_check(
+    typ: &Py<PyType>,
+    name: &PyStrInterned,
+    obj: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    if obj.fast_isinstance(typ) {
+        Ok(())
+    } else {
+        Err(descr_check_error(typ, name, obj, vm))
+    }
+}
+
+#[cold]
+fn descr_check_error(
+    typ: &Py<PyType>,
+    name: &PyStrInterned,
+    obj: &PyObject,
+    vm: &VirtualMachine,
+) -> crate::exceptions::types::PyBaseExceptionRef {
+    vm.new_type_error(format!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        name.as_str(),
+        typ.slot_name(),
+        obj.class().slot_name()
+    ))
 }
 
 fn method_descr_typecheck(
@@ -1543,16 +1608,10 @@ fn method_descr_typecheck(
 ) -> PyResult<()> {
     if descr.method.flags.contains(PyMethodFlags::STATIC)
         || descr.method.flags.contains(PyMethodFlags::CLASS)
-        || obj.fast_isinstance(descr.common.typ)
     {
         return Ok(());
     }
-    Err(vm.new_type_error(format!(
-        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-        descr.common.name.as_str(),
-        descr.common.typ.name(),
-        obj.class().name()
-    )))
+    descr_check(descr.common.typ, descr.common.name, obj, vm)
 }
 
 #[inline]
@@ -1592,7 +1651,7 @@ fn method_descr_no_keywords_error(
 /// Vectorcall for method_descriptor: calls native method directly
 fn vectorcall_method_descriptor(
     zelf_obj: &PyObject,
-    args: Vec<PyObjectRef>,
+    mut args: Vec<PyObjectRef>,
     nargs: usize,
     kwnames: Option<&[PyObjectRef]>,
     vm: &VirtualMachine,
@@ -1612,11 +1671,13 @@ fn vectorcall_method_descriptor(
     {
         return Err(method_descr_no_keywords_error(zelf, vm));
     }
-    let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+    let receiver = args.remove(0);
+    let func_args = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
     (zelf.method.func)(
         vm,
+        Some(&receiver),
         func_args,
-        Callee::named(zelf.method.name).with_instance_arg(true),
+        Callee::named(zelf.method.name),
     )
 }
 
@@ -1642,11 +1703,11 @@ fn vectorcall_wrapper(
         return Err(vm.new_type_error(format!(
             "descriptor '{}' requires a '{}' object but received a '{}'",
             zelf.name.as_str(),
-            zelf.typ.name(),
-            obj.class().name()
+            zelf.typ.slot_name(),
+            obj.class().slot_name()
         )));
     }
-    let rest = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames);
+    let rest = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
     zelf.wrapped.call(obj, rest, vm)
 }
 
@@ -2035,6 +2096,7 @@ impl GetDescriptor for PyWrapper {
             None => Ok(zelf.to_owned()),
             Some(obj) => {
                 let zelf = zelf.to_owned().downcast::<Self>().unwrap();
+                descr_check(zelf.typ, zelf.name, obj, vm)?;
                 Ok(PyMethodWrapper {
                     wrapper: zelf,
                     obj: obj.to_owned(),
@@ -2056,8 +2118,8 @@ impl Callable for PyWrapper {
             return Err(vm.new_type_error(format!(
                 "descriptor '{}' requires a '{}' object but received a '{}'",
                 zelf.name.as_str(),
-                zelf.typ.name(),
-                obj.class().name()
+                zelf.typ.slot_name(),
+                obj.class().slot_name()
             )));
         }
 
@@ -2066,10 +2128,22 @@ impl Callable for PyWrapper {
 }
 
 #[pyclass(
-    with(GetDescriptor, Callable, Representable),
+    with(GetDescriptor, Callable),
     flags(DISALLOW_INSTANTIATION, METHOD_DESCRIPTOR)
 )]
 impl Py<PyWrapper> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyWrapper>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyWrapper::repr_str(zelf, vm)))
+    }
+
     #[pymethod]
     fn __reduce__(&self, vm: &VirtualMachine) -> PyResult {
         let getattr = vm.eval_get_builtin(vm.ctx.intern_str("getattr"))?;
@@ -2103,14 +2177,14 @@ impl Py<PyWrapper> {
     }
 }
 
-impl Representable for PyWrapper {
+impl PyWrapper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<slot wrapper '{}' of '{}' objects>",
             zelf.name.as_str(),
             zelf.typ.name()
-        ))
+        )
     }
 }
 
@@ -2123,7 +2197,6 @@ impl Representable for PyWrapper {
 pub(crate) struct PyMethodWrapper {
     pub wrapper: PyRef<PyWrapper>,
     #[pymember(name = "__self__")]
-    #[pytraverse(skip)]
     pub obj: PyObjectRef,
 }
 
@@ -2142,19 +2215,42 @@ impl Callable for PyMethodWrapper {
             return Err(vm.new_type_error(format!(
                 "descriptor '{}' requires a '{}' object but received a '{}'",
                 zelf.wrapper.name.as_str(),
-                zelf.wrapper.typ.name(),
-                zelf.obj.class().name()
+                zelf.wrapper.typ.slot_name(),
+                zelf.obj.class().slot_name()
             )));
         }
         zelf.wrapper.wrapped.call(zelf.obj.clone(), args, vm)
     }
 }
 
-#[pyclass(
-    with(Callable, Representable, Hashable, Comparable),
-    flags(DISALLOW_INSTANTIATION)
-)]
+#[pyclass(with(Callable, Comparable), flags(DISALLOW_INSTANTIATION))]
 impl Py<PyMethodWrapper> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyMethodWrapper>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        // wrapperobject_hash: pointer hash of descr xor self
+        let mut hash =
+            (zelf.wrapper.as_object().get_id() as PyHash) ^ (zelf.obj.get_id() as PyHash);
+        if hash == -1 {
+            hash = -2;
+        }
+        Ok(hash)
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyMethodWrapper>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyMethodWrapper::repr_str(zelf, vm)))
+    }
+
     #[pygetset]
     fn __name__(&self) -> &'static PyStrInterned {
         self.wrapper.name
@@ -2205,27 +2301,15 @@ impl Py<PyMethodWrapper> {
     }
 }
 
-impl Representable for PyMethodWrapper {
+impl PyMethodWrapper {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        Ok(format!(
+    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+        format!(
             "<method-wrapper '{}' of {} object at {:#x}>",
             zelf.wrapper.name.as_str(),
             zelf.obj.class().name(),
             zelf.obj.get_id()
-        ))
-    }
-}
-
-impl Hashable for PyMethodWrapper {
-    fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-        // wrapperobject_hash: pointer hash of descr xor self
-        let mut hash =
-            (zelf.wrapper.as_object().get_id() as PyHash) ^ (zelf.obj.get_id() as PyHash);
-        if hash == -1 {
-            hash = -2;
-        }
-        Ok(hash)
+        )
     }
 }
 
@@ -2374,7 +2458,7 @@ mod tests {
                 .unwrap();
             assert_eq!(obj.writable.load(Ordering::Relaxed), 42);
 
-            let filters = vm.state.warnings.filters.to_owned();
+            let filters = vm.state.warnings().filters.to_owned();
             filters.borrow_vec_mut().insert(
                 0,
                 vm.ctx
@@ -2387,7 +2471,7 @@ mod tests {
                     ])
                     .into(),
             );
-            vm.state.warnings.filters_mutated();
+            vm.state.warnings().filters_mutated();
             for (input, expected) in [(256, 0), (-1, 255)] {
                 let err = obj
                     .as_object()

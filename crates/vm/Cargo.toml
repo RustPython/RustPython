@@ -12,7 +12,9 @@ license.workspace = true
 [features]
 default = ["compiler", "wasmbind", "gc", "host_env", "stdio", "doc"]
 doc = ["dep:rustpython-doc", "dep:xz"]
-host_env = ["rustpython-host_env/ctypes"]
+host_env = ["host_io", "rustpython-host_env/ctypes"]
+# FileIO without unrelated host modules such as ctypes, subprocess and signals.
+host_io = ["rustpython-host_env/host_io", "dep:rustpython-wasi-host"]
 stdio = []
 importlib = []
 encodings = ["importlib"]
@@ -59,10 +61,9 @@ indexmap = { workspace = true }
 itertools = { workspace = true }
 itoa = { workspace = true }
 is-macro = { workspace = true }
-jiff = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 num-complex = { workspace = true }
 num-integer = { workspace = true }
 num-traits = { workspace = true }
@@ -89,9 +90,13 @@ result-like = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 widestring = { workspace = true }
+rustpython-wasi-host = { path = "../wasi_host", version = "0.6.1", optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }
+
+[target.'cfg(not(unix))'.dependencies]
+jiff = { workspace = true }
 
 [build-dependencies]
 glob = { workspace = true }
@@ -99,3 +104,7 @@ jiff = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "host_io_runner"
+required-features = ["compiler", "host_io", "stdio"]

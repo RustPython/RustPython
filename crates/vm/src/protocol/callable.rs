@@ -1,8 +1,8 @@
 use crate::{
-    builtins::{PyBoundMethod, PyFunction},
+    builtins::{builtin_func::PyNativeFunction, descriptor::PyMethodDescriptor},
     function::{FuncArgs, IntoFuncArgs},
-    types::{GenericMethod, PyTypeFlags, VectorCallFunc},
-    {PyObject, PyObjectRef, PyResult, VirtualMachine},
+    types::{GenericMethod, GetDescriptor, PyTypeFlags, VectorCallFunc},
+    {AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine},
 };
 
 impl PyObject {
@@ -111,21 +111,68 @@ impl PyObject {
         if !vm.use_tracing.get() {
             return vc(self, args, nargs, kwnames, vm);
         }
-        let is_python_callable = self.downcast_ref::<PyFunction>().is_some()
-            || self.downcast_ref::<PyBoundMethod>().is_some();
-        if is_python_callable {
-            vc(self, args, nargs, kwnames, vm)
+        let first_arg = self.profile_first_arg(args[..nargs].first(), vm);
+        let Some(callable) = self.profile_callable(first_arg.as_ref(), vm)? else {
+            return vc(self, args, nargs, kwnames, vm);
+        };
+        vm.trace_event(TraceEvent::CCall, Some(callable))?;
+        let result = vc(self, args, nargs, kwnames, vm);
+        if result.is_ok() {
+            self.profile_event(TraceEvent::CReturn, first_arg.as_ref(), vm)?;
         } else {
-            let callable = self.to_owned();
-            vm.trace_event(TraceEvent::CCall, Some(callable.clone()))?;
-            let result = vc(self, args, nargs, kwnames, vm);
-            if result.is_ok() {
-                vm.trace_event(TraceEvent::CReturn, Some(callable))?;
-            } else {
-                let _ = vm.trace_event(TraceEvent::CException, Some(callable));
-            }
-            result
+            self.profile_event(TraceEvent::CException, first_arg.as_ref(), vm)?;
         }
+        result
+    }
+
+    #[cold]
+    fn profile_event(
+        &self,
+        event: TraceEvent,
+        first_arg: Option<&PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        if let Some(callable) = self.profile_callable(first_arg, vm)? {
+            vm.trace_event(event, Some(callable))?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn profile_first_arg(
+        &self,
+        first_arg: Option<&PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> Option<PyObjectRef> {
+        // Only method descriptors need a receiver for legacy profile callbacks.
+        // Keep it available for binding independently at call and return.
+        if self.class().is(vm.ctx.types.method_descriptor_type) {
+            first_arg.cloned()
+        } else {
+            None
+        }
+    }
+
+    // CPython legacy_tracing.c: sys_profile_call_or_return. This filter is
+    // specific to sys.setprofile, not sys.monitoring's general CALL events.
+    #[cold]
+    fn profile_callable(
+        &self,
+        first_arg: Option<&PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
+        if vm.tracing_is_suppressed() || vm.is_none(&vm.profile_func.borrow()) {
+            return Ok(None);
+        }
+        if self.downcast_ref::<PyNativeFunction>().is_some() {
+            return Ok(Some(self.to_owned()));
+        }
+        if self.class().is(vm.ctx.types.method_descriptor_type)
+            && let Some(first_arg) = first_arg
+        {
+            return PyMethodDescriptor::descr_get(self, Some(first_arg), None, vm).map(Some);
+        }
+        Ok(None)
     }
 }
 
@@ -165,24 +212,20 @@ impl<'a> PyCallable<'a> {
         if !vm.use_tracing.get() {
             return (self.call)(self.obj, args, vm);
         }
-        // Python functions get 'call'/'return' events from with_frame().
-        // Bound methods delegate to the inner callable, which fires its own events.
-        // All other callables (built-in functions, etc.) get 'c_call'/'c_return'/'c_exception'.
-        let is_python_callable = self.obj.downcast_ref::<PyFunction>().is_some()
-            || self.obj.downcast_ref::<PyBoundMethod>().is_some();
-        if is_python_callable {
-            (self.call)(self.obj, args, vm)
+        let first_arg = self.obj.profile_first_arg(args.args.first(), vm);
+        let Some(callable) = self.obj.profile_callable(first_arg.as_ref(), vm)? else {
+            return (self.call)(self.obj, args, vm);
+        };
+        vm.trace_event(TraceEvent::CCall, Some(callable))?;
+        let result = (self.call)(self.obj, args, vm);
+        if result.is_ok() {
+            self.obj
+                .profile_event(TraceEvent::CReturn, first_arg.as_ref(), vm)?;
         } else {
-            let callable = self.obj.to_owned();
-            vm.trace_event(TraceEvent::CCall, Some(callable.clone()))?;
-            let result = (self.call)(self.obj, args, vm);
-            if result.is_ok() {
-                vm.trace_event(TraceEvent::CReturn, Some(callable))?;
-            } else {
-                let _ = vm.trace_event(TraceEvent::CException, Some(callable));
-            }
-            result
+            self.obj
+                .profile_event(TraceEvent::CException, first_arg.as_ref(), vm)?;
         }
+        result
     }
 
     /// Use automatic vectorcall if available, else fall back to FuncArgs.
@@ -202,7 +245,7 @@ impl<'a> PyCallable<'a> {
                 .invoke_vectorcall_func(vc, args, nargs, kwnames, vm)
         } else {
             // Fallback: convert owned Vec to FuncArgs (move, no clone)
-            let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames);
+            let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
             self.invoke(func_args, vm)
         }
     }
@@ -292,6 +335,16 @@ impl core::fmt::Display for TraceEvent {
 }
 
 impl VirtualMachine {
+    pub(crate) fn set_profile_hook(&self, function: PyObjectRef) {
+        #[cfg(feature = "threading")]
+        let old_slot = crate::vm::thread::current_thread_slot()
+            .map(|slot| core::mem::replace(&mut *slot.profile_func.lock(), function.clone()));
+        let _old_vm = self.profile_func.replace(function);
+        self.update_use_tracing();
+        #[cfg(feature = "threading")]
+        drop(old_slot);
+    }
+
     /// Call registered trace function.
     ///
     /// Returns the trace function's return value:
@@ -321,10 +374,7 @@ impl VirtualMachine {
         arg: Option<PyObjectRef>,
     ) -> PyResult<Option<PyObjectRef>> {
         if self.use_tracing.get() && !self.tracing_is_suppressed() {
-            let old = self.what_event.replace(Some(what));
-            let result = self._trace_event_inner(event, arg);
-            self.what_event.set(old);
-            result
+            self.with_what_event(what, || self._trace_event_inner(event, arg))
         } else {
             Ok(None)
         }
@@ -386,7 +436,9 @@ impl VirtualMachine {
             self.enter_tracing();
             let res = callback.call(args.clone(), self);
             self.leave_tracing();
-            self.use_tracing.set(true);
+            // A callback may change or clear either hook with sys.settrace
+            // or sys.setprofile. Do not restore the stale pre-call state.
+            self.update_use_tracing();
             match res {
                 Ok(result) => {
                     if !self.is_none(&result) {
@@ -399,8 +451,7 @@ impl VirtualMachine {
                     // this frame's f_trace, then propagate.
                     *self.trace_func.borrow_mut() = self.ctx.none();
                     *frame_ref.iframe().cold().trace.lock() = None;
-                    let profile_is_none = self.is_none(&self.profile_func.borrow());
-                    self.use_tracing.set(!profile_is_none);
+                    self.update_use_tracing();
                     return Err(e);
                 }
             }
@@ -411,10 +462,13 @@ impl VirtualMachine {
             self.enter_tracing();
             let res = profile_func.call(args, self);
             self.leave_tracing();
-            self.use_tracing.set(true);
-            if res.is_err() {
-                *self.profile_func.borrow_mut() = self.ctx.none();
+            if let Err(exception) = res {
+                // Like CPython's profile_trampoline, clear the hook before
+                // returning the callback's error to the executing frame.
+                self.set_profile_hook(self.ctx.none());
+                return Err(exception);
             }
+            self.update_use_tracing();
         }
         Ok(trace_result)
     }

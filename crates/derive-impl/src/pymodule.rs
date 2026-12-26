@@ -4,8 +4,9 @@ use crate::metadata::{AttributeDoc, NestedMeta};
 use crate::pystructseq::PyStructSequenceMeta;
 use crate::util::{
     ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner,
-    ErrorVec, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta, internal_doc_tokens,
-    iter_use_idents, pyclass_ident_and_attrs,
+    ErrorVec, FunctionItemMeta, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta,
+    flags_signature_doc_tokens, internal_doc_tokens, item_attr_name, iter_use_idents,
+    pyclass_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
@@ -399,8 +400,8 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
             pub(crate) fn __init_dict(
                 vm: &::rustpython_vm::VirtualMachine,
                 module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>,
-            ) {
-                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module);
+            ) -> ::rustpython_vm::PyResult<()> {
+                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module)
             }
         },
     ]);
@@ -453,8 +454,7 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        if let Some(ident) = attr.path().get_ident() {
-            let attr_name = ident.to_string();
+        if let Some(attr_name) = item_attr_name(attr)? {
             if attr_name == "cfg" {
                 cfgs.push(attr.clone());
             } else if ALL_ALLOWED_NAMES.contains(&attr_name.as_str()) {
@@ -468,9 +468,7 @@ where
     let mut py_attrs = Vec::new();
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.path().get_ident() {
-            ident.to_string()
-        } else {
+        let Some(attr_name) = item_attr_name(attr)? else {
             continue;
         };
         if attr_name == "cfg" {
@@ -540,6 +538,7 @@ struct FunctionNurseryItem {
     ident: Ident,
     /// One internal doc per [`py_names`](Self::py_names) entry.
     docs: Vec<TokenStream>,
+    binds_module: bool,
 }
 
 impl FunctionNursery {
@@ -569,12 +568,17 @@ impl ToTokens for ValidatedFunctionNursery {
             let ident = &item.ident;
             let cfgs = &item.cfgs;
             let cfgs = quote!(#(#cfgs)*);
+            let function = if item.binds_module {
+                quote!(rustpython_vm::function::ReceiverFunction(#ident))
+            } else {
+                quote!(#ident)
+            };
             for (py_name, doc) in item.py_names.iter().zip(&item.docs) {
                 inner_tokens.extend(quote![
                     #cfgs
                     rustpython_vm::function::PyMethodDef::new_const(
                         #py_name,
-                        #ident,
+                        #function,
                         rustpython_vm::function::PyMethodFlags::empty(),
                         #doc,
                     ),
@@ -674,14 +678,17 @@ impl ModuleItem for FunctionItem {
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
-        let item_meta = SimpleItemMeta::from_attr(ident.clone(), &item_attr)?;
+        let item_meta = FunctionItemMeta::from_attr(ident.clone(), &item_attr)?;
 
         let py_name = item_meta.simple_name()?;
+        let mut flags_signatures = vec![item_meta.signature_from_flags()?];
+        let binds_module = crate::util::has_module_receiver(func.sig())?;
+        let mut text_signatures = vec![item_meta.text_signature(Some("$module"))?];
         let mut py_names = vec![py_name];
         for attr_index in self.py_attrs.iter().rev() {
             let mut loop_unit = || {
                 let attr_attr = args.attrs.remove(*attr_index);
-                let item_meta = SimpleItemMeta::from_attr(ident.clone(), &attr_attr)?;
+                let item_meta = FunctionItemMeta::from_attr(ident.clone(), &attr_attr)?;
 
                 let py_name = item_meta.simple_name()?;
                 if py_names.iter().any(|name| name == &py_name) {
@@ -690,6 +697,8 @@ impl ModuleItem for FunctionItem {
                         &format!("`{py_name}` is duplicated name for multiple py* attribute"),
                     ));
                 }
+                flags_signatures.push(item_meta.signature_from_flags()?);
+                text_signatures.push(item_meta.text_signature(Some("$module"))?);
                 py_names.push(py_name);
                 Ok(())
             };
@@ -697,11 +706,27 @@ impl ModuleItem for FunctionItem {
             args.context.errors.ok_or_push(r);
         }
 
+        let mut doc_signature = func.sig().clone();
+        if binds_module {
+            doc_signature.inputs = doc_signature.inputs.into_iter().skip(1).collect();
+        }
+        if flags_signatures
+            .iter()
+            .zip(&text_signatures)
+            .any(|(flags, text)| *flags && text.is_some())
+        {
+            return Err(self.new_syn_error(
+                ident.span(),
+                "text_signature and signature_from_flags are mutually exclusive",
+            ));
+        }
         let module = args.doc_module();
         let rust_doc = args.attrs.doc().filter(|doc| !doc.is_empty());
         let docs = py_names
             .iter()
-            .map(|py_name| {
+            .zip(flags_signatures)
+            .zip(text_signatures)
+            .map(|((py_name, from_flags), text_signature)| {
                 let db_doc = if rust_doc.is_some() {
                     None
                 } else {
@@ -710,7 +735,19 @@ impl ModuleItem for FunctionItem {
                     })
                 };
                 let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc.clone());
-                internal_doc_tokens(func.sig(), py_name, None, doc, None, Some("$module"))
+                if from_flags {
+                    flags_signature_doc_tokens(&doc_signature, py_name, doc)
+                } else {
+                    internal_doc_tokens(
+                        &doc_signature,
+                        py_name,
+                        None,
+                        doc,
+                        None,
+                        Some("$module"),
+                        text_signature.as_ref(),
+                    )
+                }
             })
             .collect();
 
@@ -719,6 +756,7 @@ impl ModuleItem for FunctionItem {
             py_names,
             cfgs: args.cfgs.to_vec(),
             docs,
+            binds_module,
         });
         Ok(())
     }
@@ -788,7 +826,7 @@ impl ModuleItem for ClassItem {
                 // module resolution, e.g. TypeAliasType)
                 {
                     let module_key = rustpython_vm::identifier!(ctx, __module__);
-                    let has_module_getset = new_class.payload().attributes
+                    let has_module_getset = new_class.namespace(vm)
                         .get(module_key)
                         .is_some_and(|v| v.downcastable::<rustpython_vm::builtins::PyGetSet>());
                     if !has_module_getset {
@@ -883,7 +921,7 @@ impl ModuleItem for StructSequenceItem {
             let new_class = <#pytype_ident as ::rustpython_vm::class::PyClassImpl>::make_static_type();
             {
                 let module_key = rustpython_vm::identifier!(ctx, __module__);
-                let has_module_getset = new_class.payload().attributes
+                let has_module_getset = new_class.namespace(vm)
                     .get(module_key)
                     .is_some_and(|v| v.downcastable::<rustpython_vm::builtins::PyGetSet>());
                 if !has_module_getset {
@@ -951,7 +989,7 @@ impl ModuleItem for AttributeItem {
             Item::Fn(syn::ItemFn { sig, block, .. }) => {
                 let ident = &sig.ident;
                 // If `once` keyword is in #[pyattr],
-                // wrapping it with static_cell for preventing it from using it as function
+                // keep its result in a cell of the interpreter instead of calling it again
                 let attr_meta = AttrItemMeta::from_attr(ident.clone(), &attr)?;
                 if attr_meta.inner()._bool("once")? {
                     let stmts = &block.stmts;
@@ -961,16 +999,31 @@ impl ModuleItem for AttributeItem {
                         }
                         syn::ReturnType::Type(_, ty) => ty,
                     };
+                    let vm = match sig.inputs.first() {
+                        Some(syn::FnArg::Typed(syn::PatType { pat, .. })) => match &**pat {
+                            // Without the `mut` it can have.
+                            syn::Pat::Ident(pat) => &pat.ident,
+                            pat => {
+                                return Err(self.new_syn_error(
+                                    pat.span(),
+                                    "the vm parameter of a #[pyattr(once)] function must have a name",
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(self.new_syn_error(
+                                sig.ident.span(),
+                                "#[pyattr(once)] function must take the vm",
+                            ));
+                        }
+                    };
                     let stmt: syn::Stmt = parse_quote! {
                         {
-                            rustpython_common::static_cell! {
-                                static ERROR: #return_type;
-                            }
-                            ERROR
-                                .get_or_init(|| {
-                                    #(#stmts)*
-                                })
-                                .clone()
+                            static CELL: ::rustpython_vm::vm::InterpreterCell<#return_type> =
+                                ::rustpython_vm::vm::InterpreterCell::new();
+                            CELL.get_or_init(#vm, || {
+                                #(#stmts)*
+                            })
                         }
                     };
                     block.stmts = vec![stmt];
@@ -1084,5 +1137,91 @@ impl ModuleItem for AttributeItem {
             .add_item(ident, py_names, cfgs, tokens, 1);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(module: Item) -> String {
+        impl_pymodule(parse_quote!(), module).unwrap().to_string()
+    }
+
+    #[test]
+    fn qualified_item_attr_is_rejected() {
+        for (item, message) in [
+            (
+                parse_quote!(
+                    #[vm::pyfunction]
+                    fn f() {}
+                ),
+                "use #[pyfunction] instead of #[vm::pyfunction]",
+            ),
+            (
+                parse_quote!(
+                    #[pyattr]
+                    #[vm::pyclass(name = "C")]
+                    struct C;
+                ),
+                "use #[pyclass] instead of #[vm::pyclass]",
+            ),
+            (
+                parse_quote!(
+                    #[::rustpython_vm::pymodule]
+                    mod child {}
+                ),
+                "use #[pymodule] instead of #[::rustpython_vm::pymodule]",
+            ),
+        ] {
+            let item: Item = item;
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains(message), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn once_attr_uses_the_name_of_the_vm() {
+        let item = |param: TokenStream| -> Item {
+            parse_quote!(
+                #[pyattr(once)]
+                fn value(#param) -> i32 {
+                    1
+                }
+            )
+        };
+        for param in [quote!(vm: &VirtualMachine), quote!(mut vm: &VirtualMachine)] {
+            let item = item(param);
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(!tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains("CELL . get_or_init (vm ,"), "{tokens}");
+        }
+        for (param, message) in [
+            (quote!(), "function must take the vm"),
+            (quote!(_: &VirtualMachine), "function must have a name"),
+        ] {
+            let item = item(param);
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains(message), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn unrelated_attr_path_is_skipped() {
+        let tokens = expand(parse_quote! {
+            mod example {
+                #[rustfmt::skip]
+                #[pyfunction]
+                fn f() {}
+
+                // The macro on an `impl` is expanded on its own.
+                #[vm::pyclass]
+                impl C {}
+            }
+        });
+        assert!(!tokens.contains("compile_error"), "{tokens}");
+        assert!(tokens.contains("PyMethodDef :: new_const"), "{tokens}");
     }
 }

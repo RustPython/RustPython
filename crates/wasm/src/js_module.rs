@@ -15,7 +15,7 @@ mod _js {
         convert::{IntoObject, ToPyObject},
         function::{ArgCallable, OptionalArg, PosArgs},
         protocol::PyIterReturn,
-        types::{IterNext, Representable, SelfIter},
+        types::{IterNext, SelfIter},
     };
     use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -97,8 +97,17 @@ mod _js {
         }
     }
 
-    #[pyclass(with(Representable))]
+    #[pyclass]
     impl PyJsValue {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &::rustpython_vm::PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(format!("{:?}", zelf.value)))
+        }
+
         #[inline]
         pub(crate) fn new(value: impl Into<JsValue>) -> Self {
             let value = value.into();
@@ -281,13 +290,6 @@ mod _js {
         #[pymethod]
         fn instanceof(zelf: &Py<Self>, rhs: PyJsValueRef, vm: &VirtualMachine) -> PyResult<bool> {
             instance_of(&zelf.value, &rhs.value).map_err(|err| new_js_error(vm, err))
-        }
-    }
-
-    impl Representable for PyJsValue {
-        #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok(format!("{:?}", zelf.value))
         }
     }
 
@@ -581,8 +583,8 @@ mod _js {
             )
         }
 
-        #[pymethod(name = "__await__")]
-        fn r#await(zelf: PyRef<Self>) -> AwaitPromise {
+        #[pymethod]
+        fn __await__(zelf: PyRef<Self>) -> AwaitPromise {
             AwaitPromise {
                 obj: Some(zelf.into()).into(),
             }
@@ -656,13 +658,12 @@ mod _js {
     #[pyattr(name = "JSError", once)]
     fn js_error(vm: &VirtualMachine) -> PyTypeRef {
         let ctx = &vm.ctx;
-        let js_error = PyRef::leak(
-            PyType::new_simple_heap("JSError", vm.ctx.exceptions.exception_type, ctx).unwrap(),
-        );
+        let js_error =
+            PyType::new_simple_heap("JSError", vm.ctx.exceptions.exception_type, ctx).unwrap();
         extend_class!(ctx, js_error, {
-            "value" => ctx.new_readonly_getset("value", js_error, |exc: PyBaseExceptionRef| exc.get_arg(0)),
+            "value" => ctx.new_readonly_getset("value", &js_error, |exc: PyBaseExceptionRef| exc.get_arg(0)),
         });
-        js_error.to_owned()
+        js_error
     }
 }
 

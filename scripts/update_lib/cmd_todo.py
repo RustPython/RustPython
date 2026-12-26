@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import os
 import pathlib
 import sys
 
@@ -169,7 +170,7 @@ def get_untracked_files(
 
     Excludes files that belong to tracked modules (shown in library todo)
     and hard_deps of those modules.
-    Includes all file types (.py, .txt, .pem, .json, etc.)
+    Ignores bytecode cache directories, not standalone bytecode fixtures.
 
     Returns:
         Sorted list of relative paths (e.g., ["foo.py", "data/file.txt"])
@@ -188,38 +189,32 @@ def get_untracked_files(
 
     untracked = []
 
-    for cpython_file in cpython_lib.rglob("*"):
-        # Skip directories
-        if cpython_file.is_dir():
-            continue
+    for directory, dirs, files in os.walk(cpython_lib):
+        relative_dir = pathlib.Path(directory).relative_to(cpython_lib)
+        # Prune generated cache directories and the separately reported test tree.
+        dirs[:] = [
+            name
+            for name in dirs
+            if name != "__pycache__" and (relative_dir.parts or name != "test")
+        ]
+        for filename in files:
+            rel_path = relative_dir / filename
+            if rel_path.parts[0] == "test":
+                continue
 
-        # Get relative path from Lib/
-        rel_path = cpython_file.relative_to(cpython_lib)
+            # e.g. idlelib/Icons/idle.gif -> idlelib; foo.py -> foo.
+            first_part = rel_path.parts[0]
+            module_name = first_part.removesuffix(".py")
+            if module_name in tracked_modules:
+                continue
+            if resolve_hard_dep_parent(module_name, cpython_prefix) is not None:
+                continue
 
-        # Skip test/ directory (handled separately by test todo)
-        if rel_path.parts and rel_path.parts[0] == "test":
-            continue
-
-        # Check if file belongs to a tracked module
-        # e.g., idlelib/Icons/idle.gif -> module "idlelib"
-        # e.g., foo.py -> module "foo"
-        first_part = rel_path.parts[0]
-        if first_part.endswith(".py"):
-            module_name = first_part[:-3]  # Remove .py
-        else:
-            module_name = first_part
-
-        if module_name in tracked_modules:
-            continue
-
-        # Check if this is a hard_dep of a tracked module
-        if resolve_hard_dep_parent(module_name, cpython_prefix) is not None:
-            continue
-
-        # Check if exists in local lib
-        local_file = local_lib / rel_path
-        if not local_file.exists():
-            untracked.append(str(rel_path))
+            local_file = local_lib / rel_path
+            if not local_file.exists() or (
+                filename == "__pycache__" and local_file.is_dir()
+            ):
+                untracked.append(str(rel_path))
 
     return sorted(untracked)
 
@@ -251,7 +246,7 @@ def get_original_files(
         name = entry.name
 
         # Skip hidden files and __pycache__
-        if name.startswith(".") or name == "__pycache__":
+        if name.startswith(".") or (name == "__pycache__" and entry.is_dir()):
             continue
 
         # Skip test/ directory (handled separately)
@@ -264,7 +259,9 @@ def get_original_files(
 
         # Only include if it doesn't exist in cpython at all
         cpython_entry = cpython_lib / name
-        if not cpython_entry.exists():
+        if not cpython_entry.exists() or (
+            name == "__pycache__" and cpython_entry.is_dir()
+        ):
             original.append(name)
 
     return sorted(original)

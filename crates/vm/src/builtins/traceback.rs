@@ -45,7 +45,7 @@ impl PyTraceback {
     }
 }
 
-#[pyclass(with(Constructor))]
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
 impl Py<PyTraceback> {
     #[pygetset]
     fn tb_lineno(&self) -> usize {
@@ -92,19 +92,37 @@ impl Py<PyTraceback> {
                 }
             }
         }
-        *zelf.next.lock() = value;
+        // Dropping the old chain can finalize a frame whose locals reenter
+        // this traceback. Publish the replacement before releasing the lock.
+        let _old = core::mem::replace(&mut *zelf.next.lock(), value);
         Ok(())
     }
 }
 
+#[derive(FromArgs)]
+pub struct TracebackArgs {
+    #[pyarg(any)]
+    tb_next: Option<PyRef<PyTraceback>>,
+    #[pyarg(any)]
+    tb_frame: FrameObjectRef,
+    #[pyarg(any)]
+    tb_lasti: i32,
+    #[pyarg(any)]
+    tb_lineno: usize,
+}
+
 impl Constructor for PyTraceback {
-    type Args = (Option<PyRef<Self>>, FrameObjectRef, i32, usize);
+    type Args = TracebackArgs;
 
     fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-        let (next, frame, lasti, lineno) = args;
-        let lineno =
-            OneIndexed::new(lineno).ok_or_else(|| vm.new_value_error("lineno must be positive"))?;
-        Ok(Self::new(next, frame, lasti, lineno))
+        let lineno = OneIndexed::new(args.tb_lineno)
+            .ok_or_else(|| vm.new_value_error("lineno must be positive"))?;
+        Ok(Self::new(
+            args.tb_next,
+            args.tb_frame,
+            args.tb_lasti,
+            lineno,
+        ))
     }
 }
 
@@ -128,7 +146,7 @@ impl serde::Serialize for PyTraceback {
         struc.serialize_field("lineno", &self.lineno.get())?;
         struc.serialize_field(
             "filename",
-            self.frame.iframe().code().source_path().as_str(),
+            &self.frame.iframe().code().source_path().to_string_lossy(),
         )?;
         struc.end()
     }

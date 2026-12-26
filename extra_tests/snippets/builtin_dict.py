@@ -268,6 +268,20 @@ with assert_raises(KeyError) as cm:
     x.pop(obj)
 assert cm.exception.args[0] == obj
 
+
+class BadHash:
+    def __hash__(self):
+        raise RuntimeError("hashed")
+
+
+bad_key = BadHash()
+with assert_raises(KeyError) as cm:
+    {}.pop(bad_key)
+assert cm.exception.args[0] is bad_key
+assert {}.pop(bad_key, "default") == "default"
+with assert_raises(KeyError):
+    {}.pop([])
+
 x = {1: "a", "1": None}
 assert x.pop(1) == "a"
 assert x.pop("1") is None

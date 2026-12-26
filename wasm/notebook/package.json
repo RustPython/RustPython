@@ -4,12 +4,23 @@
     "description": "Bindings to the RustPython library for WebAssembly",
     "main": "index.js",
     "dependencies": {
-        "codemirror": "^5.42.0",
+        "@codemirror/commands": "^6.11.2",
+        "@codemirror/lang-css": "^6.3.1",
+        "@codemirror/lang-javascript": "^6.2.5",
+        "@codemirror/lang-markdown": "^6.5.3",
+        "@codemirror/lang-python": "^6.2.1",
+        "@codemirror/language": "^6.13.1",
+        "@codemirror/legacy-modes": "^6.5.5",
+        "@codemirror/state": "^6.7.6",
+        "@codemirror/view": "^6.44.5",
+        "@lezer/common": "^1.5.7",
+        "@lezer/highlight": "^1.2.5",
+        "codemirror": "^6.0.2",
         "file-loader": "^6.1.0",
-        "katex": "^0.12.0",
+        "katex": "^0.19.0",
         "local-echo": "^0.2.0",
-        "marked": "^1.1.1",
-        "xterm": "^3.8.0"
+        "marked": "^18.1.1",
+        "xterm": "^5.3.0"
     },
     "devDependencies": {
         "@wasm-tool/wasm-pack-plugin": "^1.7.0",
@@ -18,8 +29,8 @@
         "lezer-loader": "^0.3.0",
         "mini-css-extract-plugin": "^2.9.2",
         "webpack": "^5.97.1",
-        "webpack-cli": "^6.0.1",
-        "webpack-dev-server": "^5.2.0"
+        "webpack-cli": "^7.2.3",
+        "webpack-dev-server": "^6.1.0"
     },
     "scripts": {
         "dev": "webpack serve",

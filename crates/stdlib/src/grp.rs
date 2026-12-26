@@ -6,9 +6,9 @@ mod grp {
     use crate::vm::{
         PyObjectRef, PyResult, VirtualMachine,
         builtins::{PyListRef, PyUtf8StrRef},
-        convert::ToPyObject,
+        convert::{ToPyObject, TryFromObject},
         exceptions,
-        function::ArgIndex,
+        stdlib::posix::module::RawGid,
         types::PyStructSequence,
     };
     use core::hint::cold_path;
@@ -45,23 +45,22 @@ mod grp {
     #[derive(FromArgs)]
     struct GetGrGidArgs {
         #[pyarg(any)]
-        id: ArgIndex,
+        id: PyObjectRef,
     }
 
     #[pyfunction]
     fn getgrgid(id: GetGrGidArgs, vm: &VirtualMachine) -> PyResult<GroupData> {
-        let gid = id.id.into_int_ref();
-        let gr_gid = gid.as_bigint();
-        let gid = host_grp::gid_t::try_from(gr_gid).ok();
-        let group = gid
-            .and_then(|gid| host_grp::getgrgid(gid).ok().flatten())
-            .ok_or_else(|| {
-                vm.new_key_error(
-                    vm.ctx
-                        .new_str(format!("getgrgid: group id {gr_gid} not found"))
-                        .into(),
-                )
-            })?;
+        let gid = RawGid::try_from_object(vm, id.id)?.0;
+        let group = host_grp::getgrgid(gid).ok().flatten().ok_or_else(|| {
+            vm.new_key_error(
+                vm.ctx
+                    .new_str(format!(
+                        "getgrgid(): gid not found: {}",
+                        if gid == u32::MAX { -1 } else { i64::from(gid) }
+                    ))
+                    .into(),
+            )
+        })?;
         Ok(GroupData::from_group(group, vm))
     }
 

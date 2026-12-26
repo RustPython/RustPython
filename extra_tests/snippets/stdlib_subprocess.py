@@ -1,6 +1,8 @@
+import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from testutils import assert_raises
@@ -25,12 +27,19 @@ else:
 
 p = subprocess.Popen(echo("test"))
 
-time.sleep(0.1)
-
 assert p.returncode is None
 
-assert p.poll() == 0
-assert p.returncode == 0
+# Process startup may exceed 100 ms on a busy runner. Keep testing poll()
+# without assuming when the child gets scheduled.
+try:
+    deadline = time.monotonic() + 30
+    while p.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert p.returncode == 0
+finally:
+    if p.returncode is None:
+        p.kill()
+    p.wait()
 
 p = subprocess.Popen(sleep(2))
 
@@ -72,3 +81,30 @@ assert stdout.strip() == b"test"
 p = subprocess.Popen(sleep(5), stdout=subprocess.PIPE)
 with assert_raises(subprocess.TimeoutExpired):
     p.communicate(timeout=1)
+
+if is_unix:
+    # preexec_fn runs Python in the child, so fork_exec() has to run the at-fork
+    # hooks and make the calling thread the child's main thread, like os.fork().
+    forks = []
+    os.register_at_fork(
+        before=lambda: forks.append("before"),
+        after_in_parent=lambda: forks.append("parent"),
+        after_in_child=lambda: forks.append("child"),
+    )
+
+    def preexec():
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        assert threading.current_thread() is threading.main_thread()
+        os.write(1, " ".join(forks).encode() + b"\n")
+
+    outputs = []
+
+    def check_output(**kwargs):
+        outputs.append(subprocess.check_output(echo("test"), **kwargs))
+
+    for kwargs in ({"preexec_fn": preexec}, {}):
+        thread = threading.Thread(target=check_output, kwargs=kwargs)
+        thread.start()
+        thread.join()
+    assert outputs == [b"before child\ntest\n", b"test\n"]
+    assert forks == ["before", "parent"]

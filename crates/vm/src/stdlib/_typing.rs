@@ -1,7 +1,10 @@
 // spell-checker:ignore typevarobject funcobj typevartuples
 use crate::{
-    Context, PyResult, VirtualMachine, builtins::pystr::AsPyStr, class::PyClassImpl,
-    function::IntoFuncArgs,
+    AsObject, Context, PyObject, PyResult, VirtualMachine,
+    builtins::{PyStr, pystr::AsPyStr},
+    class::PyClassImpl,
+    common::wtf8::Wtf8Buf,
+    function::{Either, IntoFuncArgs},
 };
 
 pub use crate::stdlib::typevar::{
@@ -26,8 +29,65 @@ pub fn call_typing_func_object<'a>(
     func.call(args, vm)
 }
 
+/// Write the shared type representation used by aliases, unions and annotations.
+/// Equivalent of _Py_typing_type_repr.
+pub(crate) fn typing_type_repr(
+    writer: &mut Wtf8Buf,
+    obj: &PyObject,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    if obj.is(&vm.ctx.ellipsis) {
+        writer.push_str("...");
+        return Ok(());
+    }
+    if obj.is(vm.ctx.types.none_type) {
+        writer.push_str("None");
+        return Ok(());
+    }
+
+    // has_attr releases each temporary value before the next lookup or repr.
+    if obj.has_attr(identifier!(vm, __origin__), vm)?
+        && obj.has_attr(identifier!(vm, __args__), vm)?
+    {
+        writer.push_wtf8(obj.repr(vm)?.as_object().str(vm)?.as_wtf8());
+        return Ok(());
+    }
+
+    let Some(qualname) = vm.get_attribute_opt(obj, identifier!(vm, __qualname__))? else {
+        writer.push_wtf8(obj.repr(vm)?.as_object().str(vm)?.as_wtf8());
+        return Ok(());
+    };
+    let module = vm.get_attribute_opt(obj, identifier!(vm, __module__))?;
+    let result = (|| {
+        let Some(module) = module.as_ref().filter(|module| !vm.is_none(module)) else {
+            return obj.repr(vm).map(Either::A);
+        };
+        if module
+            .downcast_ref::<PyStr>()
+            .is_some_and(|module| module.as_wtf8() == "builtins")
+        {
+            return qualname.str(vm).map(Either::A);
+        }
+        let mut repr = module.str(vm)?.as_wtf8().to_owned();
+        repr.push_str(".");
+        repr.push_wtf8(qualname.str(vm)?.as_wtf8());
+        Ok(Either::B(repr))
+    })();
+    // Attribute values can own finalizers; release them in lookup order,
+    // before releasing the string returned by __str__ or __repr__.
+    drop(qualname);
+    drop(module);
+    match result? {
+        // PyUnicodeWriter_WriteStr applies str() to a returned str subclass.
+        Either::A(repr) => writer.push_wtf8(repr.as_object().str(vm)?.as_wtf8()),
+        Either::B(repr) => writer.push_wtf8(&repr),
+    }
+    Ok(())
+}
+
 #[pymodule(name = "_typing", with(super::typevar::typevar))]
 pub(crate) mod decl {
+    use super::typing_type_repr;
     use crate::class::PyClassDef;
     use crate::common::lock::LazyLock;
     use crate::{
@@ -37,9 +97,10 @@ pub(crate) mod decl {
             PyFunction, PyGenericAlias, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, type_,
         },
         common::wtf8::Wtf8Buf,
-        function::{FuncArgs, PySetterValue},
+        function::{FuncArgs, OptionalArg, PySetterValue},
+        object::{Traverse, TraverseFn},
         protocol::{PyMappingMethods, PyNumberMethods},
-        types::{AsMapping, AsNumber, Callable, Constructor, Iterable, Representable},
+        types::{AsMapping, AsNumber, Callable, Constructor, Iterable},
     };
 
     #[pyfunction]
@@ -61,8 +122,17 @@ pub(crate) mod decl {
     #[derive(Debug, PyPayload)]
     pub struct NoDefault;
 
-    #[pyclass(with(Constructor, Representable), flags(IMMUTABLETYPE))]
+    #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
     impl Py<NoDefault> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<NoDefault>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(NoDefault::repr_str(zelf, vm)))
+        }
+
         #[pymethod]
         fn __reduce__(&self, _vm: &VirtualMachine) -> String {
             "NoDefault".to_owned()
@@ -82,22 +152,31 @@ pub(crate) mod decl {
         }
     }
 
-    impl Representable for NoDefault {
+    impl NoDefault {
         #[inline(always)]
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            Ok("typing.NoDefault".to_owned())
+        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
+            "typing.NoDefault".to_owned()
         }
     }
 
     #[pyattr]
-    #[pyclass(name = "_ConstEvaluator", module = "_typing")]
+    #[pyclass(name = "_ConstEvaluator", module = "_typing", traverse)]
     #[derive(Debug, PyPayload)]
     pub(crate) struct ConstEvaluator {
         value: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Callable, Representable), flags(IMMUTABLETYPE))]
-    impl ConstEvaluator {}
+    #[pyclass(with(Constructor, Callable), flags(IMMUTABLETYPE))]
+    impl ConstEvaluator {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+    }
 
     impl Constructor for ConstEvaluator {
         type Args = FuncArgs;
@@ -127,65 +206,31 @@ pub(crate) mod decl {
         }
     }
 
-    /// String representation of a type for annotation purposes.
-    /// Equivalent of _Py_typing_type_repr.
-    fn typing_type_repr(obj: &PyObject, vm: &VirtualMachine) -> PyResult<String> {
-        // Ellipsis
-        if obj.is(&vm.ctx.ellipsis) {
-            return Ok("...".to_owned());
-        }
-        // NoneType -> "None"
-        if obj.is(&vm.ctx.types.none_type.as_object()) {
-            return Ok("None".to_owned());
-        }
-        // Generic aliases (has __origin__ and __args__) -> repr
-        let has_origin = obj.get_attr("__origin__", vm).is_ok();
-        let has_args = obj.get_attr("__args__", vm).is_ok();
-        if has_origin && has_args {
-            return Ok(obj.repr(vm)?.to_string());
-        }
-        // Has __qualname__ and __module__
-        if let Ok(qualname) = obj.get_attr("__qualname__", vm)
-            && let Ok(module) = obj.get_attr("__module__", vm)
-            && !vm.is_none(&module)
-            && let Some(module_str) = module.downcast_ref::<crate::builtins::PyStr>()
-        {
-            if module_str.as_bytes() == b"builtins" {
-                return Ok(qualname.str_utf8(vm)?.as_str().to_owned());
-            }
-            return Ok(format!(
-                "{}.{}",
-                module_str.as_wtf8(),
-                qualname.str_utf8(vm)?.as_str()
-            ));
-        }
-        // Fallback to repr
-        Ok(obj.repr(vm)?.to_string())
-    }
-
     /// Format a value as a string for ANNOTATE_FORMAT_STRING.
     /// Handles tuples specially by wrapping in parentheses.
     fn typing_type_repr_value(value: &PyObject, vm: &VirtualMachine) -> PyResult {
-        if let Ok(tuple) = value.try_to_ref::<PyTuple>(vm) {
-            let mut parts = Vec::with_capacity(tuple.as_slice().len());
-            for item in tuple {
-                parts.push(typing_type_repr(item, vm)?);
+        let mut repr = Wtf8Buf::new();
+        if let Some(tuple) = value.downcast_ref::<PyTuple>() {
+            repr.push_str("(");
+            for (i, item) in tuple.as_slice().iter().enumerate() {
+                if i > 0 {
+                    repr.push_str(", ");
+                }
+                typing_type_repr(&mut repr, item, vm)?;
             }
-            let inner = if parts.len() == 1 {
-                format!("{},", parts[0])
-            } else {
-                parts.join(", ")
-            };
-            Ok(vm.ctx.new_str(format!("({inner})")).into())
+            repr.push_str(")");
         } else {
-            Ok(vm.ctx.new_str(typing_type_repr(value, vm)?).into())
+            typing_type_repr(&mut repr, value, vm)?;
         }
+        Ok(vm.ctx.new_str(repr).into())
     }
 
-    impl Representable for ConstEvaluator {
-        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            let value_repr = zelf.value.repr(vm)?;
-            Ok(format!("<constevaluator {value_repr}>"))
+    impl ConstEvaluator {
+        fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+            let mut repr = Wtf8Buf::from("<constevaluator ");
+            repr.push_wtf8(zelf.value.repr(vm)?.as_wtf8());
+            repr.push_str(">");
+            Ok(repr)
         }
     }
 
@@ -194,8 +239,8 @@ pub(crate) mod decl {
     }
 
     #[pyattr]
-    #[pyclass(name, module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name, module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub(crate) struct TypeAliasType {
         #[pymember(name = "__name__")]
         name: PyStrRef,
@@ -207,6 +252,47 @@ pub(crate) mod decl {
         module: crate::common::lock::PyMutex<Option<PyObjectRef>>,
         is_lazy: bool,
     }
+
+    impl PyPayload for TypeAliasType {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &crate::Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeAliasType {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.qualname.traverse(tracer_fn);
+            self.type_params.traverse(tracer_fn);
+            self.compute_value.traverse(tracer_fn);
+            self.cached_value.traverse(tracer_fn);
+            self.module.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            // Either mutable field may refer directly back to the alias.
+            out.extend(self.cached_value.get_mut().take());
+            out.extend(self.module.get_mut().take());
+        }
+    }
+
+    #[derive(FromArgs)]
+    pub(crate) struct TypeAliasArgs {
+        #[pyarg(any)]
+        name: PyObjectRef,
+        #[pyarg(any)]
+        value: PyObjectRef,
+        #[pyarg(named, optional, py_default = "()")]
+        type_params: OptionalArg<PyObjectRef>,
+        #[pyarg(named, optional, py_default = "None")]
+        qualname: OptionalArg<PyObjectRef>,
+    }
+
     impl TypeAliasType {
         /// Create from intrinsic: compute_value is a callable that returns the value
         pub(crate) fn new(
@@ -263,48 +349,58 @@ pub(crate) mod decl {
             Ok(PyGenericAlias::new(origin, args_tuple, false, vm)?.into_pyobject(vm))
         }
 
-        /// Check type_params ordering: non-default params must precede default params.
-        /// Uses __default__ attribute to check if a type param has a default value,
-        /// comparing against typing.NoDefault sentinel (like get_type_param_default).
+        // Validate native type parameters before evaluating their defaults. Arbitrary
+        // objects with a __default__ attribute are not type parameters.
         fn check_type_params(
             type_params: &Py<PyTuple>,
             vm: &VirtualMachine,
-        ) -> PyResult<Option<PyTupleRef>> {
+        ) -> PyResult<PyTupleRef> {
             if type_params.as_slice().is_empty() {
-                return Ok(None);
+                return Ok(vm.ctx.empty_tuple.clone());
             }
             let no_default = &vm.ctx.typing_no_default;
             let mut default_seen = false;
             for param in type_params {
-                let dflt = param.get_attr("__default__", vm).map_err(|_| {
-                    vm.new_type_error(format!(
-                        "Expected a type param, got {}",
-                        param
-                            .repr(vm)
-                            .map_or_else(|_| "?".to_owned(), |s| s.to_string())
-                    ))
-                })?;
-                let is_no_default = dflt.is(no_default);
-                if is_no_default {
+                let class = param.class();
+                if !class.is(super::TypeVar::class(&vm.ctx))
+                    && !class.is(super::ParamSpec::class(&vm.ctx))
+                    && !class.is(super::TypeVarTuple::class(&vm.ctx))
+                {
+                    let repr = param.repr(vm)?;
+                    let mut message = Wtf8Buf::from("Expected a type param, got ");
+                    message.push_wtf8(repr.as_wtf8());
+                    return Err(vm.new_type_error(message));
+                }
+                // These immutable native types supply the default descriptor. Let
+                // a lazy default's exception propagate without reclassifying it.
+                let dflt = param.get_attr("__default__", vm)?;
+                if dflt.is(no_default) {
                     if default_seen {
-                        return Err(vm.new_type_error(format!(
-                            "non-default type parameter '{}' follows default type parameter",
-                            param.repr(vm)?
-                        )));
+                        let repr = param.repr(vm)?;
+                        let mut message = Wtf8Buf::from("non-default type parameter '");
+                        message.push_wtf8(repr.as_wtf8());
+                        message.push_str("' follows default type parameter");
+                        return Err(vm.new_type_error(message));
                     }
                 } else {
                     default_seen = true;
                 }
             }
-            Ok(Some(type_params.to_owned()))
+            Ok(type_params.to_owned())
         }
     }
 
-    #[pyclass(
-        with(Constructor, Representable, AsMapping, AsNumber, Iterable),
-        flags(IMMUTABLETYPE)
-    )]
+    #[pyclass(with(Constructor, AsMapping, AsNumber, Iterable), flags(IMMUTABLETYPE))]
     impl Py<TypeAliasType> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeAliasType>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeAliasType::repr_wtf8(zelf, vm)))
+        }
+
         #[pygetset]
         fn __value__(&self, vm: &VirtualMachine) -> PyResult {
             let cached = self.cached_value.lock().clone();
@@ -345,8 +441,7 @@ pub(crate) mod decl {
 
         #[pygetset(setter)]
         fn set___module__(&self, value: PySetterValue) {
-            let previous = core::mem::replace(&mut *self.module.lock(), value.into_option());
-            drop(previous);
+            let _previous = core::mem::replace(&mut *self.module.lock(), value.into_option());
         }
 
         #[pymethod]
@@ -369,59 +464,28 @@ pub(crate) mod decl {
     }
 
     impl Constructor for TypeAliasType {
-        type Args = FuncArgs;
+        type Args = TypeAliasArgs;
+
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let args: Self::Args = args.bind_for(vm, "typealias")?;
+            // Empty tuple subclasses are normalized away, but their finalizers
+            // must not run before the alias object has been allocated.
+            let _original_type_params = match &args.type_params {
+                OptionalArg::Present(tp) => Some(tp.clone()),
+                OptionalArg::Missing => None,
+            };
+            Self::py_new(&cls, args, vm)
+                .and_then(|payload| payload.into_ref_with_type(vm, cls).map(Into::into))
+        }
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            // name and value are positional-or-keyword; type_params and qualname are keyword-only.
-
-            // Reject unexpected keyword arguments.
-            for key in args.kwargs.keys() {
-                if !matches!(
-                    key.as_str(),
-                    Ok("name" | "value" | "type_params" | "qualname")
-                ) {
-                    return Err(
-                        vm.new_unexpected_keyword_type_error(Some("typealias"), &key.to_string())
-                    );
-                }
-            }
-
-            // Reject too many positional arguments
-            if args.args.len() > 2 {
-                return Err(vm.new_type_error(format!(
-                    "typealias() takes exactly 2 positional arguments ({} given)",
-                    args.args.len()
-                )));
-            }
-
-            // Resolve name: positional[0] or kwarg
-            let name = if !args.args.is_empty() {
-                if args.kwargs.contains_key("name") {
-                    return Err(vm.new_type_error(
-                        "argument for typealias() given by name ('name') and position (1)",
-                    ));
-                }
-                args.args[0].clone()
-            } else {
-                args.kwargs.get("name").cloned().ok_or_else(|| {
-                    vm.new_type_error("typealias() missing required argument 'name' (pos 1)")
-                })?
-            };
-
-            // Resolve value: positional[1] or kwarg
-            let value = if args.args.len() >= 2 {
-                if args.kwargs.contains_key("value") {
-                    return Err(vm.new_type_error(
-                        "argument for typealias() given by name ('value') and position (2)",
-                    ));
-                }
-                args.args[1].clone()
-            } else {
-                args.kwargs.get("value").cloned().ok_or_else(|| {
-                    vm.new_type_error("typealias() missing required argument 'value' (pos 2)")
-                })?
-            };
-
+            // Bind raw objects first, so call-shape errors precede conversion.
+            let TypeAliasArgs {
+                name,
+                value,
+                type_params,
+                qualname,
+            } = args;
             let name = name.downcast::<crate::builtins::PyStr>().map_err(|obj| {
                 vm.new_type_error(format!(
                     "typealias() argument 'name' must be str, not {}",
@@ -429,36 +493,44 @@ pub(crate) mod decl {
                 ))
             })?;
 
-            let type_params = if let Some(tp) = args.kwargs.get("type_params") {
-                let tp = tp
-                    .clone()
-                    .downcast::<crate::builtins::PyTuple>()
-                    .map_err(|_| vm.new_type_error("type_params must be a tuple"))?;
-                Self::check_type_params(&tp, vm)?;
-                tp
-            } else {
-                vm.ctx.empty_tuple.clone()
+            let checked_type_params = match &type_params {
+                OptionalArg::Present(tp) => {
+                    let tp = tp
+                        .clone()
+                        .downcast::<PyTuple>()
+                        .map_err(|_| vm.new_type_error("type_params must be a tuple"))?;
+                    Self::check_type_params(&tp, vm)?
+                }
+                OptionalArg::Missing => vm.ctx.empty_tuple.clone(),
             };
 
-            let qualname = match args.kwargs.get("qualname") {
-                Some(qualname) if !vm.is_none(qualname) => qualname
-                    .clone()
+            let qualname = match qualname {
+                OptionalArg::Present(qualname) if !vm.is_none(&qualname) => qualname
                     .downcast::<crate::builtins::PyStr>()
                     .map_err(|_| vm.new_type_error("qualname must be a string"))?,
                 _ => name.clone(),
             };
 
-            // Get caller's module name from frame globals, like typevar.rs caller()
-            let module =
-                crate::frame::current_globals().and_then(|g| g.get_item("__name__", vm).ok());
+            // Like CPython's caller(), use the function's cached module metadata,
+            // which can differ from the current globals' __name__ entry.
+            let function = vm
+                .current_frame()
+                .and_then(|frame| frame.iframe().func_obj().map(|obj| obj.to_owned()));
+            let module = function.and_then(|func| func.get_attr("__module__", vm).ok());
 
-            Ok(Self::new_eager(name, qualname, type_params, value, module))
+            Ok(Self::new_eager(
+                name,
+                qualname,
+                checked_type_params,
+                value,
+                module,
+            ))
         }
     }
 
-    impl Representable for TypeAliasType {
-        fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            Ok(zelf.qualname.as_wtf8().to_owned())
+    impl TypeAliasType {
+        fn repr_wtf8(zelf: &Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+            zelf.qualname.as_wtf8().to_owned()
         }
     }
 

@@ -35,10 +35,9 @@ impl Node for ast::name::Name {
         if !object.class().is(vm.ctx.types.str_type) {
             return Err(vm.new_type_error("AST identifier must be of type str"));
         }
-        object
-            .downcast::<PyStr>()
-            .map(Self::new)
-            .map_err(|_| vm.new_type_error("AST identifier must be of type str"))
+        // Ruff's Name requires UTF-8, unlike a general Python str.
+        let name = PyUtf8StrRef::try_from_object(vm, object)?;
+        Ok(Self::new(name.as_str()))
     }
 }
 
@@ -92,7 +91,7 @@ impl Node for ast::Alias {
         let asname = get_node_field_opt(vm, &object, "asname")?
             .map(|obj| Node::ast_from_object(vm, source_file, obj))
             .transpose()?;
-        let range = range_from_object(vm, source_file, &object, "alias")?;
+        let range = range_from_object_unvalidated(vm, source_file, &object, "alias")?;
         Ok(Self {
             node_index: range.node_index(),
             name,

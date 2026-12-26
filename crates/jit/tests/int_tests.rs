@@ -83,6 +83,11 @@ mod tests {
         assert_eq!(floor_div(12, 10), Ok(1));
         assert_eq!(floor_div(7, 10), Ok(0));
         assert_eq!(floor_div(-3, -1), Ok(3));
+        assert_eq!(floor_div(-7, 2), Ok(-4));
+        assert_eq!(floor_div(7, -2), Ok(-4));
+        assert_eq!(floor_div(-7, -2), Ok(3));
+        assert_eq!(floor_div(-6, 3), Ok(-2));
+        assert_eq!(floor_div(-1, 10), Ok(-1));
     }
 
     #[test]
@@ -119,7 +124,7 @@ mod tests {
         assert_eq!(modulo(12, 10), Ok(2));
         assert_eq!(modulo(7, 10), Ok(7));
         assert_eq!(modulo(-3, 1), Ok(0));
-        assert_eq!(modulo(-5, 10), Ok(-5));
+        assert_eq!(modulo(-5, 10), Ok(5));
     }
 
     #[test]

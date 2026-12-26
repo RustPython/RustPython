@@ -5,8 +5,6 @@ from collections import OrderedDict
 from test.test_json import PyTest, CTest
 from test import support
 
-import unittest  # XXX: RUSTPYTHON; importing to be able to skip tests
-
 
 class TestDecode:
     def test_decimal(self):
@@ -193,9 +191,4 @@ class TestDecode:
 
 
 class TestPyDecode(TestDecode, PyTest): pass
-class TestCDecode(TestDecode, CTest):
-    pass
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_limit_int(self):
-        return super().test_limit_int()
+class TestCDecode(TestDecode, CTest): pass
