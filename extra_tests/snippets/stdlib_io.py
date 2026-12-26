@@ -1,10 +1,15 @@
 import codecs
+import gc
 import io
 import os
 import sys
+import threading
+import time
 from io import (
     BufferedIOBase,
+    BufferedRandom,
     BufferedReader,
+    BufferedWriter,
     BytesIO,
     FileIO,
     IncrementalNewlineDecoder,
@@ -1345,3 +1350,53 @@ with TemporaryDirectory() as directory:
         file.write(b"XX")
     with open(path, "rb") as file:
         assert file.read() == b"01234XX789"
+
+
+# A flush that fails inside BufferedRandom.readline() consumes nothing.
+# CPython loses the bytes it had already taken from the buffer.
+class FailsOnce(BytesIO):
+    fail = False
+
+    def write(self, data):
+        if self.fail:
+            self.fail = False
+            raise OSError("write failed")
+        return super().write(data)
+
+
+raw = FailsOnce(b"a\nbbbbbbbbbb\nlast\n")
+random = BufferedRandom(raw, 8)
+assert random.readline() == b"a\n"
+assert random.write(b"X") == 1
+raw.fail = True
+with assert_raises(OSError):
+    random.readline()
+if sys.implementation.name == "rustpython":
+    assert random.readline() == b"bbbbbbbbb\n"
+else:
+    random.readline()
+assert random.readline() == b"last\n"
+
+
+# In RustPython write() waits for a close() in progress. It lets the closing thread stop the world.
+closing = threading.Event()
+
+
+class CollectsOnClose(BufferedWriter):
+    def flush(self):
+        if threading.current_thread() is not threading.main_thread():
+            closing.set()
+            time.sleep(0.1)
+            gc.collect()
+        return super().flush()
+
+
+with TemporaryDirectory() as directory:
+    writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
+    closer = threading.Thread(target=writer.close)
+    closer.start()
+    closing.wait()
+    if sys.implementation.name == "rustpython":
+        with assert_raises(ValueError):
+            writer.write(b"x")
+    closer.join()

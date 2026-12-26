@@ -1795,10 +1795,15 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
             let mut line = Vec::new();
+            let start = self.pos;
             if self.take_line(&mut line, limit) {
                 return Ok(line);
             }
             if self.writable() {
+                // Give the bytes back first: if the flush fails, the caller can
+                // retry without losing them.
+                self.pos = start;
+                line.clear();
                 self.flush_rewind(raw, vm)?;
             }
             loop {
@@ -2563,8 +2568,9 @@ mod _io {
                     if file_closed(&raw, vm)? {
                         break;
                     }
-                    // Yield to other threads
-                    std::thread::yield_now();
+                    // Yield to other threads. Detached, because close() may run
+                    // code that stops the world, such as gc.collect().
+                    vm.allow_threads(std::thread::yield_now);
                 }
                 return Err(vm.new_value_error("write to closed file"));
             }
