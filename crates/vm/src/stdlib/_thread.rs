@@ -18,13 +18,14 @@ pub(crate) mod _thread {
         lock_api::{RawMutex as RawMutexT, RawMutexTimed, RawReentrantMutex},
     };
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    use crate::convert::ToPyException;
     use crate::{
         AsObject, Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{
             PyBaseExceptionRef, PyDictRef, PyIntRef, PyStr, PyStrRef, PyTupleRef, PyType, PyTypeRef,
         },
         common::{lock::PyMutex, rc::PyRc, wtf8::Wtf8Buf},
-        convert::ToPyException,
         frame::FrameObjectRef,
         function::{
             ArgCallable, ArgIndex, ArgumentError, DefaultRepr, FromArgs, FuncArgs, KwArgs,
