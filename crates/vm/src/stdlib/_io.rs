@@ -62,6 +62,9 @@ pub fn raw_windows_console_fd(obj: &PyObject) -> Option<i32> {
 }
 
 fn file_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+    if let Some(closed) = _io::native_file_closed(file, vm) {
+        return Ok(closed);
+    }
     file.get_attr("closed", vm)?.try_to_bool(vm)
 }
 
@@ -210,10 +213,55 @@ mod _io {
     }
 
     fn ensure_unclosed(file: &PyObject, msg: &str, vm: &VirtualMachine) -> PyResult<()> {
-        if file.get_attr("closed", vm)?.try_to_bool(vm)? {
+        if file_closed(file, vm)? {
             Err(vm.new_value_error(msg))
         } else {
             Ok(())
+        }
+    }
+
+    /// The `closed` of an exact FileIO, or of an exact buffered object over
+    /// one, read without an attribute lookup. CPython's IS_CLOSED() takes the
+    /// same shortcut. `None` leaves the answer to the attribute.
+    pub(super) fn native_file_closed(file: &PyObject, vm: &VirtualMachine) -> Option<bool> {
+        cfg_select! {
+            feature = "host_io" => {
+                use super::fileio::FileIO;
+
+                if let Some(file) = file.downcast_ref_if_exact::<FileIO>(vm) {
+                    return Some(file.closed());
+                }
+                let raw = if let Some(reader) = file.downcast_ref_if_exact::<BufferedReader>(vm) {
+                    &reader.raw
+                } else if let Some(writer) = file.downcast_ref_if_exact::<BufferedWriter>(vm) {
+                    &writer.raw
+                } else {
+                    &file.downcast_ref_if_exact::<BufferedRandom>(vm)?.raw
+                };
+                let raw = raw.load_owned()?;
+                Some(raw.downcast_ref_if_exact::<FileIO>(vm)?.closed())
+            }
+            _ => {
+                let _ = (file, vm);
+                None
+            }
+        }
+    }
+
+    /// Lock `mutex`, detaching from the interpreter only if that has to wait.
+    /// Returns `None` when this thread already holds it.
+    fn lock_detached<'a, T>(
+        mutex: &'a PyThreadMutex<T>,
+        vm: &VirtualMachine,
+    ) -> Option<PyThreadMutexGuard<'a, T>> {
+        use crate::common::lock::TryLockThreadError;
+
+        match mutex.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockThreadError::Current) => None,
+            Err(TryLockThreadError::Other) => {
+                mutex.lock_wrapped(|do_lock| vm.allow_threads(do_lock))
+            }
         }
     }
 
@@ -771,7 +819,15 @@ mod _io {
 
     impl IterNext for _IOBase {
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            let line = vm.call_method(zelf, "readline", ())?;
+            // An exact type cannot have overridden readline().
+            let size = OptionalSize { size: None };
+            let line = if let Some(reader) = zelf.downcast_ref_if_exact::<BufferedReader>(vm) {
+                buffered_readline(reader, size, vm)?.to_pyobject(vm)
+            } else if let Some(random) = zelf.downcast_ref_if_exact::<BufferedRandom>(vm) {
+                buffered_readline(random, size, vm)?.to_pyobject(vm)
+            } else {
+                vm.call_method(zelf, "readline", ())?
+            };
             Ok(if !line.try_to_bool(vm)? {
                 PyIterReturn::StopIteration(None)
             } else {
@@ -1731,6 +1787,48 @@ mod _io {
             Ok(slice.to_vec())
         }
 
+        /// Read up to and including the next newline, at most `limit` bytes.
+        fn read_line(
+            &mut self,
+            raw: &RawCell,
+            limit: Option<usize>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
+            let mut line = Vec::new();
+            if self.take_line(&mut line, limit) {
+                return Ok(line);
+            }
+            if self.writable() {
+                self.flush_rewind(raw, vm)?;
+            }
+            loop {
+                self.reset_read();
+                self.pos = 0;
+                if self.fill_buffer(raw, vm)?.unwrap_or(0) == 0 || self.take_line(&mut line, limit)
+                {
+                    return Ok(line);
+                }
+            }
+        }
+
+        /// Move buffered bytes to `line`, stopping after a newline or once
+        /// `line` holds `limit` bytes. Returns whether either was reached.
+        fn take_line(&mut self, line: &mut Vec<u8>, limit: Option<usize>) -> bool {
+            let ahead = self.readahead() as usize;
+            let wanted = limit.map_or(ahead, |limit| ahead.min(limit - line.len()));
+            // Without readahead `pos` may lie past the end of the buffer.
+            let bytes = if wanted == 0 {
+                &[][..]
+            } else {
+                &self.buffer[self.pos as usize..][..wanted]
+            };
+            let newline = memchr::memchr(b'\n', bytes);
+            let count = newline.map_or(wanted, |index| index + 1);
+            line.extend_from_slice(&bytes[..count]);
+            self.pos += count as Offset;
+            newline.is_some() || limit == Some(line.len())
+        }
+
         fn readinto_generic(
             &mut self,
             raw: &RawCell,
@@ -1932,8 +2030,7 @@ mod _io {
                     },
                 );
             }
-            self.data()
-                .lock_wrapped(|do_lock| vm.allow_threads(do_lock))
+            lock_detached(self.data(), vm)
                 .ok_or_else(|| vm.new_runtime_error("reentrant call inside buffered io"))
         }
 
@@ -2321,6 +2418,20 @@ mod _io {
         }
     }
 
+    // Not a `BufferedReadable` method: BufferedRWPair inherits the one from
+    // _IOBase, which goes through its own peek() and read().
+    fn buffered_readline<T: BufferedReadable>(
+        zelf: &Py<T>,
+        size: OptionalSize,
+        vm: &VirtualMachine,
+    ) -> PyResult<Vec<u8>> {
+        let mut data = zelf.reader().lock(vm)?;
+        let raw_cell = zelf.reader().raw_cell();
+        let raw = data.check_init(raw_cell, vm)?;
+        ensure_unclosed(raw, "readline of closed file", vm)?;
+        data.read_line(raw_cell, size.to_usize(), vm)
+    }
+
     fn exception_chain<T>(e1: PyResult<()>, e2: PyResult<T>) -> PyResult<T> {
         match (e1, e2) {
             (Err(e1), Err(e)) => {
@@ -2390,7 +2501,12 @@ mod _io {
         with(Constructor, Initializer, BufferedMixin, BufferedReadable, Destructor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
-    impl BufferedReader {}
+    impl BufferedReader {
+        #[pymethod]
+        fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            buffered_readline(zelf, size, vm)
+        }
+    }
 
     impl Destructor for BufferedReader {
         fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
@@ -2640,7 +2756,12 @@ mod _io {
         ),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
-    impl BufferedRandom {}
+    impl BufferedRandom {
+        #[pymethod]
+        fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            buffered_readline(zelf, size, vm)
+        }
+    }
 
     impl Destructor for BufferedRandom {
         fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
@@ -3416,8 +3537,7 @@ mod _io {
                     shutdown_buffer_description(class_name, raw, vm)
                 });
             }
-            self.data
-                .lock_wrapped(|do_lock| vm.allow_threads(do_lock))
+            lock_detached(&self.data, vm)
                 .ok_or_else(|| vm.new_runtime_error("reentrant call inside textio"))
         }
 
@@ -7053,7 +7173,7 @@ mod fileio {
         }
 
         #[pygetset]
-        fn closed(&self) -> bool {
+        pub(super) fn closed(&self) -> bool {
             self.fd.load() < 0
         }
 
