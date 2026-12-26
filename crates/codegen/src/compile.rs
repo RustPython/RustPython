@@ -8865,7 +8865,7 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Expr::Yield(ast::ExprYield { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(self.error(CodegenErrorType::InvalidYield));
+                    return Err(self.error_at_span(CodegenErrorType::InvalidYield, expression_span));
                 }
                 self.mark_generator();
                 match value {
@@ -8906,10 +8906,14 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::YieldFrom(ast::ExprYieldFrom { value, .. }) => {
                 match self.ctx.func {
                     FunctionContext::NoFunction => {
-                        return Err(self.error(CodegenErrorType::InvalidYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::InvalidYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::AsyncFunction => {
-                        return Err(self.error(CodegenErrorType::AsyncYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::AsyncYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::Function => {}
                 }

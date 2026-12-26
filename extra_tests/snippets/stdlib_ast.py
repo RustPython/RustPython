@@ -511,6 +511,13 @@ for source, indices, message in [
         "starred assignment target must be in a list or tuple",
     ),
     ("x = *a", ("body", 0, "value"), "can't use starred expression here"),
+    ("yield 1", ("body", 0, "value"), "'yield' outside function"),
+    ("yield from seq", ("body", 0, "value"), "'yield from' outside function"),
+    (
+        "async def f():\n yield from seq",
+        ("body", 0, "body", 0, "value"),
+        "'yield from' inside async function",
+    ),
     ("return 1", ("body", 0), "'return' outside function"),
     ("break", ("body", 0), "'break' outside loop"),
     ("continue", ("body", 0), "'continue' not properly in loop"),
