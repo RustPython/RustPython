@@ -2300,27 +2300,6 @@ pub trait GetDescriptor: PyPayload {
     }
 
     #[inline]
-    fn _check<'a, 'b>(
-        zelf: &'a PyObject,
-        obj: Option<&'b PyObject>,
-        vm: &VirtualMachine,
-    ) -> Option<(&'a Py<Self>, &'b PyObject)> {
-        // CPython descr_check
-        let obj = obj?;
-        // if (!PyObject_TypeCheck(obj, descr->d_type)) {
-        //     PyErr_Format(PyExc_TypeError,
-        //                  "descriptor '%V' for '%.100s' objects "
-        //                  "doesn't apply to a '%.100s' object",
-        //                  descr_name((PyDescrObject *)descr), "?",
-        //                  descr->d_type->slot_name,
-        //                  obj->ob_type->slot_name);
-        //     *pres = NULL;
-        //     return 1;
-        // } else {
-        Some((Self::_as_pyref(zelf, vm).unwrap(), obj))
-    }
-
-    #[inline]
     fn _cls_is(cls: &Option<&PyObject>, other: &impl Borrow<PyObject>) -> bool {
         cls.is_some_and(|cls| other.borrow().is(cls))
     }
